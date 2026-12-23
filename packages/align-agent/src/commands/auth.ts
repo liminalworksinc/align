@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
-import { settleActivity, uploadActivity, waitingActivity } from "../activity.ts";
+import { namesHeldLines, settleActivity, uploadActivity, waitingActivity } from "../activity.ts";
 import {
   api,
   bindDevice,
@@ -32,11 +32,12 @@ import { fetchAsks } from "../asks.ts";
 import { buildOf, hooksBuildDiffers, hooksBuildWords, NEWEST_BUILD, selfBuild, supersededWords, type BuildMark } from "../build.ts";
 import { DEV_SERVER, loadConfig, saveConfig, type Config, type Ctx } from "../context.ts";
 import { kvGet, kvSet } from "../db.ts";
-import { pullEndedSessions } from "../directives.ts";
+import { forgetCursor, pullEndedSessions } from "../directives.ts";
 import { loadFeed, loadMe, refreshFeed, refreshMe, takeWorkspacesAdded } from "../goals.ts";
 import { DEVICE_SIGNED_OUT, endedState, getShare, releaseOf, renderEndedShares } from "../hot.ts";
 import { ADAPTERS, resolveHarnessPaths } from "../adapters/registry.ts";
-import { install, uninstall, type InstallRecord } from "../install.ts";
+import type { BuiltinHarnessId, DoctorCheck } from "../adapters/types.ts";
+import { appsNotFound, install, uninstall, type InstallRecord } from "../install.ts";
 import { newDeviceKey } from "../keys.ts";
 import { inspectLocalTopology, type LocalTopology } from "../local-topology.ts";
 import { LEASE_NAMES, staleLease } from "../lease.ts";
@@ -52,6 +53,7 @@ import type { MeFile } from "../shared/types.ts";
 import { recordSupervisionHome } from "../supervision/v3/armed.ts";
 import { ingestSpool, outboxDepth, syncOnce, type LastSync } from "../sync.ts";
 import { VERSION } from "../version.ts";
+import { nextShare } from "./choices.ts";
 import {
   distDir,
   err,
@@ -210,6 +212,8 @@ export async function cmdLogin(ctx: Ctx, argv: string[]): Promise<void> {
   const server = (values.server || (values.dev ? DEV_SERVER : ctx.config.server_url)).replace(/\/$/, "");
   out(`Pairing with ${serverOrigin(server)} (${serverSource(ctx, values)}).`);
   const deviceName = values.name || ctx.config.device_name || `${os.userInfo().username}'s ${os.hostname().replace(/\.local$/, "")}`;
+  const chosen = values.name ? "." : `${ctx.config.device_name ? "" : " (your user name and the computer's name)"}. To send another, run \`align login --name <name>\`.`;
+  out(`Name sent to Align for this computer: ${deviceName}${chosen}`);
   if (loadPendingRevokes(ctx.home).length) revokeLines(await revokePending(ctx), "login").forEach((l) => out(l));
   const key = newDeviceKey();
   const before = loadCredentials(ctx.home);
@@ -225,10 +229,16 @@ export async function cmdLogin(ctx: Ctx, argv: string[]): Promise<void> {
     throw new Error(`could not start pairing this device: ${said || `too many device pairings were started recently.${wait}`}`);
   }
   if (a.status === 400 && typeof a.json?.message === "string" && /^device_name /.test(a.json.message)) throw new UsageError(nameRefused(a.json.message === "device_name is required" ? EMPTY_NAME : a.json.message.replace(/^device_name /, "it ")));
-  if (a.status !== 200 || !a.json?.device_code) throw new Error(`device authorize failed: ${a.status} ${a.json?.error || ""}`);
+  if (a.status !== 200 || !a.json?.device_code) {
+    const said = a.json?.message || a.json?.error;
+    if (a.status !== 200 && said) throw new Error(`the Align server at ${serverOrigin(server)} could not start pairing this device: ${clean(said, 300)} (HTTP ${a.status})`);
+    throw new UsageError(`${serverOrigin(server)} did not answer as an Align server does (HTTP ${a.status}). Pass the address your browser shows for Align, for example \`align login --server ${DEV_SERVER}\` when it runs on this computer.`);
+  }
   const { device_code, user_code, verification_uri } = a.json;
   let interval = Number(a.json.interval || 5);
   const expiresAt = Date.now() + Number(a.json.expires_in || 600) * 1000;
+  // By address: the server is saved only once a device is connected, so a bare `align login` could go to another one.
+  const expired = `the code expired; run \`align login --server ${serverOrigin(server)}\` again`;
   let pairedAs: string | null = null;
   let endedLids: string[] = [];
   let concurrent: string | null = null;
@@ -236,22 +246,30 @@ export async function cmdLogin(ctx: Ctx, argv: string[]): Promise<void> {
   const earlierName = readJson<MeFile>(layout.me(ctx.home))?.device?.name ?? null;
   const link = `${verification_uri}?code=${encodeURIComponent(user_code)}`;
   out(`To connect this device, open ${link} and enter the code ${user_code}`);
-  out(`On that page: press Look up, check the code matches ${user_code}, tick the workspaces this device may use, and press Approve. Keep this terminal open: it carries on by itself once you approve, and names you and this device once it is connected.`);
+  out(`On that page: check the code matches ${user_code} (press Look up if no device is shown), tick the workspaces this device may use, and press Approve. Keep this terminal open: it carries on by itself once you approve, and names you and this device once it is connected.`);
   out(`Approving needs a sign-in from the last 15 minutes in that browser: if the page asks you to sign in again, do so. This command waits until the device is approved (the code is good for ${Math.round(Number(a.json.expires_in || 600) / 60)} minutes).`);
   if (!ctx.env.ALIGN_NO_BROWSER && process.platform === "darwin") execFile("open", [link], () => undefined);
   const scale = Number(ctx.env.ALIGN_DEVICE_POLL_SCALE_MS || 1000);
+  // A poll whose answer never came may have been the one with the sign-in. The server gives it again; servers up to 0.5.0
+  // say the code expired, which would be a wrong reason here.
+  let unanswered = false;
   for (;;) {
-    if (Date.now() > expiresAt) throw new Error("the code expired; run `align login` again");
+    if (Date.now() > expiresAt) throw new Error(expired);
     await new Promise((r) => setTimeout(r, interval * scale));
     let t;
     try {
       const replaces = replacing();
       t = await rawRequest(server, "POST", "/api/v2/device/token", { body: { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code, ...(replaces ? { replaces } : {}) } });
     } catch (e) {
-      if (e instanceof NetworkError) continue;
-      throw e;
+      if (!(e instanceof NetworkError)) throw e;
+      unanswered = true;
+      continue;
     }
-    if (t.status >= 500) continue;
+    // Also a 200 whose body was cut off on the way: the approval is spent on the server, which gives it again.
+    if (t.status >= 500 || (t.status === 200 && !t.jsonParsed)) {
+      unanswered = true;
+      continue;
+    }
     if (t.status === 200 && t.json?.access_token) {
       const creds: Credentials = {
         server_url: server,
@@ -264,6 +282,7 @@ export async function cmdLogin(ctx: Ctx, argv: string[]): Promise<void> {
       const { replaced, committed: ended } = await commitPairing(ctx, creds, key.pem, () => {
         const live = (ctx.db.prepare("SELECT local_id FROM shares WHERE state IN ('shared','pending','suspended')").all() as { local_id: string }[]).map((r) => r.local_id);
         kvSet(ctx.db, ENDED_UNREAD, new Date().toISOString());
+        if (!replacing()) forgetCursor(ctx);
         endSharesSignedOut(ctx, "login");
         return live;
       });
@@ -293,7 +312,8 @@ export async function cmdLogin(ctx: Ctx, argv: string[]): Promise<void> {
       continue;
     }
     if (code === "access_denied") throw new Error("the request was denied in the browser");
-    if (code === "expired_token") throw new Error("the code expired; run `align login` again");
+    if (code === "expired_token")
+      throw new Error(unanswered && Date.now() < expiresAt ? `the connection dropped while the server was answering, so the approval did not reach this computer; run \`align login --server ${serverOrigin(server)}\` again` : expired);
     throw new Error(`device token failed: ${t.status} ${code || ""}`);
   }
   try {
@@ -330,7 +350,10 @@ export async function cmdLogin(ctx: Ctx, argv: string[]): Promise<void> {
   }
   if (endedLids.length) out(endedLine(ctx, endedLids));
   await mentionOtherDevices(ctx, server, pairedAs!);
-  if (me.workspaces.length) out(`Connected. Next: run \`align goals\` to see the goals this device can read, and in a Claude Code session type ::align share to give that session one.`);
+  if (!me.workspaces.length) return;
+  if (installState(ctx).hash === "not installed") return out("Connected. Next: `align install` adds Align to the coding apps on this computer.");
+  out("Connected.");
+  nextShare(ctx).forEach((l) => out(l));
 }
 
 export async function cmdLogout(ctx: Ctx): Promise<void> {
@@ -468,9 +491,12 @@ export async function cmdStatus(ctx: Ctx, argv: string[] = []): Promise<void> {
     topology.hooks.opencode !== "not installed" ? `OpenCode ${topology.hooks.opencode}` : null,
   ].filter(Boolean);
   const extraHooksText = extraHooks.length ? `; ${extraHooks.join("; ")}` : "";
-  out(`  Hooks:      Claude Code ${st.claude}; Codex ${st.codex}${extraHooksText}; hook file ${st.hash}`);
+  const notFound = appsNotFound(readJson<InstallRecord>(layout.install(ctx.home))?.harnesses ?? [], ctx.paths, ctx.env);
+  const missing = notFound.length ? `; ${notFound.join(" and ")} not found on this computer` : "";
+  out(`  Hooks:      Claude Code ${st.claude}; Codex ${st.codex}${extraHooksText}; hook file ${st.hash}${missing}`);
   out(`  Outbox:     ${outboxDepth(ctx)} pending`);
   out(`  Shares:     ${shares.length ? shares.map((s) => `${s.n} ${s.state}`).join(", ") : "none (all sessions private)"}`);
+  for (const line of namesHeldLines(ctx)) out(`  File names: ${line}`);
   out(`  Unpriced:   ${unpriced.length ? unpriced.map((u) => `${u.n} ${u.unpriced}`).join(", ") : "0"}`);
   if (noPrice.length) {
     out(`  No price:   ${noPrice.slice(0, 5).map((m) => `${clean(m.model, 60)} (${m.n})`).join(", ")}${noPrice.length > 5 ? `, and ${noPrice.length - 5} more models` : ""}; their tokens are counted and their cost is left out of every estimate`);
@@ -519,15 +545,14 @@ export async function cmdStatus(ctx: Ctx, argv: string[] = []): Promise<void> {
   // Read-only Local coordination (v3) / Inbox / Service summary.
   const { v3, service, warnings } = topology;
   if (!v3.armed && !v3.setUp) {
-    out("  Reviews:    off (run `align on` for Touch ID reviews, sandbox edits, and Teammate Inbox)");
-    if (service.running) out(`  Service:    running (pid ${service.pid ?? "?"})`);
+    out("  Reviews:    off (run `align on` for Touch ID reviews, sandbox edits and teammate requests)");
   } else {
     const stateLabel = v3.paused ? "paused" : v3.armed ? "on" : "off (set up)";
     const parts = [v3.model];
     if (v3.dailySpendMicros !== null && v3.dailyLimitMicros !== null) {
       parts.push(`${formatUsdMicros(v3.dailySpendMicros)} / ${formatUsdMicros(v3.dailyLimitMicros)} today`);
     }
-    parts.push(`${v3.savedPermissions} saved permission${v3.savedPermissions === 1 ? "" : "s"}`);
+    parts.push(`${v3.savedPermissions} saved permission${v3.savedPermissions === 1 ? "" : "s"} on this computer`);
     parts.push("`align v3 status` for details");
     out(`  Reviews:    ${stateLabel} (${parts.join("; ")})`);
     if (v3.inbox.linked) {
@@ -535,14 +560,13 @@ export async function cmdStatus(ctx: Ctx, argv: string[] = []): Promise<void> {
     } else {
       out("  Inbox:      not linked (pair with `align login` and run `align on`)");
     }
-    if (service.running) {
-      out(`  Service:    running (pid ${service.pid ?? "?"})`);
-    } else if (service.staleSocket) {
-      out("  Service:    stopped (stale socket; run `align doctor --fix` or `align supervise up`)");
-    } else {
-      out("  Service:    stopped (start with `align supervise up`)");
-    }
   }
+  if (service.running) out(`  Service:    running (pid ${service.pid ?? "?"})`);
+  else if (service.error === "timeout") out("  Service:    running, but it did not answer in time");
+  else if (service.staleSocket) out("  Service:    stopped (stale socket; run `align doctor --fix` or `align open`)");
+  else out("  Service:    stopped (start it with `align open`)");
+  const off = (await import("../supervision/mission-cli.ts")).missionOffNow(topology.paths.supervisionHome) ?? service.missionOff;
+  if (off) out(`  Notices:    ${off}`);
   const topologyAlerts = warnings.filter((w) =>
     ["supervision_overlaps_workspace", "supervision_contains_credentials", "supervision_home_mismatch", "relay_link_mismatch"].includes(w.code),
   );
@@ -555,7 +579,7 @@ export function installLines(paths: Paths, env: NodeJS.ProcessEnv, argv: string[
   const { values } = parseArgs({
     args: argv,
     options: {
-      all: { type: "boolean" },
+      all: { type: "boolean" }, // what no app option does already; kept so that a script with it still runs
       claude: { type: "boolean" },
       codex: { type: "boolean" },
       antigravity: { type: "boolean" },
@@ -567,7 +591,6 @@ export function installLines(paths: Paths, env: NodeJS.ProcessEnv, argv: string[
     },
   });
   const res = install(paths, {
-    all: !!values.all,
     claude: !!values.claude,
     codex: !!values.codex,
     antigravity: !!values.antigravity,
@@ -582,8 +605,11 @@ export function installLines(paths: Paths, env: NodeJS.ProcessEnv, argv: string[
     env,
   });
   res.lines.forEach((l) => out(l));
-  out("No background process: hooks start a short `align sync` (at most every 10 to 30 seconds) that exits when done.");
+  out("No background process: hooks start a short `align sync` (at most every 10 to 30 seconds) that exits when done, and in a shared session a short read of the plan and any holds, at a prompt and every few seconds while the agent works.");
   const installedHarnesses = res.record.harnesses ?? [];
+  const missing = appsNotFound(installedHarnesses, paths, env);
+  if (missing.length) out(`${missing.join(" and ")} ${missing.length > 1 ? "were" : "was"} not found on this computer. The hooks are in place and start working once ${missing.length > 1 ? "they are" : "it is"} installed.`);
+  if (missing.length === installedHarnesses.length) return;
   const onlyClaudeCodex = installedHarnesses.every((h) => h === "claude-code" || h === "codex");
   out(
     onlyClaudeCodex
@@ -594,6 +620,7 @@ export function installLines(paths: Paths, env: NodeJS.ProcessEnv, argv: string[
 
 export async function cmdInstall(ctx: Ctx, argv: string[]): Promise<void> {
   installLines(ctx.paths, ctx.env, argv);
+  nextShare(ctx).forEach((l) => out(l));
 }
 
 async function revokeBeforePurge(ctx: Ctx): Promise<void> {
@@ -653,6 +680,7 @@ export async function cmdSync(ctx: Ctx, argv: string[] = []): Promise<void> {
     return;
   }
   if (!r.serverError) out(`Server: ${r.sent} queued calls sent, ${r.uploaded} usage rows uploaded, ${r.directives} directives, ${outboxDepth(ctx)} still queued.`);
+  for (const line of namesHeldLines(ctx)) out(`File names: ${line}.`);
   for (const w of takeWorkspacesAdded()) out(`This machine can now reach ${clean(w.name, 80)} in Align (given to this device when you accepted an invite or on your Devices page). \`align share\`, or \`::align share\` in a session, shares sessions there.`);
   if (r.serverError) {
     const waiting = unuploadedRows(ctx);
@@ -819,12 +847,17 @@ export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: stri
     if (m !== 0o600) addStep("Run `align doctor --fix` to tighten credential file permissions.");
   }
   const s = topology.hooks;
-  add("claude hooks", s.claude === "installed" ? "OK" : "WARN", s.claude);
-  add("codex hooks", s.codex.startsWith("installed") ? "OK" : "WARN", s.codex);
-  if (s.antigravity !== "not installed") add("antigravity hooks", s.antigravity.startsWith("installed") ? "OK" : "WARN", s.antigravity);
-  if (s.cursor !== "not installed") add("cursor hooks", s.cursor.startsWith("installed") ? "OK" : "WARN", s.cursor);
-  if (s.gemini !== "not installed") add("gemini-cli hooks", s.gemini.startsWith("installed") ? "OK" : "WARN", s.gemini);
-  if (s.opencode !== "not installed") add("opencode plugin", s.opencode.startsWith("installed") ? "OK" : "WARN", s.opencode);
+  const hPaths = resolveHarnessPaths(paths, env);
+  /** What is installed for an app, or a FAIL when the app will not run it: then Align sees and stops nothing there. */
+  const addHooks = (id: BuiltinHarnessId, name: string, level: "OK" | "WARN" | "FAIL", detail: string, said?: DoctorCheck["off"]) => {
+    const off = said !== undefined || detail.includes("not installed") ? said : ADAPTERS[id].hooksOff?.(hPaths, env);
+    if (!off) return add(name, level, detail);
+    add(name, "FAIL", `installed, but ${off.why}. ${off.fix}`);
+    addStep(off.fix);
+  };
+  addHooks("claude-code", "claude hooks", s.claude === "installed" ? "OK" : "WARN", s.claude);
+  const codexIn = s.codex.startsWith("installed");
+  addHooks("codex", "codex hooks", codexIn ? "OK" : "WARN", codexIn ? "installed, and trusted in Codex" : s.codex);
   add("hook file", s.hash === "ok" ? "OK" : "WARN", s.hash);
   if (s.claude !== "installed" || !s.codex.startsWith("installed") || s.hash !== "ok") {
     addStep("Run `align install` to install or refresh Claude Code and Codex hooks.");
@@ -851,24 +884,20 @@ export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: stri
     addStep("Run `align install` so hooks point to your current Node binary.");
   }
   const hookJs = fs.existsSync(path.join(home, "bin", "current", "hook.js")) ? path.join(home, "bin", "current", "hook.js") : path.join(distDir(), "hook.js");
-  if (rec?.harnesses?.length) {
-    const hPaths = resolveHarnessPaths(paths, env);
-    for (const id of rec.harnesses) {
-      if (id === "claude-code" || id === "codex") continue;
-      const adapter = ADAPTERS[id];
-      if (!adapter) continue;
-      const extraChecks = await adapter.doctor({
-        paths: hPaths,
-        env,
-        alignHome: home,
-        nodePath: process.execPath,
-        hookJs,
-        runSyntheticProbes: true,
-      });
-      for (const chk of extraChecks) {
-        add(chk.name, chk.level === "ok" ? "OK" : chk.level === "fail" ? "FAIL" : "WARN", chk.detail);
-      }
-    }
+  const found = { antigravity: s.antigravity, cursor: s.cursor, "gemini-cli": s.gemini, opencode: s.opencode };
+  for (const id of new Set([...(rec?.harnesses ?? []), ...(Object.keys(found) as (keyof typeof found)[]).filter((k) => found[k] !== "not installed")])) {
+    if (id === "claude-code" || id === "codex" || !ADAPTERS[id]) continue;
+    const [first, ...more] = await ADAPTERS[id].doctor({
+      paths: hPaths,
+      env,
+      alignHome: home,
+      nodePath: process.execPath,
+      hookJs,
+      runSyntheticProbes: true,
+    });
+    const level = (chk: DoctorCheck) => (chk.level === "ok" ? "OK" : chk.level === "fail" ? "FAIL" : "WARN");
+    addHooks(id, first.name, level(first), first.detail, first.off);
+    for (const chk of more) add(chk.name, level(chk), chk.detail);
   }
   const times: number[] = [];
   for (let i = 0; i < 10; i++) {
@@ -935,7 +964,7 @@ export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: stri
     addStep("Run `align doctor --fix` to update the supervision-home pointer.");
   } else if (!links.relayLinkMatches && links.relayLinkWorkspaceHome) {
     add("state link", "WARN", `v3/relay.json points to ${links.relayLinkWorkspaceHome}, active workspace home is ${topology.paths.workspaceHome}; rerun \`align on\``);
-    addStep("Run `align on` to relink Teammate Inbox to this workspace home.");
+    addStep("Run `align on` to link teammate requests to this workspace home again.");
   } else {
     add("state link", "OK", links.relayLinkWorkspaceHome ? `consistent (${topology.paths.workspaceHome} <-> ${topology.paths.v3Home})` : "consistent");
   }
@@ -995,17 +1024,17 @@ export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: stri
         try {
           const fakeCtx = { home, log: () => undefined, boundDevice: c.device_id } as unknown as Ctx;
           const relay = await api(fakeCtx, "GET", "/api/v2/v3/relay/directory", { timeoutMs: 5_000 });
-          if (relay.status === 200) add("teammate inbox", "OK", `relay reachable on ${serverUrl}`);
-          else if (relay.status === 404) add("teammate inbox", "WARN", "relay disabled on server (set ALIGN_V3_RELAY=1 on hosted servers)");
-          else if (relay.status === 503) add("teammate inbox", "WARN", "server database below schema 38 (set ALIGN_SCHEMA_MAX=38)");
-          else add("teammate inbox", "WARN", `relay returned HTTP ${relay.status}`);
+          if (relay.status === 200) add("teammate requests", "OK", `relay reachable on ${serverUrl}`);
+          else if (relay.status === 404) add("teammate requests", "WARN", "relay disabled on server (set ALIGN_V3_RELAY=1 on hosted servers)");
+          else if (relay.status === 503) add("teammate requests", "WARN", "server database below schema 38 (set ALIGN_SCHEMA_MAX=38)");
+          else add("teammate requests", "WARN", `relay returned HTTP ${relay.status}`);
         } catch (e) {
-          add("teammate inbox", "WARN", `relay check failed (${(e as Error).message})`);
+          add("teammate requests", "WARN", `relay check failed (${(e as Error).message})`);
         }
       }
     }
   } else if (v3.inbox.linked) {
-    add("teammate inbox", "OK", `linked to ${v3.inbox.relayWorkspaceHome} (pass --online to probe server)`);
+    add("teammate requests", "OK", `linked to ${v3.inbox.relayWorkspaceHome} (pass --online to probe server)`);
   }
 
   const failed = checks.some((ch) => ch[1] === "FAIL");
@@ -1077,7 +1106,7 @@ export async function cmdStart(argv: string[], env: NodeJS.ProcessEnv = process.
     out(
       `${explicitNote}No local Align web app checkout was found (checked ALIGN_APP_DIR, current directory, and ~/.align-app).\n\n` +
         "To connect this CLI to an existing or hosted Align server:\n" +
-        "  align login\n\n" +
+        "  align login --server <address>\n\n" +
         "To install and start the local Align web app:\n" +
         "  curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --app-only\n" +
         "  cd ~/.align-app && npm run quickstart\n\n" +
@@ -1087,6 +1116,8 @@ export async function cmdStart(argv: string[], env: NodeJS.ProcessEnv = process.
     return;
   }
 
+  // Ctrl+C in a terminal reaches the web app as well: this command ends once that has stopped.
+  process.on("SIGINT", () => undefined);
   const quickstartScript = path.join(appDir, "scripts", "quickstart.mjs");
   const pkg = readJson<{ scripts?: Record<string, unknown> }>(path.join(appDir, "package.json"));
   let res;

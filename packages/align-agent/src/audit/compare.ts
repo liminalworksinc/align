@@ -2,11 +2,10 @@
 // equal length, one ending the day before the change and one starting the day after it, read from the same logs with the
 // same counter. Pure over sessions from read.ts. It describes what the person said, and never says what caused it.
 
-import { MIN_SESSIONS, directives } from "./discover.ts";
+import { MIN_SESSIONS } from "./discover.ts";
 import { corrections } from "./measures.ts";
 import type { Session } from "./read.ts";
-import { RULE_LABELS, detectRules } from "./rules.ts";
-import { STANDING_LABELS } from "./target.ts";
+import { LABELS, statements } from "./statements.ts";
 
 /** Fewer sessions than this in either period and no result is given, whatever the counts. */
 export const MIN_PERIOD_SESSIONS = 5;
@@ -56,14 +55,13 @@ export interface RuleCount { statements: number; sessions: number }
 /** How often each labelled instruction is stated, sentence by sentence. The audit's own list drops an instruction seen
  *  in fewer than three sessions, which would turn "twice" into "never" in the later period, so this has no minimum. */
 export function countRules(sessions: Session[]): Map<string, RuleCount> {
-  const counts = new Map<string, RuleCount>(STANDING_LABELS.map((l) => [l, { statements: 0, sessions: 0 }]));
+  const counts = new Map<string, RuleCount>(LABELS.map((l) => [l, { statements: 0, sessions: 0 }]));
   for (const s of sessions) {
     const here = new Set<string>();
-    for (const t of s.turns) for (const d of directives(t.detectText)) {
-      for (const label of d.family ? [d.family] : detectRules(d.sentence).map((r) => RULE_LABELS[r])) {
-        counts.get(label)!.statements++;
-        here.add(label);
-      }
+    for (const t of s.turns) for (const { label } of statements(t.detectText)) {
+      if (!label) continue;
+      counts.get(label)!.statements++;
+      here.add(label);
     }
     for (const label of here) counts.get(label)!.sessions++;
   }
@@ -84,6 +82,17 @@ export function chanceOfGap(a: number, n: number, b: number, m: number): number 
   return Math.min(1, sum);
 }
 
+/** How long to wait before a comparison could show that an instruction is no longer said: one week or two, going by the
+ *  sessions that said it in the last `days` days. Null when it was said too seldom for either, or when the logs do not go
+ *  back far enough. Three weeks on each side would not fit in the 30 days that Claude Code keeps its logs. */
+export function daysToTell(stating: number, sessions: number, days: number, logDays: number): number | null {
+  const enough = (d: number) => {
+    const [k, n] = [stating, sessions].map((x) => Math.floor((x * d) / days));
+    return logDays > d && n >= MIN_PERIOD_SESSIONS && chanceOfGap(k, n, 0, n) < CHANCE;
+  };
+  return [7, 14].find(enough) ?? null;
+}
+
 /** How different two sets of sessions are in what `key` names: 0 is the same mix, 1 shares nothing. */
 function mixGap(b: Session[], a: Session[], key: (s: Session) => string): number {
   const share = (ss: Session[], k: string) => ss.filter((s) => key(s) === k).length / ss.length;
@@ -93,13 +102,29 @@ function mixGap(b: Session[], a: Session[], key: (s: Session) => string): number
 const MIX_GAP = 0.25;
 const LENGTH_RATIO = 2;
 
+const lastUsed = (s: Session) => s.turns.reduce((m, t) => Math.max(m, t.at), s.activity.at(-1) ?? -Infinity);
+
 /** The coding tools whose logs of the earlier period are still whole. A log last used before the period began is
  *  still here, so a tool that deletes its older logs, whether it goes by when a log started or was last used, has
  *  deleted nothing since. An old turn is not enough: a session resumed later can keep its old turns while the sessions
  *  around them are gone. */
 function wholeTools(sessions: Session[], from: number): Set<Session["tool"]> {
-  const lastUsed = (s: Session) => s.turns.reduce((m, t) => Math.max(m, t.at), s.activity.at(-1) ?? -Infinity);
   return new Set(sessions.filter((s) => lastUsed(s) < from).map((s) => s.tool));
+}
+
+/** How many days to give each period, at most `days`. A period longer than a tool's logs go back leaves that tool out,
+ *  and Claude Code keeps 30 days, so `days` is weighed against the most days that each tool's logs cover: the one with
+ *  the most sessions in its smaller period is taken. That goes by how many sessions there are, never by what was said
+ *  in them, so it cannot choose the answer. */
+export function daysCovered(sessions: Session[], change: Date, days: number): number {
+  const oldest = new Map<Session["tool"], number>();
+  for (const s of sessions) oldest.set(s.tool, Math.min(oldest.get(s.tool) ?? Infinity, lastUsed(s)));
+  const reach = [...oldest.values()].map((t) => fullDaysSince(new Date(t), change.getTime())).filter((d) => d >= 1 && d < days);
+  const smaller = (d: number) => {
+    const p = periodsAround(change, d), whole = wholeTools(sessions, p.before.from);
+    return Math.min(...[p.before, p.after].map((x) => inPeriod(sessions, x).filter((s) => whole.has(s.tool)).length));
+  };
+  return [days, ...reach].map((d) => ({ d, n: smaller(d) })).sort((a, b) => b.n - a.n || b.d - a.d)[0].d;
 }
 
 export type Result = "less" | "more" | "too_close_to_call" | "no_logs" | "too_few_sessions" | "logs_start_too_late" | "nothing_to_compare";
@@ -176,7 +201,7 @@ export const RESULT_SENTENCES: Readonly<Record<Result, string>> = {
   more: "You repeated it in a larger share of sessions after the change. The gap is bigger than chance usually produces.",
   too_close_to_call: "Too close to call. A gap this size is common by chance, so this does not show a difference. More sessions may settle it.",
   no_logs: "Nothing to compare. No sessions of yours were found in either period.",
-  too_few_sessions: `Not enough sessions yet. Each period needs at least ${MIN_PERIOD_SESSIONS}.`,
+  too_few_sessions: `Not enough sessions for a result. Each period needs at least ${MIN_PERIOD_SESSIONS}.`,
   logs_start_too_late: "Cannot tell. No coding tool you used in these periods has a log last used before the earlier period began, so older sessions may have been deleted.",
   nothing_to_compare: `Nothing to compare. No instruction on the list was repeated in ${MIN_SESSIONS} or more sessions in the earlier period.`,
 };

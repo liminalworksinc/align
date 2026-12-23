@@ -5,8 +5,10 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
+import { loadCredentials } from "../src/api.ts";
 import type { Ctx } from "../src/context.ts";
 import { runQuestions } from "../src/questions.ts";
+import { answerCommits } from "../src/shared/commits-notice.ts";
 import { readJson } from "../src/shared/fsx.ts";
 import { layout, localId } from "../src/shared/layout.ts";
 import type { HotState } from "../src/shared/types.ts";
@@ -168,6 +170,38 @@ test("a changed file under the limit's paths asks after one turn, with a count a
   assert.doesNotMatch(JSON.stringify(w.daemon().ctx.db.prepare("SELECT * FROM escalations").all()), /canary/i, "nor in the local ledger's copy");
 });
 
+test("a commit under the limit's paths asks, and counts as a finding, only in a turn after the person accepted the notice about commits", async (t) => {
+  const w = await world(t);
+  const git = (...a: string[]) => assert.equal(spawnSync("git", ["-C", w.t.root, "-c", "user.name=T", "-c", "user.email=t@example.test", ...a]).status, 0);
+  git("init", "-q");
+  const goal = w.fake.goals.get("ws_acme")!.find((g) => g.id === "g_ship")!;
+  goal.limits = [{ ...DROP, path_anchors: ["canary-dir/**"] }, BILLING];
+  goal.version++;
+  await w.sync();
+  assert.equal((await runCli(w.t, ["bind", w.sid, "--goal", "g_ship"])).code, 0);
+  w.fake.chooseInBrowser(loadCredentials(w.t.home)!.device_id, "results", true);
+  /** The session's commit of a file that no hook saw change, so only the commit shows it. */
+  const commit = (name: string) => () => {
+    fs.mkdirSync(path.join(w.t.root, "canary-dir"), { recursive: true });
+    fs.writeFileSync(path.join(w.t.root, "canary-dir", name), name);
+    const call = { session_id: w.sid, cwd: w.t.root, tool_name: "Bash", tool_input: { command: `git commit -m 'Add ${name}'` }, tool_use_id: name };
+    runHook(w.t, "claude", "PreToolUse", call);
+    git("add", "canary-dir");
+    git("commit", "-qm", `Add ${name}`);
+    runHook(w.t, "claude", "PostToolUse", call);
+  };
+  const evidence = () => ([...w.fake.findings.values()].flat() as { evidence: string }[]).map((f) => f.evidence);
+  await w.turn(commit("unanswered.ts"), "Saved.");
+  answerCommits(w.t.home, "ws_acme", false);
+  await w.turn(commit("refused.ts"), "Saved.");
+  answerCommits(w.t.home, "ws_acme", true);
+  await w.sync();
+  assert.deepEqual([w.posts().length, evidence()], [0, []]);
+  assert.match((await runCli(w.t, ["analysis", "show", w.sid])).stdout, /A change seen in Git matched a path/, "the person still sees them here");
+  await w.turn(commit("accepted.ts"), "Saved.");
+  assert.deepEqual([w.posts().map((q) => q.evidence), evidence()], [["git"], ["git"]]);
+});
+
 test("the developer is told what was asked, of whom and what went, and the model is not", async (t) => {
   const w = await world(t);
   await ask(w);
@@ -193,6 +227,26 @@ test("asking is off until a person turns it on; an agent cannot, and can always 
   assert.equal((await runCli(w.t, ["config", "questions", "off"], { CLAUDECODE: "1" })).code, 0);
   await w.turn(CROSS);
   assert.equal(w.posts().length, 0);
+});
+
+test("turning asking on names an Align server that can't take questions yet, and says nothing of one that can or doesn't say", async (t) => {
+  const w = await world(t, { questions: false, supervisor: false });
+  const on = async () => (await runCliAsPerson(w.t, ["config", "questions", "on"])).stdout;
+  const line = `The Align server at ${w.fake.url} can't take questions yet, so nothing is asked until that server is updated.`;
+  w.fake.schemaVersion = 42;
+  assert.match(await on(), /^Questions on: /);
+  assert.ok((await on()).includes(line));
+  assert.match((await runCli(w.t, ["config"])).stdout, /^questions +on/m, "the choice is kept for when it can");
+  assert.ok(!(await runCli(w.t, ["config", "questions", "off"])).stdout.includes("server"));
+  for (const has of [43, 44, undefined]) {
+    w.fake.schemaVersion = has;
+    assert.doesNotMatch(await on(), /can't take questions/, String(has));
+  }
+  w.fake.schemaVersion = 42;
+  await runCli(w.t, ["logout"]);
+  assert.match(await on(), /^Questions on: [^\n]*\n$/, "signed out: no server is asked or blamed");
+  await w.fake.stop();
+  assert.match(await on(), /^Questions on: [^\n]*\n$/, "a server out of reach changes nothing");
 });
 
 test("`align config drift off` turns off both the notice and the question", async (t) => {

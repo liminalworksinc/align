@@ -15,17 +15,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { detected, loadManifests, type Manifest } from "../adapters/manifest.ts";
+import { MISSED_FILE } from "../missed-calls.ts";
 import { alignHome as resolveHome, layout } from "../paths.ts";
 
 /** ALIGN_HOME, else the installed runtime's own home, else ~/.align (HOME taken from env). */
 export function alignHomeFor(env: NodeJS.ProcessEnv): string {
   return resolveHome({ ...env, HOME: env.HOME || os.homedir() });
 }
-import { DEFAULT_PORT, VERSION } from "../version.ts";
+import { DEFAULT_PORT } from "../version.ts";
 import { copyDir, jsonText, missingDirs, readJsonObject, sha256File, writeAtomic } from "./fsx.ts";
 import { installService, serviceFile, uninstallService } from "./service.ts";
 import { SUPERVISOR_TOOL_NAMES } from "../mcp/listed.ts";
 import { withWakePath } from "../engine/wake.ts";
+
+/** What a standalone installation's record says; upgrade.ts retires only records with a version it knows. */
+const VERSION = "0.3.0";
 
 export type HarnessId = "antigravity" | "claude" | "codex" | "cursor" | "gemini-cli" | "opencode";
 export const HARNESSES: HarnessId[] = ["antigravity", "claude", "codex", "cursor", "gemini-cli", "opencode"];
@@ -492,7 +496,7 @@ export function uninstall(o: { env?: NodeJS.ProcessEnv; purge: boolean; keepRunt
     fs.rmSync(path.join(alignHome, "latches"), { recursive: true, force: true });
   }
   if (o.purge) {
-    for (const f of ["align.db", "align.db-wal", "align.db-shm", "align-d.pid", "align-d.log"]) fs.rmSync(path.join(alignHome, f), { force: true });
+    for (const f of ["align.db", "align.db-wal", "align.db-shm", "align-d.pid", "align-d.log", MISSED_FILE, `${MISSED_FILE}.taken`]) fs.rmSync(path.join(alignHome, f), { force: true });
     lines.push(`Deleted ${lay.db} (execution log, spend and steering history).`);
     try {
       if (!fs.readdirSync(alignHome).length) fs.rmdirSync(alignHome);

@@ -98,6 +98,8 @@ for (const name of ["ALIGN_HOME", "ALIGN_SUPERVISION_HOME", "CODEX_HOME", "CLAUD
 if (process.env.PATH) {
   process.env.PATH = process.env.PATH.split(path.delimiter).filter(dir => !dir || guarded(dir) === null).join(path.delimiter);
 }
+// The tests may run in a session that a program started or that works in the background, which hooks treat differently.
+for (const name of ["CLAUDE_CODE_ENTRYPOINT", "CLAUDE_JOB_DIR"]) delete process.env[name];
 // A daemon a test starts must not run the developer's real `claude agents`. A test of the probe passes its own.
 process.env.ALIGN_BLOCKED_PROBE ??= "0";
 

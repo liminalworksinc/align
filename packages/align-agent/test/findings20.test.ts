@@ -17,6 +17,7 @@ import os from "node:os";
 import { loadCredentials, saveCredentials, withLock } from "../src/api.ts";
 import { sessionKey } from "../src/keys.ts";
 import { commitSubject, pathHash, repoIdentity, shellWrites, type Act } from "../src/hooks/siblings.ts";
+import { answerCommits } from "../src/shared/commits-notice.ts";
 import * as envelope from "../src/shared/envelope.ts";
 import { layout, localId } from "../src/shared/layout.ts";
 import { FakeServer } from "./fake-server.ts";
@@ -78,7 +79,7 @@ function gitRepo(t: TestEnv, name: string): string {
 }
 const git = (repo: string, ...a: string[]) => execFileSync("git", ["-C", repo, ...a], { stdio: "ignore", env: gitEnv });
 
-type Kind = "new" | "old" | "codex";
+type Kind = "new" | "old" | "codex" | "cursor" | "gemini" | "antigravity";
 interface S {
   sid: string;
   lid: string;
@@ -86,19 +87,25 @@ interface S {
   kind: Kind;
   cwd: string;
 }
-const hk = (k: Kind) => (k === "codex" ? "codex" : "claude");
-const harnessOf = (s: S) => (s.kind === "codex" ? "codex" : "claude-code");
+const APPS = { new: "claude-code", old: "claude-code", codex: "codex", cursor: "cursor", gemini: "gemini-cli", antigravity: "antigravity" } as const;
+const harnessOf = (s: { kind: Kind }) => APPS[s.kind];
+/** Where an app calls a hook by another name than Claude Code does. */
+const EVENTS: Partial<Record<Kind, Record<string, string>>> = {
+  cursor: { SessionStart: "sessionStart", UserPromptSubmit: "beforeSubmitPrompt", PreToolUse: "preToolUse", PostToolUse: "postToolUse", Stop: "stop" },
+  gemini: { UserPromptSubmit: "BeforeAgent", PreToolUse: "BeforeTool", PostToolUse: "AfterTool", Stop: "AfterAgent" },
+  antigravity: { UserPromptSubmit: "PreInvocation" },
+};
 
 function hook(t: TestEnv, s: S, event: string, input: Record<string, unknown>): string {
   const args = s.kind === "new" && event === "PreToolUse" ? ["--post-tool-use"] : [];
-  const r = spawnSync(process.execPath, [HOOK, hk(s.kind), event, ...args], { input: JSON.stringify({ session_id: s.sid, cwd: s.cwd, turn_id: "t", ...input }), env: t.env, encoding: "utf8", timeout: 10_000 });
+  const r = spawnSync(process.execPath, [HOOK, harnessOf(s), EVENTS[s.kind]?.[event] ?? event, ...args], { input: JSON.stringify({ session_id: s.sid, cwd: s.cwd, turn_id: "t", ...input }), env: t.env, encoding: "utf8", timeout: 10_000 });
   return r.stdout;
 }
 
 let n = 0;
 function session(cwd: string, kind: Kind, sid?: string): S {
   sid ??= kind === "codex" ? `019a0000-0000-7000-8000-${String(++n).padStart(12, "0")}` : `${String(++n).padStart(8, "d")}-1111-2222-3333-444444444444`;
-  return { sid, lid: localId(kind === "codex" ? "codex" : "claude-code", sid), key: "", kind, cwd };
+  return { sid, lid: localId(harnessOf({ kind }), sid), key: "", kind, cwd };
 }
 async function shared(t: TestEnv, cwd: string, kind: Kind = "new", goal = "Ship the v2", sid?: string): Promise<S> {
   const s = session(cwd, kind, sid);
@@ -131,10 +138,12 @@ const lastActive = (t: TestEnv, s: S, at: Date) => {
   ctx.db.prepare("UPDATE sessions SET last_active=? WHERE local_id=?").run(at.toISOString(), s.lid);
   ctx.db.close();
 };
-/** Make a session's recorded lines older by `ms` (the call was made that long ago). */
+/** Make a session's recorded lines older by `ms` (the call, and its turn so far, was that long ago). */
 function age(t: TestEnv, s: S, ms: number): void {
   const file = layout.activity(t.home, s.lid);
   fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/"at":"([^"]+)"/g, (_m, at: string) => `"at":"${new Date(Date.parse(at) - ms).toISOString()}"`));
+  const turns = layout.activityTurns(t.home, s.lid);
+  if (fs.existsSync(turns)) fs.writeFileSync(turns, fs.readFileSync(turns, "utf8").replace(/^(\w+) (\d+)/gm, (_m, mark: string, at: string) => `${mark} ${Number(at) - ms}`));
 }
 /** The verdict recorded on one call's file (or its commit, `#commit`): true ran, false failed, null none. */
 function verdict(t: TestEnv, s: S, id: string, p: string): boolean | null {
@@ -350,6 +359,7 @@ describe("LIM-2441 H7a: a refresh whose answer was lost is tried once more at on
 describe("A3-local-1, A3-local-6, A3-local-11: a shell command's effects are decided from their artifacts, whatever its exit status", () => {
   test("table: each command's writes and commit × exit status × whether it changed anything", async () => {
     const { fake, t } = await world();
+    answerCommits(t.home, "ws_acme", true);
     const repo = gitRepo(t, "table");
     const W = await shared(t, repo, "new");
     const SG = await shared(t, repo, "new"); // a read-only sibling, active after every call (the report's SG)
@@ -429,6 +439,7 @@ describe("A3-local-2: a session that is not shared is never credited, through gi
         else assert.equal((await runCli(t, ["stop-sharing", P.lid.slice(0, 8)])).code, 0);
       }
       await sync(t); // the baseline; the unshare is applied
+      hook(t, CB, "UserPromptSubmit", { prompt: "go on" }); // CB's turn runs while P works
       const priv = path.join(repo, "docs", "private.md");
       if (how === "seen only in the sessions this machine meters") {
         // No hook of P runs (Align's hooks are not installed for it): a script of its writes the file.
@@ -459,7 +470,7 @@ describe("A3-local-2: a session that is not shared is never credited, through gi
       await new Promise((r) => setTimeout(r, 1100));
       lastActive(t, P, new Date(Date.now() - 10 * 60_000));
       await sync(t);
-      fs.writeFileSync(path.join(repo, "docs", "later.md"), "a script\n");
+      ran(t, CB, "Bash", { command: "node later.mjs" }, () => fs.writeFileSync(path.join(repo, "docs", "later.md"), "a script\n"));
       lastActive(t, CB, new Date(Date.now() + 3000));
       await sync(t);
       assert.deepEqual(editsOf(fake, "docs/later.md").map((e) => e.session_key === CB.key), [true], "a later script change still goes to the shared session");
@@ -505,14 +516,20 @@ describe("A3-local-3, A3-local-4: a refused Codex patch never counts because the
 });
 
 describe("A3-local-5: a Claude Code call whose PostToolUse never came falls back to its content evidence", () => {
-  test("killed mid-tool: the sync pass reports the write for its own session a minute on; interrupted: its next prompt does; a refused write never counts", async () => {
+  test("the turn went on: it is reported; killed or interrupted there: it only holds other sessions on this computer, since the person may have written it after refusing the call; a refused write never counts", async () => {
     const { fake, t } = await world();
     const repo = gitRepo(t, "kill");
+    const ON = await shared(t, repo, "new");
     const KL = await shared(t, repo, "new");
     const KL2 = await shared(t, repo, "new");
     const R = await shared(t, repo, "new");
     const SG = await shared(t, repo, "new");
     await sync(t);
+    // Another tool call of ON's turn comes after the write.
+    pre(t, ON, "Bash", { command: "printf 'ON-LINE\\n' > docs/on.md && node check.mjs" });
+    fs.writeFileSync(path.join(repo, "docs", "on.md"), "ON-LINE\n");
+    await new Promise((r) => setTimeout(r, 2100));
+    ran(t, ON, "Read", { file_path: path.join(repo, "README.md") });
     // KL is killed during the sleep: no PostToolUse, no Stop, ever.
     pre(t, KL, "Bash", { command: "printf 'KILL-LINE\\n' > docs/kill.md && python3 -c 'import time; time.sleep(40)'" });
     fs.writeFileSync(path.join(repo, "docs", "kill.md"), "KILL-LINE\n");
@@ -528,17 +545,64 @@ describe("A3-local-5: a Claude Code call whose PostToolUse never came falls back
     ran(t, SG, "Write", { file_path: r, content: "R\n" }, () => fs.writeFileSync(r, "R\n"));
     lastActive(t, SG, new Date(Date.now() + 1000));
     await sync(t);
-    assert.deepEqual(editsOf(fake, "docs/kill.md"), [], "not yet: its PostToolUse may still come");
     age(t, KL, 61_000);
     await sync(t);
     await sync(t);
-    const who = (f: string) => editsOf(fake, f).map((e) => (e.session_key === KL.key ? "KL" : e.session_key === KL2.key ? "KL2" : e.session_key === SG.key ? "SG" : "?"));
-    assert.deepEqual(who("docs/kill.md"), ["KL"]);
-    assert.deepEqual(who("docs/int.md"), ["KL2"]);
-    assert.deepEqual(who("docs/r.md"), ["SG"]);
-    // Its edit holds a sibling's edit of the file.
-    const held = denyText(pre(t, SG, "Edit", { file_path: path.join(repo, "docs", "kill.md"), old_string: "KILL", new_string: "K" }).out);
-    assert.match(held, new RegExp(`Claude Code session ${shortId("claude-code", KL.sid)}`));
+    const who = (f: string) => editsOf(fake, f).map((e) => [ON, KL, KL2, R, SG].findIndex((x) => x.key === e.session_key));
+    assert.deepEqual(["on", "kill", "int", "r"].map((f) => who(`docs/${f}.md`)), [[0], [], [], [4]]);
+    // Their edits hold a sibling's edit of the file.
+    for (const [f, s] of [["kill", KL], ["int", KL2]] as const) {
+      const held = denyText(pre(t, SG, "Edit", { file_path: path.join(repo, "docs", `${f}.md`), old_string: "-LINE", new_string: "" }).out);
+      assert.match(held, new RegExp(`Claude Code session ${shortId("claude-code", s.sid)}`), f);
+    }
+  });
+
+  test("a file named in a call the person refused, which they then change by hand, is not uploaded as the agent's in any app", async () => {
+    const { fake, t } = await world();
+    const repo = gitRepo(t, "refused");
+    const at = (f: string) => path.join(repo, f);
+    /** The app's own calls that write a file: a script's output, and lines the call shows. */
+    const calls: Partial<Record<Kind, [(f: string) => [string, Record<string, unknown>], (f: string) => [string, Record<string, unknown>]]>> = {
+      new: [(f) => ["Bash", { command: `node gen.mjs > ${f}` }], (f) => ["Write", { file_path: at(f), content: "LINE\n" }]],
+      old: [(f) => ["Bash", { command: `node gen.mjs > ${f}` }], (f) => ["Write", { file_path: at(f), content: "LINE\n" }]],
+      codex: [(f) => ["Bash", { command: `node gen.mjs > ${f}` }], (f) => ["apply_patch", { command: `*** Begin Patch\n*** Add File: ${f}\n+LINE\n*** End Patch\n` }]],
+      cursor: [(f) => ["Shell", { command: `node gen.mjs > ${f}` }], (f) => ["Write", { file_path: at(f), content: "LINE\n" }]],
+      gemini: [(f) => ["run_shell_command", { command: `node gen.mjs > ${f}` }], (f) => ["write_file", { file_path: at(f), content: "LINE\n" }]],
+      antigravity: [(f) => ["run_command", { CommandLine: `node gen.mjs > ${f}` }], (f) => ["write_to_file", { TargetFile: at(f), CodeContent: "LINE\n" }]],
+    };
+    const sessions: S[] = [];
+    for (const kind of Object.keys(calls) as Kind[]) sessions.push(await shared(t, repo, kind));
+    await sync(t);
+    for (const s of sessions) {
+      const [script, edit] = calls[s.kind]!;
+      /** One call; without the app's id for Gemini CLI and Antigravity, which give none. */
+      const call = ([tool, input]: [string, Record<string, unknown>]) => pre(t, s, tool, input, s.kind === "gemini" || s.kind === "antigravity" ? { tool_use_id: undefined } : {});
+      const file = (n: string) => `docs/${s.kind}-${n}.md`;
+      const save = (n: string) => fs.writeFileSync(at(file(n)), "LINE\n");
+      call(script(file("made")));
+      save("made");
+      hook(t, s, "Stop", {});
+      // Refused, and the turn is over: no hook says so. The person writes the files, one before the next prompt.
+      hook(t, s, "UserPromptSubmit", { prompt_id: "p2", prompt: "go on" });
+      call(script(file("script")));
+      call(edit(file("edit")));
+      save("script");
+      save("edit");
+      await sync(t);
+      hook(t, s, "UserPromptSubmit", { prompt_id: "p3", prompt: "go on" });
+      hook(t, s, "Stop", {});
+      // Refused, and the session is closed there.
+      hook(t, s, "UserPromptSubmit", { prompt_id: "p4", prompt: "go on" });
+      call(script(file("last-script")));
+      call(edit(file("last-edit")));
+      save("last-script");
+      save("last-edit");
+      age(t, s, 61_000);
+    }
+    await sync(t);
+    await sync(t);
+    const sent = fake.activity.filter((a) => a.kind === "edit" && a.mine).map((a) => a.path).sort();
+    assert.deepEqual(sent, sessions.map((s) => `docs/${s.kind}-made.md`).sort());
   });
 });
 
@@ -584,7 +648,7 @@ describe("A3-local-8: the trim keeps what the hold still reads", () => {
     assert.ok(rawActs(t.home, T.lid).filter((a) => a.t === "edit").length >= 1100, "the edits are kept");
     for (const f of ["gen/f0001.txt", "gen/f1100.txt"]) {
       const held = denyText(pre(t, G, "Write", { file_path: path.join(repo, f), content: "g\n" }).out);
-      assert.match(held, new RegExp(`Claude Code session ${shortId("claude-code", T.sid)}, working toward the same goal, edited ${f.replace(/\./g, "\\.")}`), f);
+      assert.match(held, new RegExp(`Claude Code session ${shortId("claude-code", T.sid)}, working toward the same goal, edited ${f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`), f);
     }
     // Past the hold's window the uploaded lines go.
     age(t, T, 30 * 60_000);
@@ -637,7 +701,7 @@ describe("A3-cross-4: every record carries the goal it was made toward", () => {
     await sync(t);
     hook(t, L1, "UserPromptSubmit", { prompt_id: "t1", prompt: "::align task tune the cache" });
     hook(t, L1, "UserPromptSubmit", { prompt_id: "t2", prompt: "::align claim docs/RUNBOOK.md for the cutover" });
-    fs.writeFileSync(path.join(repo, "docs", "script.md"), "a script\n");
+    ran(t, L1, "Bash", { command: "node script.mjs" }, () => fs.writeFileSync(path.join(repo, "docs", "script.md"), "a script\n"));
     lastActive(t, L1, new Date(Date.now() + 1000));
     await sync(t);
     const acts = rawActs(t.home, L1.lid);

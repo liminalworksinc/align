@@ -2,7 +2,7 @@
 import { parseArgs } from "node:util";
 import { computeUnsharedDigest } from "../allocation.ts";
 import { api, HttpError, signedIn, SignedOut } from "../api.ts";
-import { budgetFailure, budgetFolder, budgetMonthLabel, budgetReadLabel, budgetTeam, cacheTerminalBudget, requestAmount } from "../budgets.ts";
+import { budgetFailure, budgetFolder, budgetMonthLabel, budgetReadLabel, budgetTeam, cacheTerminalBudget, noBudgetWords, requestAmount } from "../budgets.ts";
 import type { Ctx } from "../context.ts";
 import { loadFeed, loadMe, refreshFeed, refreshMe, resolveGoal, resolveWorkspace } from "../goals.ts";
 import { getShare } from "../hot.ts";
@@ -68,7 +68,7 @@ export async function cmdAllocation(ctx: Ctx, argv: string[]): Promise<void> {
       if (none) out("  No shared agent time that week.");
       out(`  ${pad("SHARE", 7)} ${pad("TARGET", 6)} ${pad("GAP", 16)} GOAL`);
       for (const r of a.window.rows) {
-        const label = r.kind === "goal" ? r.goal!.title : r.kind === "private" ? "Goals you can't see" : "Not bound to a goal";
+        const label = r.kind === "goal" ? r.goal!.title : r.kind === "private" ? "Goals you can't see" : "No goal";
         out(`  ${pad(`${r.share}%`, 7)} ${pad(r.target_share === null ? "-" : `${r.target_share}%`, 6)} ${pad(gapWords(none ? null : r.gap, r.target_share), 16)} ${label}`);
       }
     }
@@ -156,7 +156,7 @@ export async function cmdBudget(ctx: Ctx, argv: string[], request: boolean): Pro
   const b = r.json;
   const money = (v: number | null, bound?: string) => v === null ? "unknown" : `${bound === "lower" ? "at least " : bound === "upper" ? "at most " : ""}$${(v / 1_000_000).toFixed(2)}`;
   out(`${clean(b.team.name, 80)}, ${budgetMonthLabel(b.month)} UTC. All amounts are estimates at list price. Read on ${budgetReadLabel(b.as_of)}.`);
-  out(b.budget ? `Base budget: ${money(b.budget.amount_usd_micros)}. Budget including grants: ${money(b.effective_budget_usd_micros)}.` : "No team budget for this month.");
+  out(b.budget ? `Base budget: ${money(b.budget.amount_usd_micros)}. Budget including grants: ${money(b.effective_budget_usd_micros)}.` : noBudgetWords(clean(b.team.name, 80), b.month, b.previous_budget));
   out(`Spend: ${money(b.estimated_spend_usd_micros, b.spend_bound)}. Remaining: ${b.budget ? money(b.remaining_usd_micros, b.remaining_bound) : "no team budget"}. Month-end forecast: ${b.budget ? money(b.forecast_usd_micros, b.forecast_bound) : "no team budget"}.`);
   out(`Remaining monthly allowance: ${b.allowance_remaining_usd_micros === null ? "no allowance" : money(b.allowance_remaining_usd_micros)}. Unpriced requests: ${b.unpriced_requests ?? "unknown"}.`);
   out(b.no_goal?.attribution_unknown ? "Some earlier usage could not be attributed. The displayed bounds show only known spend." : b.unpriced_requests ? "Some requests have no price. Spend and forecast are at least the priced estimates, and remaining is at most its estimate." : "All requests in this total have prices.");

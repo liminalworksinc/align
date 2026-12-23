@@ -3,7 +3,7 @@
 // legacy event_msg token_count path: last_token_usage per response, total_token_usage to drop repeats, and reject a
 // cumulative regression. Threads with session_meta.parent_thread_id (subagent, guardian_review) fold into the root
 // session (session_meta.session_id). codex-auto-review (guardian) stays unpriced.
-import type { Counts } from "./prices.ts";
+import { speedOf, type Counts, type Fast } from "./prices.ts";
 import { count, isoOrNull, type ParsedEvent, type QuerySource } from "./events.ts";
 
 interface Totals {
@@ -24,6 +24,8 @@ export interface CodexFileState {
   emitted_tc: boolean;
   prev_total: Totals | null;
   group: string;
+  /** The speed this thread asks for (thread_settings_applied). */
+  fast?: Fast;
   /** The session's folder from session_meta, and other folders later turns named (at most 8). */
   cwd?: string | null;
   other_cwds?: string[];
@@ -69,7 +71,7 @@ function classify(meta: Record<string, unknown>): { qs: QuerySource; autoReview:
   return { qs: "main", autoReview: false };
 }
 
-const INTERESTING = ["session_meta", "turn_context", "token_usage_record", "token_count", "task_started"];
+const INTERESTING = ["session_meta", "turn_context", "token_usage_record", "token_count", "task_started", "thread_settings_applied", "raw_response_completed"];
 
 export function parseCodexLine(line: string, st: CodexFileState): ParsedEvent[] {
   if (!line.trim()) return [];
@@ -135,6 +137,19 @@ export function parseCodexLine(line: string, st: CodexFileState): ParsedEvent[] 
         }
         return out;
       }
+      if (kind === "thread_settings_applied") {
+        // The speed asked for from here on. A history copied from another thread keeps that thread's id.
+        const owner = str(payload.thread_id);
+        if (!owner || owner === st.thread) st.fast = speedOf((payload.thread_settings as Record<string, unknown> | undefined)?.service_tier);
+        return out;
+      }
+      if (kind === "raw_response_completed") {
+        // The usage of an automatic approval review, in the log of the session that asked for it. A review with a log of
+        // its own has the same response id there, so it counts once.
+        const id = str(payload.response_id);
+        if (st.native && payload.guardian && id) out.push(usage({ ...st, query_source: "auxiliary", auto_review: true, fast: undefined }, `resp:${id}`, ts, totals(payload.token_usage), st.root_turn, null, null));
+        return out;
+      }
       if (kind !== "token_count" || st.has_tur || !st.native) return out;
       const info = payload.info && typeof payload.info === "object" ? (payload.info as Record<string, unknown>) : null;
       if (!info) return out;
@@ -192,6 +207,7 @@ function usage(
     query_source: st.query_source,
     counts: codexCounts(t),
     total_input: t ? t.input : undefined,
+    ...(st.fast ? { fast: st.fast } : {}),
     finalized: true,
     root_turn: rootTurn,
     source: "rollout",

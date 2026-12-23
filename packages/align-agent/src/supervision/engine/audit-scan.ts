@@ -17,6 +17,7 @@ import type { Counts } from "../spend/prices.ts";
 import { priceSpend, type PricingBasis } from "../spend/record.ts";
 import { resolveRepo } from "../workstream.ts";
 import { initParserState, openTranscriptLines, parseLineFor, zstdAvailable, type ParserId, type ParserState, type ZstdModule } from "../workers/transcripts.ts";
+import { AUDIT_LINE_MAX_BYTES } from "./mc-thresholds.ts";
 
 /** One transcript file to read. */
 export interface ScanFile {
@@ -46,6 +47,9 @@ export interface ScanRow {
   /** null when the transcript's counters were missing or invalid (the row stays unpriced). */
   counts: Counts | null;
   total_input?: number;
+  /** What changes its price: fast mode, US-only inference. */
+  fast?: UsageEvent["fast"];
+  us_only?: boolean;
   /** Codex token_count rows that a later token_usage_record replaces. */
   retract_group: string | null;
   /** The folder the session was working in when this row was read, when the file named one. */
@@ -74,7 +78,7 @@ export interface ScanResult {
   /** Bytes read on disk (a .zst file counts its compressed size once it is read to the end). */
   bytes_read: number;
   files_skipped: ScanSkip[];
-  /** Lines skipped: over 512 KiB, malformed, or otherwise unusable. */
+  /** Lines skipped: over AUDIT_LINE_MAX_BYTES, malformed, or otherwise unusable. */
   gaps: number;
 }
 
@@ -172,6 +176,8 @@ export async function scanFile(f: ScanFile, deadline: number, manifests: Map<str
       query_source: ev.query_source === "unknown" ? "main" : ev.query_source,
       counts: ev.counts ?? null,
       ...(ev.total_input !== undefined ? { total_input: ev.total_input } : {}),
+      ...(ev.fast ? { fast: ev.fast } : {}),
+      ...(ev.us_only ? { us_only: true } : {}),
       retract_group: ev.retract_group ?? null,
       cwd: cwdOf.get(ev.native_session_id) ?? null,
     });
@@ -207,7 +213,7 @@ export async function scanFile(f: ScanFile, deadline: number, manifests: Map<str
   let lines = 0;
   let stopped: ScanSkipReason | null = null;
   try {
-    for await (const l of openTranscriptLines(f.path, from, { zlib: opts.zlib })) {
+    for await (const l of openTranscriptLines(f.path, from, { zlib: opts.zlib, maxLine: AUDIT_LINE_MAX_BYTES })) {
       if (l.oversize) out.gaps++;
       else for (const ev of parseSafely(f.parser, l.line, ps.p, manifests)) handle(ev);
       end = l.end;
@@ -423,6 +429,8 @@ export function scanRowSettler(db: Db | null, scan: ScanResult, win: { from: num
       cache_write_1h: c?.cache_write_1h ?? 0,
       ...(c ? { cache_write_unsplit: c.cache_write_unsplit } : {}),
       total_input_for_long_context: r.total_input,
+      fast: r.fast,
+      us_only: r.us_only,
       force_unpriced: c ? null : "invalid_counters",
     });
     const sess = ledgerSession(r.session_id);

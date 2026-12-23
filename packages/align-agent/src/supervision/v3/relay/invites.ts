@@ -14,7 +14,11 @@ export interface InviteRequest {
   readonly action: RelayAction;
   readonly digest: string;
   readonly bytes: number;
+  /** What the server gets with the link, and shows to anyone who has it. */
+  readonly summary: string;
   readonly files: readonly string[];
+  /** The exact text of the request with its files, as it leaves this computer once the link is accepted. */
+  readonly text: string;
 }
 
 /**
@@ -25,17 +29,21 @@ export interface InviteRequest {
  */
 export async function approveInvite(relay: Relay, request: InviteRequest): Promise<{ readonly ruleId: string; readonly signed: SignedDecision }> {
   const { rt, client } = relay;
-  if (rt.paused()) throw refusal("paused");
+  const running = (): void => { const stopped = rt.stopped(); if (stopped) throw refusal(stopped); };
+  running();
   if (!currentEnrollment(rt.db)) throw refusal("not_enrolled");
   const dir = await directory(relay, request.workspace);
   if (!dir.approval_key.registered) {
-    throw refusal("relay_refused", "This Mac's approval key is not registered with your Align account yet.",
+    throw refusal("relay_refused", "This computer's approval key is not registered with your Align account yet.",
       "Run `align on` and confirm the key in the browser, then ask again.");
   }
   const made = await askPersonRule(relay, {
     workspace: dir.workspace, person: { id: inviteePerson(request.email), label: inviteeLabel(request.email) },
     direction: "send", draftBranch: false, choices: ["once"], actions: [request.action],
-    about: { purpose: "send", id: request.id, action: request.action, digest: request.digest, bytes: request.bytes, files: request.files },
+    about: {
+      purpose: "send", id: request.id, action: request.action, digest: request.digest, bytes: request.bytes, files: request.files,
+      summary: request.summary, link: true, text: request.text,
+    },
   });
   if (typeof made === "string") throw refusal(made);
   const signed = signedOf(relay, made.id);
@@ -44,6 +52,6 @@ export async function approveInvite(relay: Relay, request: InviteRequest): Promi
     const on = await client.setAccount(request.workspace, { opted_in: true });
     if (!on.ok) throw fromServer(relay, on, request.workspace);
   }
-  if (rt.paused()) throw refusal("paused");
+  running();
   return { ruleId: made.id, signed };
 }

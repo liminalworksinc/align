@@ -9,11 +9,14 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { endTurn, ensureRepoRule, historyShare, inRepoPaths, openTurn, preflight, recentHistory, repoPaths, refusalFor, refuse, returnToHarness, sendStep, usd } from "./ask.ts";
+import {
+  dollars, endTurn, ensureRepoRule, historyShare, inRepoPaths, namedButUnsent, openTurn, preflight, recentHistory, repoPaths, refusalFor, refuse,
+  returnToHarness, sendStep, unsentInWords, usd,
+} from "./ask.ts";
 import type { AskIdentity, TurnContext } from "./ask.ts";
 import { appendHistory, readHistory } from "./conversations.ts";
 import {
-  ApplyLeftChanged, applyToWorkingTree, branchSlug, conflictsWithWorkingTree, git, gitEnv, landAsBranch,
+  ApplyLeftChanged, applyToWorkingTree, branchInTheWay, branchSlug, conflictsWithWorkingTree, git, gitEnv, landAsBranch,
   removeBranchIfUnchanged, safeRepoPath, undoLast,
 } from "./land.ts";
 import type { BranchResult, FileChange, UndoResult } from "./land.ts";
@@ -27,7 +30,7 @@ import type { V3Runtime } from "./runtime.ts";
 import { buildSnapshot, eachSnapshotFile } from "./snapshot.ts";
 import { changeScope, executionTierLabel, landChangeScope, landChangeStatement, scopeStatement } from "./statement.ts";
 import { V3Refusal } from "./types.ts";
-import type { ConversationMessage, ExecutionTier, Snapshot, ToolCall } from "./types.ts";
+import type { ConversationMessage, ExecutionTier, LeftOut, Snapshot, ToolCall } from "./types.ts";
 import {
   collectAndValidateChanges, countMarkers, hasCaseOnlyRename, hookDirectories, renderDiff, withoutLoneDeletions,
 } from "./validate-changes.ts";
@@ -139,6 +142,10 @@ export interface ChangeRequest extends AskIdentity {
   readonly testCommand?: string;
   /** "branch" always lands as a branch. "auto" applies to the working tree when clean (after confirmation in Tier 1). */
   readonly land?: "auto" | "branch";
+  /** What a branch and its commit are named after. The instruction, unless given. */
+  readonly title?: string;
+  /** Work from the last commit. Uncommitted work is neither read nor in the result. */
+  readonly committed?: boolean;
 }
 
 export interface ChangeResult {
@@ -240,11 +247,11 @@ export function resolveExecutionTier(rt: V3Runtime, request: Pick<ChangeRequest,
 
 // ---- Seeding the workspace -----------------------------------------------------------------------------------------
 
-/** The redacted copy of the snapshot that goes into the workspace. Secrets never enter it. */
+/** The redacted copy of the snapshot that goes into the workspace. What the filter knows as a secret never enters it. */
 function buildSeed(rt: V3Runtime, snapshot: Snapshot): Seed {
   const files = new Map<string, SeededFile>();
   const raw: Seed["raw"] = new Map();
-  const leftOut: Dropped[] = snapshot.excluded.map(e => ({ path: e.path, reason: e.reason }));
+  const leftOut: LeftOut[] = snapshot.excluded.map(e => ({ path: e.path, reason: e.reason }));
   let redactions = 0;
   let bytes = 0;
   eachSnapshotFile(snapshot, (file, content) => {
@@ -413,7 +420,11 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
   const { cfg, db } = rt;
   const { tier, runner } = resolveExecutionTier(rt, request);
 
-  const snapshot = buildSnapshot(request.cwd, { cacheDir: path.join(cfg.home, "cache") });
+  const snapshot = buildSnapshot(request.cwd, { cacheDir: path.join(cfg.home, "cache"), committed: request.committed });
+  // Known before anything is sent, so work that could not be saved is not paid for. Any change may have to end on a
+  // branch, also one that is meant for the files: they may change while it runs.
+  const blocked = branchInTheWay(snapshot.repoRoot);
+  if (blocked) throw blocked;
   const seed = buildSeed(rt, snapshot);
   if (seed.files.size === 0) {
     refuse("nothing_to_send", "No file could be shared: everything was excluded, too large, or mostly secrets.", "Check the repository has source files that are not ignored.");
@@ -428,24 +439,29 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
   const listed = redactForEgress(names.slice(0, 300).join("\n"));
   const inside = request.paths?.length ? redactForEgress(request.paths.join(", ")) : null;
   const testLine = request.testCommand ? redactForEgress(request.testCommand) : null;
+  const scope = repoPaths(snapshot.repoRoot, request.cwd, request.paths);
+  // A path that does not exist can be the file the change is to add.
+  const unlisted = scope === null ? [] : namedButUnsent(snapshot.repoRoot, request.cwd, request.paths).filter(u => u.reason !== "not_found");
+  const unsent = unsentInWords(scope === null ? [] : [...unlisted, ...seed.leftOut.filter(f => inRepoPaths(scope, f.path))]);
   const first = [
     instruction.text,
     "",
     `Repository files (${names.length}):`,
     listed.text + (names.length > 300 ? `\n... and ${names.length - 300} more. Use list_dir to see them.` : ""),
     ...(inside ? ["", `Keep the change inside: ${inside.text}`] : []),
+    ...(unsent ? [`Named and not in your copy: ${unsent}.`] : []),
     ...(testLine ? ["", `After your edits this command will be run to check them: ${testLine.text}`] : []),
   ].join("\n");
-  const namesRedacted = listed.count + (inside?.count ?? 0) + (testLine?.count ?? 0);
+  const namesRedacted = listed.count + (inside?.count ?? 0) + (testLine?.count ?? 0) + countMarkers(unsent);
   const secretsRemoved = seed.redactions + instruction.count + namesRedacted;
 
   const { rule, firstUse } = await ensureRepoRule(rt, request, snapshot, {
-    action: "change", files: seed.files.size, bytes: seed.bytes, secretsRemoved, leftOut: seed.leftOut.length, exactRequest: first,
+    action: "change", files: seed.files.size, bytes: seed.bytes, secretsRemoved, leftOut: seed.leftOut.length + unlisted.length, exactRequest: first,
   });
   const ctx = openTurn(rt, request, rule, snapshot.repoId, "change");
   const { turn } = ctx;
   const assertAuthorized = (): void => {
-    if (!ctx.stillAuthorized()) throw refusalFor(rt.paused() ? "paused" : "authority_ended");
+    if (!ctx.stillAuthorized()) throw refusalFor(rt.stopped() ?? "authority_ended");
   };
 
   let containerSession: RunnerSession | null = null;
@@ -478,6 +494,7 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
     let steps = 0;
     let summary = "";
     let incomplete = false;
+    let outOfMoney = false;
     let pendingRedactions = instruction.count + namesRedacted;
     for (let step = 0; ; step++) {
       const last = step >= cfg.limits.stepsPerChange - 1 || cfg.now() >= deadline;
@@ -491,7 +508,16 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
         toolChoice: last ? "none" : "auto",
         ...(cacheSystemPrefix ? { cacheSystemPrefix: true } : {}),
       });
-      const sent = await sendStep(rt, ctx, step, body, pendingRedactions);
+      let sent: Awaited<ReturnType<typeof sendStep>>;
+      try {
+        sent = await sendStep(rt, ctx, step, body, pendingRedactions);
+      } catch (err) {
+        // The steps so far were paid for, so what they changed is kept, as at the other limits.
+        if (step === 0 || !(err instanceof V3Refusal) || err.code !== "spend_cap_reached") throw err;
+        incomplete = outOfMoney = true;
+        summary = `Today's spending limit was reached after ${steps} model ${steps === 1 ? "request" : "requests"} (${dollars(costMicros)}), so the work is not finished. Raise it with \`align limit\`, then ask for the rest.`;
+        break;
+      }
       markExecutionTier(db, turn.conversationId, turn.turn, tier);
       pendingRedactions = 0;
       costMicros += sent.costMicros;
@@ -532,9 +558,12 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
     const checked = await collectAndValidateChanges(cfg.home, workspaceSession, snapshot, seed);
     let { changes } = checked;
     const dropped = [...checked.dropped];
+    if (outOfMoney && changes.length === 0) {
+      refuse("spend_cap_reached", `Today's spending limit was reached after ${steps} model ${steps === 1 ? "request" : "requests"} (${dollars(costMicros)}). No file had been changed yet, so nothing was kept.`,
+        "Raise it with `align limit`, or wait until tomorrow.");
+    }
 
     // Scope: outside the paths that were asked for, or larger than a change usually is, needs the person's say.
-    const scope = repoPaths(snapshot.repoRoot, request.cwd, request.paths);
     const outside = changes.filter(c => !inRepoPaths(scope, c.path));
     const patchBytes = changes.reduce((n, c) => n + (c.after?.byteLength ?? 0), 0);
     const large = patchBytes > SCOPE_PATCH_BYTES || changes.length > SCOPE_PATCH_FILES;
@@ -556,13 +585,14 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
     }
 
     assertAuthorized();
+    const title = request.title === undefined ? instruction.text : redactForEgress(request.title).text;
     const landed = tier === "patch_worktree"
-      ? await landTier1(rt, ctx, request, instruction.text, snapshot, seed, changes, incomplete, assertAuthorized)
-      : landTier2(rt, ctx, request, instruction.text, snapshot, seed, changes, incomplete);
+      ? await landTier1(rt, ctx, request, title, snapshot, seed, changes, incomplete, assertAuthorized)
+      : landTier2(rt, ctx, request, title, snapshot, seed, changes, incomplete);
 
     try {
       const doc = describe({
-        summary, changes, dropped, ignored: checked.ignored, landed, incomplete, test, leftOut: seed.leftOut,
+        summary, changes, dropped, ignored: checked.ignored, landed, incomplete: incomplete && !outOfMoney, test, leftOut: seed.leftOut.length, unsent,
         tmpDir: path.join(cfg.home, "tmp"), wasExec: rel => seed.raw.get(rel)?.exec ?? false,
         executionTier: tier,
       });
@@ -593,7 +623,8 @@ export async function change(rt: V3Runtime, request: ChangeRequest): Promise<Cha
     }
   } catch (err) {
     if (err instanceof RunnerError) {
-      if (rt.paused()) throw refusalFor("paused");
+      const stopped = rt.stopped();
+      if (stopped) throw refusalFor(stopped);
       throw new V3Refusal("runner_unavailable", `The sealed container stopped before the change was finished (${err.message}).`,
         "Check the container runtime is running, then ask again.");
     }
@@ -638,7 +669,7 @@ async function landTier1(
     removeBranchIfUnchanged(snapshot.repoRoot, drafted.branch);
     throw new V3Refusal(
       "apply_failed",
-      `The draft branch could not be verified in an isolated worktree (${(err as Error).message}). Your files were left as they were.`,
+      `The draft branch could not be checked in a separate copy of the repository (${(err as Error).message}). Your files were left as they were.`,
       "Ask again.",
     );
   }
@@ -693,7 +724,7 @@ async function landTier1(
     return {
       how: "branch",
       branch: drafted.branch,
-      why: "you kept the verified draft branch instead of applying it to the working tree",
+      why: "you kept the checked draft branch instead of applying it to the working tree",
       undoId: null,
       overlay: drafted.overlay,
       overlaySecrets: drafted.overlaySecrets,
@@ -759,7 +790,7 @@ function landTier2(
 
 function describe(input: {
   summary: string; changes: readonly FileChange[]; dropped: readonly Dropped[]; ignored: number; landed: Landed; incomplete: boolean;
-  test: { command: string; exitCode: number | null; timedOut: boolean; output: string } | null; leftOut: readonly Dropped[]; tmpDir: string;
+  test: { command: string; exitCode: number | null; timedOut: boolean; output: string } | null; leftOut: number; unsent: string; tmpDir: string;
   wasExec: (rel: string) => boolean; executionTier: ExecutionTier;
 }): string {
   const { changes, landed } = input;
@@ -791,7 +822,8 @@ function describe(input: {
     for (const d of input.dropped) lines.push(`  ${d.path}: ${d.reason}`);
   }
   if (input.ignored > 0) lines.push("", `${input.ignored} generated ${input.ignored === 1 ? "file" : "files"} that git ignores were not included.`);
-  if (input.leftOut.length > 0) lines.push("", `${input.leftOut.length} ${input.leftOut.length === 1 ? "file was" : "files were"} never shared (secrets, binaries, links or too large).`);
+  if (input.leftOut > 0) lines.push("", `${input.leftOut} ${input.leftOut === 1 ? "file was" : "files were"} never shared (secrets, binaries, links or too large).`);
+  if (input.unsent) lines.push("", `Named in the request and never shared: ${input.unsent}.`);
   if (landed.previewWarnings) {
     lines.push("", "Worktree check notes:", clip(redactForEgress(landed.previewWarnings).text, 4_000));
   }

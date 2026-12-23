@@ -289,9 +289,9 @@ export interface MissionControl {
   remoteTest(now: number): Promise<{ ok: boolean; result: string }>;
   /**
    * Forgets what the worker remembered and disconnects the remote transports (resolves once they have closed). The
-   * timers are the daemon's, and its close waits for work in flight.
+   * timers are the daemon's, and its close waits for work in flight. `last` is a notice sent first, on every channel.
    */
-  close(): Promise<void>;
+  close(last?: { title: string; body: string }): Promise<void>;
 }
 
 // ---- Limits and sentences -------------------------------------------------------------------------------------------
@@ -2302,6 +2302,7 @@ export function startMissionControl(ctx: MissionControlCtx, given: MissionContro
     ? { ...given, dispatch: given.dispatchWith({ ...(ctx.verifier.current ? { verifier: ctx.verifier.current } : {}), ...(ctx.push ?? {}) }) }
     : given;
   let closed = false;
+  let draining: Promise<void> = Promise.resolve();
   ctx.every(WATCHDOG_INTERVAL_MS, () => {
     if (closed || ctx.isStopped() || state.pass_running) return;
     state.pass_running = true;
@@ -2311,7 +2312,7 @@ export function startMissionControl(ctx: MissionControlCtx, given: MissionContro
   ctx.every(DRAIN_INTERVAL_MS, () => {
     if (closed || ctx.isStopped() || state.drain_running) return;
     state.drain_running = true;
-    void ctx.track(drainNotifications(ctx, ports, state, clock()).then(() => undefined, (err) => complain("notification drain", err)).finally(() => { state.drain_running = false; }));
+    draining = ctx.track(drainNotifications(ctx, ports, state, clock()).then(() => undefined, (err) => complain("notification drain", err)).finally(() => { state.drain_running = false; }));
   }, "notify");
   const reload = (): void => {
     if (closed || ctx.isStopped()) return;
@@ -2363,8 +2364,20 @@ export function startMissionControl(ctx: MissionControlCtx, given: MissionContro
       state.remote.last_test_at = now;
       return { ok: true, result: REMOTE_TEST_POSTED_TEXT };
     },
-    async close(): Promise<void> {
+    async close(last?: { title: string; body: string }): Promise<void> {
       closed = true;
+      if (last && !ctx.isStopped()) {
+        try {
+          await draining;
+          // The pass starts at this notice, so a full queue cannot keep it from going out.
+          const now = clock();
+          state.drain_cursor = { created_at: now, seq: Number((stmt(ctx.db, "SELECT COALESCE(MAX(rowid), 0) AS n FROM notifications").get() as { n: number }).n) };
+          enqueueNotification(ctx.db, { dedupe_key: "mission:off", source_type: "attention", severity: "high", ...last, channels: ["desktop", "terminal", "slack"], cooldown_ms: 0 }, now);
+          await drainNotifications(ctx, ports, state, now);
+        } catch (err) {
+          complain("last notice", err);
+        }
+      }
       for (const m of [state.files, state.patterns, state.strikes, state.probe_started, state.heals] as Map<string, unknown>[]) m.clear();
       state.github_calls.length = 0;
       const transports = state.remote.transports;

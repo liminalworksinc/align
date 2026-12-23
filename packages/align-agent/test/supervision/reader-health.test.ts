@@ -224,3 +224,16 @@ test("fast mode is priced from the log, and a later repricing keeps it", () => {
   loadPriceOverrides(s.db, path.join(s.base, "no-prices.json"));
   assert.equal(s.spend().find((r) => r.request_key === "old").cost_micros, 48_000);
 });
+
+test("a request seen by the proxy alone is priced for fast mode and US-only inference, streamed or not", () => {
+  const s = setup();
+  const seen = (id: string, over: object, streamed: boolean) => {
+    const message = { id: `msg_${id}`, model: "claude-opus-5-6", usage: { ...usage, ...over }, content: [] };
+    const body = streamed ? `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message })}\n\n` : JSON.stringify(message);
+    recordExchange(s.db, "anthropic", "/v1/messages", { "user-agent": "other-app/1" }, { model: "claude-opus-5-6" }, 200, streamed ? "text/event-stream" : "application/json", body, false, Date.now(), Date.now(), id);
+    return s.spend().at(-1).cost_micros;
+  };
+  for (const streamed of [false, true]) {
+    assert.deepEqual([{}, { speed: "fast" }, { inference_geo: "us" }, { inference_geo: "global" }].map((over, i) => seen(`req_${streamed}_${i}`, over, streamed)), [24_000, 48_000, 26_400, 24_000], streamed ? "streamed" : "whole");
+  }
+});

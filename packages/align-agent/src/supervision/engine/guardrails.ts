@@ -3,6 +3,7 @@ import { stmt } from "../db/open.ts";
 // guardrail_violation attention item; `block` rules also make the hook path deny the tool call.
 import crypto from "node:crypto";
 import path from "node:path";
+import { readableCommand } from "../../adapters/shared/hook-wire.ts";
 import type { Db } from "../db/open.ts";
 import { gitPlace, ruledRepo, ruledRepoCovers, type GitPlace, type RuledRepo } from "../block-rules.ts";
 import { otherPushTexts } from "./commands.ts";
@@ -224,7 +225,7 @@ const clip = (s: string): string => (s.length > 300 ? s.slice(0, 297) + "..." : 
 
 /** Commands of a tool call, read once for all rules. */
 function reading(ev: CheckInput): ShellReading | null {
-  return isCommandKind(ev.kind) && ev.target ? shellCommands(ev.target, ev.cwd ?? ev.repo_root) : null;
+  return isCommandKind(ev.kind) && ev.target ? shellCommands(readableCommand(ev.tool_name, ev.target), ev.cwd ?? ev.repo_root) : null;
 }
 
 /**
@@ -243,7 +244,7 @@ export function ruleMatches(g: GuardrailRow, ev: CheckInput, within: RuledRepo |
       let pushes = pushesOf(read?.commands ?? [], ev.git_branch ?? null);
       if (!pushes.length && own) pushes = pushesOf(shellCommands(`git push ${target}`, ev.cwd ?? ev.repo_root).commands, ev.git_branch ?? null);
       // Always both readers: a push only the second one sees may stand next to an allowed one the first one sees.
-      if (read) pushes = [...pushes, ...otherPushTexts(target).flatMap((text) => pushesOf(shellCommands(text, ev.cwd ?? ev.repo_root).commands, ev.git_branch ?? null))];
+      if (read) pushes = [...pushes, ...otherPushTexts(readableCommand(ev.tool_name, target)).flatMap((text) => pushesOf(shellCommands(text, ev.cwd ?? ev.repo_root).commands, ev.git_branch ?? null))];
       for (const push of pushes) {
         const why = within && !ruledRepoCovers(within, push.place) ? null : pushHits(push, spec);
         if (why !== null) return `${PUSH_DENIED}${writtenIn(push.via)}${why && `: ${why}`}`;
@@ -283,7 +284,7 @@ const PUSH_DENIED = "git push is denied by guardrail";
 /** Does the event act on a folder or file of the ruled repository? */
 function actsIn(rule: RuledRepo, ev: CheckInput): boolean {
   if (!ev.target) return false;
-  const places = isCommandKind(ev.kind) ? shellPlaces(ev.target, ev.cwd ?? ev.repo_root).places : ev.kind === "file_edit" || ev.kind === "file_read" ? [ev.target] : [];
+  const places = isCommandKind(ev.kind) ? shellPlaces(readableCommand(ev.tool_name, ev.target), ev.cwd ?? ev.repo_root).places : ev.kind === "file_edit" || ev.kind === "file_read" ? [ev.target] : [];
   return places.some((p) => path.isAbsolute(p) && ruledRepoCovers(rule, placeAt(p)));
 }
 

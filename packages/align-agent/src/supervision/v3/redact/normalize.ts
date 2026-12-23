@@ -1,10 +1,9 @@
 // Entropy scoring, prose/path/placeholder normalization, and idempotent span merging for v3 redaction.
-import { REDACTED } from "../../../redact.ts";
 import type { RedactionReport } from "../types.ts";
 import {
-  ENTROPY_MIN, ENTROPY_MIN_LENGTH, HEX_ONLY, INTEGRITY, KEEP_WORDS, LOWER_HEX_ONLY,
-  MIN_VALUE, PATH_VALUE, PATH_WORD, RANK, SENTENCE_END, SENTENCE_START, STOP_WORDS, URL_VALUE, UUID_INSIDE,
-  WORD_PAIR_SHARE, isPlaceholder, isReference, numericKept, pairStats, readsAsWords, sameAsKey,
+  AUTH_SCHEME, ENTROPY_MIN, ENTROPY_MIN_LENGTH, HEX_ONLY, INTEGRITY, KEEP_WORDS, LOWER_HEX_ONLY,
+  MIN_VALUE, PATH_VALUE, PATH_WORD, PLAIN_WORD, QUOTED_MAX, RANK, REDACTED, SENTENCE_END, SENTENCE_START, STOP_WORDS, URL_VALUE, UUID_INSIDE,
+  WORD_PAIR_SHARE, computedTemplate, isPlaceholder, isReference, numericKept, pairStats, readsAsWords, sameAsKey, valueKind,
   type KeyInfo, type RedactionKind, type Span,
 } from "./patterns.ts";
 
@@ -162,6 +161,9 @@ function isPathValue(value: string): boolean {
   return wordLike > 0;
 }
 
+/** `b"\x00" * 32`: filler for a key that is set elsewhere. */
+const ONE_BYTE = /^(\\(?:x[0-9A-Fa-f]{2}|0{1,3}))\1*$/;
+
 /** Checks shared by quoted and bare values. True means the value is a reference, a placeholder or a non-secret. */
 export function keptValue(value: string, info: KeyInfo): boolean {
   if (value.length < MIN_VALUE) return true;
@@ -172,6 +174,7 @@ export function keptValue(value: string, info: KeyInfo): boolean {
   if (isPathValue(value)) return true;
   if (numericKept(value, info)) return true;
   if (sameAsKey(value, info)) return true;
+  if (ONE_BYTE.test(value)) return true;
   return false;
 }
 
@@ -189,6 +192,44 @@ export function quotedSentence(value: string, info: KeyInfo): boolean {
   if (stops === 0) return false;
   if (!info.keywordLast) return true;
   return words.length >= 4 && (SENTENCE_START.test(value) || SENTENCE_END.test(value));
+}
+
+/** The literal whose opening quote is at `quoteAt`, when it holds a secret: the part of it that is one. */
+export function quotedValue(text: string, quoteAt: number, escaped: boolean, info: KeyInfo): Span | null {
+  const quote = text.charCodeAt(quoteAt);
+  const triple = !escaped && text.charCodeAt(quoteAt + 1) === quote && text.charCodeAt(quoteAt + 2) === quote &&
+    text.charCodeAt(quoteAt + 3) !== quote;
+  const start = quoteAt + (triple ? 3 : 1);
+  const cap = Math.min(text.length, start + QUOTED_MAX);
+  let end = start;
+  for (; end < cap; end++) {
+    const c = text.charCodeAt(end);
+    if (c === 92) {
+      if (escaped && text.charCodeAt(end + 1) === quote) break;
+      end++;
+      continue;
+    }
+    if (c === quote && (!triple || (text.charCodeAt(end + 1) === quote && text.charCodeAt(end + 2) === quote))) break;
+    if (c === 10 && !triple) break;
+  }
+  if (end > cap) end = cap;
+  let s = start;
+  let e = end;
+  while (s < e && text.charCodeAt(s) <= 32) s++;
+  while (e > s && text.charCodeAt(e - 1) <= 32) e--;
+  const value = text.slice(s, e);
+  if (keptValue(value, info)) return null;
+  // A backtick string with `${` is a JavaScript template or a shell substitution: the value is computed, unless a
+  // long literal sits beside the expansions, as in `Sup3rS3cretP4ssw0rd${n}`.
+  if (quote === 96 && value.includes("${") && computedTemplate(value)) return null;
+  if (quotedSentence(value, info)) return null;
+  const scheme = AUTH_SCHEME.exec(value);
+  if (scheme) {
+    const credential = value.slice(scheme[0].length);
+    if (keptValue(credential, info) || PLAIN_WORD.test(credential)) return null;
+    return { s: s + scheme[0].length, e, kind: scheme[1].toLowerCase() === "basic" ? "basic_auth" : "bearer_token" };
+  }
+  return { s, e, kind: valueKind(info, value) };
 }
 
 // ---- Span merge and report building ----------------------------------------------------------------------------

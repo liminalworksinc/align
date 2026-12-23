@@ -5,13 +5,19 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, test } from "node:test";
+import { helpForCommand, TOP_LEVEL_V3_COMMANDS } from "../src/cli.ts";
 import { applySafeDoctorFixes, findAlignAppDir } from "../src/commands/auth.ts";
+import { commandHelp } from "../src/commands/common.ts";
 import crypto from "node:crypto";
 import { inspectLocalTopology, inspectLocalTopologySync, probeServiceHealth } from "../src/local-topology.ts";
+import { MC_COMMANDS } from "../src/supervision/mc-cli.ts";
 import { PIPE_PREFIX, ensureIpcSalt, ipcEndpoint, listenIpc } from "../src/supervision/platform/ipc.ts";
+import { loadV3Config } from "../src/supervision/v3/config.ts";
+import { consumeOnceRule, requestRule } from "../src/supervision/v3/rules.ts";
 import { openV3Store } from "../src/supervision/v3/store.ts";
 import { dayKey } from "../src/supervision/v3/spend.ts";
 import { makeEnv, runCli, type TestEnv } from "./helpers.ts";
+import { mustEnroll, softwareHelper } from "./supervision/v3-support/software-helper.ts";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 
@@ -112,6 +118,27 @@ function setupPopulatedV3(supervisionHome: string, workspaceHome: string): { v3H
   return { v3Home };
 }
 
+/** Three saved permissions signed with this computer's own key, and one for a single request, which was used. */
+async function savePermissions(v3Home: string): Promise<void> {
+  const db = openV3Store(v3Home);
+  try {
+    db.exec("DELETE FROM v3_enrollment");
+    const cfg = loadV3Config({ ALIGN_SUPERVISION_HOME: path.dirname(v3Home) }), helper = softwareHelper(Date.now);
+    await mustEnroll(db, cfg, helper);
+    const save = async (kind: "repo" | "person", subject: string, choice: "always" | "once"): Promise<string> => {
+      const rule = await requestRule(db, cfg, helper, { kind, subject, binding: "{}", statement: "Synthetic permission.", choices: [choice] });
+      assert.ok(typeof rule !== "string", String(rule));
+      return rule.id;
+    };
+    await save("repo", "signed-repo-1", "always");
+    await save("repo", "signed-repo-2", "always");
+    await save("person", "ws_1\0u_2\0receive", "always");
+    assert.ok(consumeOnceRule(db, await save("repo", "signed-repo-3", "once"), Date.now()));
+  } finally {
+    db.close();
+  }
+}
+
 describe("local-topology read-only guarantees", () => {
   test("inspectLocalTopology and inspectLocalTopologySync never create missing state dirs", async () => {
     const t = freshEnv();
@@ -172,18 +199,42 @@ describe("unified align status and --json", () => {
     assert.equal(fs.existsSync(supHome), false, "status never creates missing supervision dir");
   });
 
+  test("align status always says whether the background service runs, and passes on why it sends no notices", async () => {
+    const t = freshEnv();
+    const line = async (sup: string): Promise<string> => {
+      const res = await runCli(t, ["status"], { ALIGN_SUPERVISION_HOME: sup });
+      assert.equal(res.code, 0, res.stderr);
+      return res.stdout.split("\n").filter((l) => /^ {2}(Service|Notices):/.test(l)).join("\n");
+    };
+    // Reviews were never set up in any of these homes.
+    assert.equal(await line(path.join(t.root, "sup-none")), "  Service:    stopped (start it with `align open`)");
+    const stale = path.join(t.root, "sup-stale");
+    await createStaleSocket(path.join(stale, "supervise.sock"));
+    assert.equal(await line(stale), "  Service:    stopped (stale socket; run `align doctor --fix` or `align open`)");
+    const off = path.join(t.root, "sup-off");
+    await startMockHealthSocket(path.join(off, "supervise.sock"), { ok: true, pid: 48121, version: "0.0.0-synthetic", mission_off: "Mission Control's notices are off (synthetic)." });
+    assert.equal(await line(off), "  Service:    running (pid 48121)\n  Notices:    Mission Control's notices are off (synthetic).");
+    // It took the connection and does not answer: it runs.
+    const slow = path.join(t.root, "sup-slow", "supervise.sock");
+    fs.mkdirSync(path.dirname(slow), { recursive: true, mode: 0o700 });
+    const silent = http.createServer(() => {});
+    await new Promise<void>((resolve) => silent.listen(slow, () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => (silent.closeAllConnections(), silent.close(() => resolve()))));
+    assert.equal(await line(path.dirname(slow)), "  Service:    running, but it did not answer in time");
+  });
+
   test("align status and align status --json report populated v3 coordination, inbox counts, and live service health", async () => {
     const t = freshEnv();
     const supHome = path.join(t.root, "sup-live");
     fs.mkdirSync(t.home, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(t.home, "supervision-home"), `${supHome}\n`, { mode: 0o600 });
-    setupPopulatedV3(supHome, t.home);
+    await savePermissions(setupPopulatedV3(supHome, t.home).v3Home);
     const sockPath = path.join(supHome, "supervise.sock");
     await startMockHealthSocket(sockPath, { ok: true, pid: 48120, version: "0.3.2", journal_mode: "wal", guardrails: true });
 
     const textRes = await runCli(t, ["status"], { ALIGN_SUPERVISION_HOME: supHome });
     assert.equal(textRes.code, 0, textRes.stderr);
-    assert.match(textRes.stdout, /Reviews:\s+on \(gpt-6\.1-sol; \$0\.12 \/ \$5\.00 today; 2 saved permissions; `align v3 status` for details\)/);
+    assert.match(textRes.stdout, /Reviews:\s+on \(gpt-6\.1-sol; \$0\.12 \/ \$5\.00 today; 3 saved permissions on this computer; `align v3 status` for details\)/);
     assert.match(textRes.stdout, /Inbox:\s+linked \(1 unread, 1 waiting for you; `align inbox`\)/);
     assert.match(textRes.stdout, /Service:\s+running \(pid 48120\)/);
 
@@ -196,7 +247,8 @@ describe("unified align status and --json", () => {
     assert.equal(parsed.coordination.enrolled, true);
     assert.equal(parsed.coordination.model, "gpt-6.1-sol");
     assert.equal(parsed.coordination.dailySpendMicros, 120_000);
-    assert.equal(parsed.coordination.savedPermissions, 2);
+    // The two rows that no key of this computer signed, and the one that was used, are not saved permissions.
+    assert.equal(parsed.coordination.savedPermissions, 3);
     assert.equal(parsed.coordination.inbox.linked, true);
     assert.equal(parsed.coordination.inbox.unread, 1);
     assert.equal(parsed.coordination.inbox.waitingForYou, 1);
@@ -395,6 +447,21 @@ describe("trimmed align --help, align advanced, and align start", () => {
       assert.equal(r.code, 0, r.stderr);
       assert.match(r.stdout, pattern);
     }
+  });
+
+  test("align <command> --help prints that command's own lines for every command, and names what it takes", () => {
+    const dispatched = [...fs.readFileSync(new URL("../src/cli.ts", import.meta.url), "utf8").matchAll(/^      case "([a-z-]+)":/gm)].map((m) => m[1]);
+    assert.ok(dispatched.length > 20, `found only ${dispatched}`);
+    const everything = commandHelp("no-such-command");
+    const silent = [...new Set([...dispatched, ...TOP_LEVEL_V3_COMMANDS, ...MC_COMMANDS])].filter((cmd) => helpForCommand(cmd) === everything);
+    assert.deepEqual(silent, [], "these print the whole help instead of their own");
+    for (const [alias, cmd] of [["pod", "team"], ["receipt", "sent"], ["revoke", "permissions"]]) {
+      assert.equal(helpForCommand(alias), helpForCommand(cmd));
+      assert.match(helpForCommand(alias), new RegExp(`alias: align ${alias}`));
+    }
+    assert.match(helpForCommand("approve"), /ho_[\s\S]*ap_[\s\S]*with no id, list/);
+    assert.match(helpForCommand("excerpt"), /--confirm <preview code>/);
+    assert.doesNotMatch(helpForCommand("install"), /--all/, "--all picks the same apps as no option");
   });
 
   test("align start resolves ALIGN_APP_DIR, ancestor repo root, and ~/.align-app, and prints instructions when CLI-only", async () => {

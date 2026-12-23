@@ -7,7 +7,7 @@ import { requestKey } from "./keys.ts";
 import { localId } from "./shared/layout.ts";
 import type { Harness } from "./shared/types.ts";
 import type { ParsedEvent, UsageEvent } from "./spend/events.ts";
-import { PRICE_TABLE_VERSION, priceRequest } from "./spend/prices.ts";
+import { PRICE_TABLE_VERSION, priceRequest, speedOf } from "./spend/prices.ts";
 
 export type Basis = "api_usd" | "subscription_included" | "workspace_credits" | "estimated_list_usd" | "unknown";
 
@@ -199,14 +199,15 @@ function writeRow(ctx: Ctx, key: string, lid: string, ev: UsageEvent, priorRoot:
     ev.finalized ? 1 : 0,
     ev.harness_cost_usd_micros ?? null,
     ev.retract_group ?? null,
+    ev.fast === true ? "fast" : ev.fast || null,
   ] as const;
   if (mode === "insert") {
     ctx.db
       .prepare(
         `INSERT INTO requests(provider, local_id, harness, ts, model, query_source, input, output, cache_read, cache_write_5m, cache_write_1h,
           cache_write_unsplit, counts_valid, basis, est_list_usd_micros, unpriced, price_table_version, source, root_turn, finalized,
-          harness_cost_usd_micros, retract_group, request_key, created_at, updated_at)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          harness_cost_usd_micros, retract_group, speed, request_key, created_at, updated_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(...vals, key, now, now);
   } else {
@@ -214,7 +215,7 @@ function writeRow(ctx: Ctx, key: string, lid: string, ev: UsageEvent, priorRoot:
       .prepare(
         `UPDATE requests SET provider=?, local_id=?, harness=?, ts=?, model=?, query_source=?, input=?, output=?, cache_read=?, cache_write_5m=?,
           cache_write_1h=?, cache_write_unsplit=?, counts_valid=?, basis=?, est_list_usd_micros=?, unpriced=?, price_table_version=?, source=?,
-          root_turn=?, finalized=?, harness_cost_usd_micros=?, retract_group=?, epoch_id=NULL, updated_at=? WHERE request_key=?`,
+          root_turn=?, finalized=?, harness_cost_usd_micros=?, retract_group=?, speed=?, epoch_id=NULL, updated_at=? WHERE request_key=?`,
       )
       .run(...vals, now, key);
   }
@@ -230,13 +231,13 @@ export function repriceRequests(ctx: Ctx): number {
   if (kvGet(ctx.db, REPRICED_WITH) === PRICE_TABLE_VERSION) return 0;
   return tx(ctx.db, () => {
     const rows = ctx.db
-      .prepare("SELECT request_key, ts, model, input, output, cache_read, cache_write_5m, cache_write_1h, cache_write_unsplit FROM requests WHERE uploaded=0 AND counts_valid=1 AND unpriced IN ('unknown_model','long_context_unmodeled')")
-      .all() as unknown as (ReqRow & { ts: string | null })[];
+      .prepare("SELECT request_key, ts, model, speed, input, output, cache_read, cache_write_5m, cache_write_1h, cache_write_unsplit FROM requests WHERE uploaded=0 AND counts_valid=1 AND unpriced IN ('unknown_model','long_context_unmodeled')")
+      .all() as unknown as (ReqRow & { ts: string | null; speed: string | null })[];
     let n = 0;
     for (const r of rows) {
       const at = Date.parse(r.ts ?? "");
       const { input, output, cache_read, cache_write_5m, cache_write_1h, cache_write_unsplit } = r;
-      const p = priceRequest(r.model, { input, output, cache_read, cache_write_5m, cache_write_1h, cache_write_unsplit }, undefined, Number.isFinite(at) ? { at } : {});
+      const p = priceRequest(r.model, { input, output, cache_read, cache_write_5m, cache_write_1h, cache_write_unsplit }, undefined, { ...(Number.isFinite(at) ? { at } : {}), fast: speedOf(r.speed) });
       if (p.est_list_usd_micros === null) continue;
       ctx.db.prepare("UPDATE requests SET est_list_usd_micros=?, unpriced=NULL, price_table_version=? WHERE request_key=?").run(p.est_list_usd_micros, PRICE_TABLE_VERSION, r.request_key);
       n++;

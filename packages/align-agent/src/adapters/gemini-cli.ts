@@ -13,6 +13,7 @@ import {
   walkFiles,
 } from "./shared/config-editor.ts";
 import { hookCommand } from "./shared/command-hooks.ts";
+import { geminiHooksOff } from "./shared/hooks-off.ts";
 import { probeToDoctorCheck, runSyntheticHookProbe } from "./shared/probe.ts";
 import type {
   AdapterDoctorContext,
@@ -51,11 +52,21 @@ export interface GeminiMeterState {
   model: string | null;
   announced: boolean;
   seen_ids: string[];
+  /** A subagent's log: the session it works for, which its requests count to. */
+  parent?: string;
 }
 
-function sessionIdFromChatFile(file: string): string {
-  const base = path.basename(file).replace(/\.(jsonl|json)$/i, "");
-  return base || "gemini-session";
+/** A fresh state for one chat file. A subagent's is chats/<its session's id>/<its own id>.jsonl, a session's chats/session-*.jsonl. */
+export function initGeminiState(file: string): GeminiMeterState {
+  const dir = path.dirname(file);
+  return {
+    session_id: path.basename(file).replace(/\.(jsonl|json)$/i, "") || "gemini-session",
+    cwd: null,
+    model: null,
+    announced: false,
+    seen_ids: [],
+    ...(path.basename(path.dirname(dir)) === "chats" ? { parent: path.basename(dir) } : {}),
+  };
 }
 
 function extractGeminiTokenEvents(
@@ -70,7 +81,9 @@ function extractGeminiTokenEvents(
 
   const cwd = str(row.cwd) ?? str(row.projectRoot) ?? str(row.workspaceRoot);
   const ts = isoOrNull(row.timestamp) ?? isoOrNull(row.ts) ?? isoOrNull(row.createdAt) ?? isoOrNull(row.created_at);
-  if (cwd && cwd !== st.cwd) {
+  if (st.parent) {
+    // The session's own log names its folder.
+  } else if (cwd && cwd !== st.cwd) {
     st.cwd = cwd;
     out.push({ kind: "session", harness: "gemini-cli", native_session_id: sid, cwd, ts });
   } else if (!st.announced) {
@@ -117,10 +130,10 @@ function extractGeminiTokenEvents(
     harness: "gemini-cli",
     provider: "google",
     provider_id: `gemini-cli:${sid}:${msgId}`,
-    native_session_id: sid,
+    native_session_id: st.parent ?? sid,
     ts,
     model: model || "gemini-unknown",
-    query_source: "main",
+    query_source: st.parent ? "subagent" : "main",
     counts,
     total_input: valid ? (inputRaw ?? 0) + toolRaw : undefined,
     finalized: true,
@@ -144,15 +157,17 @@ export function parseGeminiJsonlLine(line: string, st: GeminiMeterState): Parsed
 }
 
 export function parseGeminiChatSnapshot(file: string, prevState: unknown): { events: ParsedEvent[]; nextState: GeminiMeterState } {
+  const fresh = initGeminiState(file);
   const st: GeminiMeterState = prevState && typeof prevState === "object"
     ? {
-        session_id: String((prevState as GeminiMeterState).session_id || sessionIdFromChatFile(file)),
+        ...fresh,
+        session_id: String((prevState as GeminiMeterState).session_id || fresh.session_id),
         cwd: (prevState as GeminiMeterState).cwd ?? null,
         model: (prevState as GeminiMeterState).model ?? null,
         announced: !!(prevState as GeminiMeterState).announced,
         seen_ids: Array.isArray((prevState as GeminiMeterState).seen_ids) ? [...(prevState as GeminiMeterState).seen_ids] : [],
       }
-    : { session_id: sessionIdFromChatFile(file), cwd: null, model: null, announced: false, seen_ids: [] };
+    : fresh;
 
   let raw: unknown;
   try {
@@ -303,6 +318,8 @@ export const geminiCliAdapter: HarnessAdapter = {
     return lines;
   },
 
+  hooksOff: (paths, env) => geminiHooksOff(paths.geminiSettingsFile, Object.values(GEMINI_HANDLER_NAMES), env),
+
   async doctor(ctx: AdapterDoctorContext): Promise<DoctorCheck[]> {
     const checks: DoctorCheck[] = [];
     const settingsFile = ctx.paths.geminiSettingsFile;
@@ -377,13 +394,7 @@ export const geminiCliAdapter: HarnessAdapter = {
 
   createMeterParser(file: string): MeterParser<GeminiMeterState> {
     return {
-      initState: () => ({
-        session_id: sessionIdFromChatFile(file),
-        cwd: null,
-        model: null,
-        announced: false,
-        seen_ids: [],
-      }),
+      initState: () => initGeminiState(file),
       parseLine: (line, state) => parseGeminiJsonlLine(line, state),
     };
   },

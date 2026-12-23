@@ -1,5 +1,5 @@
 // align audit, hot path: leak rules, focus shares and targets, Antigravity honesty, window totals, shipped and
-// verified, polling and repeated edits, a v13 ledger read-only, the text rules, the MCP size cut and actions. The
+// tested, polling and repeated edits, a v13 ledger read-only, the text rules, the MCP size cut and actions. The
 // timing guard runs on its own, in test/serial/mc-audit-hot.test.ts. All repos, folders, sessions, models, spend rows and exec events in this file are SYNTHETIC; disk figures come
 // from a fake statfs, never the host disk.
 import "./mc-support/no-network.ts";
@@ -22,6 +22,7 @@ import { rebuildRollups } from "../../src/supervision/engine/rollup.ts";
 import { platformAdapter, type PlatformDeps } from "../../src/supervision/platform/os.ts";
 import { priceRequest, type Counts } from "../../src/supervision/spend/prices.ts";
 import { priceSpend } from "../../src/supervision/spend/record.ts";
+import { downgradeFor } from "../../src/supervision/spend/tiers.ts";
 import { seedSession } from "./mc-support/fixtures.ts";
 import { put, tmpDb, tmpHome, T0 } from "./helpers.ts";
 
@@ -113,6 +114,38 @@ test("temp folder burn: a high leak for temp/verifier with 3 sessions and saving
   assert.equal(r.recoverable_usd, l.est_savings_usd);
   assert.match(l.text, /at list prices, same token counts/);
   assert.match(l.text, /claude-sonnet-5-5/);
+});
+
+test("temp folder burn: each line is about one model, with that model's own cost, days and sessions", async () => {
+  const c = counts(250_000, 25_000);
+  const cost = (model: string) => Math.round(priceRequest(model, c).est_list_usd_micros! / 1e4) / 100;
+  const run = async (rows: [session: number, model: string, daysAgo: number][]) => {
+    const { db, home } = tmpDb();
+    const sessions = tempSessions(db);
+    for (const [i, model, day] of rows) spend(db, { session_id: sessions[i], model, ts: NOW - day * DAY - HOUR, c, ...(model.startsWith("gpt-") ? { harness: "codex", provider: "openai" } : {}) });
+    rebuildRollups(db);
+    db.close();
+    return { r: await audit(home), lines: (r: AuditReport) => leaksOf(r, "temp_automation_frontier").map((l) => [l.evidence.model, l.evidence.usd, l.evidence.active_days, l.count, l.est_savings_usd]) };
+  };
+  const [opus, older, astra] = ["claude-opus-5-6", "claude-opus-5-5", "gpt-6.3-astra"];
+  const saving = (model: string, n: number) => Math.round(n * (cost(model) - cost(downgradeFor(model)!)) * 100) / 100;
+  assert.equal(downgradeFor(astra), null, "the fixture has a model with nothing cheaper to compare with");
+
+  // The model that cost most has no cheaper one: the line is about the model the saving is for, not about that one.
+  const one = await run([[0, opus, 1], [0, opus, 2], [1, opus, 2], [2, astra, 1], [2, astra, 1], [2, astra, 1], [2, astra, 3]]);
+  assert.ok(4 * cost(astra) > 3 * cost(opus));
+  assert.deepEqual(one.lines(one.r), [[opus, 3 * cost(opus), 2, 2, saving(opus, 3)]], JSON.stringify(one.r.leaks));
+  assert.match(leaksOf(one.r, "temp_automation_frontier")[0].text, new RegExp(`ran ${opus}, a frontier model, for \\$${(3 * cost(opus)).toFixed(2)} over 2 active days \\(about \\$${((3 * cost(opus)) / 2).toFixed(2)} a day\\) in 2 sessions\\. Running it on claude-sonnet-5-6 would`));
+
+  // Two models with a saving: a line for each, and the total counts both.
+  const two = await run([[0, opus, 1], [0, opus, 1], [1, older, 1], [1, older, 1], [2, older, 1]]);
+  assert.deepEqual(two.lines(two.r).sort(), [[older, 3 * cost(older), 1, 2, saving(older, 3)], [opus, 2 * cost(opus), 1, 1, saving(opus, 2)]]);
+  assert.equal(new Set(two.r.leaks.map((l) => l.id)).size, two.r.leaks.length, "each line has its own id");
+  assert.equal(two.r.recoverable_usd, Math.round((saving(older, 3) + saving(opus, 2)) * 100) / 100);
+
+  // Nothing to compare with: one line, for the model that cost most.
+  const none = await run([[0, astra, 1], [1, astra, 1], [2, "gpt-6.2-astra", 1]]);
+  assert.deepEqual(none.lines(none.r).map((l) => [l[0], l[3], l[4]]), [[astra, 2, null]]);
 });
 
 test("temp folder burn: $4.99 and $5.00 per active day give no leak", async () => {
@@ -315,7 +348,7 @@ function insertSpan(db: Db, o: { session_id: string; repo: string; milestones?: 
   return id;
 }
 
-test("shipped and verified: 2 distinct commits with passing tests is verified; edits with no passing test are not", async () => {
+test("shipped and tested: commits and test runs are counted per place, and only the last run's own result is named", async () => {
   const { db, home } = tmpDb();
   const a = repoSession(db, "repo-a");
   const b = repoSession(db, "repo-b");
@@ -327,11 +360,50 @@ test("shipped and verified: 2 distinct commits with passing tests is verified; e
   const r = await audit(home);
   const ra = r.shipped.find((s) => s.label === "code/repo-a")!;
   const rb = r.shipped.find((s) => s.label === "code/repo-b")!;
-  assert.deepEqual({ commits: ra.commits, files: ra.files_edited, passed: ra.tests_passed, verified: ra.verified }, { commits: 2, files: 2, passed: 3, verified: true });
-  assert.deepEqual({ commits: rb.commits, files: rb.files_edited, passed: rb.tests_passed, failed: rb.tests_failed, verified: rb.verified }, { commits: 0, files: 1, passed: 0, failed: 2, verified: false });
+  assert.deepEqual({ commits: ra.commits, files: ra.files_edited, passed: ra.tests_passed, last: ra.last_tests_passed }, { commits: 2, files: 2, passed: 3, last: true });
+  assert.deepEqual({ commits: rb.commits, files: rb.files_edited, passed: rb.tests_passed, failed: rb.tests_failed, last: rb.last_tests_passed }, { commits: 0, files: 1, passed: 0, failed: 2, last: false });
   assert.equal(r.shipped[0].label, "code/repo-a");
   const all = JSON.stringify(r) + renderAuditText(r);
   assert.ok(!all.includes("Synthetic commit subject"), "commit subjects are never printed");
+});
+
+test("the last run is the last test run, whatever command came after it and whichever session ran it", async () => {
+  const { db, home } = tmpDb();
+  let at = NOW - 3 * HOUR;
+  const run = (repo: string, commands: [command: string, ok: boolean][], session = `s-${repo}`) => {
+    for (const [target, ok] of commands) {
+      const where = { session_id: session, repo_root: `/syn/code/${repo}`, cwd: `/syn/code/${repo}` };
+      put(db, { ...where, at: (at += 1_000), kind: "shell", target, cmd_prefix: target, status: ok ? "ok" : "error", exit_code: ok ? 0 : 1 });
+    }
+  };
+  run("passed", [["npm test", true], ["grep -rn TODO src", false]]);
+  run("failed", [["npm test", true], ["npm test", false], ["git status", true]]);
+  // The other session's work goes on after this one's, but its test ran before it.
+  run("two", [["npm test", false]], "s-two-a");
+  run("two", [["npm test", true]], "s-two-b");
+  run("two", [["ls", true]], "s-two-a");
+  // A run whose result was hidden (by a pipe) is said beside the others, and is no pass and no failure.
+  const open = (repo: string) => put(db, { session_id: `s-${repo}`, repo_root: `/syn/code/${repo}`, cwd: `/syn/code/${repo}`, at: (at += 1_000), kind: "shell", target: "npm test | cat", cmd_prefix: "npm test", status: "ok", exit_code: 0 });
+  put(db, { session_id: "s-open", repo_root: "/syn/code/open", cwd: "/syn/code/open", at: (at += 1_000), kind: "file_edit", target: "/syn/code/open/a.ts" });
+  open("open");
+  run("then-open", [["npm test", true]]);
+  open("then-open");
+  put(db, { session_id: "s-none", repo_root: "/syn/code/none", cwd: "/syn/code/none", at: (at += 1_000), kind: "file_edit", target: "/syn/code/none/a.ts" });
+  // As spans from before the last run was kept: the counts tell it, unless there are both kinds.
+  insertSpan(db, { session_id: repoSession(db, "old-passed"), repo: "/syn/code/old-passed", stats: { tests_passed: 2, tests_failed: 0 }, status: "failing" });
+  insertSpan(db, { session_id: repoSession(db, "old-both"), repo: "/syn/code/old-both", files: ["/syn/code/old-both/a.ts"], stats: { tests_passed: 1, tests_failed: 1 } });
+  db.close();
+  const r = await audit(home);
+  const text = `${renderAuditText(r)}\n${renderAuditReceipt(r, { title: "relay" })}`;
+  const last = (label: string) => r.shipped.find((s) => s.label === `code/${label}`)?.last_tests_passed;
+  assert.deepEqual(["passed", "failed", "two", "old-passed", "old-both"].map(last), [true, false, true, true, null]);
+  assert.match(text, /code\/passed\b.*tests 1 passed, 0 failed; the last run passed/);
+  assert.match(text, /code\/failed\b.*tests 1 passed, 1 failed; the last run failed/);
+  assert.match(text, /code\/old-both\b.*tests 1 passed, 1 failed(?!;)/);
+  assert.match(text, /code\/open\b.*1 file edited, 1 test run with no result/);
+  assert.match(text, /code\/none\b.*1 file edited, no finished test run/);
+  assert.match(text, /code\/then-open\b.*tests 1 passed, 0 failed, 1 with no result; the last one with a result passed/);
+  assert.doesNotMatch(text, /old-both: files were edited and no passing test/, "not known, so not said");
 });
 
 test("polling and repeated edits from raw exec events; a passing test between edits ends the run", async () => {
@@ -442,6 +514,26 @@ test("frontier exploration: a stretch above $3 on a frontier model is a medium l
     assert.match(l.text, /1 exploration stretch \(reading and searching, no edits\) cost more than \$3\.00 each on /);
     assert.match(l.text, /claude-sonnet-5-5/);
   }
+});
+
+test("frontier exploration on two models in one repository: a line for each, with its own cost and saving", async () => {
+  const { db, home } = tmpDb();
+  const a = repoSession(db, "repo-a");
+  const c = counts(400_000, 20_000);
+  const [opus, astra] = ["claude-opus-5-6", "gpt-6.3-astra"];
+  const small = counts(1000, 0);
+  const span = (cost: number) => insertSpan(db, { session_id: a, repo: "/syn/code/repo-a", kind: "exploration", cost });
+  const first = span(4_000_000);
+  spend(db, { session_id: a, model: opus, ts: NOW - 2 * HOUR - 60_000, c, span_id: first });
+  const second = span(9_000_000);
+  spend(db, { session_id: a, model: astra, ts: NOW - 2 * HOUR - 50_000, c, harness: "codex", provider: "openai", span_id: second });
+  // The first model was used a little in the second stretch: that is not in the line about the other model.
+  spend(db, { session_id: a, model: opus, ts: NOW - 2 * HOUR - 40_000, c: small, span_id: second });
+  rebuildRollups(db);
+  db.close();
+  const found = leaksOf(await audit(home), "frontier_exploration");
+  const save = Math.round((priceRequest(opus, c).est_list_usd_micros! - priceRequest("claude-sonnet-5-6", c).est_list_usd_micros!) / 1e4) / 100;
+  assert.deepEqual(found.map((l) => [l.evidence.model, l.count, l.evidence.usd, l.est_savings_usd]).sort(), [[opus, 1, 4, save], [astra, 1, 9, null]]);
 });
 
 test("runAudit given a price file it cannot read (a folder) says so in the notes and runs on list prices", async (t) => {
@@ -700,7 +792,7 @@ test("the text: the first line, every heading, and no dashes, emoji or internal 
   const text = renderAuditText(r);
   assert.equal(text.split("\n")[0], "align audit: read-only local scan. Nothing leaves this machine.");
   let last = -1;
-  for (const h of ["FOCUS", "SAVINGS AND WASTE", "SHIPPED AND VERIFIED", "RESOURCES", "ACTIONS"]) {
+  for (const h of ["FOCUS", "SAVINGS AND WASTE", "SHIPPED AND TESTED", "RESOURCES", "ACTIONS"]) {
     const at = text.split("\n").indexOf(h);
     assert.ok(at > last, `${h} heading in order`);
     last = at;
@@ -783,7 +875,7 @@ test("fitAudit: a large report fits in 6,000 bytes and says what was cut; a smal
   big.models = Array.from({ length: 200 }, (_, i) => ({ harness: "claude-code", model: `synthetic-model-${i}`, display: `synthetic-model-${i}`, tier: null, requests: i, priced_usd: i, tokens: i * 1000, note: null }));
   big.leaks = Array.from({ length: 100 }, (_, i) => ({ id: `polling:${i}`, severity: "medium" as const, kind: "polling" as const, text: `Synthetic leak ${i} with enough words to take some room in the output.`, est_savings_usd: null, count: i, evidence: { label: `code/repo-${i}`, calls: i } }));
   big.focus = Array.from({ length: 50 }, (_, i) => ({ key: `code/repo-${i}`, label: `code/repo-${i}`, temp: false, usd: 50 - i, share_pct: 2, sessions: 1, target_pct: null, drift_pct: null }));
-  big.shipped = Array.from({ length: 50 }, (_, i) => ({ label: `code/repo-${i}`, commits: i, files_edited: i, tests_passed: i, tests_failed: 0, verified: true, last_activity: new Date(NOW).toISOString() }));
+  big.shipped = Array.from({ length: 50 }, (_, i) => ({ label: `code/repo-${i}`, commits: i, files_edited: i, tests_passed: i, tests_failed: 0, last_tests_passed: true, last_activity: new Date(NOW).toISOString() }));
   const fitted = fitAudit(big, 6000);
   assert.ok(Buffer.byteLength(JSON.stringify(fitted)) <= 6000, String(Buffer.byteLength(JSON.stringify(fitted))));
   assert.ok(fitted.trimmed_to_fit && fitted.trimmed_to_fit.length > 0);

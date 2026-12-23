@@ -19,13 +19,14 @@ import { openDb, type Db } from "../../src/supervision/db/open.ts";
 import { needsKeyText, notEnrolledHint, recordConfirmation, relaxWhat, v3ApprovalPort, windowsOverrideText, type RelaxRequest } from "../../src/supervision/engine/confirm.ts";
 import { detectorConfig, stalledSessions } from "../../src/supervision/engine/detectors.ts";
 import { ingestEvent } from "../../src/supervision/engine/ingest.ts";
+import { missionOwnCommand } from "../../src/supervision/engine/guard-text.ts";
 import { leaseConflict, nodeGit, powershellNote, shellWord, worktreeFor, type GitRunner, type LaneRow, type PortProbe } from "../../src/supervision/engine/lanes.ts";
 import { LOCK_MIRROR, type LockMirrorV1 } from "../../src/supervision/engine/lock-mirror.ts";
 import { laneCreateText, laneLandHold, laneOtherMissionText, setMode, type LandingLane } from "../../src/supervision/engine/modes.ts";
 import { setVerifyCmd, verifyCmdSha256 } from "../../src/supervision/engine/verify-gate.ts";
 import { laneCommand, within, type LaneCliDeps } from "../../src/supervision/lane-cli.ts";
 import { mcCommand } from "../../src/supervision/mc-cli.ts";
-import { missionCommand } from "../../src/supervision/mission-cli.ts";
+import { missionCommand, type MissionDeps } from "../../src/supervision/mission-cli.ts";
 import { workstreamId } from "../../src/supervision/workstream.ts";
 import { tmpDir } from "./helpers.ts";
 import { MC_T0, fakeApprovalPort, fakeVerifier, seedEvent, seedMission, seedSession } from "./mc-support/fixtures.ts";
@@ -458,6 +459,9 @@ function spawnedMachine(): { root: string; home: string; sup: string; env: NodeJ
   return { root: w.root, home: String(w.env.HOME), sup: w.sup, env, db: w.db };
 }
 
+/** What a command says on stderr after the line that the background service is off (record-missed.test.ts checks that line). */
+const afterOffLine = (stderr: string): string => stderr.replace(/^Align's background service is off[^\n]*\n/, "");
+
 test("routed: from an agent's pipe land --unverified and drop --force get the person-only text; under a pseudo-terminal with no agent markers and no key this terminal can use, the needs-your-key text", { skip: process.platform === "win32" ? "needs script(1) for a pseudo-terminal" : false }, async () => {
   const m = spawnedMachine();
   let hint: string;
@@ -468,6 +472,7 @@ test("routed: from an agent's pipe land --unverified and drop --force get the pe
     const answer = await v3ApprovalPort({ HOME: m.home, ALIGN_HOME: m.sup }, { helper: softwareHelper(Date.now, { assurance: "software-key" }), platform: "darwin", io: { err: () => {} } })
       .confirm({ kind: "mission_pass", what: relaxWhat("mission_pass", { mission_id: "ms_0000aaaa0000aaaa", until: Date.now() + HOUR }), statement: "Let agents work on relay-refactor?" });
     assert.ok(!("refused" in answer));
+    m.env.ALIGN_ALLOW_SOFTWARE_KEY = "1"; // or a Mac counts it as no key
     hint = "The approval did not verify, so nothing changed. Run the command again.";
   } else {
     hint = notEnrolledHint("linux");
@@ -476,7 +481,7 @@ test("routed: from an agent's pipe land --unverified and drop --force get the pe
   for (const [argv, label] of [[["lane", "land", "relay-a", "--unverified"], "align lane land --unverified"], [["lane", "drop", "relay-a", "--force"], "align lane drop --force"]] as const) {
     const piped = spawnSync(process.execPath, [CLI, ...argv], { env: m.env, encoding: "utf8", timeout: 60_000 });
     assert.equal(piped.status, 1, piped.stderr);
-    assert.equal(piped.stderr, PERSON_ONLY(label));
+    assert.equal(afterOffLine(piped.stderr), PERSON_ONLY(label));
     const quote = (x: string) => `'${x.replaceAll("'", "'\\''")}'`;
     const command = [process.execPath, CLI, ...argv];
     const [file, scriptArgs] = process.platform === "darwin"
@@ -591,7 +596,7 @@ test("land with no name lands the lane this folder is in; --unverified asks once
   // No check passed: refused with the broker's reason and the --unverified step.
   const plain = await lane(w, ["land"], { cwd: path.join(row.worktree_path, "src") });
   assert.equal(plain.code, 1);
-  assert.match(plain.err, /^align: Lane ln_relay-a's mission has no check command, so Align cannot tell whether its work passes\. Give the mission a check command, or land it anyway with align lane land relay-a --unverified/);
+  assert.match(plain.err, /^align: Lane ln_relay-a's mission has no check command, so Align cannot tell whether its work passes\. Set one with align mission check ms_[0-9a-f]{16} "<command>", for example "npm test", and land the lane once that command passed there, or land it anyway with align lane land relay-a --unverified/);
   const nowhere = await lane(w, ["land"], { cwd: repo });
   assert.equal(nowhere.code, 1);
   assert.equal(nowhere.err, "align: This folder is not inside a live lane. Name the lane: align lane land <name> (align lane list shows them).\n");
@@ -716,7 +721,7 @@ test("land run by a session under a lock that holds main (a spawned worker's ses
   assert.equal((await git(["rev-parse", "main"], repo)).trim(), head);
 });
 
-test("land --all lands this repository's verified lanes oldest first and stops at the first that does not land, naming the ones not tried", posixOnly, async () => {
+test("land --all lands this repository's lanes whose check passed, oldest first, and stops at the first that does not land, naming the ones not tried", posixOnly, async () => {
   const w = world();
   const repo = await gitRepo(w);
   const made: LaneRow[] = [];
@@ -746,14 +751,56 @@ test("land --all lands this repository's verified lanes oldest first and stops a
   // Nothing verified left that lands: list shows the lanes, --json the same rows.
   const list = await lane(w, ["list"], { cwd: repo });
   assert.equal(list.code, 0);
-  assert.match(list.out, /^relay-b {2}verified {2}lane\/relay-b from main {2}ports \d+-\d+ {2}made 2026-11-20 11:00 UTC\n {2}folder: /);
+  assert.match(list.out, /^relay-b {2}check passed {2}lane\/relay-b from main {2}ports \d+-\d+ {2}made 2026-11-20 11:00 UTC\n {2}folder: /);
   assert.match(list.out, /\n3 lanes, oldest first\.\n$/);
   const all = await lane(w, ["list", "--all", "--json"], { cwd: repo });
   const rows = JSON.parse(all.out) as { name: string; status: string }[];
   assert.deepEqual(rows.map((x) => [x.name, x.status]), [["relay-a", "landed"], ["relay-b", "verified"], ["relay-c", "verified"], ["relay-d", "active"]]);
 });
 
-test("lane list shows each live lane's evidence now: a verified lane edited after its pass reads active, and a repository-file check command that passed reads verified; land --all lands that lane", posixOnly, async () => {
+test("a lane does not land on a record that may lack a failed check: while align-d is off, after calls Align missed, and when a session elsewhere saw the check fail there", posixOnly, async () => {
+  const w = world();
+  const repo = await gitRepo(w);
+  assert.equal((await lane(w, ["create", "relay-a"], { cwd: repo })).code, 0);
+  const row = laneRow(w.db, "ln_relay-a")!;
+  await personCheck(w.db, row.mission_id, CHECK);
+  await commitFile(row.worktree_path, "src/a.ts", "export const a = 2;\n");
+  editThenPass(w.db, row, CHECK);
+  const land = (over: Partial<LaneCliDeps> = {}, ...argv: string[]) => lane(w, ["land", ...(argv.length ? argv : ["relay-a"])], { cwd: repo, now: () => NOW + 10 * MIN, ...over });
+  const main = async () => (await git(["rev-parse", "main"], repo)).trim();
+  const before = await main();
+  const since = Date.UTC(2026, 10, 20, 10, 30);
+  const off = { serviceOff: { since } };
+  const one = await land(off);
+  assert.deepEqual([one.code, one.out], [1, ""]);
+  assert.equal(one.err, "align: Align's background service is off since 2026-11-20 10:30 UTC, so a failed check or an edit after that may not be on record, and lane relay-a was not landed. "
+    + "Start it with align supervise up, give it a few seconds to read what happened meanwhile, then run this again. To land it anyway: align lane land relay-a --unverified (this asks for your approval key).\n");
+  const all = await land(off, "--all");
+  assert.deepEqual([all.code, all.out], [1, ""]);
+  assert.match(all.err, /and no lane was landed\. Start it with align supervise up/);
+  assert.match((await land({ serviceOff: { since, reading: true } })).err, /was off since 2026-11-20 10:30 UTC and still reads what happened meanwhile, .* was not landed\. Try again in a few seconds\./);
+
+  // An app that keeps no log lost calls after the pass: an edit or a failing run may be among them.
+  const passed = row.created_at + 5 * MIN;
+  seedSession(w.db, { session_id: "ses_synthetic_lane_w", mission_id: row.mission_id, workstream_id: workstreamId(row.worktree_path, row.git_branch), repo_root: row.worktree_path });
+  w.db.prepare("UPDATE sessions SET missed_calls = 2, missed_from = ?, missed_to = ? WHERE session_id = 'ses_synthetic_lane_w'").run(passed - MIN, passed + 2 * MIN);
+  assert.match((await land()).err, /Align missed 2 tool calls of the sessions in lane ln_relay-a, at least one of them after `npm test` last passed\./);
+  w.db.prepare("UPDATE sessions SET missed_calls = 0, missed_from = NULL, missed_to = NULL").run();
+
+  // The check failed there since, in a session of the main checkout.
+  const elsewhere = (at: number, status: string) => ingestEvent(w.db, { session_id: "ses_synthetic_main", harness: "claude-code", capture_tier: "native", cwd: repo, folder: repo, kind: "shell", tool_name: "Bash",
+    target: `cd ${row.worktree_path} && npm test`, call_id: `c${at}`, status, exit_code: status === "ok" ? 0 : 1, ts: at }, at);
+  elsewhere(passed + MIN, "error");
+  assert.match((await land()).err, /The newest run of `npm test` in lane ln_relay-a failed, so the lane was not landed\./);
+  assert.equal(await main(), before, "nothing landed so far");
+  elsewhere(passed + 2 * MIN, "ok");
+  const port = fakeApprovalPort({ now: () => NOW + 10 * MIN });
+  const anyway = await asTerminal(() => land({ ...off, personPresent: true, approval: port }, "relay-a", "--unverified"));
+  assert.equal(anyway.code, 0, anyway.err);
+  assert.notEqual(await main(), before);
+});
+
+test("lane list shows each live lane's evidence now: a lane edited after its check passed reads active, and one whose repository-file check command passed reads check passed; land --all lands that lane", posixOnly, async () => {
   const w = world();
   const repo = await gitRepo(w);
   await commitFile(repo, ".align/verify.json", JSON.stringify({ verify: CHECK }));
@@ -774,7 +821,7 @@ test("lane list shows each live lane's evidence now: a verified lane edited afte
   });
   const list = await lane(w, ["list"], { cwd: repo, now: () => NOW + 10 * MIN });
   assert.equal(list.code, 0, list.err);
-  assert.match(list.out, /^relay-a {2}verified {2}/m);
+  assert.match(list.out, /^relay-a {2}check passed {2}/m);
   assert.match(list.out, /^relay-b {2}active {2}/m);
   assert.deepEqual([a, b].map((l) => laneRow(w.db, l.lane_id)?.status), ["verified", "active"]);
   // A stored 'verified' that the evidence no longer backs reads active again.
@@ -784,7 +831,7 @@ test("lane list shows each live lane's evidence now: a verified lane edited afte
   // land --all lands the repository-file lane and leaves the other.
   const r = await lane(w, ["land", "--all"], { cwd: repo, now: () => NOW + 10 * MIN });
   assert.equal(r.code, 0, r.err);
-  assert.equal(r.out, "Landed lane relay-a onto main.\nNot verified yet, left as they are: relay-b.\n");
+  assert.equal(r.out, "Landed lane relay-a onto main.\nNo passing check since the last change, left as they are: relay-b.\n");
   assert.equal(laneRow(w.db, "ln_relay-a"), undefined);
   assert.equal(laneRow(w.db, "ln_relay-b")?.status, "active");
 });
@@ -1023,4 +1070,108 @@ test("list with no ledger says so and creates nothing; mcCommand routes lane", a
   assert.equal(await mcCommand("lane", ["bogus"], env, { out: (s) => void (routed.out += s), err: (s) => void (routed.err += s) }), 2);
   assert.match(routed.err, /^align: Unknown lane command: bogus\./);
   assert.equal(fs.existsSync(env.ALIGN_HOME), false);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// align mission check: the check command of a mission that exists
+
+/** Run align mission with the injected seams, as `lane` does. */
+async function mission(w: World, argv: string[], over: Partial<MissionDeps> = {}) {
+  const r = io();
+  const code = await missionCommand(argv, w.env, { io: r.deps, now: () => NOW, clock: () => NOW, platform: "linux", personPresent: false, verifier: fakeVerifier(), ...over });
+  return { code, ...r.o };
+}
+
+test("align mission check sets, changes and shows the check command of a mission that exists, with the person's approval each time", posixOnly, async () => {
+  const w = world();
+  const id = String(seedMission(w.db, { title: "relay-refactor", repo_root: "/synthetic/relay-refactor" }).mission_id);
+  assert.deepEqual(await mission(w, ["check", id]), { code: 0, err: "", out: `"relay-refactor" (${id}) has no check command. Set one with align mission check ${id} "<command>", for example "npm test".\n` });
+  const port = fakeApprovalPort({ now: () => NOW });
+  const person = { personPresent: true, approvalPort: port };
+  const set = await asTerminal(() => mission(w, ["check", id, "npm test"], person));
+  assert.deepEqual([set.code, set.err, set.out.split("\n")[0]], [0, "", `Check command of "relay-refactor" (${id}): npm test (chosen by you).`]);
+  assert.match(set.out, /Only this command makes the mission's checks pass now\. .* asked to run it before it stops, and a lane of this mission lands only after it passed there\.\n$/);
+  // One window, for exactly this mission and this command.
+  assert.deepEqual(port.requests.map((q) => q.what), [relaxWhat("cli_override", { command: "verify_cmd_set", target: id, sha256: verifyCmdSha256("npm test") })]);
+  assert.match(port.requests[0].statement, /^Use `npm test` as the check command for "relay-refactor"\?/);
+  const stored = missionRow(w.db, id);
+  assert.deepEqual([stored.verify_cmd, stored.verify_cmd_set_by, boundTo(w.db, String(stored.verify_cmd_proof_id))], ["npm test", "human_cli", `verify_cmd_set:${id}`]);
+  // Changed by the same command, and shown to anyone.
+  assert.equal((await asTerminal(() => mission(w, ["check", id, "npm run test:all"], { ...person, now: () => NOW + 1, clock: () => NOW + 1 }))).code, 0);
+  assert.equal((await mission(w, ["check", id])).out, `Check command of "relay-refactor" (${id}): npm run test:all (chosen by you).\n`);
+  assert.match((await mission(w, ["show", id])).out, /\n {2}check command: npm run test:all \(chosen by you\)\n/);
+});
+
+test("align mission check changes nothing without a person, their approval, or a command Align can recognize", posixOnly, async () => {
+  const w = world();
+  const id = String(seedMission(w.db, { title: "relay-refactor", repo_root: "/synthetic/relay-refactor" }).mission_id);
+  const cancelled = fakeApprovalPort({ refuse: "cancelled" });
+  const cases: [string[], Partial<MissionDeps>, number, string | RegExp][] = [
+    [[id, "npm test"], {}, 1, PERSON_ONLY("align mission check")],
+    [[id, "npm test"], { personPresent: true, approvalPort: cancelled }, 1, `align: ${needsKeyText("align mission check")} The approval was cancelled, so nothing changed.\n`],
+    [[id, "npm test"], { personPresent: true, platform: "win32" }, 1, /^align: .*align mission check.* Commit the check command to \.align\/verify\.json on the base branch/],
+    [[id, "npm test\nrm -rf x"], { personPresent: true, approvalPort: cancelled }, 1, /holds a line break.* Nothing was changed\. Give one line, or put the steps in a script file \(for example \.\/scripts\/check\.sh\) and give that\.\n$/],
+    [[id, `npm test -- ${"x".repeat(200)}`], { personPresent: true, approvalPort: cancelled }, 1, /only up to 200, so it was not accepted\. Nothing was changed\. Put the steps in a script file/],
+    [[id, "cd src"], { personPresent: true, approvalPort: cancelled }, 1, /^align: The check command was not accepted: .* Nothing was changed\.\n$/],
+    [["ms_0000aaaa0000aaaa", "npm test"], { personPresent: true, approvalPort: cancelled }, 2, "align: No mission with that id. Run align mission list.\n"],
+    [[id, "npm", "test"], { personPresent: true, approvalPort: cancelled }, 2, /one command in quotes, for example align mission check ms_0123456789abcdef "npm test"\.\n$/],
+    [[], {}, 2, /takes a mission id and one command in quotes/],
+    [[id, "--force"], {}, 2, "align: Unknown option --force.\n"],
+    [[id, "  "], {}, 2, /^align: The check command is empty\./],
+  ];
+  for (const [argv, over, code, err] of cases) {
+    const r = await asTerminal(() => mission(w, ["check", ...argv], over));
+    assert.equal(r.code, code, argv.join(" "));
+    if (typeof err === "string") assert.equal(r.err, err, argv.join(" "));
+    else assert.match(r.err, err, argv.join(" "));
+  }
+  assert.equal(cancelled.requests.length, 1, "only the plain command got as far as the window");
+  assert.deepEqual(missionRow(w.db, id), { verify_cmd: null, verify_cmd_set_by: null, verify_cmd_proof_id: null });
+});
+
+test("setting a check command is refused from a session's shell while a lock is set; printing it is not", () => {
+  const id = "ms_0123456789abcdef";
+  assert.equal(missionOwnCommand(`align mission check ${id} "npm test"`), "align mission check");
+  assert.equal(missionOwnCommand(`bash -lc 'align mission check ${id} "npm test" --allow-software-key'`), "align mission check");
+  assert.equal(missionOwnCommand(`align mission check ${id}`), null);
+});
+
+test("a lane whose mission has no check command: the refusal names the command that sets one, and the lane lands with it", posixOnly, async () => {
+  const w = world();
+  const repo = await gitRepo(w);
+  const made = await lane(w, ["create", "relay-a"], { cwd: repo });
+  const row = laneRow(w.db, "ln_relay-a")!;
+  const command = `align mission check ${row.mission_id} "<command>"`;
+  assert.ok(made.out.includes(`\n  check command: none yet; the lane lands once one passes there. Set it with ${command}\n`), made.out);
+  const head = await commitFile(row.worktree_path, "src/relay/a.ts", "export const a = 2;\n");
+  editThenPass(w.db, row, "npm test");
+  assert.ok((await lane(w, ["land", "relay-a"], { cwd: repo })).err.includes(`Set one with ${command}, for example "npm test"`));
+  assert.match((await lane(w, ["land", "--all"], { cwd: repo })).out, new RegExp(`Still waiting for one: relay-a \\(no check command: set one with align mission check ${row.mission_id} "<command>"\\)\\.\\n$`));
+  // An agent's command does not land it either, and that refusal names the same command.
+  assert.deepEqual(setVerifyCmd(w.db, row.mission_id, "npm test", "agent_cli", null, NOW), { ok: true });
+  assert.ok((await lane(w, ["land", "relay-a"], { cwd: repo })).err.includes(`Set the mission's check command yourself with ${command}, or`));
+  assert.equal((await asTerminal(() => mission(w, ["check", row.mission_id, "npm test"], { personPresent: true, approvalPort: fakeApprovalPort({ now: () => NOW }) }))).code, 0);
+  const landed = await lane(w, ["land", "relay-a"], { cwd: repo });
+  assert.equal(landed.code, 0, landed.err);
+  assert.equal((await git(["rev-parse", "main"], repo)).trim(), head);
+});
+
+test("a .align/verify.json committed after the lane was made is read when the lane lands", posixOnly, async () => {
+  const w = world();
+  const repo = await gitRepo(w);
+  for (const name of ["relay-a", "relay-b"]) assert.equal((await lane(w, ["create", name], { cwd: repo })).code, 0);
+  const row = laneRow(w.db, "ln_relay-a")!;
+  await commitFile(repo, ".align/verify.json", JSON.stringify({ verify: "npm test" }));
+  await git(["merge", "-q", "--ff-only", "main"], row.worktree_path);
+  const head = await commitFile(row.worktree_path, "src/relay/a.ts", "export const a = 2;\n");
+  // The run came after the merge (git stamps its history with the real time, and this ledger's clock is a fixed one).
+  const at = Date.now() + 10 * MIN;
+  editThenPass(w.db, { ...row, created_at: at }, "npm test");
+  const none = await lane(w, ["land", "relay-b"], { cwd: repo, now: () => at + 6 * MIN });
+  assert.match(none.err, /^align: No run of `npm test` passed in lane ln_relay-b after its last edit/);
+  assert.deepEqual(missionRow(w.db, row.mission_id), { verify_cmd: "npm test", verify_cmd_set_by: "repo_file", verify_cmd_proof_id: null });
+  const all = await lane(w, ["land", "--all"], { cwd: repo, now: () => at + 6 * MIN });
+  assert.equal(all.code, 0, all.err);
+  assert.match(all.out, /^Landed lane relay-a onto main\./);
+  assert.equal((await git(["rev-parse", "main"], repo)).trim(), head);
 });

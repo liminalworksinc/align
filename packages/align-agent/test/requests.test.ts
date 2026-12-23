@@ -285,7 +285,7 @@ describe("requests", () => {
       ["received", "enforced"],
     );
     ctx.db.close(); // no sync running: the hold file alone blocks
-    const want = `Align: Dana Lee paused all agents on goal "Ship the v2 onboarding flow": "Security review". Work resumes when they release it. Your work so far is saved. Tell the user and wait for instructions.`;
+    const want = `Align: Dana Lee paused all agents on goal "Ship the v2 onboarding flow": "Security review". Work resumes when they release it. Your changes so far stay in place. Tell the user and wait for instructions.`;
     for (const tool of ["Bash", "Read", "Grep"]) {
       const out = json(runHook(t, "claude", "PreToolUse", { session_id: sid, tool_name: tool }).stdout);
       assert.equal(out.hookSpecificOutput.permissionDecision, "deny", tool);
@@ -323,7 +323,7 @@ describe("requests", () => {
     handleDirective(c2, directive("hold", sid, { hold: { ...hold, reason: null } }));
     handleDirective(c2, directive("resume", sid));
     const still = json(runHook(t, "claude", "PreToolUse", { session_id: sid, tool_name: "Read" }).stdout);
-    assert.equal(still.hookSpecificOutput.permissionDecisionReason, `Align: Dana Lee paused all agents on goal "Ship the v2 onboarding flow". Work resumes when they release it. Your work so far is saved. Tell the user and wait for instructions.`);
+    assert.equal(still.hookSpecificOutput.permissionDecisionReason, `Align: Dana Lee paused all agents on goal "Ship the v2 onboarding flow". Work resumes when they release it. Your changes so far stay in place. Tell the user and wait for instructions.`);
     // Stop-sharing lifts a hold, like the stop latch.
     stopSharing(c2, lid);
     assert.ok(!fs.existsSync(file));
@@ -442,5 +442,47 @@ describe("requests e2e", () => {
     await waitFor(() => !fs.existsSync(layout.hold(t.home, lid)), 3000, "hold file gone");
     assert.equal(JSON.parse(runHook(t, "claude", "PreToolUse", { session_id: SID, tool_name: "Bash", cwd }).stdout || "{}").hookSpecificOutput?.permissionDecision, undefined);
     assert.equal(JSON.parse(up("p7").stdout).systemMessage, `Align: Dana Lee released the hold on "Cut hook latency".`);
+  });
+
+  test("after a sign-in to another server its holds block here too, whatever numbers the first server gave its messages", async () => {
+    const [first, second] = [new FakeServer(), new FakeServer()];
+    for (const s of [first, second]) {
+      await s.start();
+      cleanups.push(() => s.stop());
+    }
+    const t = makeEnv({ ALIGN_SERVER: first.url, ALIGN_DEVICE_POLL_SCALE_MS: "10" });
+    cleanups.push(() => t.cleanup());
+    const cwd = path.join(t.root, "repo");
+    fs.mkdirSync(cwd, { recursive: true });
+    const signIn = async (server: FakeServer) => assert.equal((await runCli(t, ["login", "--server", server.url, "--name", "Test Mac"])).code, 0);
+    const cursor = () => {
+      const ctx = ctxFor(t);
+      try {
+        return (ctx.db.prepare("SELECT value FROM kv WHERE key='directive_cursor'").get() as { value: string }).value;
+      } finally {
+        ctx.db.close();
+      }
+    };
+    /** A new session, shared with this server and held there under this number. */
+    const held = async (server: FakeServer, sid: string, number: number) => {
+      runHook(t, "claude", "SessionStart", { session_id: sid, source: "startup", cwd });
+      runHook(t, "claude", "UserPromptSubmit", { session_id: sid, prompt_id: "p1", prompt: "start", cwd });
+      const share = await runCli(t, ["share", "--latest", "--workspace", "Acme", "--goal", "Ship the v2", "--yes"]);
+      assert.equal(share.code, 0, share.stderr);
+      const ctx = ctxFor(t);
+      const key = sessionKey(ctx.secret, "ws_acme", "claude-code", sid);
+      ctx.db.close();
+      server.holdGoal("ws_acme", "g_ship", [key], "Incident review")!.seq = number;
+      assert.equal((await runCli(t, ["sync"])).code, 0);
+      return JSON.parse(runHook(t, "claude", "PreToolUse", { session_id: sid, tool_name: "Bash", cwd }).stdout || "{}").hookSpecificOutput?.permissionDecision;
+    };
+    await signIn(first);
+    const byClock = Date.now();
+    assert.equal(await held(first, "cccccccc-1111-2222-3333-444444444444", byClock), "deny");
+    await signIn(first);
+    assert.equal(cursor(), String(byClock), "the same server: nothing is asked for again");
+    await signIn(second);
+    assert.equal(await held(second, "dddddddd-1111-2222-3333-444444444444", 7), "deny");
+    assert.equal(cursor(), "7");
   });
 });

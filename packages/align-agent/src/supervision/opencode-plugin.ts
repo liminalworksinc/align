@@ -1,5 +1,7 @@
 // OpenCode plugin runtime (~/.align/bin/current/opencode-plugin.js). `align install --opencode` writes a one-line
 // ~/.config/opencode/plugins/align.ts that re-exports this file, so upgrades never touch OpenCode's config folder.
+// The default export serves both majors (https://opencode.ai/docs/build/plugins/migrate-v1/): OpenCode 1 calls its
+// server(), from 1.18.29 on, and OpenCode 2 its setup(), which puts the hooks below on version 2's own API.
 //
 // - tool.execute.before: the v3 gate (decided in this process), guardrails, pause latch and supervisor interrupts
 //   (throwing denies the call)
@@ -15,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { safeWakeUrl } from "./endpoint.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, callPlaces } from "./block-rules.ts";
+import { missedWhat, noteMissed } from "./missed-calls.ts";
 import { localPauseReason } from "./pause.ts";
 import { ipcEndpoint } from "./platform/ipc.ts";
 import { localMissionDenial, offlineRefusal } from "./mission-lock.ts";
@@ -64,9 +67,18 @@ interface PluginContext {
   client: any;
   directory: string;
   serverUrl?: URL | string;
+  /** This OpenCode takes a prompt from its plugin, whatever address its server has. */
+  promptsItself?: boolean;
 }
 
-function pluginHooks({ client, directory, serverUrl }: PluginContext, observationHome?: string) {
+/** A tool call's input as the local rules read it: OpenCode calls the text of a patch `patchText`. */
+function readableInput(args: any): any {
+  if (typeof args?.patchText !== "string") return args;
+  const { patchText, ...rest } = args;
+  return { ...rest, patch: patchText };
+}
+
+function pluginHooks({ client, directory, serverUrl, promptsItself }: PluginContext, observationHome?: string) {
   const supHome = observationHome ?? resolveSupervisionHome();
   // The socket on macOS and Linux, the salted pipe on Windows (the D40 proof runs when observeHook connects).
   const socketPath = ipcEndpoint(supHome);
@@ -80,11 +92,13 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
     const mustCheck = event === "PreToolUse" && !isPaused && !gated && blockRuleMayApply(supHome, body.session_id, () => [directory, ...callPlaces(body.tool_name as string, body.tool_input, directory)]);
     const readsMission = event === "Idle" && canPrompt;
     let reply;
+    let taken: boolean | null = null;
     try {
-      reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), isPaused ? "pause" : gated ? "gate" : null, true, event === "PreToolUse", steering && !isPaused && !gated, supHome, readsMission, mustCheck ? BLOCK_RULE_WAIT_MS : undefined);
+      reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), isPaused ? "pause" : gated ? "gate" : null, true, event === "PreToolUse", steering && !isPaused && !gated, supHome, readsMission, mustCheck ? BLOCK_RULE_WAIT_MS : undefined, (t) => (taken = t));
     } catch {
       /* The agent keeps working if its collector is down, unless a block rule was left unchecked. */
     }
+    if (!taken) noteMissed(supHome, { app: "opencode", what: missedWhat(event === "PostToolUse" ? "post_tool" : event === "Idle" ? "idle" : null, true), session: body.session_id, call: body.call_id, cwd: directory, unsent: taken === false });
     isPaused ||= localPauseReason(supHome, body.session_id);
     if (isPaused) {
       if (event === "PreToolUse") return { decision: "deny", reason: isPaused };
@@ -106,7 +120,7 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
   // Lets align-d wake this session when it is idle (POST /session/<id>/prompt_async on this local server).
   const localUrl = safeWakeUrl(serverUrl ? String(serverUrl) : undefined);
   const server_url = localUrl ?? "unavailable";
-  const canContinue = !!localUrl && typeof client.session?.promptAsync === "function";
+  const canContinue = (!!localUrl || !!promptsItself) && canPrompt;
   const idleInFlight = new Set<string>();
   const skipStopGate = new Set<string>();
   const args = new Map<string, unknown>();
@@ -119,12 +133,13 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
   }
   return {
     "tool.execute.before": async (input: { tool: string; sessionID: string; callID: string }, output: { args: unknown }) => {
-      const body = { session_id: input.sessionID, tool_name: input.tool, tool_input: output.args, call_id: input.callID, cwd: directory };
+      const tool_input = readableInput(output.args);
+      const body = { session_id: input.sessionID, tool_name: input.tool, tool_input, call_id: input.callID, cwd: directory };
       // The v3 gate is decided here, so it holds while align-d is down. align-d is told, so the call is on record.
       let gate: string | null = null;
       for (const candidateHome of gateHomes) {
         if (gateArmed(candidateHome)) {
-          gate = gateCall(candidateHome, { tool_name: input.tool, tool_input: output.args, cwd: directory });
+          gate = gateCall(candidateHome, { tool_name: input.tool, tool_input, cwd: directory });
           if (gate) break;
         }
       }
@@ -132,7 +147,7 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
         await call("PreToolUse", body, false, true).catch(() => null);
         throw new Error(gate);
       }
-      args.set(input.callID, output.args);
+      args.set(input.callID, tool_input);
       if (args.size > 500) args.delete(args.keys().next().value as string);
       const r = await call("PreToolUse", body, true);
       if (r === null) {
@@ -149,10 +164,13 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
         throw new Error(r.offer.text);
       }
     },
-    "tool.execute.after": async (input: { tool: string; sessionID: string; callID: string }, output: { title?: string; output?: string; metadata?: unknown }) => {
+    "tool.execute.after": async (input: { tool: string; sessionID: string; callID: string }, output: { title?: string; output?: string; metadata?: any; error?: string }) => {
       const a = args.get(input.callID);
       args.delete(input.callID);
-      await call("PostToolUse", { session_id: input.sessionID, tool_name: input.tool, tool_input: a, call_id: input.callID, cwd: directory, tool_response: { output: output?.output, metadata: output?.metadata } });
+      const meta = output?.metadata;
+      // OpenCode keeps a command's exit code in metadata.exit, and version 2 says there that one still runs.
+      const ended = { exit_code: meta?.exit, backgroundTaskId: meta?.status === "running" ? meta.shellID : undefined };
+      await call("PostToolUse", { session_id: input.sessionID, tool_name: input.tool, tool_input: a, call_id: input.callID, cwd: directory, error: output?.error, tool_response: { output: output?.output, metadata: meta, error: output?.error, ...ended } });
     },
     "experimental.chat.system.transform": async (input: { sessionID?: string }, output: { system: string[] }) => {
       if (!input?.sessionID) return;
@@ -179,6 +197,8 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
         } catch {
           /* usage is best effort */
         }
+        // The person stopped this turn, or it failed: its tokens count, and nothing asks the session to go on.
+        if (event.properties.cutShort) return;
         const continued = skipStopGate.delete(sid);
         const r = await call("Idle", { session_id: sid, cwd: directory, server_url, continuation_active: continued }, canContinue && !continued);
         // The Proof Gate held the stop: send its text even right after a continuation (no canContinue && !continued
@@ -214,4 +234,62 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
 
 export const createObservationPlugin = (home: string) => async (context: PluginContext) => pluginHooks(context, home);
 export const AlignPlugin = async (context: PluginContext) => pluginHooks(context, resolveSupervisionHome());
-export default AlignPlugin;
+
+/** What Align uses of the context OpenCode 2 gives a plugin (https://opencode.ai/docs/build/plugins/server/). */
+interface Context2 {
+  location: { directory: string };
+  tool: { hook(name: string, run: (event: any) => Promise<void>): Promise<unknown> };
+  session: {
+    hook(name: string, run: (event: any) => Promise<void>): Promise<unknown>;
+    context(input: { sessionID: string }): Promise<any[]>;
+    prompt(input: { sessionID: string; text: string }, options?: { signal?: AbortSignal }): Promise<unknown>;
+  };
+  event: { subscribe(options: { types: string[]; signal: AbortSignal }): AsyncIterable<any> };
+}
+
+/** The ends of a turn in OpenCode 2. Its guide names the first, its server sends the others. */
+const TURN_ENDS = ["session.idle", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"];
+
+const textOf = (content: unknown): string | undefined =>
+  Array.isArray(content) ? content.filter((c) => c?.type === "text").map((c) => c.text).join("\n") : typeof content === "string" ? content : undefined;
+
+async function setup(ctx: Context2): Promise<() => void> {
+  const client = {
+    session: {
+      messages: async (o: { path: { id: string } }) => ({
+        data: (await ctx.session.context({ sessionID: o.path.id })).map((m) => ({ info: { ...m, role: m.type, modelID: m.model?.id, providerID: m.model?.providerID } })),
+      }),
+      promptAsync: async (o: { path: { id: string }; body: { parts: { text: string }[] }; signal?: AbortSignal }) => {
+        await ctx.session.prompt({ sessionID: o.path.id, text: o.body.parts.map((p) => p.text).join("\n") }, { signal: o.signal });
+        return { response: { ok: true } };
+      },
+    },
+  };
+  const hooks = pluginHooks({ client, directory: ctx.location.directory, promptsItself: true }, resolveSupervisionHome());
+  // Version 2 calls its patch tool `patch`; the rules know it by its version 1 name.
+  const named = (e: any) => ({ tool: e.tool === "patch" ? "apply_patch" : e.tool, sessionID: e.sessionID, callID: e.id });
+  await ctx.tool.hook("execute.before", (e) => hooks["tool.execute.before"](named(e), { args: e.input }));
+  // Only execute.before may fail in version 2: an error from the others would end the person's turn.
+  await ctx.tool.hook("execute.after", (e) => {
+    const failed = e.status === "error" ? String(e.error?.message ?? "failed") : undefined;
+    return hooks["tool.execute.after"](named(e), { output: failed ?? textOf(e.result?.content), metadata: (failed ? e.error : e.result)?.metadata, error: failed }).catch(() => {});
+  });
+  await ctx.session.hook("context", async (e) => {
+    const system: string[] = e.system.map((part: { text: string }) => part.text);
+    const known = system.length;
+    await hooks["experimental.chat.system.transform"]({ sessionID: e.sessionID }, { system }).catch(() => {});
+    e.system.push(...system.slice(known).map((text) => ({ type: "text", text })));
+  });
+  const unloaded = new AbortController();
+  void (async () => {
+    for await (const e of ctx.event.subscribe({ types: TURN_ENDS, signal: unloaded.signal })) {
+      // Every open project loads its own copy of this plugin, and each copy hears the whole server.
+      if (e.location?.directory && e.location.directory !== ctx.location.directory) continue;
+      const properties = { sessionID: e.data?.sessionID, cutShort: /\.(failed|interrupted)$/.test(e.type) };
+      void hooks.event({ event: { type: "session.idle", properties } }).catch(() => {});
+    }
+  })().catch(() => {});
+  return () => unloaded.abort();
+}
+
+export default { id: "align", server: AlignPlugin, setup };

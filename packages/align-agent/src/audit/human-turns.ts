@@ -1,6 +1,7 @@
 // Human-turn extraction for `align audit`: what counts as one turn typed by a person in Claude Code session logs and
 // Codex rollouts. Pure, one line at a time. The golden fixtures in test/fixtures/audit-human-turns/ (synthetic text)
 // pin the behaviour: test/audit-human-turns.test.ts must return exactly their expected turns.
+import { stripPasteBlocks } from "./rules.ts";
 
 /** Wrapper prefixes that mark injected, non-human content. */
 export const SYNTHETIC_PREFIXES = [
@@ -36,6 +37,11 @@ export const SYNTHETIC_PREFIXES = [
   "<user_instructions",
   "<image",
   "</image",
+  "<user-prompt-submit-hook",
+  "<cross-session-message",
+  "<channel source=",
+  "Another Claude session sent a message",
+  "Stop hook feedback:",
   "[SYSTEM NOTIFICATION - NOT USER INPUT]",
   // Also covers "[Request interrupted by user for tool use]".
   "[Request interrupted by user",
@@ -101,11 +107,22 @@ export function automatedOpener(value: string): boolean {
   return false;
 }
 
+/** Codex, its apps and its hooks wrap what they put in front of a prompt in
+ * tags named with underscores (`<send_user_message_question_reply>`,
+ * `<hook_context>`), and new ones appear. Such a block goes, up to its closing
+ * tag; what follows it was typed. `<pasted_content>` is the person's own paste.
+ * Claude Code's tags are listed above: there a `<bug_report>` is the person's. */
+const CODEX_BLOCKS = /^(?:<(?!pasted_content\b)([a-z][a-z0-9]*(?:_[a-z0-9]+)+)[\s>](?:[\s\S]*<\/\1>|[\s\S]*$)\s*)+/;
+
 /** True when a trimmed text fragment is injected or machine-written content
  * rather than something the operator typed. */
 export function syntheticWrapper(value: string): boolean {
   return SYNTHETIC_PREFIXES.some((prefix) => value.startsWith(prefix)) || automatedOpener(value);
 }
+
+/** Reminders the coding tool adds inside a typed prompt, before or after the
+ * person's words. */
+const REMINDER = /<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/g;
 
 /** Human turns longer than this are long dispatched prompts or pastes. A
  * short turn is a correction typed at the agent; a long one can only be a
@@ -113,9 +130,11 @@ export function syntheticWrapper(value: string): boolean {
 export const MAX_HUMAN_TURN_CHARS = 1500;
 
 /** Lines that are pasted material, not the operator's instruction: quoted
- * replies, email headers and address lines, reply and forward separators. */
+ * replies, table rows, email headers and address lines, reply and forward
+ * separators. */
 const PASTED_LINE_PATTERNS: readonly RegExp[] = [
   /^\s*>/,
+  /^\s*[|\u2500-\u257f]/,
   /^\s*(?:from|to|cc|bcc|subject|sent|date|reply-to):\s/i,
   /<[^<>\s@]+@[^<>\s]+>/,
   /^\s*on .{0,200}\bwrote:\s*$/i,
@@ -123,12 +142,24 @@ const PASTED_LINE_PATTERNS: readonly RegExp[] = [
   /^\s*begin forwarded message/i,
 ];
 
-/** Remove pasted material (pasted_content blocks, fenced code, quoted and
- * email-like lines), keeping the operator's own lines around it. */
+/** "This is what the API returns:" and then JSON, markup or a document that
+ * opens with a heading or front matter: that was written elsewhere. JSON ends
+ * with the line that closes it, at the indentation it opened with, and markup
+ * with its last closing tag. Where nothing closes it, the end cannot be seen
+ * and the rest of the turn goes with it. A list after the colon is kept,
+ * `[ ] like this` too, because people type those. */
+const JSON_OPENS = String.raw`(?:\{|\[(?![ x]\]|[^\]\n]*\]\())`;
+const TAG_OPENS = String.raw`[a-z][\w.-]*(?::[\w.-]+)?(?=[\s>/])`;
+const CLOSED = String.raw`${JSON_OPENS}(?:.*[\]}][ \t\r]*$|[\s\S]*?^\2[\]}].*$)|<[!?][^<>]*>|<(${TAG_OPENS})(?:[^<>]*/>|[\s\S]*</\3\s*>)`;
+const OPEN = String.raw`#{1,6}[ \t]|---[ \t]*\r?$|${JSON_OPENS}|<(?:${TAG_OPENS}|[!?/])`;
+const PASTED_DOCUMENT = new RegExp(String.raw`(:[ \t]*\r?\n(?:[ \t]*\r?\n)*)([ \t]*)(?:(?:${CLOSED})\s*)*(?:(?:${OPEN})[\s\S]*)?`, "gim");
+
+/** Remove pasted material (pasted_content blocks, fenced code, documents,
+ * quoted and email-like lines), keeping the operator's own lines around it. */
 export function stripPastedMaterial(text: string): string {
-  return text
-    .replace(/<pasted_content[\s\S]*?<\/pasted_content>/gi, " ")
+  return stripPasteBlocks(text)
     .replace(/```[\s\S]*?(?:```|$)/g, " ")
+    .replace(PASTED_DOCUMENT, "$1")
     .split("\n")
     .filter((line) => line.trim() !== "" && !PASTED_LINE_PATTERNS.some((re) => re.test(line)))
     .join("\n")
@@ -173,10 +204,13 @@ function textsOf(content: unknown): string[] {
   return out;
 }
 
-/** `genuine_user_text`: the non-wrapper fragments, trimmed, newline-joined. */
-export function genuineUserText(content: unknown): string | null {
+/** `genuine_user_text`: the non-wrapper fragments without what the tool put
+ * around the person's words, trimmed, newline-joined. `inFront` is what one
+ * tool puts before them, besides reminders. */
+export function genuineUserText(content: unknown, inFront?: RegExp): string | null {
   const fragments = textsOf(content)
-    .map((fragment) => fragment.trim())
+    .map((fragment) => fragment.replace(REMINDER, "").trim())
+    .map((fragment) => (inFront ? fragment.replace(inFront, "") : fragment))
     .filter((fragment) => fragment !== "" && !syntheticWrapper(fragment));
   return fragments.length === 0 ? null : fragments.join("\n");
 }
@@ -216,10 +250,14 @@ function stringField(value: unknown, key: string): string | undefined {
   return typeof field === "string" ? field : undefined;
 }
 
-/** Claude lines the harness wrote into the user slot (`system_generated`). */
+/** Claude lines the harness wrote into the user slot (`system_generated`). A
+ * log that records where a prompt came from is believed: what is neither
+ * "human" nor a script's own prompt ("sdk", see below) was not typed, unless
+ * the same line says it was. */
 function claudeSystemGenerated(line: Record<string, unknown>): boolean {
   const originKind = stringField(line.origin, "kind");
   const userType = line.userType;
+  const elsewhere = (from: unknown) => typeof from === "string" && from !== "human" && from !== "sdk" && line.promptSource !== "typed";
   return (
     flag(line, "isMeta") ||
     flag(line, "isCompactSummary") ||
@@ -229,6 +267,8 @@ function claudeSystemGenerated(line: Record<string, unknown>): boolean {
     originKind === "peer" ||
     line.turnOrigin === "task_notification" ||
     line.turnOrigin === "peer" ||
+    elsewhere(originKind) ||
+    elsewhere(line.turnOrigin) ||
     (typeof userType === "string" && userType !== "external")
   );
 }
@@ -322,17 +362,16 @@ export function codexSessionMeta(line: Record<string, unknown>, options: Classif
   return { sessionId, skip: codexSessionDisposition(payload, options) };
 }
 
-const CODEX_REQUEST_MARKER = "## My request for Codex:";
+const CODEX_REQUEST_MARKER = /^## My request(?: for Codex)?:/m;
 
 /** Codex Desktop and the IDE prepend context blocks ("# Files mentioned by
  * the user", "# Context from my IDE setup") and put the operator's words
- * under "## My request for Codex:". Keep only the request
+ * under "## My request for Codex:" or "## My request:". Keep only the request
  * (`operator_request`). */
 export function codexOperatorRequest(text: string): string | null {
-  if (!text.startsWith("# ")) return text;
-  const index = text.indexOf(CODEX_REQUEST_MARKER);
-  if (index === -1) return text;
-  const request = text.slice(index + CODEX_REQUEST_MARKER.length).trim();
+  const marker = text.startsWith("# ") ? CODEX_REQUEST_MARKER.exec(text) : null;
+  if (!marker) return text;
+  const request = text.slice(marker.index + marker[0].length).trim();
   return request === "" ? null : request;
 }
 
@@ -351,7 +390,7 @@ export function classifyCodexLine(line: Record<string, unknown>): LineClass {
       : message !== null && typeof message === "object" && !Array.isArray(message)
         ? (message as Record<string, unknown>).content
         : undefined;
-  const genuine = genuineUserText(content);
+  const genuine = genuineUserText(content, CODEX_BLOCKS);
   const text = genuine === null ? null : codexOperatorRequest(genuine);
   if (text === null) return SYNTHETIC;
   return { kind: "turn", turn: humanTurn(text, line.timestamp) };

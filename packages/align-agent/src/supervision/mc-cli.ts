@@ -13,6 +13,8 @@
 // failover (routed by mission-cli.ts). PR 6 adds align update (update-cli.ts), and align top and align open
 // (ui-cli.ts), each with its help lines in commands/common.ts HELP.
 
+import type { ServiceOff } from "./service-off.ts";
+
 /** Where a command writes: whole chunks of text, newlines included. */
 export interface McIo {
   out(text: string): void;
@@ -106,16 +108,33 @@ export async function mcMain(cmd: string, argv: readonly string[], parentEnv: No
 }
 
 /**
+ * Commands that print what align-d recorded, or decide by it: while it is off they say so first, on stderr, and in what
+ * they print for others to read. What would act on the record (land a lane, post a receipt) is refused.
+ */
+function readsRecord(cmd: string, argv: readonly string[]): boolean {
+  if (argv.includes("--help") || argv.includes("-h")) return false;
+  if (cmd === "mission") return argv[0] === "list" || argv[0] === "show";
+  if (cmd === "lane") return argv[0] === "list" || argv[0] === "land";
+  return cmd === "audit" || cmd === "handoff" || cmd === "sent" || cmd === "update";
+}
+
+/**
  * Run one Mission Control command with the supervision environment (supervisionEnv: ALIGN_HOME is the supervision
  * home). Returns the exit code. A command that stops with McStop (for example the person check) prints
  * "align: <message> <hint>" on stderr and returns its code; any other error is thrown to the caller.
  */
 export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJS.ProcessEnv, io: McIo = defaultIo, opts: McOptions = {}): Promise<number> {
   try {
+    let off: ServiceOff | null = null;
+    if (readsRecord(cmd, argv)) {
+      const [{ KNEW_AUDIT, serviceOff, serviceOffText }, { layout }] = await Promise.all([import("./service-off.ts"), import("./paths.ts")]);
+      off = await serviceOff(layout(env.ALIGN_HOME).home);
+      if (off) io.err(`${serviceOffText(off, Date.now(), ...(cmd === "audit" ? [KNEW_AUDIT] : []))}\n`);
+    }
     switch (cmd) {
       case "audit": {
         const { auditCommand } = await import("./audit-cli.ts");
-        return await auditCommand([...argv], env, { io });
+        return await auditCommand([...argv], env, { io, serviceOff: off });
       }
       case "clean": {
         const { cleanCommand } = await import("./clean-cli.ts");
@@ -123,11 +142,11 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       }
       case "mission": {
         const { missionCommand } = await import("./mission-cli.ts");
-        return await missionCommand(argv, env, { io, ...(opts.workspaceHome ? { workspaceHome: opts.workspaceHome } : {}) });
+        return await missionCommand(argv, env, { io, serviceOff: off, ...(opts.workspaceHome ? { workspaceHome: opts.workspaceHome } : {}) });
       }
       case "handoff": {
         const { handoffCommand } = await import("./mission-cli.ts");
-        return await handoffCommand(argv, env, { io });
+        return await handoffCommand(argv, env, { io, serviceOff: off });
       }
       case "focus": {
         const { focusCommand } = await import("./focus-cli.ts");
@@ -135,11 +154,11 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       }
       case "lane": {
         const { laneCommand } = await import("./lane-cli.ts");
-        return await laneCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t) });
+        return await laneCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t), serviceOff: off });
       }
       case "sent": {
         const { sentCommand } = await import("./actions-cli.ts");
-        return await sentCommand(argv, env, { io });
+        return await sentCommand(argv, env, { io, serviceOff: off });
       }
       case "watch": {
         const { watchCommand } = await import("./watch-cli.ts");
@@ -151,7 +170,7 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       }
       case "update": {
         const { updateCommand } = await import("./update-cli.ts");
-        return await updateCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t) });
+        return await updateCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t), serviceOff: off });
       }
       case "top": {
         const { topCommand } = await import("./ui-cli.ts");
@@ -162,7 +181,7 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       }
       case "open": {
         const { openCommand } = await import("./ui-cli.ts");
-        return await openCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t) });
+        return await openCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t), ...(opts.workspaceHome ? { workspaceHome: opts.workspaceHome } : {}) });
       }
       case "mode":
       case "boundary":
@@ -170,7 +189,7 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       case "approve-action":
       case "deny-action": {
         const { locksCommand } = await import("./locks-cli.ts");
-        return await locksCommand(cmd, argv, env, { out: (t) => io.out(t), err: (t) => io.err(t) });
+        return await locksCommand(cmd, argv, env, { out: (t) => io.out(t), err: (t) => io.err(t), ...(opts.workspaceHome ? { workspaceHome: opts.workspaceHome } : {}) });
       }
       default:
         io.err(`align: unknown command "${cmd.replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 40)}"\n`);
@@ -183,6 +202,7 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       io.err(`align: ${err.message}${err.hint ? ` ${err.hint}` : ""}\n`);
       return err.code;
     }
-    throw err;
+    const [{ ledgerErrorText }, { layout }] = await Promise.all([import("./install/replace-ledger.ts"), import("./paths.ts")]);
+    throw ledgerErrorText(err, layout(env.ALIGN_HOME).db);
   }
 }

@@ -639,7 +639,7 @@ test("test: with no background service it exits 1 and says how to start it; othe
   // The default ports: nothing listens at this home's socket.
   const o = { out: "", err: "" };
   const code = await remoteCommand(["slack", "test"], l.env, { out: (s) => void (o.out += s), err: (s) => void (o.err += s), platform: "darwin" });
-  assert.deepEqual([code, o.out, o.err], [1, "", "align: The Align background service is not running. Start it with `align supervise up`.\n"]);
+  assert.deepEqual([code, o.out, o.err], [1, "", `align: ${SERVICE_DOWN_TEXT}\n`]);
   assert.equal(o.err, `align: ${SERVICE_DOWN_TEXT}\n`);
   assert.equal(fs.existsSync(l.sup), false, "test creates nothing");
 
@@ -930,7 +930,7 @@ test("mission failover usage errors exit 2, and a mission Align does not know is
   assert.equal(none.code, 2);
   const named = s.mission();
   assert.equal(await missionCommand([], s.l.env, named), 2);
-  assert.ok(named.o.err.startsWith("align: Name a mission command: enable, disable, status, list, show, archive, pass or failover.\n"));
+  assert.ok(named.o.err.startsWith("align: Name a mission command: enable, disable, status, list, show, check, archive, pass or failover.\n"));
 
   // A malformed id, an id of no mission, and a home with no ledger: exit 2 with the one sentence, for every form.
   const empty = lab(t);
@@ -952,12 +952,13 @@ test("mission failover <id>: the stop is answered with a switch through the disp
   const prompt = failoverCard(getFailoverRow(s.db()), s.title, "codex");
   assert.equal(enqueueNotification(s.db(), prompt, NOW - 30_000).queued.length, 3, "a high notice: desktop, terminal and slack");
   for (const row of s.db().prepare("SELECT notif_id FROM notifications WHERE channel = 'terminal'").all() as { notif_id: string }[]) markSent(s.db(), row.notif_id, null, NOW - 29_000);
-  assert.deepEqual([badgeCounts(s.db(), NOW), openAlerts(s.db(), NOW, 20).map((a) => a.title)], [{ needs_call: 1, high: 1 }, ["Claude Code reached its usage limit"]]);
+  // One thing to answer: the stop is a question, and the notice that told of it is not counted again as an alert.
+  assert.deepEqual([badgeCounts(s.db(), NOW), openAlerts(s.db(), NOW, 20).map((a) => a.title)], [{ needs_call: 1, high: 0 }, ["Claude Code reached its usage limit"]]);
   s.db().close();
   const r = await s.run([s.id], { failoverDispatch: rec.dispatch, serviceHealth: async () => ({ ok: true, wake: null }) });
   assert.deepEqual(r, { code: 0, err: "", out: `${s.name}: handed from Claude Code to Codex. The Codex session is busy; the task is delivered at the start of its next turn.\n` });
-  // Answered in a terminal: the question is no longer open, exactly as after a press on the phone. The badge does
-  // not say "1 high alert" for the next 24 hours, and the desktop row that was still queued is not shown afterwards.
+  // Answered in a terminal: the question is no longer open, exactly as after a press on the phone. The badge says
+  // nothing more about it, and the desktop row that was still queued is not shown afterwards.
   assert.deepEqual([badgeCounts(s.db(), NOW), openAlerts(s.db(), NOW, 20)], [{ needs_call: 0, high: 0 }, []]);
   const queued = s.db().prepare("SELECT status, acked_at FROM notifications WHERE channel = 'desktop'").get() as { status: string; acked_at: number | null };
   assert.deepEqual([queued.status, queued.acked_at], ["queued", NOW]);
@@ -1242,6 +1243,7 @@ test("as a person at a terminal without a key this terminal can use, mission fai
     const answer = await v3ApprovalPort({ HOME: s.l.home, ALIGN_HOME: s.l.sup }, { helper: softwareHelper(Date.now, { assurance: "software-key" }), platform: "darwin", io: { err: () => {} } })
       .confirm({ kind: "mission_pass", what: relaxWhat("mission_pass", { mission_id: "ms_0000aaaa0000aaaa", until: now + HOUR }), statement: "Let agents work on relay-refactor?" });
     assert.ok(!("refused" in answer));
+    env.ALIGN_ALLOW_SOFTWARE_KEY = "1"; // or a Mac counts it as no key
     hint = "The approval did not verify, so nothing changed. Run the command again.";
   } else {
     hint = notEnrolledHint("linux"); // no key set up, and no --allow-software-key

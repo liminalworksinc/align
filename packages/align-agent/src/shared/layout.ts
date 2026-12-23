@@ -39,6 +39,9 @@ export const layout = {
   install: (h: string) => path.join(h, "install.json"),
   lastSync: (h: string) => path.join(h, "last-sync.json"),
   spawnLock: (h: string) => path.join(h, "spawn.lock"),
+  /** Left by each read of the plan (plan-read.ts) when it ends, and by the hook that starts one. */
+  planRead: (h: string) => path.join(h, "plan-read.json"),
+  planLock: (h: string) => path.join(h, "plan-read.lock"),
   refreshLock: (h: string) => path.join(h, "refresh.lock"),
   logs: (h: string) => path.join(h, "logs"),
   bin: (h: string) => path.join(h, "bin"),
@@ -66,6 +69,9 @@ export const layout = {
   activityStarting: (h: string, lid: string) => path.join(h, "activity", `${safe(lid)}.starting`),
   /** How far the sync pass has uploaded the session's activity (a logical byte offset), so the hook trims only that. */
   activityUploaded: (h: string, lid: string) => path.join(h, "activity", `${safe(lid)}.uploaded`),
+  /** When the session's turns ran while it was shared (`hooks/turns.ts`), so the git pass credits it with nothing the
+   *  person changed at another time. Never uploaded. */
+  activityTurns: (h: string, lid: string) => path.join(h, "activity", `${safe(lid)}.turns`),
   /** A session that is not shared: which repos it was active in and when, as keyed hashes (never paths, never content,
    *  never uploaded), so the git pass credits no one with its changes (A3-local-2). */
   privateMarks: (h: string) => path.join(h, "private"),

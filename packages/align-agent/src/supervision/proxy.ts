@@ -9,7 +9,7 @@ import { ingestEvent, touchSession } from "./engine/ingest.ts";
 import { updateSessionSteering } from "./engine/steering.ts";
 import { claudeCounts } from "./spend/claude.ts";
 import type { Counts } from "./spend/prices.ts";
-import { FAST_SOURCE, proxyGroup, recordSpend } from "./spend/record.ts";
+import { pricedSource, proxyGroup, recordSpend } from "./spend/record.ts";
 import { readBody } from "./http-io.ts";
 
 export type Provider = "anthropic" | "openai" | "google";
@@ -123,6 +123,8 @@ export interface Captured {
   tools: string[];
   /** Anthropic usage.speed said "fast". */
   fast?: boolean;
+  /** Anthropic usage.inference_geo said "us". */
+  us_only?: boolean;
 }
 
 function sseEvents(text: string): { event: string | null; data: any }[] {
@@ -173,6 +175,7 @@ export function captureResponse(p: Provider, text: string, streaming: boolean): 
       out.model = j.model ?? null;
       out.counts = claudeCounts(j.usage);
       out.fast = j.usage?.speed === "fast";
+      out.us_only = j.usage?.inference_geo === "us";
       for (const b of Array.isArray(j.content) ? j.content : []) if (b?.type === "tool_use" && b.name) out.tools.push(b.name);
       return out;
     }
@@ -190,6 +193,7 @@ export function captureResponse(p: Provider, text: string, streaming: boolean): 
     }
     out.counts = usage ? claudeCounts(usage) : null;
     out.fast = usage?.speed === "fast";
+    out.us_only = usage?.inference_geo === "us";
     return out;
   }
   if (p === "openai") {
@@ -332,7 +336,7 @@ export function recordExchange(
     request_key: key, ts: now, session_id, harness, provider: p, model, query_source: "main",
     input_tokens: cap.counts?.input ?? 0, output_tokens: cap.counts?.output ?? 0, cache_read_tokens: cap.counts?.cache_read ?? 0,
     cache_write_5m: cap.counts?.cache_write_5m ?? 0, cache_write_1h: cap.counts?.cache_write_1h ?? 0, cache_write_unsplit: cap.counts?.cache_write_unsplit ?? 0,
-    total_input_for_long_context: cap.total_input, source: `proxy${cap.fast ? FAST_SOURCE : ""}`, fast: cap.fast, retract_group: logged ? proxyGroup(logged) : null, force_unpriced: cap.counts ? null : truncated ? "capture_truncated" : "usage_missing",
+    total_input_for_long_context: cap.total_input, source: pricedSource("proxy", cap), fast: cap.fast, us_only: cap.us_only, retract_group: logged ? proxyGroup(logged) : null, force_unpriced: cap.counts ? null : truncated ? "capture_truncated" : "usage_missing",
   });
   ingestEvent(db, { ts: now, session_id, harness, kind: "model_step", tool_name: model, target: cap.tools.length ? cap.tools.join(",") : null, args: cap.tools.length ? { tool_calls: cap.tools } : null, status: "ok", duration_ms: now - started }, now);
   return { session_id, captured: cap };

@@ -153,7 +153,7 @@ test("an oversized mission fits the caps: JSON <= 2400 bytes, Markdown <= 2200 c
   assert.ok(p.source_verified.commits.length >= 1);
   assert.ok(b.md.startsWith(HANDOFF_HEADER), b.md.slice(0, 40));
   assert.ok(b.md.endsWith(HANDOFF_DIRECTIVE));
-  assert.equal(HANDOFF_DIRECTIVE, "[Align Handoff: Verified mission state above. Do not grep raw ~/.claude, ~/.codex, or antigravity transcripts unless explicitly asked.]");
+  assert.equal(HANDOFF_DIRECTIVE, "[Align Handoff: recorded mission state above. Do not grep raw ~/.claude, ~/.codex, or antigravity transcripts unless explicitly asked.]");
   assert.match(b.md, /\nConstraints: /);
   assert.match(b.md, /\nChecked by Align from the repo and logs:\n/);
   assert.match(b.md, /\nStill open:/);

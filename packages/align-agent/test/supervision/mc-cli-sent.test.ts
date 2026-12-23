@@ -57,7 +57,12 @@ function sentPr(db: Db, ts: number, over: Record<string, unknown> = {}) {
   });
 }
 
-const run = (h: Home, ...args: string[]) => spawnSync(process.execPath, [CLI, ...args], { env: h.env, encoding: "utf8", timeout: 30_000 });
+/** What a command says on stderr after the line that the background service is off (record-missed.test.ts checks that line). */
+const afterOffLine = (stderr: string): string => stderr.replace(/^Align's background service is off[^\n]*\n/, "");
+const run = (h: Home, ...args: string[]) => {
+  const r = spawnSync(process.execPath, [CLI, ...args], { env: h.env, encoding: "utf8", timeout: 30_000 });
+  return { ...r, stderr: afterOffLine(r.stderr) };
+};
 
 test("sentLedgerFlags: true for --external, --mission, --window and --pending (also with =value); false for plain sent and every v3 flag", () => {
   for (const args of [["--external"], ["--mission", "ms_0123456789abcdef"], ["--window", "7d"], ["--window=24h"], ["--pending"], ["--json", "--pending"], ["--show", "x", "--external"]]) {
@@ -236,7 +241,7 @@ test("routed: plain align sent keeps the v3 receipt's stdout and exit code, with
   }
   const pending = run(rows, "sent", "--pending");
   assert.equal(pending.status, 0, pending.stderr);
-  assert.equal(pending.stdout, "Nothing is waiting for your approval.\n");
+  assert.match(pending.stdout, /^Nothing is waiting for your approval\.\n(?:Align's background service is off, so newer work is not in this list\.\n)?$/);
   // The documented alias `align receipt` gives the same ledger views, the same usage errors and the same plain receipt.
   const alias = run(rows, "receipt", "--external");
   assert.deepEqual([alias.status, alias.stdout, alias.stderr], [ext.status, ext.stdout, ext.stderr]);

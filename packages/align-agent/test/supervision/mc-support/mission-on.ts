@@ -5,10 +5,11 @@
 // (v3-support/software-helper.ts): a throwaway in-memory P-256 key, SYNTHETIC, one per supervision home, with no person
 // and no window involved.
 import path from "node:path";
-import { v3ApprovalPort } from "../../../src/supervision/engine/confirm.ts";
+import { v3ApprovalPort, v3ProofVerifier } from "../../../src/supervision/engine/confirm.ts";
 import { missionCommand } from "../../../src/supervision/mission-cli.ts";
 import { readMissionMode } from "../../../src/supervision/mission-mode.ts";
 import { softwareHelper, type SoftwareHelper } from "../v3-support/software-helper.ts";
+import { terminalKeyHelper } from "./approval-key.ts";
 
 const KEYS = new Map<string, SoftwareHelper>();
 
@@ -23,19 +24,24 @@ export function testKeyFor(home: string, now: () => number = Date.now): Software
  * Run `align mission enable` for this supervision home as the person at a terminal who approves the window. Returns
  * the proof id the switch now names. Throws when the command does not succeed. stdout and stdin read as a terminal only
  * while it runs (confirmCli asks requirePersonFor with no override); the env holds no agent marker. With
- * `opts.allowSpawn` it runs `align mission enable --allow-spawn` (D38: the person's opt-in for the spawn rung).
+ * `opts.allowSpawn` it runs `align mission enable --allow-spawn` (D38: the person's opt-in for the spawn rung). With
+ * `opts.softwareKey` it sets up a software key and signs with it, as Linux does and as a program can that acts as Linux.
  */
-export async function enableMissionAsPerson(home: string, now: () => number = Date.now, opts: { allowSpawn?: boolean } = {}): Promise<string> {
+export async function enableMissionAsPerson(home: string, now: () => number = Date.now, opts: { allowSpawn?: boolean; softwareKey?: boolean } = {}): Promise<string> {
   const env: NodeJS.ProcessEnv = { HOME: path.dirname(home), ALIGN_HOME: home };
-  const port = v3ApprovalPort(env, { helper: testKeyFor(home, now), now, platform: "darwin", io: { err: () => {} } });
+  const port = opts.softwareKey
+    ? v3ApprovalPort(env, { helper: terminalKeyHelper(home, { passphrase: "synthetic-passphrase-3", now }), now, platform: "linux", allowSoftwareKey: true, io: { err: () => {} } })
+    : v3ApprovalPort(env, { helper: testKeyFor(home, now), now, platform: "darwin", io: { err: () => {} } });
+  const verifier = opts.softwareKey ? v3ProofVerifier(home, { now, accepts: () => true }) : null;
   let err = "";
   const before = { out: process.stdout.isTTY, in: process.stdin.isTTY };
   process.stdout.isTTY = true;
   process.stdin.isTTY = true;
   let code: number;
   try {
-    code = await missionCommand(opts.allowSpawn ? ["enable", "--allow-spawn"] : ["enable"], env, { personPresent: true, approvalPort: port, now, io: { out: () => {}, err: (s) => void (err += s) } });
+    code = await missionCommand(opts.allowSpawn ? ["enable", "--allow-spawn"] : ["enable"], env, { personPresent: true, approvalPort: port, ...(verifier ? { verifier } : {}), now, io: { out: () => {}, err: (s) => void (err += s) } });
   } finally {
+    verifier?.close();
     process.stdout.isTTY = before.out;
     process.stdin.isTTY = before.in;
   }

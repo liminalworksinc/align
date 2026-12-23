@@ -23,7 +23,6 @@ const PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..
 const CLI = path.join(PKG, "src", "cli.ts");
 const HOUR = 3_600_000;
 const FIRST_LINE = "align audit: read-only local scan. Nothing leaves this machine.";
-const NO_LEDGER = (db: string) => `No Align ledger yet at ${db}. Start the Align background service with align supervise up (or align supervise install --start), or run align audit --cold to read transcripts directly.\n`;
 
 interface Home {
   root: string;
@@ -72,6 +71,8 @@ function seedLedger(sup: string): void {
   db.close();
 }
 
+/** What a command says on stderr after the line that the background service is off (record-missed.test.ts checks that line). */
+const afterOffLine = (stderr: string): string => stderr.replace(/^Align's background service is off[^\n]*\n/, "");
 function run(env: NodeJS.ProcessEnv, ...args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [CLI, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -79,7 +80,7 @@ function run(env: NodeJS.ProcessEnv, ...args: string[]): Promise<{ code: number 
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", (d) => (stderr += d));
-    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.on("close", (code) => resolve({ code, stdout, stderr: afterOffLine(stderr) }));
   });
 }
 
@@ -114,10 +115,12 @@ test("align audit on a synthetic ledger: --json and text, read-only, align.db by
   assert.equal(text.code, 0, text.stderr);
   const lines = text.stdout.split("\n");
   assert.equal(lines[0], FIRST_LINE);
-  for (const heading of ["FOCUS", "SAVINGS AND WASTE", "SHIPPED AND VERIFIED", "RESOURCES", "ACTIONS"]) {
+  for (const heading of ["FOCUS", "SAVINGS AND WASTE", "SHIPPED AND TESTED", "RESOURCES", "ACTIONS"]) {
     assert.ok(lines.includes(heading), `heading ${heading}`);
   }
   assert.doesNotMatch(text.stdout, /\u2014/);
+  // align audit reads the logs, so its total for the same days can be another one: the report says why.
+  assert.match(text.stdout, /^Note: the Align ledger keeps the price each request had when it was recorded, and leaves out log lines over 512 KiB, so align audit, .* can show another total for the same days\.$/m);
 
   // Nothing written: align.db is byte for byte the same and no file changed. A read-only connection to a WAL ledger
   // that was closed cleanly makes SQLite create its shared-memory file (align.db-shm) and an empty align.db-wal;
@@ -180,20 +183,80 @@ test("align audit usage errors exit 2: a window over 365 days, options later bui
   assert.match(help.stdout, /^  align audit --spend \[--window 7d\] \[--cold\] \[--json\] \[--mission <mission id>\]\n {31}what your agents spent/);
 });
 
-test("no ledger: the default audit exits 1 with the exact message; --cold reads transcripts only and exits 0", async (t) => {
+/** One request in a synthetic Claude Code transcript under the home folder's .claude. */
+function transcript(home: string, id: string, cwd: string, model: string, usage: Record<string, unknown>, at = Date.now() - 3 * HOUR): void {
+  const dir = path.join(home, ".claude", "projects", "synthetic");
+  fs.mkdirSync(dir, { recursive: true });
+  const ts = new Date(at).toISOString();
+  fs.writeFileSync(path.join(dir, `${id}.jsonl`), [
+    { type: "user", sessionId: id, cwd, timestamp: ts, promptId: "p1", message: { role: "user", content: "synthetic" } },
+    { type: "assistant", sessionId: id, cwd, timestamp: ts, requestId: `req-${id}`, message: { id: `m-${id}`, role: "assistant", model, stop_reason: "end_turn", usage, content: [] } },
+  ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+}
+/** The commands under ACTIONS. */
+const suggested = (text: string) => text.split("\nACTIONS\n")[1].split("\n").filter((l) => /^ {2}align /.test(l)).map((l) => l.trim());
+
+test("no ledger: the spend audit reads the transcripts and says so, and every command it suggests works there too", async (t) => {
   const h = makeHome();
   t.after(() => fs.rmSync(h.root, { recursive: true, force: true }));
-  const missing = await run(h.env, "audit", "--spend");
-  assert.equal(missing.code, 1);
-  assert.equal(missing.stderr, NO_LEDGER(path.join(h.sup, "align.db")));
-  assert.equal(missing.stdout, "");
-
+  transcript(h.home, "s-tmp", "/private/tmp/job-1", "claude-opus-5-5", { input_tokens: 2_000_000, output_tokens: 0 });
+  const plain = await run(h.env, "audit", "--spend");
+  assert.equal(plain.code, 0, plain.stderr);
+  const lines = plain.stdout.split("\n");
+  assert.equal(lines[0], FIRST_LINE);
+  assert.match(lines[1], /^Window: 7d .*\. Read from 1 session log \(\d+ bytes\), in \d/);
+  assert.doesNotMatch(plain.stdout, /ledger|transcript/i, "a person without the service knows neither word");
+  assert.match(plain.stdout, /\nSHIPPED AND TESTED\n {2}Not known without the Align background service, which records edits, commits and test runs\.\n/);
+  assert.doesNotMatch(plain.stdout, /No edits, commits or test runs|align focus set|align clean/);
+  assert.deepEqual(suggested(plain.stdout), ["align audit --window 24h"]);
+  for (const c of suggested(plain.stdout)) {
+    const r = await run(h.env, ...c.split(" ").slice(1));
+    assert.equal(r.code, 0, `${c}: ${r.stderr}`);
+    assert.match(r.stdout, /^Window: 24h /m);
+  }
   const cold = await run(h.env, "audit", "--cold", "--json");
   assert.equal(cold.code, 0, cold.stderr);
   const r = JSON.parse(cold.stdout);
-  assert.equal(r.mode, "cold");
-  assert.deepEqual([r.totals.priced_usd, r.totals.sessions, r.totals.output_tokens, r.coverage.files_read], [0, 0, 0, 0]);
-  assert.equal(fs.existsSync(h.sup), false, "--cold without a ledger creates nothing");
+  assert.deepEqual([r.mode, r.coverage.no_ledger, r.coverage.looked_in, r.totals.sessions, r.coverage.files_read], ["cold", true, undefined, 1, 1]);
+  assert.equal(fs.existsSync(h.sup), false, "no ledger is made");
+  assertNoShimRun();
+});
+
+test("a report made with --cold on a computer with a ledger suggests a command made with --cold", async (t) => {
+  const h = makeHome();
+  t.after(() => fs.rmSync(h.root, { recursive: true, force: true }));
+  seedLedger(h.sup);
+  transcript(h.home, "s-tmp", "/private/tmp/job-1", "claude-opus-5-5", { input_tokens: 2_000_000, output_tokens: 0 });
+  // With a ledger, a nearly full disk adds align clean --preview.
+  const audits = async (...args: string[]) => suggested((await run(h.env, "audit", ...args)).stdout).filter((c) => c.startsWith("align audit"));
+  assert.deepEqual(await audits("--spend"), ["align audit --window 24h"]);
+  const cold = await audits("--spend", "--cold");
+  assert.deepEqual(cold, ["align audit --cold --window 24h"]);
+  assert.equal((await run(h.env, ...cold[0].split(" ").slice(1))).code, 0);
+});
+
+test("no logs, or only logs without token counts: the spend audit says where it looked and shows no $0.00", async (t) => {
+  const h = makeHome();
+  t.after(() => fs.rmSync(h.root, { recursive: true, force: true }));
+  const cursor = path.join(h.home, ".cursor", "projects", "synthetic", "agent-transcripts");
+  for (const only of ["nothing", "Cursor"]) {
+    if (only === "Cursor") {
+      fs.mkdirSync(cursor, { recursive: true });
+      fs.writeFileSync(path.join(cursor, "a.jsonl"), `${JSON.stringify({ role: "user", message: { content: [{ type: "text", text: "synthetic" }] } })}\n`);
+    }
+    const r = await run(h.env, "audit", "--spend");
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(r.stdout.split("\n").slice(2), [
+      "No session logs of this window were found, so there is no spend to show. Looked for Claude Code, Codex, Gemini CLI and Antigravity logs in ~/.claude/projects, ~/.codex/sessions, ~/.gemini. Cursor keeps no token counts in its logs, so its spend cannot be read.",
+      "",
+    ], only);
+  }
+  // Logs that hold no request: nothing was used, which is not $0.00 across 0 sessions.
+  fs.mkdirSync(path.join(h.home, ".claude", "projects", "synthetic"), { recursive: true });
+  fs.writeFileSync(path.join(h.home, ".claude", "projects", "synthetic", "s1.jsonl"), `${JSON.stringify({ type: "user", sessionId: "s1", cwd: "/synthetic", timestamp: new Date().toISOString(), message: { role: "user", content: "synthetic" } })}\n`);
+  const r = await run(h.env, "audit", "--spend");
+  assert.match(r.stdout, /^Spend: no token use was found in this window\.$/m);
+  assert.doesNotMatch(r.stdout, /\$0\.00/);
   assertNoShimRun();
 });
 
@@ -312,7 +375,7 @@ test("auditCommand --cold: progress lines keep coming while one slow file is rea
   const waiting = o.err.split("\n").filter((l) => /^align audit: read 0 of 1 transcript files \(\d+ s\)$/.test(l));
   assert.ok(waiting.length >= 2, `lines while the file was read:\n${o.err}`);
   for (const l of o.err.split("\n").filter(Boolean)) {
-    assert.match(l, /^align audit: (read \d+ of 1 transcript files(; adding up the results)?|reading the Align ledger and listing transcript files) \(\d+ s\)$/);
+    assert.match(l, /^align audit: (read \d+ of 1 transcript files(; adding up the results)?|listing transcript files) \(\d+ s\)$/, "there is no ledger to read here");
   }
   assert.equal(JSON.parse(o.out).coverage.files_read, 1);
 });
@@ -471,7 +534,7 @@ test("help: align --help lists audit, mission and handoff, align advanced lists 
   assert.match(help.stdout, /^  align audit --spend \[--window 7d\] \[--cold\] \[--json\] \[--mission <mission id>\]$/m);
   assert.match(help.stdout, /^ {31}what your agents spent, where, on which models, and what to change; reads local files only$/m);
   assert.match(help.stdout, /^  align mission enable\|disable\|status\|list\|show\|archive\|pass\n {31}turn mission mode on or off \(enable is for a person only\), or show it; list, show and\n {31}archive missions; pass lets agents on a gated mission work without asking for a while$/m);
-  assert.match(help.stdout, /^  align handoff \[<mission id>\|<folder>\] \[--branch <name>\] \[--format md\|json\] \[--refresh\] \[--copy\]\n {31}print the verified handoff/m);
+  assert.match(help.stdout, /^  align handoff \[<mission id>\|<folder>\] \[--branch <name>\] \[--format md\|json\] \[--refresh\] \[--copy\]\n {31}print the handoff/m);
   assert.match(help.stdout, /^  align advanced {15}workspace sharing, goals/m, "the advanced line keeps its column");
   // Every description in the default help starts at column 31, on the command's line or the line after it.
   for (const l of HELP.split("\n")) {

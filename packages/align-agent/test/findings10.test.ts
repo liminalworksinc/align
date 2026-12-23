@@ -208,7 +208,7 @@ describe("C9-2: every notice about a share that ended gives the deny's advice", 
 });
 
 describe("C9-3: a hold the model saw only in the cached feed, gone before it reached the session, is told as lifted", () => {
-  const HELD_DENY = 'Align: all agents on goal "Ship the v2 onboarding flow" were paused from its Align workspace. Work resumes when the hold is released. Your work so far is saved. Tell the user and wait for instructions.';
+  const HELD_DENY = 'Align: all agents on goal "Ship the v2 onboarding flow" were paused from its Align workspace. Work resumes when the hold is released. Your changes so far stay in place. Tell the user and wait for instructions.';
   for (const how of ["its share still pending", "the machine offline"]) {
     test(`folder rule toward a held goal, ${how}: denied from the feed; released before the hold reached it: the next prompt tells the model and the user once, and tools run`, async () => {
       const { fake, t } = await world();
@@ -244,6 +244,9 @@ describe("C9-3: a hold the model saw only in the cached feed, gone before it rea
     g.allocation = { target_share: null, share_7d: 0, gap_7d: null, held: true };
     const A = await shared(t);
     await sync(t);
+    // Told at the prompt, before a tool is refused, and once.
+    const held = [1, 2].map(() => prompt(t, A.sid, "go on", A.cwd)?.hookSpecificOutput?.additionalContext ?? "");
+    assert.deepEqual(held.map((x) => x.includes(HELD_DENY.replace("Align:", "[Align]"))), [true, false], held.join("\n--\n"));
     assert.equal(deny(t, A), HELD_DENY);
     prompt(t, A.sid, "::align unshare", A.cwd);
     await sync(t);
@@ -264,7 +267,7 @@ describe("C9-3: a hold the model saw only in the cached feed, gone before it rea
 });
 
 describe("cycle 9, section 5: works, but would confuse a developer", () => {
-  test("a folder rule toward a goal the cached feed says needs an alignment: `align rules` warns, and a new session stays private and is told so up front, never \"shared ... for <goal>\"", async () => {
+  test("a folder rule toward a goal the cached feed says this person can't share on: `align rules` warns, and a new session stays private and is told so up front, never \"shared ... for <goal>\"", async () => {
     const { fake, t } = await world();
     const dir = path.join(t.root, "rule-unbindable");
     fs.mkdirSync(dir, { recursive: true });
@@ -273,17 +276,44 @@ describe("cycle 9, section 5: works, but would confuse a developer", () => {
     fake.goals.get("ws_acme")!.find((x) => x.id === "g_ship")!.bindable = false;
     assert.equal((await runCli(t, ["goals", "--refresh"])).code, 0);
     const rules = (await runCli(t, ["rules"])).stdout;
-    assert.match(rules, /warning: "Ship the v2 onboarding flow" needs an approved alignment before your sessions can count toward it \(cached goals of [^)]+\), so new sessions in this folder stay private until it has one\./, rules);
+    assert.match(rules, /warning: you can't share sessions on "Ship the v2 onboarding flow": it has no team, so only the goal's owner, Sean, can\. Ask Sean to give it a team you are in\. New sessions in this folder stay private until then \(goals as of [^)]+\)\./, rules);
     const sid = newSid();
     const said = start(t, sid, "startup", dir)?.systemMessage ?? "";
-    assert.match(said, /^Align: this folder's rule shares sessions with Acme for "Ship the v2 onboarding flow" \(folder rule for [^)]+\), but that goal needs an approved alignment before a session of yours can count toward it, so this session stays private\./, said);
+    assert.match(said, /^Align: this folder's rule shares sessions with Acme for "Ship the v2 onboarding flow" \(folder rule for [^)]+\), but you can't share sessions on that goal: it has no team, so only the goal's owner, Sean, can\. Ask Sean to give it a team you are in\. This session stays private\./, said);
     assert.doesNotMatch(said, /^Align: shared with/);
     await sync(t);
     assert.equal(hot(t, localId("claude-code", sid)).share, null, "no share was made");
     assert.equal(prompt(t, sid, "go on", dir)?.systemMessage, undefined, "no share failure later");
     // An explicit `::align share` toward it says so up front too.
-    assert.equal(prompt(t, sid, "::align share Ship confirm", dir).reason, 'Align: "Ship the v2 onboarding flow" needs an approved alignment before sessions can count toward it.');
+    assert.equal(prompt(t, sid, "::align share Ship confirm", dir).reason, `Align: you can't share sessions on "Ship the v2 onboarding flow": it has no team, so only the goal's owner, Sean, can. Ask Sean to give it a team you are in.`);
   });
+
+  for (const [who, change, why] of [
+    ["a viewer", (fake: FakeServer) => void (fake.workspaces[0].role = "viewer"), "you are a viewer in its workspace, and a viewer shares no sessions. Ask a workspace owner to make you a member."],
+    ["a goal that is finished", (fake: FakeServer) => void (fake.goals.get("ws_acme")!.find((x) => x.id === "g_ship")!.status = "achieved"), "it is marked achieved, so no more work counts toward it."],
+  ] as const) {
+    test(`the same for ${who}: \`align rules\`, a new session, \`::align share\` and \`align share\` each say that, not that a team is missing`, async () => {
+      const { fake, t } = await world();
+      const dir = path.join(t.root, "rule-unbindable");
+      fs.mkdirSync(dir, { recursive: true });
+      assert.equal((await runCli(t, ["share", "--dir", dir, "--workspace", "Acme", "--goal", "Ship the v2", "--yes"])).code, 0);
+      change(fake);
+      fake.goals.get("ws_acme")!.find((x) => x.id === "g_ship")!.bindable = false;
+      await sync(t);
+      const words = `you can't share sessions on "Ship the v2 onboarding flow": ${why}`;
+      const rules = (await runCli(t, ["rules"])).stdout;
+      assert.ok(rules.includes(`warning: ${words}`), rules);
+      const sid = newSid();
+      const said = start(t, sid, "startup", dir)?.systemMessage ?? "";
+      assert.ok(said.includes(`but you can't share sessions on that goal: ${why} This session stays private.`), said);
+      assert.equal(prompt(t, sid, "::align share Ship confirm", dir).reason, `Align: ${words}`);
+      const cli = await runCli(t, ["share", localId("claude-code", sid).slice(0, 8), "--workspace", "Acme", "--goal", "g_ship", "--yes"]);
+      assert.notEqual(cli.code, 0);
+      assert.ok(cli.stderr.includes(words), cli.stderr);
+      await sync(t);
+      assert.equal(hot(t, localId("claude-code", sid)).share, null, "no share was made");
+    });
+  }
 
   test("`::align share <goal> confirm` naming another workspace's goal in a session whose own workspace is in reach says it is shared again only there, never \"no cached goal matches\"", async () => {
     const { t } = await world({ side: true });
@@ -310,13 +340,14 @@ describe("cycle 9, section 5: works, but would confuse a developer", () => {
   for (const next of ["status", "rules"]) {
     test(`two \`align login\`s at once both finish: the second says it replaced the first's device, and the next command (\`align ${next}\`) says which device this machine is now, once`, async () => {
       const { fake, t } = await world();
-      const from = fake.log.length;
-      const slow = runCli(t, ["login", "--name", "Test Mac"], { ALIGN_DEVICE_POLL_SCALE_MS: "300" });
-      await waitFor(() => fake.log.slice(from).some((l) => l.path === "/api/v2/device/authorize"), 10_000, "the slow login's authorize");
+      fake.holdNextPairing = true;
+      const slow = runCli(t, ["login", "--name", "Test Mac"]);
+      await waitFor(() => fake.heldPairing, 30_000, "the slow login's authorize");
       const fast = await runCli(t, ["login", "--name", "Test Mac"]);
       assert.equal(fast.code, 0, fast.stderr);
       assert.doesNotMatch(fast.stdout, /Another `align login`/);
       const first = loadCredentials(t.home)!.device_id;
+      fake.heldPairing = null;
       const r = await slow;
       assert.equal(r.code, 0, r.stderr);
       const now = loadCredentials(t.home)!.device_id;

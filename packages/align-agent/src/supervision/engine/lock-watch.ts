@@ -34,10 +34,10 @@ import { DatabaseSync } from "node:sqlite";
 import { stmt, tx, type Db } from "../db/open.ts";
 import { writeAtomic } from "../install/fsx.ts";
 import { MISSION_CONFIRM_TEXT, MISSION_ENABLE_COMMAND, MISSION_MODE_CACHE_MS, missionEnableSha256, missionEnableTarget, type MissionModeV1 } from "../mission-mode.ts";
-import { currentEnrollment } from "../v3/rules.ts";
+import { currentEnrollment, type Enrollment } from "../v3/rules.ts";
 import { boundaryRemovalVerifies, restoreBoundaryRow, storedBoundaryHolds, storedBoundaryOf, type StoredBoundary } from "./boundaries.ts";
 import {
-  approvalsHome, confirmationCovers, confirmationDecidedAt, newestBoundConfirmation, NEWEST_DECISION_ORDER, REVOKED_PREFIX, rememberRevoked, relaxWhat,
+  approvalsHome, confirmationCovers, confirmationDecidedAt, keyAccepted, newestBoundConfirmation, NEWEST_DECISION_ORDER, REVOKED_PREFIX, rememberRevoked, relaxWhat,
   revokeConfirmation, revokedSignatures, type Actor, type ProofVerifier,
 } from "./confirm.ts";
 import { pausedByAllIds, pausedSetSha256, readFleet, restoreCallPause, restoreFleetAllPause, type CallPausedSession, type CallPauseSnapshot } from "./fleet.ts";
@@ -61,6 +61,9 @@ export function keySetUpText(device_id: string): string {
   const id = /^[A-Za-z0-9_.:-]{1,80}$/.test(device_id) ? device_id : "with an id Align cannot show";
   return `An approval key (${id}) was set up on this computer, and Align now accepts approvals signed with it. If you did not just set up a key yourself, something on this computer did, and approvals signed with it may not be yours.`;
 }
+/** The high notification for a software key on a Mac (confirm.ts keyAccepted). */
+export const KEY_REFUSED_TEXT =
+  "Something on this computer set up an approval key that is not a Touch ID key. No Align command does that on a Mac, so Align does not accept approvals signed with it. The next command that needs your approval sets up a key of your own in its place.";
 /** The high notification when align-d starts with a key other than the one approvals/pin.json names. */
 export const KEY_DIFFERS_TEXT =
   "The approval key on this computer is not the one Align used when it last ran. If you set up a new key yourself, you can ignore this. If you did not, something on this computer replaced it.";
@@ -123,10 +126,13 @@ class PinState implements KeyPin {
 
   private readonly home: string;
   private readonly clock: () => number;
+  private readonly accepts: (key: Enrollment) => boolean;
+  private refused: string | null = null;
 
-  constructor(home: string, clock: () => number) {
+  constructor(home: string, clock: () => number, accepts: (key: Enrollment) => boolean) {
     this.home = home;
     this.clock = clock;
+    this.accepts = accepts;
   }
 
   private file(): string {
@@ -159,12 +165,20 @@ class PinState implements KeyPin {
     return this.store;
   }
 
-  /** The key enrolled now (one select), or null when there is no store or no single valid key. */
+  /** The key enrolled now, or null when there is no store or no single valid key that this computer accepts. */
   enrolled(): { device_id: string; public_key: string } | null {
     const store = this.open();
     if (!store) return null;
     const e = currentEnrollment(store);
-    return e ? { device_id: e.deviceId, public_key: e.publicKeyX963 } : null;
+    if (e && this.accepts(e)) return { device_id: e.deviceId, public_key: e.publicKeyX963 };
+    if (e && e.deviceId !== this.refused) {
+      this.refused = e.deviceId;
+      this.notes.push({
+        note: { dedupe_key: `lock_watch:key_refused:${e.deviceId}`, severity: "high", title: "Align refused an approval key", body: KEY_REFUSED_TEXT },
+        line: "Align: the approval key found now is a software key, which Align does not accept on a Mac.",
+      });
+    }
+    return null;
   }
 
   pinned(): PinnedKey | null {
@@ -980,6 +994,8 @@ export interface LockWatchContext {
   readonly intervalMs?: number | null;
   /** Clock (default Date.now). */
   readonly now?: () => number;
+  /** Which approval keys count (default confirm.ts keyAccepted for this process). */
+  readonly accepts?: (key: Enrollment) => boolean;
 }
 
 export interface LockWatch {
@@ -1008,7 +1024,7 @@ export function startLockWatch(ctx: LockWatchContext): LockWatch {
   const clock = ctx.now ?? Date.now;
   const w = stateFor(ctx.db, ctx.log);
   w.stopped = false;
-  const pin = new PinState(ctx.home, clock);
+  const pin = new PinState(ctx.home, clock, ctx.accepts ?? ((key) => keyAccepted(key)));
   w.pin = pin;
   try {
     pin.start();

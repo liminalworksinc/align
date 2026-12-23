@@ -112,15 +112,18 @@ export interface Snapshot {
 }
 /**
  * `over_budget`: it did not fit in one request. `not_selected`: nobody changed or named it, and the allowance for
- * such files was used by files that rank higher.
+ * such files was used by files that rank higher. The last three are for a path that was named: git ignores it, it is
+ * outside the repository, or there is no such file.
  */
-export type LeftOutReason = "over_budget" | "not_selected" | "mostly_redacted" | ExclusionReason;
+export type LeftOutReason = "over_budget" | "not_selected" | "mostly_redacted" | ExclusionReason |
+  "ignored_by_git" | "outside_repository" | "not_found";
+export interface LeftOut { readonly path: string; readonly reason: LeftOutReason }
 export interface Selection {
   /** Redacted file texts that fit the budget, in send order. */
   readonly included: readonly { readonly path: string; readonly text: string; readonly redactions: number }[];
   /** Redacted diff of the snapshot against the base commit, or null when the tree is clean. */
   readonly diff: string | null;
-  readonly leftOut: readonly { readonly path: string; readonly reason: LeftOutReason }[];
+  readonly leftOut: readonly LeftOut[];
   readonly redactions: number;
   readonly bytes: number;
 }
@@ -134,7 +137,10 @@ export type DecisionChoice = "always" | "once";
 export interface Challenge {
   readonly v: 1;
   readonly id: string;
+  /** Made from `salt` and `detail` (statement.ts contentNonce). Signing it signs which exact content was shown. */
   readonly nonce: string;
+  /** Random for each challenge. It travels with the challenge and is never signed or sent to a server. */
+  readonly salt: string;
   readonly kind: DecisionKind;
   readonly issuedAt: number;
   readonly expiresAt: number;
@@ -142,7 +148,7 @@ export interface Challenge {
   /** Exact text the helper renders. The decision binds its SHA-256. */
   readonly statement: string;
   readonly statementSha256: string;
-  /** Optional longer text behind the "View exact content" control. Only a software key's decision binds its SHA-256. */
+  /** Optional longer text behind the "View exact content" control. The nonce commits to it. */
   readonly detail?: string;
   readonly choices: readonly DecisionChoice[];
 }
@@ -171,10 +177,11 @@ export type HelperOutcome = { readonly status: "decided"; readonly decision: Sig
   {
     readonly status: "cancelled" | "timeout" | "unavailable"; readonly window?: WindowTiming;
     /**
-     * Set only when the helper refused the challenge because it does not know its kind: a helper built before that
-     * kind existed (for example `relax`). Nothing else sets it; any other failure leaves it out.
+     * `unsupported_kind`: the helper refused the challenge because it does not know its kind, as a helper built before
+     * that kind existed (for example `relax`) does. `no_terminal`: a software key needs a person at a terminal, and
+     * there is none. Any other failure leaves it out.
      */
-    readonly reason?: "unsupported_kind";
+    readonly reason?: "unsupported_kind" | "no_terminal";
   };
 
 /**
@@ -304,7 +311,7 @@ export type RefusalCode =
   "send_failed" | "send_unknown" | "bad_response" | "authority_ended" | "paused" |
   "runner_unavailable" | "stop_unconfirmed" | "patch_out_of_scope" | "patch_empty" | "branch_exists" | "nothing_to_undo" |
   "apply_failed" | "no_git_identity" | "record_failed" | "relay_unavailable" | "relay_refused" | "person_unknown" |
-  "folder_unknown" | "outside_session";
+  "folder_unknown" | "outside_session" | "no_terminal";
 
 export class V3Refusal extends Error {
   readonly code: RefusalCode;

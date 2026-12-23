@@ -3,13 +3,13 @@
 // its exact token counts and a reason. An unknown model is never recorded as $0.00.
 import type { Db } from "../db/open.ts";
 import { tx, stmt } from "../db/open.ts";
-import { PRICE_TABLE_VERSION, priceRequest, type Counts } from "./prices.ts";
+import { PRICE_TABLE_VERSION, priceRequest, speedOf, usOnlyPrice, type Counts, type Fast } from "./prices.ts";
 import { attributeSpendToSpan } from "../engine/compactor.ts";
 import { detectorConfig } from "../engine/detectors.ts";
 import { bumpSpend } from "../engine/rollup.ts";
 
-/** Ends the source of a fast mode request, so a later repricing uses the fast mode price. */
-export const FAST_SOURCE = ":fast";
+/** A row's source, ending with what changes its price, so that a later repricing uses the same price. */
+export const pricedSource = (source: string, p: Pick<SpendInput, "fast" | "us_only">): string => `${source}${p.us_only ? ":us" : ""}${p.fast ? `:${p.fast === true ? "fast" : p.fast}` : ""}`;
 /** The proxy's row for a Claude Code request, until the session log's row replaces it: the log names the session, its
  *  folder and whether a subagent made the request, which the proxy often can't see. */
 export const proxyGroup = (requestId: string) => `proxy:claude-code:${requestId}`;
@@ -36,8 +36,10 @@ export interface SpendInput {
   /** A charge the harness or provider reported directly, in micro-USD. Makes the row `metered`. */
   metered_cost_micros?: number | null;
   source?: string;
-  /** The provider served it in fast mode. */
-  fast?: boolean;
+  /** The speed it ran at when not the standard one. */
+  fast?: Fast;
+  /** Asked for with US-only inference. */
+  us_only?: boolean;
   /** Rows sharing a group can be retracted together (Codex token_count rows once token_usage_record appears). */
   retract_group?: string | null;
   /** The source's counters were missing or invalid: record the row unpriced with this reason, whatever the model. */
@@ -68,7 +70,7 @@ export function priceSpend(s: SpendInput): { cost_micros: number | null; pricing
   };
   const r = priceRequest(s.model, counts, s.total_input_for_long_context, { at: s.ts, fast: s.fast });
   if (r.est_list_usd_micros == null) return { cost_micros: null, pricing_basis: "unpriced", unpriced_reason: r.unpriced ?? "unknown_model" };
-  return { cost_micros: r.est_list_usd_micros, pricing_basis: "estimated", unpriced_reason: null, table_version: r.table_version };
+  return { cost_micros: s.us_only ? usOnlyPrice(r.est_list_usd_micros) : r.est_list_usd_micros, pricing_basis: "estimated", unpriced_reason: null, table_version: r.table_version };
 }
 
 const nonNeg = (n: number | undefined) => (Number.isSafeInteger(n) && (n as number) >= 0 ? (n as number) : 0);
@@ -163,7 +165,7 @@ export function repriceUnknown(db: Db, models: string[]): number {
         request_key: r.request_key, ts: r.ts, harness: r.harness, provider: r.provider, model: r.model,
         input_tokens: r.input_tokens, output_tokens: r.output_tokens, cache_read_tokens: r.cache_read_tokens,
         cache_write_5m: r.cache_write_5m, cache_write_1h: r.cache_write_1h, cache_write_unsplit: r.cache_write_unsplit,
-        fast: String(r.source ?? "").endsWith(FAST_SOURCE),
+        fast: speedOf(String(r.source ?? "").split(":").at(-1)), us_only: /:us(:\w+)?$/.test(r.source ?? ""),
       });
       if (p.pricing_basis === "unpriced") {
         if (p.unpriced_reason !== r.unpriced_reason) stmt(db, "UPDATE spend_events SET unpriced_reason = ? WHERE request_key = ?").run(p.unpriced_reason, r.request_key);

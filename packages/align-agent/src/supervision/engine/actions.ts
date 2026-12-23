@@ -394,8 +394,8 @@ const notWaiting = (status: ActionStatus): ActionResult => ({ ok: false, status:
  * its signature, which it cannot reach; takeApproval verifies the signature on every read. It writes status
  * `approved`, approved_by and approved_via from `by`, approval_proof_id = by.confirmation_id, approval_method from the
  * confirmation row, approved_at = now and approval_expires_at = now + APPROVED_TTL_MS, and acknowledges the notices
- * that asked for the decision (decidedNotices). 404 when there is no such action; 409 when it is not a live pending
- * hold, the payload differs, or the confirmation does not match.
+ * that asked for the decision (decidedNotices). The earlier held attempts of an approved push expire with it. 404 when
+ * there is no such action; 409 when it is not a live pending hold, the payload differs, or the confirmation does not match.
  */
 export function approveActionRow(
   db: Db,
@@ -430,6 +430,7 @@ export function approveActionRow(
     ).run(by.actor, via, by.confirmation_id, c.method, at, at + APPROVED_TTL_MS, at, row.action_id);
     if (Number(r.changes) !== 1) return notWaiting(row.status);
     decidedNotices(db, row.action_id, at);
+    endEarlierAttempts(db, row, "expired", at);
     return { ok: true, row: getAction(db, row.action_id) as ActionRow };
   });
 }
@@ -569,12 +570,34 @@ export function takeApproval(db: Db, verifier: ProofVerifier, session_id: string
   });
 }
 
+/**
+ * What makes two held attempts of a session the same send. A `git push`: the same push to the same place, whatever
+ * commit it carries (send-seal.ts names it last), because a later attempt carries a newer one. Anything else: the same
+ * payload, so two messages for one place are two sends.
+ */
+export const heldSendKey = (r: Pick<ActionRow, "action_id" | "session_id" | "channel" | "operation" | "recipient_or_target" | "subject_or_summary" | "payload_sha256">): string =>
+  JSON.stringify(r.channel === "github_push" && r.operation === "git_push"
+    ? [r.session_id, r.recipient_or_target.replace(/, commit [0-9a-f]{7,40}(?=\)?$)/, ""), r.subject_or_summary]
+    : [r.session_id, r.payload_sha256 ?? r.action_id]);
+
+/** The answer to a held push is also the answer to its earlier attempts, which carry an older commit: they stop waiting with it. */
+function endEarlierAttempts(db: Db, row: ActionRow, status: "denied" | "expired", at: number): void {
+  const held = stmt(db, "SELECT * FROM external_actions WHERE session_id = ? AND channel = ? AND operation = ? AND status = 'pending_approval' AND ts <= ?")
+    .all(row.session_id, row.channel, row.operation, row.ts) as Raw[];
+  for (const e of held.map(toRow)) {
+    if (e.action_id === row.action_id || heldSendKey(e) !== heldSendKey(row)) continue;
+    stmt(db, "UPDATE external_actions SET status = ?, updated_at = ? WHERE action_id = ?").run(status, at, e.action_id);
+    decidedNotices(db, e.action_id, at);
+  }
+}
+
 // ---- Deny and tokens -----------------------------------------------------------------------------------------------
 
 /**
  * Deny a held send: pending_approval -> denied. Anyone may (tightening needs no proof, B10 rule 7), including for a
  * hold whose 24 hours ran out but that PR 4 has not marked expired yet. 404 when there is no such action, 409 when it
- * is not pending. The notices that asked for the decision are acknowledged with it (decidedNotices).
+ * is not pending. The notices that asked for the decision are acknowledged with it (decidedNotices), and the earlier
+ * attempts of a denied push are denied with it.
  */
 export function denyAction(db: Db, action_id: string, now: number): { ok: true; row: ActionRow } | { ok: false; status: 404 | 409; error: string } {
   const at = assertTime(now, "A denial");
@@ -585,6 +608,7 @@ export function denyAction(db: Db, action_id: string, now: number): { ok: true; 
     const r = stmt(db, "UPDATE external_actions SET status = 'denied', updated_at = ? WHERE action_id = ? AND status = 'pending_approval'").run(at, row.action_id);
     if (Number(r.changes) !== 1) return notWaiting(row.status);
     decidedNotices(db, row.action_id, at);
+    endEarlierAttempts(db, row, "denied", at);
     return { ok: true, row: getAction(db, row.action_id) as ActionRow };
   });
 }

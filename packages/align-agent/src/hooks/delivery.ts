@@ -14,6 +14,7 @@ export interface Told {
 let mode: "now" | "call" | "hook" = "now";
 let records: { part: keyof Told; commit: () => void }[] = [];
 let ends: (() => void)[] = [];
+let urgent = false;
 
 /** hook.ts: keep every record until `settleRecords`. */
 export function holdRecords(): void {
@@ -39,6 +40,10 @@ export function whenTold(commit: () => void, part: keyof Told = "context"): void
   if (mode === "now") commit();
   else records.push({ part, commit });
 }
+
+/** A record of this hook is one somebody is waiting to see: hook.ts has a pass send it once the hook has answered. */
+export const sendSoon = (): void => void (urgent = true);
+export const sendsSoon = (): boolean => urgent;
 
 /** `end` runs after the records, whether they counted or not (a lock is released). */
 export function whenSettled(end: () => void): void {

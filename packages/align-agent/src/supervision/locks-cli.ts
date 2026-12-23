@@ -33,7 +33,7 @@ import { isPrivateSocket } from "./endpoint.ts";
 import { denyAction, getAction, sendScreenOf, type ActionRow } from "./engine/actions.ts";
 import { addBoundary, BOUNDARY_KINDS, boundaryLines, liveBoundaries, type BoundaryConfig, type BoundaryKind, type Enforcement } from "./engine/boundaries.ts";
 import { confirmCli, v3ApprovalPort, v3ProofVerifier, windowsRelaxText, type ApprovalPort, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
-import { callOn, FLEET_WIN32_TEXT, parseQuietTime, pauseAll, QUIET_HOURS_SAME_TEXT, readFleet, readQuietHours, setQuietHours } from "./engine/fleet.ts";
+import { callOn, FLEET_WIN32_TEXT, parseQuietTime, pauseAll, QUIET_HOURS_SAME_TEXT, readFleet, readQuietHours, setQuietHours, type LiveSession } from "./engine/fleet.ts";
 import { BOUNDARY_ADD_OPTIONS, MODE_OPTIONS } from "./engine/own-args.ts";
 import { writeLockMirror } from "./engine/lock-mirror.ts";
 import { steer } from "./engine/mailbox.ts";
@@ -44,6 +44,7 @@ import { applyRelaxAction, relaxRequestFor, type RelaxAction } from "./engine/re
 import { redactSecrets, stripUnsafeText } from "./engine/text-checks.ts";
 import { McStop, personPresentIn, requirePersonFor } from "./mc-person.ts";
 import { layout } from "./paths.ts";
+import { goesOnText, pauseStops, workspaceReader } from "./ui/workspace.ts";
 import { gitCommonDirFor, resolveRepo } from "./workstream.ts";
 import { knownWorkstreamId } from "./engine/workstream-name.ts";
 
@@ -69,6 +70,8 @@ export interface LocksCliDeps {
   readonly cwd?: string;
   /** Wall clock for the time spent in the approval window (default Date.now). */
   readonly clock?: () => number;
+  /** The Align home, which knows in which sessions Align's hooks run (default: not asked). */
+  readonly workspaceHome?: string;
 }
 
 /** The top-level commands this module serves (mc-cli.ts MC_COMMANDS names them too, without importing this file). */
@@ -667,6 +670,13 @@ function quietHoursCommand(r: Run, words: readonly string[]): number {
   return 0;
 }
 
+/** How many of the sessions just paused go on, since Align only reads their logs: " 1 of them goes on: ..." or "". */
+function goOn(r: Run, db: Db, ids: readonly string[]): string {
+  const workspace = r.deps.workspaceHome ? workspaceReader({ ...r.env, ALIGN_HOME: r.deps.workspaceHome }, r.home) : null;
+  const logs = ids.filter((id) => !pauseStops(workspace, stmt(db, "SELECT session_id, harness, capture_tier FROM sessions WHERE session_id = ?").get(id) as unknown as LiveSession)).length;
+  return logs ? ` ${goesOnText(ids.length === 1 ? "It" : `${logs} of them`, logs)}` : "";
+}
+
 async function fleetCommand(r: Run, args: readonly string[]): Promise<number> {
   const p = parse(args, { flags: ["allow-software-key"] });
   const words = p.pos.join(" ");
@@ -684,7 +694,7 @@ async function fleetCommand(r: Run, args: readonly string[]): Promise<number> {
       const by = r.person() ? "human_cli" : "agent_cli";
       const res = callOn(db, r.home, r.now, by, r.platform);
       r.mirror(db);
-      r.out(`On a call since ${when(res.since)}. Paused ${plural(res.paused.length, "session")} doing network-heavy work${res.paused.length ? `: ${res.paused.map((s) => clean(s, 60)).join(", ")}` : ""}.`);
+      r.out(`On a call since ${when(res.since)}. Paused ${plural(res.paused.length, "session")} doing network-heavy work${res.paused.length ? `: ${res.paused.map((s) => clean(s, 60)).join(", ")}` : ""}.${goOn(r, db, res.paused)}`);
       r.out("A session that starts network-heavy work during the call is paused too. align fleet call off ends the call and resumes them.");
       return 0;
     }
@@ -705,7 +715,7 @@ async function fleetCommand(r: Run, args: readonly string[]): Promise<number> {
       const db = r.ledger(true) as Db;
       const ids = pauseAll(db, r.home, r.now, r.person() ? "human_cli" : "agent_cli", r.platform);
       r.mirror(db);
-      r.out(ids.length ? `Paused ${plural(ids.length, "session")}. align fleet resume-all resumes them.` : "No running session to pause.");
+      r.out(ids.length ? `Paused ${plural(ids.length, "session")}.${goOn(r, db, ids)} align fleet resume-all resumes them.` : "No running session to pause.");
       return 0;
     }
     case "resume-all": {

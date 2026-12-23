@@ -8,6 +8,7 @@ import type { KeyObject } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { canonicalJson } from "./canonical.ts";
+import { unseenNote } from "./statement.ts";
 import { passkeyHelper } from "./passkey-helper.ts";
 import type { PasskeyHelperOptions } from "./passkey-helper.ts";
 import { ttySoftwareHelper } from "./tty-helper.ts";
@@ -22,8 +23,6 @@ export interface SwiftHelperOptions { readonly binary: string; readonly keyPath:
 export interface DecisionPayloadV2 extends Omit<DecisionPayload, "v"> {
   readonly v: 2;
   readonly assurance: ApprovalAssurance;
-  /** SHA-256 of the exact content that came with the statement. A software key always names it when there was any. */
-  readonly detail_sha256?: string;
 }
 export type VerifiedDecisionPayload = DecisionPayload | DecisionPayloadV2;
 
@@ -166,9 +165,7 @@ function asDecisionPayload(value: unknown): VerifiedDecisionPayload | null {
   if (version !== 1 && version !== 2) return null;
   const expectedFields = version === 1 ? PAYLOAD_FIELDS_V1 : PAYLOAD_FIELDS_V2;
   const keys = Object.keys(value);
-  // Only a v: 2 payload may also name the longer text that was available with the statement.
-  const hasDetail = version === 2 && Object.hasOwn(value, "detail_sha256");
-  if (keys.length !== expectedFields.length + (hasDetail ? 1 : 0) || !expectedFields.every(key => Object.hasOwn(value, key))) return null;
+  if (keys.length !== expectedFields.length || !expectedFields.every(key => Object.hasOwn(value, key))) return null;
   if (typeof p.kind !== "string" || !(DECISION_KINDS as readonly string[]).includes(p.kind)) return null;
   if (typeof p.decision !== "string" || !(DECISION_CHOICES as readonly string[]).includes(p.decision)) return null;
   if (typeof p.challenge_id !== "string" || !p.challenge_id || typeof p.nonce !== "string" || !p.nonce) return null;
@@ -184,12 +181,10 @@ function asDecisionPayload(value: unknown): VerifiedDecisionPayload | null {
     });
   }
   if (!isApprovalAssurance(p.assurance)) return null;
-  if (hasDetail && (typeof p.detail_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(p.detail_sha256))) return null;
   return Object.freeze({
     v: 2, kind: p.kind as DecisionKind, challenge_id: p.challenge_id, nonce: p.nonce, statement_sha256: p.statement_sha256,
     decision: p.decision as DecisionChoice, device_id: p.device_id, policy_rev: p.policy_rev, decided_at: p.decided_at,
     helper_version: p.helper_version, assurance: p.assurance,
-    ...(hasDetail ? { detail_sha256: p.detail_sha256 as string } : {}),
   });
 }
 
@@ -346,7 +341,8 @@ function encodeChallenge(challenge: Challenge): string {
   // The detail is shown on request and is not part of what is signed. When it would push the file past the helper's
   // limit it is cut short with a note saying so, so a long request can still be approved. Unsafe bidi/control scalars
   // and unpaired surrogates are removed/replaced so "View exact content" cannot spoof text or fail strict parsing.
-  let detail = sanitizeDetail(challenge.detail);
+  const unseen = unseenNote(challenge.detail);
+  let detail = (unseen ? `(${unseen})\n\n` : "") + sanitizeDetail(challenge.detail);
   for (let attempt = 0; attempt < 64; attempt++) {
     const encoded = canonicalJson({ ...fields, detail });
     if (Buffer.byteLength(encoded, "utf8") <= MAX_CHALLENGE_BYTES) return encoded;

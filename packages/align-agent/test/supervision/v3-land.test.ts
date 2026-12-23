@@ -197,7 +197,7 @@ test("undo restores only files that still hold what Align wrote, and says which 
   assert.equal(read(r.root, "b.ts"), "TWO\nplus my edit\n");
 });
 
-test("undo acts on the most recent apply of this repository only, and entries expire after seven days", () => {
+test("undo goes back one apply of this repository at a time, newest first, and entries expire after seven days", () => {
   const one = repo({ "a.ts": "one\n" });
   const other = repo({ "a.ts": "other\n" });
   applyToWorkingTree(one.db, one.home, { repoRoot: one.root, conversationId: "c_1", now: NOW, changes: [{ path: "a.ts", before: b("one\n"), after: b("v2\n"), exec: false }] });
@@ -205,8 +205,22 @@ test("undo acts on the most recent apply of this repository only, and entries ex
   assert.throws(() => undoLast(one.db, one.home, other.root, NOW + 20), refusal("nothing_to_undo"));
   undoLast(one.db, one.home, one.root, NOW + 20);
   assert.equal(read(one.root, "a.ts"), "v2\n");
-  // The earlier apply is not the most recent one, so a second undo does nothing.
-  assert.throws(() => undoLast(one.db, one.home, one.root, NOW + 30), refusal("nothing_to_undo"));
+  assert.deepEqual(undoLast(one.db, one.home, one.root, NOW + 30), { restored: ["a.ts"], not_restored: [] }, "a second undo takes back the apply before it");
+  assert.equal(read(one.root, "a.ts"), "one\n");
+  assert.throws(() => undoLast(one.db, one.home, one.root, NOW + 40), refusal("nothing_to_undo"));
+
+  // An apply whose files were edited by hand stays as it is and is named once. Undoing again goes on to the one before.
+  const two = repo({ "a.ts": "one\n", "b.ts": "two\n" });
+  applyToWorkingTree(two.db, two.home, { repoRoot: two.root, conversationId: "c_4", now: NOW, changes: [{ path: "a.ts", before: b("one\n"), after: b("v2\n"), exec: false }] });
+  applyToWorkingTree(two.db, two.home, { repoRoot: two.root, conversationId: "c_5", now: NOW + 10, changes: [{ path: "b.ts", before: b("two\n"), after: b("v2\n"), exec: false }] });
+  fs.writeFileSync(path.join(two.root, "b.ts"), "mine\n");
+  const left = { restored: [], not_restored: [{ path: "b.ts", reason: "it was edited after Align wrote it" }] };
+  assert.deepEqual(undoLast(two.db, two.home, two.root, NOW + 20), left);
+  assert.equal(read(two.root, "a.ts"), "v2\n", "the older apply is not touched before the person was told about the newer one");
+  assert.deepEqual(undoLast(two.db, two.home, two.root, NOW + 21), { restored: ["a.ts"], not_restored: [] });
+  assert.equal(read(two.root, "a.ts"), "one\n");
+  assert.deepEqual(undoLast(two.db, two.home, two.root, NOW + 22), left, "nothing older is left, so it is named again");
+  assert.equal(read(two.root, "b.ts"), "mine\n");
 
   const old = repo({ "a.ts": "one\n" });
   const applied = applyToWorkingTree(old.db, old.home, { repoRoot: old.root, conversationId: "c_3", now: NOW, changes: [{ path: "a.ts", before: b("one\n"), after: b("v2\n"), exec: false }] });

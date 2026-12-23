@@ -86,10 +86,11 @@ describe("C10-1: `align status` has exactly one Identity line", () => {
     assert.deepEqual(identityLines(r.stdout), [`  Identity:   Sean <sean@example.test> device Test Mac (${loadCredentials(t.home)!.device_id}) on ${fake.url}`], r.stdout);
     assert.doesNotMatch(r.stdout, /signed out|local metering only/);
     // Two logins at once leave a note: still one Identity line, and the Pairing line after it.
-    const from = fake.log.length;
-    const slow = runCli(t, ["login", "--name", "Test Mac"], { ALIGN_DEVICE_POLL_SCALE_MS: "300" });
-    await waitFor(() => fake.log.slice(from).some((l) => l.path === "/api/v2/device/authorize"), 10_000, "the slow login's authorize");
+    fake.holdNextPairing = true;
+    const slow = runCli(t, ["login", "--name", "Test Mac"]);
+    await waitFor(() => fake.heldPairing, 30_000, "the slow login's authorize");
     await login(t);
+    fake.heldPairing = null;
     assert.equal((await slow).code, 0);
     const s = await runCli(t, ["status"]);
     const lines = s.stdout.split("\n");
@@ -123,11 +124,11 @@ describe("C10-2: in a folder with a rule, the rule's workspace is the session's"
     g.bindable = false;
     assert.equal((await runCli(t, ["goals", "--refresh"])).code, 0);
     const sid = newSid();
-    assert.match(start(t, sid, "startup", dir)?.systemMessage ?? "", /Once it has one, type `::align share Ship the v2 onboarding flow` here/);
+    assert.match(start(t, sid, "startup", dir)?.systemMessage ?? "", /Once you can, type `::align share Ship the v2 onboarding flow` here/);
     const goals = prompt(t, sid, "::align goals", dir).reason as string;
     assert.match(goals, /^Align goals in Acme /, goals);
-    assert.equal(prompt(t, sid, "::align share Ship", dir).reason, `Align: "${GOAL}" needs an approved alignment before sessions can count toward it.`);
-    assert.equal(prompt(t, sid, "::align share Ship confirm", dir).reason, `Align: "${GOAL}" needs an approved alignment before sessions can count toward it.`);
+    assert.equal(prompt(t, sid, "::align share Ship", dir).reason, `Align: you can't share sessions on "${GOAL}": it has no team, so only the goal's owner, Sean, can. Ask Sean to give it a team you are in.`);
+    assert.equal(prompt(t, sid, "::align share Ship confirm", dir).reason, `Align: you can't share sessions on "${GOAL}": it has no team, so only the goal's owner, Sean, can. Ask Sean to give it a team you are in.`);
     // It gets an alignment: the advised command shares the session in the rule's workspace.
     g.bindable = true;
     assert.equal((await runCli(t, ["goals", "--refresh"])).code, 0);
@@ -276,12 +277,13 @@ describe("C10-6: two `align login`s at once", () => {
   test("the second login's poll names the device the first one paired (the one it replaces now), not the one signed in when it started", async () => {
     const { fake, t } = await world();
     const first = loadCredentials(t.home)!.device_id;
-    const from = fake.log.length;
-    const slow = runCli(t, ["login", "--name", "Test Mac"], { ALIGN_DEVICE_POLL_SCALE_MS: "300" });
-    await waitFor(() => fake.log.slice(from).some((l) => l.path === "/api/v2/device/authorize"), 10_000, "the slow login's authorize");
+    fake.holdNextPairing = true;
+    const slow = runCli(t, ["login", "--name", "Test Mac"]);
+    await waitFor(() => fake.heldPairing, 30_000, "the slow login's authorize");
     await login(t);
     const meanwhile = loadCredentials(t.home)!.device_id;
     assert.notEqual(meanwhile, first);
+    fake.heldPairing = null;
     assert.equal((await slow).code, 0);
     assert.equal(fake.replacesSeen[fake.replacesSeen.length - 1], meanwhile, JSON.stringify(fake.replacesSeen));
   });

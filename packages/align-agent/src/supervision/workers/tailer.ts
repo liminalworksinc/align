@@ -3,19 +3,25 @@
 //
 // Claude Code requests repeat per content block and only the row with a stop_reason is final, so unfinalized rows are
 // held in the file's state and billed from their last copy once the file has been idle 10 minutes. Tool calls found in
-// transcripts become exec events only for sessions with no native hooks (hooks are the better record when present).
+// transcripts become exec events for sessions with no native hooks. For a hooked session the hooks are the better
+// record, and the transcript fills in the calls they did not deliver (the service was off, or no answer came in time),
+// matched by call id so that no call is stored twice.
 // A provider error line (a usage limit, an overload) becomes one `control` event for every session, hooked or not.
 import fs from "node:fs";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { tx, stmt } from "../db/open.ts";
-import { ingestEvent, recordAssistantSummary, recordContextTokens, recordPrompt, touchSession } from "../engine/ingest.ts";
+import { cleanTarget, type EventKind, ingestEvent, markIdle, recordAssistantSummary, recordContextTokens, recordPrompt, touchSession } from "../engine/ingest.ts";
+import { markPacketsChanged } from "../engine/handoff.ts";
+import { answerPermissionPrompts, openEscalation, resolveOpenEscalations } from "../engine/mailbox.ts";
+import { missionsOf } from "../engine/missed.ts";
 import { rawCompleteSince } from "../engine/retention.ts";
 import { codeModeOutcomes, isCodeModeScript, normalizeTool } from "../engine/normalize.ts";
 import { PROVIDER_ERROR_TOOL, providerErrorText, type ParsedEvent, type UsageEvent } from "../spend/events.ts";
-import { FAST_SOURCE, proxyGroup, recordSpend, retractSpend } from "../spend/record.ts";
+import { pricedSource, proxyGroup, recordSpend, retractSpend } from "../spend/record.ts";
 import { DAY, MIN } from "../time.ts";
 import { captureRepoRules, updateSessionSteering } from "../engine/steering.ts";
+import { resetGate, shellResponseBackgrounded } from "../engine/verify-gate.ts";
 import type { TailerStats } from "./tailer-health.ts";
 import { breakerSafely, checkContextBloat } from "../engine/breakers.ts";
 import { BLOAT_TRANSCRIPT_BYTES } from "../engine/mc-thresholds.ts";
@@ -54,6 +60,18 @@ export interface TailerOptions {
   glob?: (pattern: string) => AsyncIterable<string>;
   log?: (line: string) => void;
 }
+/**
+ * How long a hooked session's log line waits for the hook of the same call. Both are written within moments, and the
+ * hook's row says more (what a file held before and after).
+ */
+export const HOOK_GRACE_MS = 5_000;
+/** How many chunks of its first session's log a fork has read before its own copy of it is judged (copied). */
+const FORK_CHUNKS = 32;
+/** Lines one file may hold back for their hooks. Past this the oldest is taken at once. */
+const MAX_HELD = 200;
+/** A log line held back for its hook, and when it happened. */
+interface HeldLine { at: number; ev: Extract<ParsedEvent, { kind: "exec" | "turn_end" }> }
+
 /** Rollouts discoverRecent found stay "hot" (re-read every tick) this long. */
 export const RECENT_HOT_MS = 10 * MIN;
 /** An unchanged day folder is listed again on every 5th tick anyway (coarse folder mtimes, same-millisecond writes). */
@@ -115,8 +133,14 @@ export class Tailer {
   private cursor = 0;
   /** Any file in the current cycle still had unread data (a cycle can span several budgeted polls). */
   private cycleMore = false;
-  /** Size, inode and pending-flush state per file after our last read, so unchanged files skip the database. */
-  private seen = new Map<string, { size: number; ino: number; pending: boolean }>();
+  /** Size, inode, pending-flush state and next due time per file after our last read, so unchanged files skip the database. */
+  private seen = new Map<string, { size: number; ino: number; pending: boolean; due: number | null }>();
+  /** When the current cycle began: every known log is read at least up to here once it ends. */
+  private cycleAt = 0;
+  /** Every known log was read at least up to this time. */
+  readTo = 0;
+  /** Sessions a tool call was read for since the last file was done: a handoff built meanwhile did not know it. */
+  private filled = new Set<string>();
   /** True between polls while a cycle is unfinished. */
   midCycle = false;
   /** discoverRecent: per day folder, its mtime when last listed and the ticks since. */
@@ -368,10 +392,12 @@ export class Tailer {
     const started = performance.now();
     if (now - this.lastDiscover > MIN) this.discover(now);
     if (this.cursor === 0) {
+      for (const s of stmt(this.db, "SELECT transcript_path FROM sessions WHERE last_active_at >= ? AND transcript_path IS NOT NULL").all(this.lastDiscover) as { transcript_path: string }[]) this.addNamed(s.transcript_path, now);
       // A new cycle: newest files first, so recent windows are complete within seconds while history backfills.
       this.order = [...this.known.keys()].sort((a, b) => (this.mtimes.get(b) ?? 0) - (this.mtimes.get(a) ?? 0));
       this.frontierBroken = false;
       this.frontier = null;
+      this.cycleAt = now;
     }
     const over = () => performance.now() - started > budgetMs;
     for (let i = this.cursor; i < this.order.length; i++) {
@@ -415,11 +441,23 @@ export class Tailer {
     if (!this.failed) this.stats.last_error = null;
     const failed = this.failed;
     this.failed = 0;
+    if (!more && !failed) this.noteWhole((this.readTo = this.cycleAt));
     if (!more && !failed && !this.stuck.size) {
       this.stats.caught_up = true;
       this.stats.complete_since = this.frontier ?? this.stats.complete_since;
     }
     return more;
+  }
+
+  /** A log its session's hooks named, which may be younger than the last discovery. Only where that would have found it. */
+  private addNamed(file: string, now: number): void {
+    if (this.known.has(file) || !file.endsWith(".jsonl")) return;
+    const parser = file.startsWith(path.join(this.roots.claudeDir, "projects") + path.sep) ? "claude" : file.startsWith(path.join(this.roots.codexHome, "sessions") + path.sep) ? "codex" : null;
+    try {
+      if (parser) this.remember(file, parser, fs.statSync(file).mtimeMs, now);
+    } catch {
+      /* not written yet */
+    }
   }
 
   private load(file: string, parser: ParserId, ino: number): FileState {
@@ -432,13 +470,33 @@ export class Tailer {
     return initParserState(file, parser);
   }
 
-  /** Returns true when the file still has unread bytes after this call. */
-  private readFile(file: string, parser: ParserId, now: number): boolean {
+  /**
+   * Read what a session's own log holds now, before its stop is judged: a check whose hook was lost is then in the
+   * record. The turn is over, so no line waits for its hook. At most one chunk; a longer rest (true) is left to poll().
+   */
+  catchUp(session_id: string, now = Date.now()): boolean {
+    const s = stmt(this.db, "SELECT transcript_path FROM sessions WHERE session_id = ?").get(session_id) as { transcript_path: string | null } | undefined;
+    const file = s?.transcript_path;
+    if (!file) return false;
+    this.addNamed(file, now);
+    try {
+      const parser = this.known.get(file);
+      return (parser === "claude" || parser === "codex") && this.readFile(file, parser, now, true);
+    } catch {
+      return false; // unreadable now: poll() tries again and reports it
+    }
+  }
+
+  /**
+   * Returns true when the file still has unread bytes after this call. `settled`: every hook of what was read has come
+   * or never will, so no line is held back for one.
+   */
+  private readFile(file: string, parser: ParserId, now: number, settled = false): boolean {
     const st = fs.statSync(file);
     this.mtimes.set(file, st.mtimeMs);
     const known = this.seen.get(file);
-    // Fast path: nothing appended since our last read and no held rows waiting for the idle flush.
-    if (known && known.ino === st.ino && known.size === st.size && !(known.pending && now - st.mtimeMs > IDLE_FLUSH_MS)) {
+    // Fast path: nothing appended since our last read, no held rows waiting for the idle flush, no held line due.
+    if (known && known.ino === st.ino && known.size === st.size && !(known.pending && now - st.mtimeMs > IDLE_FLUSH_MS) && !(known.due !== null && (settled || now >= known.due))) {
       this.noteBytes(file, st.size, now); // a size held back by the once-a-minute limit is written when due
       return false;
     }
@@ -449,12 +507,16 @@ export class Tailer {
     /** Bytes examined so far: read, or a trailing partial line that waits for the file to grow. */
     let examined = fsState.offset;
     const idle = now - st.mtimeMs > IDLE_FLUSH_MS;
-    if (!grew && !(idle && Object.keys(fsState.state.pending ?? {}).length)) {
-      this.seen.set(file, { size: st.size, ino: st.ino, pending: Object.keys(fsState.state.pending ?? {}).length > 0 });
+    const remember = (): void => {
+      this.seen.set(file, { size: st.size, ino: st.ino, pending: Object.keys(fsState.state.pending ?? {}).length > 0, due: heldDue(fsState) });
+    };
+    if (!grew && !(idle && Object.keys(fsState.state.pending ?? {}).length) && !(heldDue(fsState) !== null && (settled || now >= heldDue(fsState)!))) {
+      remember();
       this.noteBytes(file, st.size, now, fsState);
       return false;
     }
     tx(this.db, () => {
+      this.takeHeld(fsState, now, settled);
       if (grew) {
         const len = Math.min(st.size - fsState.offset, CHUNK);
         examined = fsState.offset + len;
@@ -481,7 +543,7 @@ export class Tailer {
           for (const line of text.split("\n")) {
             if (!line) continue;
             this.stats.lines++;
-            for (const ev of this.parse(parser, line, fsState.state.p)) this.apply(ev, fsState, now, file);
+            for (const ev of this.parse(parser, line, fsState.state.p)) this.apply(ev, fsState, now, file, settled);
           }
           fsState.offset += lastNl + 1;
         }
@@ -494,11 +556,14 @@ export class Tailer {
         )
         .run(file, parser, st.ino, st.size, fsState.offset, JSON.stringify(fsState.state), now);
       this.noteBytes(file, st.size, now, fsState);
+      if (this.filled.size) markPacketsChanged(this.db, missionsOf(this.db, this.filled));
+      this.filled.clear();
     });
     // Only a fully examined file is cached as unchanged; anything left unread keeps the file on the slow path.
     const more = examined < st.size;
+    if (!more) this.noteFilled(file, st.mtimeMs, parser);
     if (more) this.seen.delete(file);
-    else this.seen.set(file, { size: st.size, ino: st.ino, pending: Object.keys(fsState.state.pending ?? {}).length > 0 });
+    else remember();
     return more;
   }
 
@@ -527,6 +592,58 @@ export class Tailer {
       const ts = this.mtimes.get(file) ?? now;
       breakerSafely(this.db, () => checkContextBloat(this.db, session_id, { tokens: null, bytes: before.transcript_bytes ?? null }, { tokens: null, bytes: size }, ts, now));
     }
+  }
+
+  /**
+   * A main transcript read to its end holds every call its session made before the hooks began (exec() above took them),
+   * so the session's record is whole again. Only for the apps whose transcripts list tool calls.
+   */
+  private noteFilled(file: string, mtimeMs: number, parser: ParserId): void {
+    if (parser !== "claude" && parser !== "codex") return;
+    const session_id = this.fileSession.get(file);
+    if (session_id) this.whole(session_id, Math.ceil(mtimeMs));
+  }
+
+  /**
+   * The same for a log nothing was added to since the hooks began (a resumed session waiting for its person): every
+   * known log was read to its end at `at`, and an app writes its log within moments of what happened.
+   */
+  private noteWhole(at: number): void {
+    const partial = stmt(this.db, "SELECT session_id FROM sessions WHERE recorded_from <= ?").all(at - HOOK_GRACE_MS) as { session_id: string }[];
+    if (!partial.length) return;
+    const read = new Set<string>();
+    for (const [file, id] of this.fileSession) if (this.known.get(file) === "claude" || this.known.get(file) === "codex") read.add(id);
+    for (const { session_id } of partial) if (read.has(session_id)) this.whole(session_id, at);
+  }
+
+  /** Whether the session's log is its record (its hooks do not say how a call ended), and is one of those read here. */
+  readsAll(session_id: string): boolean {
+    if ((stmt(this.db, "SELECT capture_tier FROM sessions WHERE session_id = ?").get(session_id) as { capture_tier: string } | undefined)?.capture_tier !== "watcher") return false;
+    for (const [file, id] of this.fileSession) if (id === session_id && ["claude", "codex"].includes(this.known.get(file)!)) return true;
+    return false;
+  }
+
+  /** The session's log was read past the moment the hooks took over: nothing before it is missing now. */
+  private whole(session_id: string, to: number): void {
+    const r = stmt(this.db, "UPDATE sessions SET recorded_from = NULL WHERE session_id = ? AND recorded_from <= ?").run(session_id, to);
+    if (Number(r.changes)) markPacketsChanged(this.db, missionsOf(this.db, [session_id]));
+  }
+
+  private hold(fsState: FileState, line: HeldLine, now: number): void {
+    const held: HeldLine[] = (fsState.state.held ??= []);
+    held.push(line);
+    if (held.length > MAX_HELD) this.late(held.shift()!, now, fsState);
+  }
+
+  /** Take in the held lines whose hooks have had their time, oldest first. A hook that came meanwhile has the call. */
+  private takeHeld(fsState: FileState, now: number, settled: boolean): void {
+    const held = (fsState.state.held ?? []) as HeldLine[];
+    while (held.length && (settled || now - held[0].at >= HOOK_GRACE_MS)) this.late(held.shift()!, now, fsState);
+  }
+
+  private late(line: HeldLine, now: number, fsState: FileState): void {
+    if (line.ev.kind === "exec") this.exec(line.ev, now, fsState, true);
+    else this.turnEnd(line.ev, now, null);
   }
 
   private findNewline(file: string, from: number, size: number): number {
@@ -562,7 +679,7 @@ export class Tailer {
     return fsState.state.last_ts ?? fsState.mtime;
   }
 
-  private apply(ev: ParsedEvent, fsState: FileState, now: number, file: string): void {
+  private apply(ev: ParsedEvent, fsState: FileState, now: number, file: string, settled: boolean): void {
     if (ev.kind !== "gap" && ev.kind !== "retract") (ev as any).at = this.when(ev as any, fsState);
     switch (ev.kind) {
       case "session": {
@@ -596,14 +713,17 @@ export class Tailer {
         this.stats.gaps++;
         return;
       case "exec":
-        this.exec({ ...ev, ts: new Date((ev as any).at).toISOString() }, now);
+        this.exec({ ...ev, ts: new Date((ev as any).at).toISOString() }, now, fsState, settled);
+        return;
+      case "turn_end":
+        this.turnEnd({ ...ev, ts: new Date((ev as any).at).toISOString() }, now, settled ? null : fsState);
         return;
       case "root_turn":
         return;
       case "prompt": {
         const ts: number = (ev as any).at;
         this.ensureSession(ev.native_session_id, ev.harness, ts, now);
-        recordPrompt(this.db, ev.native_session_id, ev.text, ts);
+        if (recordPrompt(this.db, ev.native_session_id, ev.text, ts)) this.prompted(ev.native_session_id, ev.harness, ts, now);
         return;
       }
       case "assistant_text": {
@@ -613,7 +733,9 @@ export class Tailer {
         return;
       }
       case "provider_error":
-        this.providerError(ev, (ev as any).at, now);
+        this.providerError(ev, (ev as any).at, now, fsState);
+        // Claude Code writes this line when it gives up on the turn, as its StopFailure hook says.
+        if (ev.harness === "claude-code" && !fsState.state.p?.subagent) this.turnEnd({ kind: "turn_end", harness: ev.harness, native_session_id: ev.native_session_id, ts: new Date((ev as any).at).toISOString() }, now, settled ? null : fsState);
         return;
     }
   }
@@ -629,12 +751,13 @@ export class Tailer {
    * The row is a report, not activity (ExecEventInput.report): the line is usually read seconds after the Stop hook
    * marked the session idle, and the session that just stopped on its limit must not read as working again.
    */
-  private providerError(ev: Extract<ParsedEvent, { kind: "provider_error" }>, ts: number, now: number): void {
+  private providerError(ev: Extract<ParsedEvent, { kind: "provider_error" }>, ts: number, now: number, fsState: FileState): void {
     const call_id = `perr:${ev.ref}`;
     if (stmt(this.db, "SELECT 1 FROM exec_events WHERE session_id = ? AND call_id = ? LIMIT 1").get(ev.native_session_id, call_id)) return;
     // As in exec(): a row older than the raw history kept may have expired, so it cannot be told from a new one.
     const rawFrom = rawCompleteSince(this.db);
     if (rawFrom != null && ts < rawFrom) return;
+    if (this.copied(fsState, ev.native_session_id, { id: call_id, kind: "control", target: "turn" }, ts, now)) return;
     ingestEvent(this.db, {
       ts, session_id: ev.native_session_id, harness: ev.harness, capture_tier: "watcher", call_id,
       kind: "control", tool_name: PROVIDER_ERROR_TOOL, target: "turn", status: "error",
@@ -668,8 +791,9 @@ export class Tailer {
       cache_write_1h: c?.cache_write_1h ?? 0,
       ...(c ? { cache_write_unsplit: c.cache_write_unsplit } : {}),
       total_input_for_long_context: ev.total_input,
-      source: `${ev.harness}:${ev.source}${ev.fast ? FAST_SOURCE : ""}`,
+      source: pricedSource(`${ev.harness}:${ev.source}`, ev),
       fast: ev.fast,
+      us_only: ev.us_only,
       retract_group: ev.retract_group ?? null,
       force_unpriced: c ? null : "invalid_counters",
     });
@@ -703,33 +827,134 @@ export class Tailer {
     if (!exists) touchSession(this.db, { session_id, harness, capture_tier: "watcher", kind: "control", status: "ok" }, ts, now);
   }
 
-  private exec(ev: Extract<ParsedEvent, { kind: "exec" }>, now: number): void {
-    const s = stmt(this.db, "SELECT capture_tier, cwd FROM sessions WHERE session_id = ?").get(ev.native_session_id) as { capture_tier: string; cwd: string | null } | undefined;
-    if (s?.capture_tier === "native") return; // hooks already record this session's tool calls
-    // The call itself or its per-item ids "<call>#<n>": an exact match plus a range ('#' < '$'), both on ev_call.
-    const seen = stmt(this.db, "SELECT status FROM exec_events WHERE session_id = ? AND (call_id = ? OR (call_id >= ? AND call_id < ?))")
-      .all(ev.native_session_id, ev.call_id, `${ev.call_id}#`, `${ev.call_id}$`) as { status: string }[];
-    if (ev.status === "started" ? seen.length > 0 : seen.some((x) => x.status !== "started")) return;
+  /**
+   * The person wrote to the agent. When the session did nothing since, no prompt hook was heard: the session is at work
+   * again, its next stop is a new one, and what it had asked before is settled (hooks/handler.ts "prompt").
+   */
+  private prompted(session_id: string, harness: string, ts: number, now: number): void {
+    const s = stmt(this.db, "SELECT last_active_at, proof_gate_at FROM sessions WHERE session_id = ?").get(session_id) as { last_active_at: number; proof_gate_at: number | null } | undefined;
+    if (!s || s.last_active_at >= ts) return;
+    touchSession(this.db, { session_id, harness, capture_tier: "watcher", kind: "control", status: "ok" }, ts, now);
+    if (s.proof_gate_at !== null && s.proof_gate_at < ts) resetGate(this.db, session_id);
+    resolveOpenEscalations(this.db, session_id, "dismissed", ts);
+  }
+
+  /** The turn ended and no stop hook said so: the session waits at its prompt since then (hooks/handler.ts "stop"). */
+  private turnEnd(ev: Extract<ParsedEvent, { kind: "turn_end" }>, now: number, fsState: FileState | null): void {
     const ts = ev.ts ? Date.parse(ev.ts) : now;
+    const s = stmt(this.db, "SELECT status, last_active_at FROM sessions WHERE session_id = ?").get(ev.native_session_id) as { status: string; last_active_at: number } | undefined;
+    if (!s || s.status !== "active" || s.last_active_at > ts) return;
+    if (fsState && now - ts < HOOK_GRACE_MS) this.hold(fsState, { at: Math.min(ts, now), ev }, now);
+    else markIdle(this.db, ev.native_session_id, ts, ev.interrupted);
+  }
+
+  /**
+   * One tool call or its result. For a session read only from its log (every Codex session: its hooks say nothing of
+   * how a call ended) this is the record. For a hooked one it is the call the hooks did not deliver: one with no row
+   * under its id, or a result whose call was seen to start. A line young enough for its hook to be on the way is held
+   * back (HOOK_GRACE_MS) unless `settled`.
+   */
+  private exec(ev: Extract<ParsedEvent, { kind: "exec" }>, now: number, fsState: FileState, settled: boolean): void {
+    const s = stmt(this.db, "SELECT capture_tier, status, cwd, recorded_from FROM sessions WHERE session_id = ?").get(ev.native_session_id) as { capture_tier: string; status: string; cwd: string | null; recorded_from: number | null } | undefined;
+    const ts = ev.ts ? Date.parse(ev.ts) : now;
+    const hooked = s?.capture_tier === "native";
+    // Made before the hooks began (sessions.recorded_from): history, whatever the session does now.
+    const before = hooked && s.recorded_from != null && ts < s.recorded_from;
+    // Only Claude Code gives a call one id in its hooks and its log. Another app's lost calls are counted (engine/missed.ts).
+    if (hooked && !before && ev.harness !== "claude-code") return;
+    const done = ev.status !== "started";
+    // The usual case for a hooked session: the hook's row is there, under this very id.
+    if (stmt(this.db, "SELECT 1 FROM exec_events WHERE session_id = ? AND call_id = ? AND (? OR status <> 'started') LIMIT 1").get(ev.native_session_id, ev.call_id, done ? 0 : 1)) return;
+    // The call itself or its per-item ids "<call>#<n>", in one range of ev_call ('#' < '$'). Two conditions joined by
+    // OR, or an ORDER BY, make SQLite walk every event of the session while the store has no statistics.
+    const rows = (stmt(this.db, "SELECT event_id, call_id, status, kind, target, tool_name, subagent_id, repo_root, git_branch FROM exec_events WHERE session_id = ? AND call_id >= ? AND call_id < ?")
+      .all(ev.native_session_id, ev.call_id, `${ev.call_id}$`) as unknown as StoredCall[])
+      .filter((r) => r.call_id === ev.call_id || r.call_id.startsWith(`${ev.call_id}#`)).sort((a, b) => a.event_id - b.event_id);
+    if (done ? rows.some((x) => x.status !== "started") : rows.length > 0) return;
+    if (hooked && !before && !settled && now - ts < HOOK_GRACE_MS) return this.hold(fsState, { at: Math.min(ts, now), ev }, now);
     // Raw rows before raw_complete_since may have expired, so a call that old cannot be deduped: a re-read (after an
     // upgrade) would insert it again and count it twice in the daily rollups, which already hold it.
     const rawFrom = rawCompleteSince(this.db);
     if (rawFrom != null && ts < rawFrom) return;
     const tool = normalizeTool(ev.tool_name, ev.tool_input, ev.cwd ?? s?.cwd, { expandCodeMode: true });
     const codeMode = isCodeModeScript(ev.tool_name, ev.tool_input);
-    const outcomes = codeMode && ev.status !== "started" ? codeModeOutcomes(tool.items, ev.output_text ?? "") : null;
-    tool.items.forEach((it, i) => {
-      const o = outcomes?.[i];
+    const outcomes = codeMode && done ? codeModeOutcomes(tool.items, ev.output_text ?? "") : null;
+    // A call that went on in the background returned before it finished, so its result proves nothing yet.
+    const running = ev.status === "ok" && (ev.background === true || shellResponseBackgrounded(ev.output_text));
+    // Codex can leave the exit status out. A script's text is then only about its command when it ran one.
+    const alone = ev.harness === "codex" && done && tool.items.filter((it) => it.kind === "shell" || it.kind === "git").length === 1;
+    const parts = tool.items.map((it, i) => ({ it, o: outcomes?.[i], id: tool.items.length > 1 ? `${ev.call_id}#${i}` : ev.call_id }));
+    if (!rows.length && this.copied(fsState, ev.native_session_id, { ...parts[0].it, id: parts[0].id }, ts, now)) return;
+    // A call seen to start is finished under the identity it started with: an app can name one tool two ways (hook and
+    // log), and the checkout may be on another branch by now. Anything else would leave the call running for good.
+    const open = rows.map((row) => ({ row, part: parts.find((p) => p.id === row.call_id) }));
+    const calls = open.length ? open.map(({ row, part }) => ({ id: row.call_id, it: part?.it, o: part?.o, row })) : parts.map((p) => ({ ...p, row: null }));
+    for (const { id, it, o, row } of calls) {
+      const kind = row?.kind ?? it!.kind;
+      const target = row && cleanTarget(it?.target) !== row.target ? row.target : it!.target;
+      if (hooked && !before && !row && this.hookHas(ev.native_session_id, kind, target, ts)) continue;
+      const shell = kind === "shell" || kind === "git";
+      const status = it?.via === "shell" && done && ev.status !== "denied" ? "unconfirmed" : running && shell ? "unconfirmed" : o?.status ?? ev.status;
       ingestEvent(this.db, {
-        ts, session_id: ev.native_session_id, harness: ev.harness, capture_tier: "watcher", cwd: ev.cwd ?? undefined, call_id: tool.items.length > 1 ? `${ev.call_id}#${i}` : ev.call_id,
-        kind: it.kind, tool_name: ev.tool_name, target: it.target, args: codeMode ? null : ev.tool_input, status: it.via === "shell" && ev.status !== "started" ? "unconfirmed" : o?.status ?? ev.status,
-        exit_code: o ? o.exit_code : ev.exit_code ?? null, error: (o?.status ?? ev.status) === "error" ? ev.error ?? ev.output_text?.slice(0, 300) ?? null : null,
-        output: ev.status !== "started" && (it.kind === "shell" || it.kind === "git" || it.kind === "mcp") ? ev.output_text ?? null : null,
+        ts, session_id: ev.native_session_id, harness: ev.harness, capture_tier: "watcher", cwd: ev.cwd ?? undefined, folder: it?.folder, call_id: id,
+        kind, tool_name: row?.tool_name ?? ev.tool_name, target, args: codeMode ? null : ev.tool_input, status,
+        exit_code: o ? o.exit_code : ev.exit_code ?? null, exit_unknown: alone && (o ?? ev).exit_code == null, error: status === "error" || status === "denied" ? ev.error ?? ev.output_text?.slice(0, 300) ?? null : null,
+        output: done && (shell || kind === "mcp") ? ev.output_text ?? null : null,
+        ...(row ? { repo_root: row.repo_root, git_branch: row.git_branch, subagent_id: row.subagent_id } : { subagent_id: ev.subagent_id, ...(hooked ? { git_branch: ev.git_branch } : {}) }),
+        ...(before ? { report: true } : {}),
       }, now);
-    });
+    }
+    if (hooked && !before && !done && tool.escalation) {
+      const w = stmt(this.db, "SELECT workstream_id FROM sessions WHERE session_id = ?").get(ev.native_session_id) as { workstream_id: string };
+      openEscalation(this.db, { id: `esc_${ev.call_id}`, session_id: ev.native_session_id, harness: ev.harness, workstream_id: w.workstream_id, kind: tool.escalation.options.length > 1 ? "decision_fork" : "clarification", question: tool.escalation.question, options: tool.escalation.options }, ts);
+    } else if (done && s?.status === "waiting_for_input") {
+      // The question was answered, or the permission given: the call went on.
+      if (tool.escalation) resolveOpenEscalations(this.db, ev.native_session_id, "answered", ts, `esc_${ev.call_id}`);
+      answerPermissionPrompts(this.db, ev.native_session_id, { call_id: ev.call_id, tool_name: ev.tool_name }, ts);
+    }
     this.captureRules(ev.native_session_id, ts, now);
     this.stats.exec++;
+    this.filled.add(ev.native_session_id);
   }
+
+  /** Whether a hook recorded this call without an id: an app version whose hooks send none. */
+  private hookHas(session_id: string, kind: string, target: string | null, ts: number): boolean {
+    return !!stmt(this.db, "SELECT 1 FROM exec_events INDEXED BY ev_session_ts WHERE session_id = ? AND ts >= ? AND ts <= ? AND kind = ? AND target IS ? AND call_id IS NULL LIMIT 1")
+      .get(session_id, ts - HOOK_GRACE_MS, ts + HOOK_GRACE_MS, kind, cleanTarget(target));
+  }
+
+  /**
+   * Whether a call is the copy of another session's: the log of a forked Claude Code session begins with the one it was
+   * made from, every call under its first id. The first call the record lacks decides, then each one after it, up to the
+   * first no other session made. The other's own log is read before, so a call its hooks lost counts for it.
+   */
+  private copied(fsState: FileState, session_id: string, call: { id: string; kind: string; target: string | null }, ts: number, now: number): boolean {
+    const st = fsState.state as { copy_of?: string | null };
+    if (fsState.parser !== "claude" || st.copy_of === null) return false;
+    const has = "EXISTS (SELECT 1 FROM exec_events INDEXED BY ev_call WHERE session_id = s.session_id AND call_id = ? AND kind = ? AND target IS ?)";
+    const args = [call.id, call.kind, cleanTarget(call.target)];
+    if (st.copy_of && stmt(this.db, `SELECT 1 FROM sessions s WHERE session_id = ? AND ${has}`).get(st.copy_of, ...args)) return true;
+    const other = stmt(this.db, `SELECT session_id FROM sessions s WHERE last_active_at >= ? AND session_id <> ? AND ${has} LIMIT 1`).get(ts, session_id, ...args) as { session_id: string } | undefined;
+    st.copy_of = other?.session_id ?? null;
+    if (other && !this.forking) {
+      this.forking = true;
+      for (let i = 0; i < FORK_CHUNKS && this.catchUp(other.session_id, now); i++);
+      this.forking = false;
+    }
+    return other !== undefined;
+  }
+  private forking = false;
+}
+
+/** A stored row of one tool call: enough to tell whether the call is known, and to finish it as it started. */
+interface StoredCall {
+  event_id: number; call_id: string; status: string; kind: EventKind; target: string | null; tool_name: string | null; subagent_id: string | null; repo_root: string | null; git_branch: string | null;
+}
+
+/** When the oldest held line of a file has waited long enough, or null when none is held. */
+function heldDue(fsState: FileState): number | null {
+  const held = fsState.state.held as HeldLine[] | undefined;
+  return held?.length ? held[0].at + HOOK_GRACE_MS : null;
 }
 
 /** The session a transcript file belongs to, from its saved parser state: main threads only, never a subagent's file. */

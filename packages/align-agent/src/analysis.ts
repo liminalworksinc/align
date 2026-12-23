@@ -18,6 +18,7 @@ import { takeLease } from "./lease.ts";
 import { enqueue } from "./share.ts";
 import { confirming, madeActs, rawActs, relTo } from "./hooks/siblings.ts";
 import { attributedCommit, COMMIT, verdictFor, verdictsOf } from "./hooks/evidence.ts";
+import { commitCounts } from "./shared/commits-notice.ts";
 import { crossingDigest, exampleCrossings } from "./shared/drift.ts";
 import { readJson, removeFile, writeJsonAtomic } from "./shared/fsx.ts";
 import { gitInfo } from "./shared/anchors.ts";
@@ -133,7 +134,7 @@ function activityFindings(ctx: Ctx, job: Job, turn: AnalysisTurn, content: TurnC
   const repo = binding?.goal.limits?.some((l) => l.path_anchors?.length) && cwd ? gitInfo(cwd)?.toplevel : null;
   if (!repo || !binding || Date.now() >= deadline) return [];
   const all = rawActs(ctx.home, job.local_id);
-  const verdicts = verdictsOf(all);
+  const verdicts = verdictsOf(all, true);
   const confirmedTools = new Set(all.filter((a) => a.t === "ran" && a.tool_verdict).map((a) => a.u));
   if (Date.now() >= deadline) return [];
   const belongs = all.filter((a) => !a.via && !a.ag && a.at >= turn.at && a.at <= job.ended_at
@@ -148,7 +149,7 @@ function activityFindings(ctx: Ctx, job: Job, turn: AnalysisTurn, content: TurnC
       const evidence: Evidence = confirmedTools.has(a.u) ? "tool" : "file";
       return [{ file, evidence }];
     });
-  const settled = verdictsOf(all.filter((a) => a.at <= job.ended_at && a.p === COMMIT));
+  const settled = verdictsOf(all.filter((a) => a.at <= job.ended_at && a.p === COMMIT), true);
   const commits = belongs.filter((a) => a.t === "commit" && a.at >= turn.at && a.at <= job.ended_at && verdictFor(a, settled) === true).slice(0, 4);
   const committedPaths = commits.flatMap((act) => {
     if (Date.now() >= deadline || !act.d || gitInfo(act.d)?.toplevel !== repo) return [];
@@ -248,6 +249,8 @@ function queueFindings(ctx: Ctx, lid: string, { turn, legacy }: JobInput, findin
   const scope: Scope = { ws: bind.workspace, key: bind.key, device: consent.device, server: loadCredentials(ctx.home)?.server_url };
   for (const finding of findings) {
     if (legacy && finding.evidence === "wording") continue;
+    // Its label says that the session made a commit, which stays here unless the person accepted the notice about commits.
+    if (finding.evidence === "git" && !commitCounts(ctx.home, bind.workspace, turn.at)) continue;
     enqueue(ctx, lid, "analysis_put", { scope, wire: wireOf(finding, bind.epoch, turnStartedAt) });
   }
 }

@@ -13,7 +13,7 @@ export { ENDED_UNREAD, notePriorShare, sharedBefore, stoppedByPerson } from "./h
 import { resolveHotAdapter } from "./adapters/hot.ts";
 import { clockOffset, loadCredentials, signedIn } from "./api.ts";
 import { gitInfo } from "./shared/anchors.ts";
-import { clean, requestShortId } from "./shared/envelope.ts";
+import { clean, nameInCommand, requestShortId } from "./shared/envelope.ts";
 import { randomId, readJson, removeFile, writeJsonAtomic } from "./shared/fsx.ts";
 import { invalidatePastOffer } from "./shared/goal-suggestions.ts";
 import { layout } from "./shared/layout.ts";
@@ -617,7 +617,7 @@ export function noticeWorkspacesAdded(ctx: Ctx, me: MeFile, added: { id: string;
       )
       .all(since, fresh) as { local_id: string }[];
     for (const { local_id: lid } of recent) {
-      const how = solo(w.id) ? "type `::align share <goal>` here" : `run \`align share ${lid.slice(0, 8)} --workspace "${name}" --goal <goal>\` in a terminal`;
+      const how = solo(w.id) ? "type `::align share <goal>` here" : `run \`align share ${lid.slice(0, 8)} --workspace ${nameInCommand(w)} --goal <goal>\` in a terminal`;
       notify(ctx, lid, `workspace_added_${w.id}_${at}`, `Align: this machine can now reach ${name} in Align. To share this session there, ${how}.`);
     }
   }

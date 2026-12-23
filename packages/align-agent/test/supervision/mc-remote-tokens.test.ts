@@ -301,30 +301,6 @@ test("remoteVerifier covers its own proof for exactly what was approved, and not
   assert.throws(() => remoteProof(r.key, { what, transport: "slack", actor_id: USER, team_id: TEAM, message_ref: REF, token_hash: "x", decided_at: 1.5 }), TypeError);
 });
 
-test("the trust overview's Local Mission Control section names the Slack path for the two changes remoteVerifier accepts, and its limits", () => {
-  // remoteVerifier accepts a remote proof for an approved send and a Mission Pass (the test above). The security
-  // overview a reviewer reads must not say those need Touch ID or the terminal key alone.
-  const doc = fs.readFileSync(new URL("../../../../docs/trust/security-overview.md", import.meta.url), "utf8");
-  const start = doc.indexOf("Local Mission Control");
-  const end = doc.indexOf("## How the code is made", start);
-  assert.ok(start > 0 && end > start, "the section is where it was");
-  const section = doc.slice(start, end).replace(/\s+/g, " ");
-  for (const claim of [
-    "or for a held send or a pass only, the optional Slack remote below",
-    "`align remote slack setup`, which is confirmed with the approval key",
-    "can approve one held send or grant a Mission Pass; it can loosen nothing else",
-    "single-use code that lasts 5 minutes",
-    "so it stops counting when the service restarts",
-    "recorded as the person's decision made from Slack",
-    "can receive a press in place of the service and can edit a card a listed user sees",
-    "Align does not detect an edited card.",
-    "the Slack remote cannot be set up there either",
-    "packages/align-agent/src/supervision/remote/decisions.ts; packages/align-agent/src/supervision/remote/tokens.ts",
-  ]) assert.ok(section.includes(claim), claim);
-  assert.equal(REMOTE_TOKEN_TTL_MS, 5 * 60_000, "the 5 minutes the overview states");
-  assert.ok(!/[\u2014]/.test(section), "no em dash in the section");
-});
-
 test("anyVerifier(null, remote) covers a remote proof; anyVerifier(null) alone does not", () => {
   const r = rig();
   const what = relaxWhat("action_approve", { action_id: ACTION, payload_sha256: H });

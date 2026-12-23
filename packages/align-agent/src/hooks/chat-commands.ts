@@ -2,6 +2,7 @@
 // Hook-safe: imports only node:fs, node:path, node:crypto (via shared/*). Never touches network or credentials.
 import fs from "node:fs";
 import path from "node:path";
+import { shellWord } from "../adapters/shared/hook-wire.ts";
 import { RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
 import { gitInfo, manualShareOrigin } from "../shared/anchors.ts";
 import { answerCommits, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, COMMITS_PREVIEW, commitsAccepted, commitsJustShown, commitsKept, commitsLine, commitsQuestion, commitsUnanswered, noteCommitsShown, runByProgram } from "../shared/commits-notice.ts";
@@ -11,6 +12,7 @@ import {
   endSentence,
   expiredWhy,
   goalMark,
+  whoCanShareOn,
   HELD_MARK,
   keptHoldsNote,
   otherWorkspaceWords,
@@ -18,6 +20,7 @@ import {
   requestShortId,
   requestWhat,
   stoppedForGoodWords,
+  nameInCommand,
 } from "../shared/envelope.ts";
 import { epochOriginLabel } from "../shared/epoch-origin.ts";
 import { feedHold } from "../shared/feedhold.ts";
@@ -25,7 +28,7 @@ import { randomId, readJson, readJsonStrict, writeJsonAtomic } from "../shared/f
 import { invalidatePastOffer, type GoalSuggestion } from "../shared/goal-suggestions.ts";
 import { snapshot } from "../shared/goaltree.ts";
 import { layout, localId, spoolWrite } from "../shared/layout.ts";
-import { matchRule, readRules, realDir, removeRule, setRule } from "../shared/rules.ts";
+import { FOLDER_SHARE_SCOPE, matchRule, readRules, realDir, removeRule, setRule } from "../shared/rules.ts";
 import type {
   FeedFile,
   Goal,
@@ -67,9 +70,6 @@ const blankInjected = (): InjectedState => ({
  *  interactive session through a terminal of its own. */
 const personTypingHere = (harness: Harness, env: NodeJS.ProcessEnv = process.env): boolean =>
   harness === "claude-code" && env.CLAUDE_CODE_ENTRYPOINT === "cli" && !env.CLAUDE_JOB_DIR;
-
-/** One shell word, quoted unless it is plain: a folder path or a name others can set is never pasted unescaped. */
-const shellWord = (v: string): string => (/^[A-Za-z0-9_.\/:@%+=-]+$/.test(v) ? v : `'${v.replaceAll("'", `'\\''`)}'`);
 
 /** Work signals name files, so turning them on needs a person, in chat as in the terminal (ADR 0006). The command
  *  named is the same share, run in the person's own terminal. */
@@ -299,8 +299,7 @@ function goalElsewhere(home: string, except: string | null, arg: string): { feed
 
 /** The same for `::align share --dir`, which can't name a workspace either: the terminal command for this folder (C7-3). */
 function multiWorkspaceDir(cwd: string | null): string {
-  const dir = cwd ? gitInfo(cwd)?.toplevel || cwd : "<folder>";
-  const arg = /\s/.test(dir) ? `"${dir}"` : dir;
+  const arg = cwd ? shellWord(gitInfo(cwd)?.toplevel || cwd) : "<folder>";
   return `Align: this machine reaches more than one workspace and none is the default, so \`::align share --dir\` can't tell which. Run \`align share --dir ${arg} --workspace <name> --goal <goal|none>\` in a terminal.`;
 }
 
@@ -607,21 +606,22 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
         if (other && feed) {
           const r = matchRule(readRules(home), cwd);
           const why = dirMode ? "`::align share --dir` makes a rule for that workspace" : r && r.workspace_id === feed.workspace_id ? "this folder's rule shares sessions there" : "it is this machine's default workspace";
+          const toward = `--workspace ${nameInCommand({ id: other.feed.workspace_id, name: other.feed.workspace_name })} --goal ${nameInCommand({ id: other.goal.id, name: other.goal.title })}`;
           const how = dirMode
-            ? `\`align share --dir ${cwd ? gitInfo(cwd)?.toplevel || cwd : "<folder>"} --workspace "${clean(other.feed.workspace_name, 80)}" --goal "${clean(other.goal.title, 100)}"\``
-            : `\`align share ${lid.slice(0, 8)} --workspace "${clean(other.feed.workspace_name, 80)}" --goal "${clean(other.goal.title, 100)}"\``;
+            ? `\`align share --dir ${cwd ? shellWord(gitInfo(cwd)?.toplevel || cwd) : "<folder>"} ${toward}\``
+            : `\`align share ${lid.slice(0, 8)} ${toward}\``;
           return `Align: "${clean(other.goal.title, 100)}" is a goal of ${clean(other.feed.workspace_name, 80)}, and \`::align share\` here shares this session with ${clean(feed.workspace_name, 80)} (${why}). To share it toward that goal, run ${how} in a terminal.`;
         }
         return noCachedGoal(arg, feed);
       }
       // A goal the cached feed says this person can't bind yet: said now, never "sharing requested" and a failure later.
       if (!dirMode && goal && !goal.bindable) {
-        return confirm && pending ? freshPreview : `Align: "${goal.title}" needs an approved alignment before sessions can count toward it.`;
+        return confirm && pending ? freshPreview : `Align: you can't share sessions on "${goal.title}": ${whoCanShareOn(goal, me, feed!.workspace_id)}`;
       }
       if (dirMode) {
         if (!feed) return "Align: no cached workspace. Run `align goals --refresh` in a terminal.";
         if (!cwd) return "Align: this session has no working folder to share.";
-        if (goal && !goal.bindable) return `Align: "${goal.title}" needs an approved alignment before sessions can count toward it.`;
+        if (goal && !goal.bindable) return `Align: you can't share sessions on "${goal.title}": ${whoCanShareOn(goal, me, feed.workspace_id)}`;
         const dir = gitInfo(cwd)?.toplevel || cwd;
         const replaces = replacedRule(home, dir);
         const preview = scopeChoice(goal, "session start", JSON.stringify([dir, replaces, already ? "shared" : hot?.prior_share?.stopped ? "stopped" : endedUnread(hot) ? "unread" : "private"]));
@@ -634,8 +634,9 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
             `  Folder: ${dir} (stays on this machine)`,
             `  Every new session started in it is shared with ${feed.workspace_name}${goal ? ` for "${goal.title}"${goal === ruleGoal ? " (the goal its rule has now; `::align share --dir none` for no goal)" : ""}` : " with no goal"}, from its start.${goal ? heldNote(goal) : ""}`,
             replaces ? `  This replaces the current rule (${replaces}).` : "",
-            `  ${already ? "This session is already shared." : hot?.prior_share?.stopped ? "This session stays private: its sharing was stopped (or its history deleted)." : endedUnread(hot) ? DIR_UNREAD : "This session is shared too."} Forks stay private. \`::align unshare\` keeps one session private.`,
-            `  Sent per session: harness, a keyed repo hash, start time, an epoch, and per-request token counts with model, basis and estimated list cost.`,
+            `  ${FOLDER_SHARE_SCOPE}`,
+            `  ${already ? "This session is already shared." : hot?.prior_share?.stopped ? "This session stays private: its sharing was stopped (or its history deleted)." : endedUnread(hot) ? DIR_UNREAD : "This session is shared too."} Forks stay private. \`::align unshare\` in a session stops sharing it from then on.`,
+            `  Sent per session: the coding app, a hash of the repository, start time, an epoch, and per-request token counts with model, basis and estimated list cost.`,
             `  ${commitsLine(home, feed.workspace_id, clean(feed.workspace_name, 80), !runByProgram())}`,
             `  ${signalsPreview(signals)}`,
             `  ${RESULTS_PREVIEW}`,
@@ -666,7 +667,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
           `Align share preview for this session (nothing uploaded yet):`,
           `  Workspace: ${feed?.workspace_name || "your default workspace"}`,
           `  Goal: ${goal ? `${goal.title}${before ? " (the goal it had before)" : goal === ruleGoal ? " (this folder's rule's goal)" : ""}` : "none (unallocated)"}; counts from ${from}.${goal ? heldNote(goal) : ""}`,
-          `  Sent: harness, a keyed repo hash, start time, an epoch, and per-request token counts with model, basis and estimated list cost.`,
+          `  Sent: the coding app, a hash of the repository, start time, an epoch, and per-request token counts with model, basis and estimated list cost.`,
           `  ${commitsLine(home, feed.workspace_id, clean(feed.workspace_name, 80), !runByProgram())}`,
           `  ${signalsPreview(signals)}`,
           `  ${RESULTS_PREVIEW}`,
@@ -714,7 +715,7 @@ export function commandUncounted(home: string, harness: Harness, sid: string, cw
       const other = goal ? null : goalElsewhere(home, hot.share.workspace_id, arg);
       if (other) return `Align: "${clean(other.goal.title, 100)}" is a goal of ${clean(other.feed.workspace_name, 80)}, and this session is shared with ${clean(hot.share.workspace_name, 80)}, so it counts only toward ${clean(hot.share.workspace_name, 80)}'s goals. \`::align goals\` lists them.`;
       if (!goal) return noCachedGoal(arg, feed);
-      if (!goal.bindable) return `Align: "${goal.title}" isn't a goal you can bind: only your own goals and your team's goals. If an approved alignment lists this session, Align moves it there by itself.`;
+      if (!goal.bindable) return `Align: you can't share sessions on "${goal.title}": ${whoCanShareOn(goal, readJson<MeFile>(layout.me(home)), feed!.workspace_id)}${goal.status === "active" ? " If an approved alignment lists this session, Align moves it there by itself." : ""}`;
       // Recorded here, so the very next prompt opens the epoch even before a sync runs (as `align bind` does).
       const inj = readInjected(home, lid);
       const id = randomId("pb_");

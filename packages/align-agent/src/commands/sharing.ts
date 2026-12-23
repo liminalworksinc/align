@@ -1,10 +1,11 @@
 // Session sharing, folder rules, unsharing, history deletion, and goal binding commands.
 import fs from "node:fs";
+import { shellQuote } from "../adapters/shared/hook-wire.ts";
 import { loadCredentials, signedIn } from "../api.ts";
 import type { Ctx } from "../context.ts";
 import { kvGet, kvSet, nowIso } from "../db.ts";
 import { pullEndedSessions } from "../directives.ts";
-import { loadFeed, refreshMe, resolveWorkspace } from "../goals.ts";
+import { loadFeed, loadMe, refreshMe, resolveWorkspace } from "../goals.ts";
 import { saveSuggestionReply, shownGoalSuggestion } from "../hooks/goal-suggestions.ts";
 import { endedReason, getShare, stopOutlivesShare } from "../hot.ts";
 import {
@@ -26,14 +27,16 @@ import { RESULTS_PREVIEW, signalsPreview } from "../shared/analysis.ts";
 import { gitInfo, manualShareOrigin } from "../shared/anchors.ts";
 import { answerCommits, COMMITS_LIMITS, COMMITS_OFF, COMMITS_ON, commitsLine, commitsQuestion, commitsUnanswered } from "../shared/commits-notice.ts";
 import { STOP_HOLDS_NO_SHARE } from "../shared/ended.ts";
-import { clean, keptHoldsNote, otherWorkspaceWords, outOfReachWords, stoppedForGoodWords } from "../shared/envelope.ts";
+import { clean, keptHoldsNote, otherWorkspaceWords, outOfReachWords, stoppedForGoodWords, whoCanShareOn } from "../shared/envelope.ts";
 import { readJson, removeFile, writeJsonAtomic } from "../shared/fsx.ts";
 import { layout } from "../shared/layout.ts";
-import { matchRule, readRules, realDir, removeRule, setRule } from "../shared/rules.ts";
+import { FOLDER_SHARE_SCOPE, matchRule, readRules, realDir, removeRule, setRule } from "../shared/rules.ts";
+import { shareCommand, whichWorkspace } from "./choices.ts";
 import {
   confirm,
   err,
   goalFor,
+  installState,
   needLogin,
   needPerson,
   out,
@@ -63,23 +66,25 @@ async function askCommits(ctx: Ctx, ws: { id: string; name: string }, yes: boole
   out(accepted ? `${COMMITS_ON} ${ws.name}. \`align data-sharing commits off\` turns it off.` : `${COMMITS_OFF} ${ws.name}. \`align data-sharing commits on\` changes that.`);
 }
 
-async function shareDir(ctx: Ctx, folder: string, wsRef: string | undefined, goalRef: string, yes: boolean, signals = false, pastDays: number | null = null): Promise<void> {
+async function shareDir(ctx: Ctx, folder: string, wsRef: string | undefined, goalRef: string | undefined, yes: boolean, signals = false, pastDays: number | null = null): Promise<void> {
   let ws = resolveWorkspace(ctx.home, wsRef);
   if (!ws) {
     await refreshMe(ctx).catch(() => undefined);
     ws = resolveWorkspace(ctx.home, wsRef);
   }
-  if (!ws) throw wsRef ? unknownWorkspace(ctx, wsRef) : new UsageError("--workspace is required (no default workspace)");
+  if (!ws) throw wsRef ? unknownWorkspace(ctx, wsRef) : new UsageError(whichWorkspace(ctx, undefined, (w) => `align share --dir --workspace ${w} --goal ${goalRef ? shellQuote(goalRef) : '"<title>"'}`));
   if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) throw new UsageError(`${folder} is not a folder`);
   const dir = gitInfo(realDir(folder))?.toplevel || realDir(folder);
-  const goal = await goalFor(ctx, ws.id, goalRef);
+  const goal = await goalFor(ctx, ws, goalRef, (g) => shareCommand(ctx, ws!, g));
   out(`Folder:    ${dir} (stays on this machine)`);
   out(`Workspace: ${ws.name}`);
   out(`Goal:      ${goal ? `${goal.title} (v${goal.version})` : "none (unallocated)"}`);
-  out("Every new Claude Code or Codex session started in this folder is shared from its start. Forks stay private;");
-  out(`\`::align unshare\` keeps a single session private. Sessions that are already running are not changed${pastDays === null ? "" : ", apart from the past sessions listed below"}.`);
-  out("Sent per session: harness, a keyed repo hash, start time, binding epochs, per-request token counts with model, basis and");
-  out(`estimated list cost. Never sent: prompts, responses, tool input or output${signals ? "" : ", paths, branch names"}.`);
+  out("Every new session started in this folder is shared from its start, in each coding app Align is connected to here except OpenCode.");
+  out(`${FOLDER_SHARE_SCOPE} Forks stay private;`);
+  out(`\`::align unshare\` in a session stops sharing it from then on. Sessions that are already running are not changed${pastDays === null ? "" : ", apart from the past sessions listed below"}.`);
+  out("Sent for each session: the coding app, a hash of the repository, when it started, and which goal it counted toward and when.");
+  out("For each model request: the model, its token counts, how it is billed and its estimated list cost.");
+  out(`Never sent: prompts, responses, tool input or output${signals ? "" : ", paths, branch names"}.`);
   out(commitsLine(ctx.home, ws.id, ws.name, asksCommits(yes)));
   out(signalsPreview(signals));
   out(RESULTS_PREVIEW);
@@ -102,6 +107,7 @@ async function shareDir(ctx: Ctx, folder: string, wsRef: string | undefined, goa
   setRule(ctx.home, { dir, workspace_id: ws.id, workspace_name: ws.name, goal_id: goal ? goal.id : null, goal_title: goal ? goal.title : null, signals });
   out(`New sessions in ${dir} will be shared with ${ws.name}${goal ? ` for "${goal.title}"` : ""}${signals ? ", with work signals" : ""}.`);
   await askCommits(ctx, ws, yes);
+  if (installState(ctx).hash === "not installed") out("No new session is shared until you run `align install`: it adds Align to the coding apps on this computer.");
   if (!past?.take.length) return;
   const epochs: string[] = [];
   for (const s of past.take) {
@@ -135,7 +141,6 @@ export async function cmdShare(ctx: Ctx, argv: string[]): Promise<void> {
   });
   if (values.signals) needPerson("Work signals");
   await needLogin(ctx);
-  if (!values.goal) throw new UsageError("--goal <ref|none> is required");
   let past: number | null = null;
   if (values.past !== undefined) {
     if (!values.dir) throw new UsageError("--past needs --dir <folder>");
@@ -173,7 +178,7 @@ export async function cmdShare(ctx: Ctx, argv: string[]): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  if (!ws) throw values.workspace ? unknownWorkspace(ctx, values.workspace) : new UsageError("--workspace is required (no default workspace)");
+  if (!ws) throw values.workspace ? unknownWorkspace(ctx, values.workspace) : new UsageError(whichWorkspace(ctx, undefined));
   if (stopOutlivesShare(ctx, session.local_id)) {
     err(`align: session ${session.local_id.slice(0, 8)} was not shared: ${STOP_HOLDS_NO_SHARE}`);
     process.exitCode = 1;
@@ -184,7 +189,7 @@ export async function cmdShare(ctx: Ctx, argv: string[]): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  const goal = await goalFor(ctx, ws.id, values.goal);
+  const goal = await goalFor(ctx, ws, values.goal);
   const effectiveFrom = from === "start" && sharedBefore(ctx, session.local_id) ? "now" : from;
   const offered = shownGoalSuggestion(ctx.home, session.local_id, "initial", loadFeed(ctx.home, ws.id), null);
   const suggested = offered?.goals.some((g) => g.id === goal?.id) ? offered.suggestion.origin : null;
@@ -246,10 +251,10 @@ export async function cmdRules(ctx: Ctx): Promise<void> {
     const feed = r.goal_id ? loadFeed(ctx.home, r.workspace_id) : null;
     const goal = r.goal_id ? feed?.goals.find((g) => g.id === r.goal_id) : undefined;
     const title = goal?.title || r.goal_title;
-    out(`${r.dir}  ->  ${r.workspace_name}${title ? ` / ${title}` : " / no goal"}  (since ${r.created_at.slice(0, 10)}${r.signals ? ", work signals on" : ""})`);
+    out(`${r.dir}  ->  ${r.workspace_name}${title ? ` / ${title}` : " / no goal"}  (since ${r.created_at.slice(0, 10)}${r.signals ? ", work signals on" : ""}${r.worktrees ? "" : ", git worktrees elsewhere stay private"})`);
     if (goal && !goal.bindable) {
       out(
-        `  warning: "${clean(goal.title, 100)}" needs an approved alignment before your sessions can count toward it (cached goals${feed?.fetched_at ? ` of ${shortTime(feed.fetched_at)}` : ""}), so new sessions in this folder stay private until it has one. \`align share --dir ${r.dir} --workspace "${clean(r.workspace_name, 80)}" --goal <goal>\` points the rule at another goal.`,
+        `  warning: you can't share sessions on "${clean(goal.title, 100)}": ${whoCanShareOn(goal, loadMe(ctx.home), r.workspace_id)} New sessions in this folder stay private${goal.status === "active" ? " until then" : ""} (goals as of ${feed?.fetched_at ? shortTime(feed.fetched_at) : "the last refresh"}). \`align share --dir "${r.dir}" --workspace "${clean(r.workspace_name, 80)}" --goal <goal>\` points the rule at another goal.`,
       );
     }
   }
@@ -303,11 +308,10 @@ export async function cmdDeleteHistory(ctx: Ctx, argv: string[]): Promise<void> 
 export async function cmdBind(ctx: Ctx, argv: string[]): Promise<void> {
   const { values, positionals } = parseSessionArgs(ctx, "bind", argv, { goal: { type: "string" }, yes: { type: "boolean", short: "y" } });
   prepare(ctx);
-  if (!values.goal) throw new UsageError("--goal <ref|none> is required");
   const s = resolveSession(ctx, positionals[0]);
   const share = getShare(ctx, s.local_id);
   if (!share) throw new UsageError("session is not shared; run `align share` first");
-  const goal = await goalFor(ctx, share.workspace_id, values.goal);
+  const goal = await goalFor(ctx, { id: share.workspace_id, name: share.workspace_name }, values.goal);
   const offered = shownGoalSuggestion(ctx.home, s.local_id, "move", loadFeed(ctx.home, share.workspace_id), share.binding_goal);
   const suggested = offered?.goals.some((g) => g.id === goal?.id) ? offered.suggestion.origin : null;
   const hookPreview = layout.suggestionBindPreview(ctx.home, s.local_id);

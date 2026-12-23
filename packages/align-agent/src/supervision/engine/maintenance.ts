@@ -23,24 +23,29 @@ interface CallRow {
   tool_name: string | null;
   args_redacted: string | null;
   file_hash_before: string | null;
+  checkout: string | null;
+  check_dirs: string | null;
 }
 
-const CALL_COLS = "session_id, call_id, event_id, ts, workstream_id, repo_root, harness, kind, target, subagent_id, tool_name, args_redacted, file_hash_before";
+const CALL_COLS = "session_id, call_id, event_id, ts, workstream_id, repo_root, harness, kind, target, subagent_id, tool_name, args_redacted, file_hash_before, checkout, check_dirs";
 
-type StartFields = Pick<CallRow, "ts" | "args_redacted" | "file_hash_before" | "subagent_id" | "tool_name">;
+type StartFields = Pick<CallRow, "ts" | "args_redacted" | "file_hash_before" | "subagent_id" | "tool_name" | "checkout" | "check_dirs">;
 type Terminal = { event_id: number; ts: number };
 
-/** The terminal's own fields take precedence in either arrival order. */
+/**
+ * The terminal's own fields take precedence in either arrival order, except for where the call ran: by its end the
+ * shell can be in the folder the command moved to.
+ */
 export function copyStartFields(db: Db, s: StartFields, terminal: Terminal): void {
   const duration = terminal.ts >= s.ts ? terminal.ts - s.ts : null;
   stmt(
     db,
     `UPDATE exec_events SET args_redacted = COALESCE(args_redacted, ?), file_hash_before = COALESCE(file_hash_before, ?), duration_ms = COALESCE(duration_ms, ?),
-       subagent_id = COALESCE(subagent_id, ?), tool_name = COALESCE(tool_name, ?) WHERE event_id = ?`,
-  ).run(s.args_redacted, s.file_hash_before, duration, s.subagent_id, s.tool_name, terminal.event_id);
+       subagent_id = COALESCE(subagent_id, ?), tool_name = COALESCE(tool_name, ?), checkout = ?, check_dirs = ? WHERE event_id = ?`,
+  ).run(s.args_redacted, s.file_hash_before, duration, s.subagent_id, s.tool_name, s.checkout, s.check_dirs, terminal.event_id);
 }
 
-type CallIdentity = Omit<CallRow, "event_id" | "args_redacted" | "file_hash_before">;
+type CallIdentity = Omit<CallRow, "event_id" | "args_redacted" | "file_hash_before" | "checkout" | "check_dirs">;
 
 type CallScope = Pick<CallIdentity, "session_id" | "call_id" | "harness" | "workstream_id" | "repo_root">;
 // Forward, late and historical events must agree on the same identifiers.

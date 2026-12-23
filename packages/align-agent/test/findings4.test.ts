@@ -333,9 +333,10 @@ describe("C4-5: an edit approved after a pass read it", () => {
     const file = path.join(repo, "pending2.txt");
     runHook(t, "claude", "PreToolUse", { session_id: A.sid, cwd: repo, tool_name: "Write", tool_input: { file_path: file } });
     assert.equal((await runCli(t, ["sync"])).code, 0);
-    // B is the session most recently active in the repo; then the user approves A's Write.
+    // B is the session most recently active in the repo; then the user approves A's Write, and A's turn ends.
     prompt(t, B.sid, "go on", repo);
     touch(file);
+    runHook(t, "claude", "Stop", { session_id: A.sid, cwd: repo });
     assert.equal((await runCli(t, ["sync"])).code, 0);
     assert.equal((await runCli(t, ["sync"])).code, 0);
     const edits = fake.activity.filter((a) => a.kind === "edit" && a.mine);
@@ -352,8 +353,9 @@ describe("C4-6: stop, resume, stop", () => {
       fake.pushDirective({ ws: "ws_acme", kind, session_keys: [s.key], goal: null, binding: null });
       assert.equal((await runCli(t, ["sync"])).code, 0);
     }
-    const told = prompt(t, s.sid, "next", s.cwd);
-    assert.doesNotMatch(JSON.stringify(told ?? {}), /resumed/);
+    const told = JSON.stringify(prompt(t, s.sid, "next", s.cwd) ?? {});
+    assert.match(told, /this session was stopped from its Align workspace\. Tools are blocked/, "the prompt says it is stopped");
+    assert.doesNotMatch(told, /was resumed|work again/);
     const deny = json(runHook(t, "claude", "PreToolUse", { session_id: s.sid, tool_name: "Bash", cwd: s.cwd }).stdout);
     assert.equal(deny.hookSpecificOutput.permissionDecision, "deny");
   });

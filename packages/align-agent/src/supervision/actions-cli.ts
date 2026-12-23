@@ -23,6 +23,7 @@ import { getMission, MISSION_ID } from "./engine/missions.ts";
 import { redactSecrets, stripUnsafeText } from "./engine/text-checks.ts";
 import type { McIo } from "./mc-cli.ts";
 import { layout } from "./paths.ts";
+import { serviceOffNote, type ServiceOff } from "./service-off.ts";
 import { v3Home } from "./v3/config.ts";
 
 export interface SentDeps {
@@ -30,6 +31,8 @@ export interface SentDeps {
   readonly io?: McIo;
   /** The clock windows are measured from (default Date.now). */
   readonly now?: () => number;
+  /** align-d is off, so newer sends are missing (mc-cli.ts). */
+  readonly serviceOff?: ServiceOff | null;
 }
 
 /** The windows `--window` takes, by name. */
@@ -218,20 +221,20 @@ export async function sentCommand(argv: readonly string[], env: NodeJS.ProcessEn
     const more = rows.length > SENT_ROWS_MAX;
     const entries = rows.slice(0, SENT_ROWS_MAX).map(entryOf);
     const span = a.pending && a.window === null ? "still waiting" : `in the last ${windowName === "24h" ? "24 hours" : windowName === "7d" ? "7 days" : "30 days"}`;
+    const note = deps.serviceOff ? serviceOffNote(deps.serviceOff, "list") : null;
     if (a.json) {
-      io.out(`${JSON.stringify({ mission_id: a.mission, window: a.pending && a.window === null ? null : windowName, pending: a.pending, actions: entries, more }, null, 2)}\n`);
+      io.out(`${JSON.stringify({ mission_id: a.mission, window: a.pending && a.window === null ? null : windowName, pending: a.pending, ...(note ? { not_recorded: note } : {}), actions: entries, more }, null, 2)}\n`);
       return 0;
     }
     const scope = title !== null ? ` for mission "${title}" (${a.mission})` : "";
     if (!entries.length) {
-      io.out(a.pending
-        ? `Nothing is waiting for your approval${scope}.\n`
-        : `No sends, pushes or drafts recorded by Mission Control${scope} ${span}.\n`);
+      io.out(`${a.pending ? `Nothing is waiting for your approval${scope}.` : `No sends, pushes or drafts recorded by Mission Control${scope} ${span}.`}\n${note ? `${note}.\n` : ""}`);
       return 0;
     }
     const lines = [
       a.pending ? `Waiting for your approval${scope}, newest first:` : `Sends, pushes and drafts recorded by Mission Control${scope} ${span}, newest first:`,
       ...table(entries),
+      ...(note ? ["", `${note}.`] : []),
     ];
     if (a.pending) {
       lines.push("");

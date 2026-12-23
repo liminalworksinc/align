@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { tmpDb, put, T0 } from "./helpers.ts";
-import { recordSpend, priceSpend } from "../../src/supervision/spend/record.ts";
+import { pricedSource, priceSpend, recordSpend, repriceUnknown } from "../../src/supervision/spend/record.ts";
 
 const base = { harness: "synthetic-test", provider: "anthropic", ts: T0 };
 
@@ -36,6 +36,17 @@ test("request_key dedupes, metered beats estimated, untyped Anthropic cache writ
   assert.equal(priceSpend({ ...base, request_key: "m", model: "anything", metered_cost_micros: 1234 }).pricing_basis, "metered");
   const u = priceSpend({ ...base, request_key: "u", model: "claude-opus-5-5", cache_write_unsplit: 10 });
   assert.deepEqual(u, { cost_micros: null, pricing_basis: "unpriced", unpriced_reason: "untyped_cache_write" });
+});
+
+test("a request stored before its model had a price is priced later at the speed it ran at", () => {
+  const { db } = tmpDb();
+  for (const [key, fast] of [["standard", undefined], ["fast", true], ["ultrafast", "ultrafast"], ["flex", "flex"]] as const) {
+    recordSpend(db, { ...base, provider: "openai", request_key: key, model: "synthetic-model-nobody-prices", input_tokens: 100_000, source: pricedSource("codex:rollout", { fast }), fast });
+  }
+  db.prepare("UPDATE spend_events SET model = 'gpt-6-astra'").run();
+  assert.equal(repriceUnknown(db, ["gpt-6-astra"]), 4);
+  const cost = db.prepare("SELECT cost_micros FROM spend_events WHERE request_key = ?");
+  assert.deepEqual(["standard", "fast", "ultrafast", "flex"].map((k) => (cost.get(k) as any).cost_micros), [1_000_000, 2_000_000, 6_000_000, 500_000]);
 });
 
 test("Gemini rows price with the long-context tier", () => {

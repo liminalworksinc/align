@@ -509,6 +509,26 @@ test("align supervise install on win32 with --start registers the task with scht
   for (const f of Object.values(w.files)) assert.equal(fs.existsSync(f), true, f);
 });
 
+test("installedService: whether the service this home installed starts at sign-in, and with which options, on each system", async (t) => {
+  const { installedService, installUnified } = await import("../../src/supervision/install/unified.ts");
+  for (const platform of ["darwin", "linux", "win32"] as const) {
+    for (const start of [false, true]) {
+      const w = win32Install(t);
+      const ran: string[] = [];
+      const run = ((file: string, args: readonly string[]) => (ran.push([file, ...args].join(" ")), "")) as unknown as RunSync;
+      const opts = w.opts({ start, run });
+      await installUnified(w.sup, w.env, w.dist, { ...opts, guardrails: true, os: { ...opts.os, platform } });
+      const got = installedService(w.sup, platform);
+      assert.deepEqual([got?.atLogin, got?.flags], [start, ["--guardrails", "--steering"]], `${platform} start=${start}`);
+      assert.equal(fs.existsSync(got!.file), true);
+      // Changed by hand: no longer the service Align wrote, so nothing is started from it.
+      fs.appendFileSync(got!.file, "\n");
+      assert.equal(installedService(w.sup, platform), null);
+    }
+  }
+  assert.equal(installedService(path.join(tmpDir("align-mc-svc-none-"), "sup"), "darwin"), null);
+});
+
 test("align supervise install on win32: a refused place creates nothing; a failed install removes the task XML, host script and launcher", async (t) => {
   const { installUnified } = await import("../../src/supervision/install/unified.ts");
   const refused = win32Install(t);

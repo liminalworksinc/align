@@ -198,6 +198,9 @@ test("the commands that widen what Align may do are left to the person, and the 
     ["align receipt --show " + "a".repeat(64), "align receipt --show"],
     ["align inbox --json", "align inbox --json"],
     ["align inbox --json | jq .received", "align inbox --json"],
+    ["align inbox ho_synthetic", "align inbox <id>"],
+    ["align inbox 2>/dev/null ho_synthetic | head", "align inbox <id>"],
+    ["align v3 requests ho_synthetic", "align v3 requests <id>"],
     ["align off --forget-keys", "align off --forget-keys"],
     ["node /opt/synthetic/align/dist/cli.js on", "align on"],
     ["npx align on", "align on"],
@@ -234,6 +237,7 @@ test("the commands that widen what Align may do are left to the person, and the 
     "align v3 help", "align v3", "align status", "align sync", "align --version",
     "align pause", "align off", "align permissions", "align permissions remove --all", "align revoke --all",
     "align sent", "align sent --since 7d", "align receipt", "align undo", "align inbox", "align requests --json",
+    "align inbox 2>&1 | head -20", "align inbox > /synthetic/list.txt", "align requests rq_synthetic",
     "align decline rq_synthetic", "align withdraw rq_synthetic", "align drafts ann@example.invalid off",
     "echo align v3 on", "git commit -m \"align v3 on now asks in a window\"", "grep -rn \"align v3 on\" docs",
     "cat docs/align v3 on.md", "node scripts/build.js v3 on", "",
@@ -244,9 +248,9 @@ test("the commands that widen what Align may do are left to the person, and the 
   for (const state of ["on", "off"] as const) {
     const home = alignHome(state);
     const reason = gateReason(shell("align on"), home);
-    assert.equal(reason, "Align: `align on` is for the person at this Mac to run, in their own terminal. Ask them to run it. This tool call was not run.");
+    assert.equal(reason, "Align: `align on` is for the person at this computer to run, in their own terminal. Ask them to run it. This tool call was not run.");
     const legacyReason = gateReason(shell("align v3 on"), home);
-    assert.equal(legacyReason, "Align: `align v3 on` is for the person at this Mac to run, in their own terminal. Ask them to run it. This tool call was not run.");
+    assert.equal(legacyReason, "Align: `align v3 on` is for the person at this computer to run, in their own terminal. Ask them to run it. This tool call was not run.");
     assert.match(gateReason(shell("align sent --show " + "b".repeat(64)), home) ?? "", /`align sent --show` is for the person/);
     assert.match(gateReason(shell("align v3 receipt --show " + "b".repeat(64)), home) ?? "", /`align v3 receipt --show` is for the person/);
     assert.equal(gateReason(shell("align v3 status"), home), null);
@@ -694,7 +698,7 @@ test("the OpenCode plugin and a custom adapter's hook apply the gate in their ow
   const before = hooks["tool.execute.before"];
   await assert.rejects(before({ tool: "bash", sessionID: "synthetic-session", callID: "c1" }, { args: { command: "codex exec \"fix the bug\"" } }), /^Error: Align: do not start codex in a shell\./);
   await assert.rejects(before({ tool: "read", sessionID: "synthetic-session", callID: "c2" }, { args: { filePath: path.join(home, "v3", "openai.key") } }), CLOSED);
-  await assert.rejects(before({ tool: "bash", sessionID: "synthetic-session", callID: "c3" }, { args: { command: "align v3 on" } }), /for the person at this Mac/);
+  await assert.rejects(before({ tool: "bash", sessionID: "synthetic-session", callID: "c3" }, { args: { command: "align v3 on" } }), /for the person at this computer/);
   await before({ tool: "bash", sessionID: "synthetic-session", callID: "c4" }, { args: { command: "npm test" } });
   await before({ tool: "read", sessionID: "synthetic-session", callID: "c5" }, { args: { filePath: path.join(repo, "a.ts") } });
 

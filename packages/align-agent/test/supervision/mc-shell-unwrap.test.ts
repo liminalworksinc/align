@@ -382,7 +382,7 @@ test("v3 gate programs(): wrapped executors and wrapped own commands are seen, n
   // wrapped executor only while v3 is on.
   const home = "/synthetic/home/.align";
   const resume = gateReason({ kind: "shell", target: "script -q /dev/null env -u CLAUDECODE align fleet resume-all" }, home, { on: false });
-  assert.equal(resume, "Align: `align fleet resume-all` is for the person at this Mac to run, in their own terminal. Ask them to run it. This tool call was not run.");
+  assert.equal(resume, "Align: `align fleet resume-all` is for the person at this computer to run, in their own terminal. Ask them to run it. This tool call was not run.");
   assert.match(gateReason({ kind: "shell", target: "unbuffer codex" }, home, { on: true }) ?? "", /^Align: do not start codex in a shell\./);
   assert.equal(gateReason({ kind: "shell", target: "unbuffer codex" }, home, { on: false }), null);
 });

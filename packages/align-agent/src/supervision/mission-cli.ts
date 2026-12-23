@@ -1,5 +1,6 @@
 // `align mission enable | disable | status` (PR 1), `align mission list | show | archive` and `align handoff` (PR 2),
-// `align mission pass` (PR 3, served by locks-cli.ts missionPassCommand) and `align mission failover` (PR 5).
+// `align mission pass` (PR 3, served by locks-cli.ts missionPassCommand), `align mission failover` (PR 5) and
+// `align mission check` (served by lane-cli.ts missionCheckCommand, which asks for a check command the same way).
 //
 // Mission mode is the switch file <supervision home>/mission-mode.json (mission-mode.ts) plus Align's own MCP
 // registrations: enable rewrites every MCP registration that align supervise install made so it starts
@@ -20,7 +21,7 @@
 // person check) writes through missions.ts archiveMission. A missing ledger is never created.
 //
 // `align handoff [<mission id>|<folder>] [--branch <b>] [--format md|json] [--refresh] [--copy]` prints the mission's
-// verified handoff packet (engine/handoff.ts): the stored one when it is current, else one built in memory from the
+// handoff packet (engine/handoff.ts): the stored one when it is current, else one built in memory from the
 // read-only ledger; --refresh rebuilds and stores it (materializeHandoff); --copy hands it to the clipboard adapter
 // (platform/clipboard.ts) instead of printing it. Everything stays in the supervision home: the workspace home is
 // never created.
@@ -61,7 +62,7 @@ import {
   AUTO_FAILOVER_SPACING_MS, autoFailoverConfirmed, autoFailoverOn, decideFailover, FAILOVER_AUTO_COMMAND, failoverAutoBinding, failoverAutoSha256, FailoverError,
   failoverHoldRequest, getFailover, HELD_BY_PERSON_TEXT, reopenFailover, setAutoFailover, type FailoverRow, type HoldChange,
 } from "./engine/failover.ts";
-import { buildHandoff, homeless, materializeHandoff, packetHome, readPacket, type HandoffPacketV1 } from "./engine/handoff.ts";
+import { buildHandoff, homeless, materializeHandoff, packetHome, readPacket, withNotRecorded, type HandoffPacketV1 } from "./engine/handoff.ts";
 import { harnessLabel } from "./engine/mailbox.ts";
 import { DEFERRED_DISPATCH_TTL_MS, PENDING_TTL_MS } from "./engine/mc-thresholds.ts";
 import { SPAWN_NEEDS_PUSH_TEXT, SPAWN_PUSH_STEPS_TEXT } from "./engine/dispatch.ts";
@@ -73,12 +74,15 @@ import type { WakeDeps, WakeGate } from "./engine/wake.ts";
 import { writeAtomic } from "./install/fsx.ts";
 import { installedServiceWake, mcpProfileStatus, planMcpProfile, type McpProfile, type McpProfilePlan, type RegistrationProfile } from "./install/unified.ts";
 import { parseOptions, type McIo, type ParsedOptions } from "./mc-cli.ts";
+import { AGENT_ENV_MARKERS } from "../hooks/siblings.ts";
 import { PERSON_ONLY_HINT, personPresentIn, requirePersonFor } from "./mc-person.ts";
 import {
-  MISSION_CONFIRM_TEXT, MISSION_ENABLE_COMMAND, missionEnableSha256, missionEnableTarget, missionModeFile, readMissionMode, setMissionMode, type MissionModeV1,
+  MISSION_CONFIRM_TEXT, MISSION_ENABLE_COMMAND, missionEnableSha256, missionEnableTarget, missionModeFile, missionOffText, readMissionMode, setMissionMode, type MissionModeV1,
 } from "./mission-mode.ts";
 import { layout } from "./paths.ts";
 import type { ClipboardAdapter } from "./platform/clipboard.ts";
+import { activityFields, activityFor, OVER_TEXT } from "./engine/status.ts";
+import { serviceOffNote, type ServiceOff } from "./service-off.ts";
 import { stallJson, stallsNow } from "./engine/detectors.ts";
 import { displayModel } from "./spend/tiers.ts";
 import { DAY, HOUR } from "./time.ts";
@@ -133,12 +137,15 @@ export interface MissionDeps {
   spawn?: SpawnDeps | null;
   /** align mission failover: the workspace home whose stop and hold marks a push respects (default ~/.align, as align-d's default). */
   workspaceHome?: string;
+  /** The background service is off, and since when (mc-cli.ts): what these commands print is what it knew then. */
+  serviceOff?: ServiceOff | null;
   /** align mission failover: how long a push from this process may take (default CLI_PUSH_WAIT_MS; tests pass less). */
   pushWaitMs?: number;
 }
 
 export const MISSION_USAGE = `usage: align mission enable | disable | status | list | show <mission id> | archive <mission id>
-       | pass <mission id> <1h..24h|off> | failover <mission id> [--to <harness>] | --auto on|off
+       | check <mission id> ["<command>"] | pass <mission id> <1h..24h|off>
+       | failover <mission id> [--to <harness>] | --auto on|off
 
   enable [--allow-spawn] [--allow-software-key]
                           turn mission mode, and with it Mission Control, on: Align's MCP registrations offer your
@@ -158,6 +165,11 @@ export const MISSION_USAGE = `usage: align mission enable | disable | status | l
   show <mission id> [--json]
                           one mission: sessions per coding app, the last check, open items, delegated tasks and model
                           mismatches
+  check <mission id> ["<command>"] [--allow-software-key]
+                          the command that decides whether the mission's checks pass, for example "npm test". With a
+                          command, set or change it (a person only, confirmed with their approval key): from then on
+                          only that command counts, a session that changed code is asked to run it before it stops,
+                          and a lane of the mission lands only after it passed there
   archive <mission id>    hide a mission from align mission list until new work starts on it; its sessions keep their
                           records
   pass <mission id> <1h..24h|off> [--allow-software-key]
@@ -261,7 +273,7 @@ function registrationLines(plan: McpProfilePlan): string[] {
   ];
 }
 
-function status(home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo): number {
+async function status(home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McIo): Promise<number> {
   const file = missionModeFile(home);
   const mode = readMissionMode(home);
   const lines: string[] = [];
@@ -281,6 +293,9 @@ function status(home: string, env: NodeJS.ProcessEnv, deps: MissionDeps, io: McI
   } else if (mode) lines.push(`Mission mode: ${mode.enabled ? "on" : "off"}, since ${when(mode.changed_at)}.`);
   else if (fs.lstatSync(file, { throwIfNoEntry: false })) lines.push(`Mission mode: off. The switch file ${plain(file)} is not valid, so Align treats mission mode as off.`);
   else lines.push("Mission mode: off (it has not been turned on).");
+  // On, and the service that runs may still have been started without the notices: it says so itself.
+  const kept = proven ? (await (await import("./remote-cli.ts")).daemonHealth(layout(home).socket))?.mission_off : null;
+  if (typeof kept === "string") lines.push(plain(kept));
   // Whether align-d may start worker sessions (spawnAllowed): only while the switch is on with a proof that covers
   // allow_spawn as the file holds it (a proof checked against the file's own allow_spawn, so a hand-edited true is off).
   // Printed after the registrations, so the first two lines stay the switch and the install, as before PR 4.
@@ -353,7 +368,7 @@ function switchMode(enable: boolean, home: string, env: NodeJS.ProcessEnv, deps:
     io.out(`Mission mode is already off.\n${plan.registrations.length ? "Every MCP registration already offers the default tools.\n" : ""}`);
     return 0;
   }
-  const writeSwitch = () => setMissionMode(home, enable, now, write, enable ? proof : null, enable && allowSpawn);
+  const writeSwitch = () => setMissionMode(home, enable, now, write, enable ? proof : null, enable && allowSpawn, AGENT_ENV_MARKERS.some((name) => env[name]));
   const writeRegistrations = plan.writes.map((w) => () => {
     const cur = current(w.file);
     if (!cur || !cur.bytes.equals(w.before)) throw new Error(`${w.file} changed while Align was switching it.`);
@@ -419,8 +434,20 @@ export async function missionCommand(argv: readonly string[], env: NodeJS.Proces
     io.err(`align: ${message}\n\n${MISSION_USAGE}`);
     return 2;
   };
-  if (!sub) return usage("Name a mission command: enable, disable, status, list, show, archive, pass or failover.");
+  if (!sub) return usage("Name a mission command: enable, disable, status, list, show, check, archive, pass or failover.");
   if (sub === "failover") return await failoverCommand(args, env, deps, io, usage);
+  if (sub === "check") {
+    const { missionCheckCommand } = await import("./lane-cli.ts");
+    return await missionCheckCommand(args, env, {
+      out: (t) => io.out(t), err: (t) => io.err(t),
+      ...(deps.now ? { now: deps.now } : {}),
+      ...(deps.personPresent !== undefined ? { personPresent: deps.personPresent } : {}),
+      ...(deps.approvalPort ? { approval: deps.approvalPort } : {}),
+      ...(deps.verifier ? { verifier: deps.verifier } : {}),
+      ...(deps.clock ? { clock: deps.clock } : {}),
+      ...(deps.platform ? { platform: deps.platform } : {}),
+    });
+  }
   if (sub === "pass") {
     if (!args.length) return usage("align mission pass takes a mission id and a time from 1h to 24h, or off.");
     const { missionPassCommand } = await import("./locks-cli.ts");
@@ -444,7 +471,7 @@ export async function missionCommand(argv: readonly string[], env: NodeJS.Proces
       const other = args.find((a) => a !== "--all" && a !== "--json");
       if (other !== undefined) return usage(`align mission list takes only --all and --json (got ${plain(other).slice(0, 40)}).`);
       if (all > 1 || json > 1) return usage(`${all > 1 ? "--all" : "--json"} was given twice.`);
-      return listCommand(home, !!all, !!json, now, io);
+      return listCommand(home, !!all, !!json, now, io, deps.serviceOff ?? null);
     }
     const ids = args.filter((a) => !(sub === "show" && a === "--json"));
     const json = args.length - ids.length;
@@ -471,7 +498,7 @@ export async function missionCommand(argv: readonly string[], env: NodeJS.Proces
   }
   if (args.length) return usage(`align mission ${sub} takes no ${args[0].startsWith("-") ? "options" : "arguments"}${sub === "enable" ? " but --allow-spawn and --allow-software-key" : ""} (got ${plain(args[0]).slice(0, 40)}).`);
   const home = layout(env.ALIGN_HOME ? path.resolve(env.ALIGN_HOME) : undefined).home;
-  if (sub === "status") return status(home, env, deps, io);
+  if (sub === "status") return await status(home, env, deps, io);
   if (sub === "enable") {
     requirePersonFor("align mission enable", env, deps.personPresent);
     return await enableMode(home, env, deps, io, softwareKey, allowSpawn);
@@ -510,6 +537,18 @@ function enabledWithProof(home: string, mode: MissionModeV1 | null, verifier: Pr
     return false;
   } finally {
     db?.close();
+  }
+}
+
+/** missionOffText for a command: align-d checks the switch's approval, and a command has to read it the same way. */
+export function missionOffNow(home: string): string | null {
+  const mode = readMissionMode(home);
+  if (!mode?.enabled) return missionOffText(home);
+  const verifier = v3ProofVerifier(home);
+  try {
+    return missionOffText(home, Date.now(), enabledWithProof(home, mode, verifier));
+  } finally {
+    verifier.close();
   }
 }
 
@@ -618,6 +657,16 @@ const ago = (ms: number): string => {
   const d = Math.round(h / 24);
   return `${d} days ago`;
 };
+/** What the mission's sessions are doing now. Null while the service is off, when nobody knows, and for an older store. */
+function activityNow(db: Db, mission_id: string, now: number, off: ServiceOff | null | undefined): ReturnType<typeof activityFields> | null {
+  if (off) return null;
+  try {
+    const a = activityFor(db, { sql: "mission_id = ?", args: [mission_id] }, now);
+    return a && activityFields(a, now);
+  } catch {
+    return null;
+  }
+}
 const isoOf = (ms: number | null | undefined): string | null => (ms == null || !Number.isFinite(Number(ms)) ? null : new Date(Number(ms)).toISOString());
 
 const STATUS_WORDS: Record<string, string> = {
@@ -637,22 +686,23 @@ function harnessCounts(sessions: { harness: string; live: number; total: number 
   return sessions.map((s) => `${harnessLabel(s.harness)}: ${count(s.total, "session")}${s.live ? `, ${s.live} live` : ""}`).join("; ");
 }
 
-function listCommand(home: string, all: boolean, json: boolean, now: number, io: McIo): number {
+function listCommand(home: string, all: boolean, json: boolean, now: number, io: McIo, off: ServiceOff | null): number {
   const db = readLedger(home, io, "mission list");
   if (db === 1) return 1;
   const since = all ? 0 : now - MISSION_LIST_WINDOW_MS;
-  let missions: MissionSummary[] = [];
+  let missions: (MissionSummary & { activity: ReturnType<typeof activityNow> })[] = [];
   try {
-    if (db && missionsReady(db)) missions = listMissions(db, { since, includeArchived: all, limit: MISSION_LIST_MAX }, now);
+    if (db && missionsReady(db)) missions = listMissions(db, { since, includeArchived: all, limit: MISSION_LIST_MAX }, now).map((m) => ({ ...m, activity: activityNow(db, m.mission_id, now, off) }));
   } finally {
     db?.close();
   }
   if (json) {
     io.out(`${JSON.stringify({
       since: all ? null : isoOf(since),
+      ...(off ? { service_off_since: isoOf(off.since) } : {}),
       missions: missions.map((m) => ({
         mission_id: m.mission_id, title: m.title, status: m.status, repo_root: m.repo_root, git_branch: m.git_branch, project_id: m.project_id,
-        last_active_at: isoOf(m.last_active_at),
+        last_active_at: isoOf(m.last_active_at), activity: m.activity,
         sessions: m.sessions.map((s) => ({ harness: s.harness, label: harnessLabel(s.harness), live: s.live, total: s.total })),
       })),
     }, null, 2)}\n`);
@@ -666,7 +716,7 @@ function listCommand(home: string, all: boolean, json: boolean, now: number, io:
   }
   const lines = [all ? "Every mission, archived ones too, newest activity first:" : "Missions with activity in the last 7 days, newest first:"];
   for (const m of missions) {
-    lines.push("", `  ${missionLine(m)}  ${m.mission_id}`, `    ${harnessCounts(m.sessions)}`, `    last activity ${when(m.last_active_at)} (${ago(now - m.last_active_at)})`);
+    lines.push("", `  ${missionLine(m)}  ${m.mission_id}`, `    ${harnessCounts(m.sessions)}`, `    last activity ${when(m.last_active_at)} (${ago(now - m.last_active_at)})${m.activity ? `; now: ${m.activity.note}` : ""}`);
   }
   if (missions.length >= MISSION_LIST_MAX) lines.push("", `Showing the ${MISSION_LIST_MAX} with the newest activity.`);
   lines.push("", "align mission show <mission id> shows one; align handoff <mission id> prints its handoff.");
@@ -755,9 +805,13 @@ function stateWords(d: DispatchRow, now: number): string {
   return STATE_WORDS[d.state] ?? plain(d.state);
 }
 
+const NO_RESULT_WORDS: Record<string, string> = { no_tests: " ran no tests", failures_in_output: " exited 0, but its output reports failures" };
+
 const VERIFICATION_WORDS: Record<string, string> = {
-  verified: "verified (a check passed after the last edit)", failing: "failing (the last check failed)", stuck_loop: "stuck (the same steps repeat)",
-  unverified: "not verified (edits with no passing check after them)", idle: "nothing to verify (no edits)",
+  check_passed: "a check passed after the last edit", failing: "failing (this check has not passed since)", stuck_loop: "stuck (the same steps repeat)",
+  unverified: "not checked (edits with no passing test, build or type check after them)", idle: "nothing to check (no edits)",
+  // A packet an older Align stored.
+  verified: "a check passed after the last edit",
 };
 
 /** A short, plain preview of agent-written text: control and format characters removed, whitespace folded, clipped. */
@@ -801,6 +855,7 @@ function showCommand(sup: string, mission_id: string, json: boolean, now: number
     const mismatches = withDispatches ? (stmt(db, dispatchSql(" AND d.mismatch = 1")).all(mission_id) as unknown as DispatchRow[]) : [];
     const shown = currentPacket(db, mission_id, now, home);
     const checkSource = m.verify_cmd ? verifySourceOf(db, sup, mission_id, deps) : null;
+    const activity = activityNow(db, mission_id, now, deps.serviceOff);
     const lastActive = byHarness.reduce((n, h) => Math.max(n, Number(h.last) || 0), 0) || null;
     // What the brief calls stalled now, for this mission's sessions.
     const stalls = stallsNow(db, now).filter((s) => s.mission_id === mission_id);
@@ -808,14 +863,21 @@ function showCommand(sup: string, mission_id: string, json: boolean, now: number
     const isLive = (s: { status: string; last_active_at: number }) => LIVE_STATUSES.includes(s.status) && s.last_active_at >= now - MISSION_LIVE_WINDOW_MS;
     if (json) {
       io.out(`${JSON.stringify({
+        ...(deps.serviceOff ? { service_off_since: isoOf(deps.serviceOff.since) } : {}),
         mission: {
           mission_id: m.mission_id, title: m.title, status: m.status, repo_root: m.repo_root, git_branch: m.git_branch, project_id: m.project_id, stalled: stalls.length > 0,
-          verify_cmd: m.verify_cmd, verify_cmd_source: checkSource, created_at: isoOf(m.created_at), updated_at: isoOf(m.updated_at), last_active_at: isoOf(lastActive),
+          verify_cmd: m.verify_cmd, verify_cmd_source: checkSource, created_at: isoOf(m.created_at), updated_at: isoOf(m.updated_at), last_active_at: isoOf(lastActive), activity,
         },
         sessions: byHarness.map((h) => ({ harness: h.harness, label: harnessLabel(h.harness), live: Number(h.live ?? 0), total: Number(h.total), last_active_at: isoOf(h.last) })),
         recent_sessions: recent.map((s) => ({ session_id: s.session_id, harness: s.harness, status: s.status, live: isLive(s), stalled: stallJson(stallOf(s.session_id)), model: s.model, last_active_at: isoOf(s.last_active_at) })),
         last_check: shown?.packet.source_verified.last_check ?? null,
         verification_state: shown?.packet.source_verified.verification_state ?? null,
+        no_result: shown?.packet.source_verified.no_result ?? null,
+        no_result_why: shown?.packet.source_verified.no_result_why ?? null,
+        does_not_count: shown?.packet.source_verified.does_not_count ?? null,
+        checkouts: shown?.packet.source_verified.checkouts ?? null,
+        checkout_over: shown?.packet.source_verified.checkout_over ?? false,
+        not_recorded: shown?.packet.source_verified.not_recorded ?? null,
         open: shown?.packet.unresolved ?? null,
         dispatches: dispatches.map((d) => ({
           dispatch_id: d.dispatch_id, harness: d.harness, state: d.state, expired: isExpired(d, now), rung: d.rung, task_preview: preview(d.task), requested_model: d.requested_model,
@@ -830,6 +892,7 @@ function showCommand(sup: string, mission_id: string, json: boolean, now: number
     if (m.repo_root) lines.push(`  repository: ${plain(homeless(m.repo_root, home))}${m.git_branch ? `, branch ${plain(m.git_branch)}` : ""}`);
     if (m.verify_cmd) lines.push(`  check command: ${preview(m.verify_cmd, 200)}${checkSource ? ` (${checkSource})` : ""}`);
     lines.push(lastActive ? `  last activity: ${when(lastActive)} (${ago(now - lastActive)})` : "  no session activity yet");
+    if (activity) lines.push(`  now: ${activity.note}`);
     lines.push("", "Sessions:");
     if (!byHarness.length) lines.push("  none yet");
     for (const h of byHarness) {
@@ -838,12 +901,19 @@ function showCommand(sup: string, mission_id: string, json: boolean, now: number
     }
     for (const s of stalls.slice(0, 10)) lines.push(`  stalled: session ${plain(s.session_id ?? "unknown")}, ${plain(s.text)}`);
     const p = shown?.packet;
+    if (p?.source_verified.not_recorded) lines.push(`  ${p.source_verified.not_recorded}`);
     const check = p?.source_verified.last_check ?? null;
     lines.push("", "Last check (last 24 hours):");
+    const v = p?.source_verified;
     lines.push(check
       ? `  ${check.command ? preview(check.command, 120) : "a check"} ${check.status === "ok" ? "passed" : "failed"}${check.exit_code != null ? ` (exit code ${check.exit_code})` : ""} at ${when(Date.parse(check.at))}`
-      : "  none recorded");
-    if (p) lines.push(`  state: ${VERIFICATION_WORDS[p.source_verified.verification_state] ?? plain(p.source_verified.verification_state)}`);
+      : v?.checkouts?.other_check ? `  none in the checkout the state is about; ${preview(v.checkouts.other_check, 160)}`
+        : v?.no_result || v?.does_not_count ? "  no test, build or type check result" : "  none recorded");
+    if (v?.no_result) lines.push(`  ${preview(v.no_result, 80)}${NO_RESULT_WORDS[v.no_result_why ?? ""] ?? " started, and Align has no result for it"}`);
+    if (v?.does_not_count) lines.push(`  other checks: ${preview(v.does_not_count, 200)}`);
+    if (v) lines.push(`  state: ${v.checkout_over ? `nothing left to check: ${OVER_TEXT}` : VERIFICATION_WORDS[v.verification_state] ?? plain(v.verification_state)}`);
+    if (v?.checkouts?.states) lines.push(`  checkouts: ${plain(v.checkouts.states)}${v.checkouts.last_check_from ? `; the state above is ${plain(v.checkouts.last_check_from)}'s` : ""}`);
+    else if (v?.checkouts?.last_check_from) lines.push(`  checkout: ${plain(v.checkouts.last_check_from)}, which its sessions do not sit in`);
     lines.push("", "Open items:");
     const open: [string, string[]][] = p
       ? [["failing", p.unresolved.failing], ["files more than one session edits", p.unresolved.collisions], ["files edited again and again", p.unresolved.thrashing],
@@ -1427,7 +1497,8 @@ export async function handoffCommand(argv: readonly string[], env: NodeJS.Proces
       io.err(`Align could not build a handoff for ${plain(m.title)} (${m.mission_id}).\n`);
       return 1;
     }
-    text = args.format === "json" ? shown.json : shown.md;
+    const printed = deps.serviceOff ? withNotRecorded(shown.packet, serviceOffNote(deps.serviceOff), home) : shown;
+    text = args.format === "json" ? printed.json : printed.md;
   } finally {
     db?.close();
   }

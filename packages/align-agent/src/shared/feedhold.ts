@@ -22,7 +22,9 @@ export function feedHold(home: string, lid: string, cwd: string | null): { goal_
     ws = share.workspace_id;
     goalId = inj.opened_epoch ? (inj.opened_epoch.goal?.id ?? null) : (hot!.goal?.id ?? null);
   } else if (!share && inj.share_state === "shared" && inj.goal_id) {
-    const rule = matchRule(readRules(home), cwd || hot?.cwd || null);
+    // The folder it started in: Codex gives a tool call the folder its command runs in (0.166.0 and later).
+    const started = readJson<{ cwd?: string | null }>(layout.activityStarting(home, lid))?.cwd || hot?.cwd;
+    const rule = matchRule(readRules(home), started || cwd);
     if (rule && rule.goal_id === inj.goal_id) [ws, goalId] = [rule.workspace_id, rule.goal_id];
   }
   if (!ws || !goalId) return null;
@@ -33,6 +35,6 @@ export function feedHold(home: string, lid: string, cwd: string | null): { goal_
 }
 
 /** The deny reason (and status wording) of such a hold. */
-export function feedHoldReason(title: string, clean: (s: string, n: number) => string): string {
-  return `Align: all agents on goal "${clean(title, 100)}" were paused from its Align workspace. Work resumes when the hold is released. Your work so far is saved.`;
+export function feedHoldReason(title: string, quoted: (s: string, n: number) => string): string {
+  return `Align: all agents on goal ${quoted(title, 100)} were paused from its Align workspace. Work resumes when the hold is released. Your changes so far stay in place.`;
 }

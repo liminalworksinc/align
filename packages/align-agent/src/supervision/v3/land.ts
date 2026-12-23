@@ -200,7 +200,8 @@ interface UndoFile {
   /** Mode Align wrote. Absent in entries made before it was recorded. */
   afterMode?: number | null;
 }
-interface UndoRecord { files: UndoFile[]; createdDirs: string[] }
+/** `told`: an undo already said that the files left in this record stay as they are. */
+interface UndoRecord { files: UndoFile[]; createdDirs: string[]; told?: true }
 
 export interface ApplyResult { readonly undoId: string; readonly files: readonly string[] }
 
@@ -324,18 +325,30 @@ export interface UndoResult {
 }
 
 /**
- * Reverses the most recent apply in this repository. A file is restored only while it still holds what Align wrote.
- * A file that could not be written keeps its saved copy and its undo entry, so undo can be run again for it.
+ * Reverses the most recent apply in this repository that is still in place, so undoing again goes one apply further
+ * back. An apply whose files all stay, as an earlier undo said, does not keep the ones before it from being undone.
  */
 export function undoLast(db: V3Db, home: string, repoRoot: string, now: number): UndoResult {
   expireUndo(db, home, now);
-  const row = db.prepare(`SELECT id, files, state FROM v3_undo WHERE repo_root = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(repoRoot) as
-    { id: string; files: string; state: string } | undefined;
-  if (!row || row.state !== "applied") {
-    throw new V3Refusal("nothing_to_undo", "There is no applied change to undo in this repository.", "Nothing was changed.");
+  const rows = db.prepare(`SELECT id, files FROM v3_undo WHERE repo_root = ? AND state = 'applied' ORDER BY created_at DESC, rowid DESC`)
+    .all(repoRoot) as { id: string; files: string }[];
+  let newest: UndoResult | null = null;
+  for (const { id, files } of rows) {
+    const record = JSON.parse(files) as UndoRecord;
+    const result = undoApply(db, home, repoRoot, id, record);
+    if (result.restored.length > 0 || !record.told) return result;
+    newest ??= result;
   }
-  const record = JSON.parse(row.files) as UndoRecord;
-  const dir = path.join(home, "undo", row.id);
+  if (newest) return newest;
+  throw new V3Refusal("nothing_to_undo", "There is no applied change to undo in this repository.", "Nothing was changed.");
+}
+
+/**
+ * Reverses one apply. A file is restored only while it still holds what Align wrote. A file that could not be written
+ * keeps its saved copy and its undo entry, so undo can be run again for it.
+ */
+function undoApply(db: V3Db, home: string, repoRoot: string, id: string, record: UndoRecord): UndoResult {
+  const dir = path.join(home, "undo", id);
   const restored: string[] = [];
   const notRestored: { path: string; reason: string }[] = [];
   const remainingFiles: UndoFile[] = [];
@@ -393,11 +406,11 @@ export function undoLast(db: V3Db, home: string, repoRoot: string, now: number):
     }
   }
   if (notRestored.length === 0) {
-    db.prepare("UPDATE v3_undo SET state = 'undone' WHERE id = ?").run(row.id);
+    db.prepare("UPDATE v3_undo SET state = 'undone' WHERE id = ?").run(id);
     fs.rmSync(dir, { recursive: true, force: true });
   } else {
-    const partial: UndoRecord = { files: remainingFiles, createdDirs: remainingDirs };
-    db.prepare("UPDATE v3_undo SET files = ? WHERE id = ?").run(JSON.stringify(partial), row.id);
+    const partial: UndoRecord = { files: remainingFiles, createdDirs: remainingDirs, told: true };
+    db.prepare("UPDATE v3_undo SET files = ? WHERE id = ?").run(JSON.stringify(partial), id);
   }
   return { restored, not_restored: notRestored };
 }
@@ -435,6 +448,25 @@ export function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 export function git(repoRoot: string, args: string[], env: NodeJS.ProcessEnv, input?: Buffer): string {
   return execFileSync("git", ["-C", repoRoot, ...SAFE_GIT_FLAGS, ...args],
     { env, input, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] }).trim();
+}
+
+/** True when the checkout holds anything that is not in its last commit. Files that git ignores do not count. */
+export function hasUncommittedWork(repoRoot: string): boolean {
+  const env = gitEnv();
+  return git(repoRoot, [...disableFilterFlags(repoRoot, env), "status", "--porcelain", "--ignore-submodules=all"], env) !== "";
+}
+
+/** The branch that keeps every `align/...` branch from being made: git cannot hold both. On a disk that ignores case, neither can it beside Align. */
+export function branchInTheWay(repoRoot: string): V3Refusal | null {
+  const env = gitEnv();
+  let name: string | undefined;
+  try {
+    const names = git(repoRoot, ["for-each-ref", "--ignore-case", "--format=%(refname:lstrip=2)", "refs/heads/align"], env).split("\n").filter(n => /^align$/i.test(n));
+    name = names.includes("align") ? "align" : names[0];
+    if (name && name !== "align" && git(repoRoot, ["config", "--bool", "core.ignorecase"], env) !== "true") name = undefined;
+  } catch { return null; /* core.ignorecase is not set, so case counts. */ }
+  return name === undefined ? null : new V3Refusal("apply_failed", `This repository has a branch named ${name}. Align saves its work on branches named align/..., and git cannot hold both.`,
+    `Rename that branch with \`git branch -m ${name} <new name>\`, then ask again.`);
 }
 
 /** A short branch-safe name from the request text, with a random suffix so repeats never collide. */
@@ -498,7 +530,7 @@ export function landAsBranch(input: BranchInput): BranchResult {
       // The zero old value makes this fail when the branch already exists, so nothing is ever overwritten.
       git(repoRoot, ["update-ref", `refs/heads/${branch}`, commit, "0".repeat(commit.length)], env);
     } catch {
-      throw new V3Refusal("branch_exists", `The branch ${branch} already exists.`, "Ask again.");
+      throw branchInTheWay(repoRoot) ?? new V3Refusal("branch_exists", `The branch ${branch} already exists.`, "Ask again.");
     }
     return { branch, commit, parent };
   } finally {

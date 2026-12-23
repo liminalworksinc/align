@@ -47,7 +47,7 @@ test("a schema 1 store upgrades cleanly to schema 3, keeps its record, defaults 
   }
   db.exec("UPDATE v3_meta SET value = '1' WHERE key = 'schema'");
   const old: Challenge = {
-    v: 1, id: `ch_${randomBytes(9).toString("hex")}`, nonce: randomBytes(16).toString("hex"), kind: "repo_rule", issuedAt: now,
+    v: 1, id: `ch_${randomBytes(9).toString("hex")}`, nonce: randomBytes(16).toString("hex"), salt: "00", kind: "repo_rule", issuedAt: now,
     expiresAt: now + 120_000, policyRev: 1, statement, statementSha256: sha256Hex(statement), choices: ["always", "once"],
   };
   const signed = await helper.decide(old);

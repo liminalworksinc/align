@@ -35,7 +35,7 @@ import { transcriptPatterns, zstdAvailable, type ParserId, type ParserState, typ
 import { focusKey, foldDashes, readFocusTargets, safeLabel, targetMatches, type FocusKey, type FocusTarget } from "./attribution.ts";
 import { inlineRunner, scanRowSettler, type ScanFile, type ScanResult, type ScanRunner, type SettledRow } from "./audit-scan.ts";
 import { BASIS, merge, windowRows } from "./brief.ts";
-import { isPollingCommand } from "./commands.ts";
+import { isPollingCommand, looksOnly } from "./commands.ts";
 import { harnessLabel, plainAgentText } from "./human-voice.ts";
 import { noMention, noMentionCell } from "./updates.ts";
 import {
@@ -177,7 +177,10 @@ export interface RepoOutcome {
   files_edited: number;
   tests_passed: number;
   tests_failed: number;
-  verified: boolean;
+  /** Test runs that ended without a result Align could read. One that is still running, or whose end was lost, is not counted. */
+  tests_no_result: number;
+  /** The newest finished test run passed. Nothing about edits made after it, or what it covered. False without a run; null when what is recorded can't tell. */
+  last_tests_passed: boolean | null;
   last_activity: string;
 }
 
@@ -212,6 +215,10 @@ export interface AuditReport {
      * The receipt and the rubric say so (receiptUnplaced); a note says so too.
      */
     unplaced_requests?: number;
+    /** Present only when this computer has no ledger, so every figure comes from the transcripts read. */
+    no_ledger?: true;
+    /** Present only when there is no ledger and no transcript of the window either: the folders looked in. */
+    looked_in?: string[];
     notes: string[];
     elapsed_ms: number;
   };
@@ -366,7 +373,9 @@ interface SpendGroup {
 }
 
 interface FocusAgg { fk: FocusKey; micros: number; sessions: Set<string> }
-interface TempAgg { fk: FocusKey; micros: number; days: Set<number>; sessions: Set<string>; models: Map<string, number>; members: Map<string, { session_id: string | null; model: string; repo_root: string | null }> }
+/** What one frontier model did in a temp folder. */
+interface TempModel { micros: number; days: Set<number>; sessions: Set<string> }
+interface TempAgg { fk: FocusKey; micros: number; days: Set<number>; models: Map<string, TempModel>; members: Map<string, { session_id: string | null; model: string; repo_root: string | null }> }
 interface BloatAgg { fk: FocusKey; requests: number; micros: number; sessions: Set<string> }
 interface ModelAgg { harness: string; model: string; requests: number; priced_requests: number; micros: number; tokens: number; not_reported: number }
 
@@ -434,12 +443,15 @@ class Tally {
     }
     if (fk.temp && g.micros > 0 && this.tier(g.model) === "frontier") {
       let t = this.temp.get(fk.key);
-      if (!t) this.temp.set(fk.key, (t = { fk, micros: 0, days: new Set(), sessions: new Set(), models: new Map(), members: new Map() }));
+      if (!t) this.temp.set(fk.key, (t = { fk, micros: 0, days: new Set(), models: new Map(), members: new Map() }));
+      let m = t.models.get(g.model);
+      if (!m) t.models.set(g.model, (m = { micros: 0, days: new Set(), sessions: new Set() }));
       t.micros += sign * g.micros;
-      t.models.set(g.model, (t.models.get(g.model) ?? 0) + sign * g.micros);
+      m.micros += sign * g.micros;
       if (sign > 0) {
         t.days.add(g.day);
-        if (g.session_id) t.sessions.add(g.session_id);
+        m.days.add(g.day);
+        if (g.session_id) m.sessions.add(g.session_id);
         t.members.set(`${g.session_id ?? ""}\u0000${g.model}\u0000${g.session_id ? "" : (g.repo_root ?? "")}`, { session_id: g.session_id, model: g.model, repo_root: g.repo_root });
       }
     }
@@ -913,11 +925,10 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     unreadHot.reduce((n, w) => n + Math.max(0, w.size - w.offset), 0) +
     compressedUnread.reduce((n, w) => n + w.size, 0) +
     skipped.reduce((n, s) => n + unreadBytes(s), 0);
-  if (!db) notes.push("No Align ledger: every figure comes from transcripts read during this audit.");
   // The note on how far back polling and repeated edits are counted goes here; 5d writes it once it knows.
   const rawNoteAt = notes.length;
   if (unreadHot.length) {
-    notes.push(`${plural(unreadHot.length, "transcript file")} (${sizeText(unreadHot.reduce((n, w) => n + Math.max(0, w.size - w.offset), 0))}) hold data the background service has not recorded yet; align audit on the command line reads them.`);
+    notes.push(`${plural(unreadHot.length, "transcript file")} (${sizeText(unreadHot.reduce((n, w) => n + Math.max(0, w.size - w.offset), 0))}) hold data the background service has not recorded yet; align audit --spend on the command line reads them.`);
   }
   if (timeLimited.length) {
     notes.push(`${plural(timeLimited.length, "transcript file")} (${sizeText(timeLimited.reduce((n, s) => n + unreadBytes(s), 0))}) not read within the time limit; align audit --cold reads every file.`);
@@ -932,7 +943,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   }
   if (refused.length) notes.push(`${plural(refused.length, "transcript file")} skipped: symbolic links, or files that belong to another user.`);
   if (unreadable.length) notes.push(`${plural(unreadable.length, "transcript file")} could not be read.`);
-  if (scan?.gaps) notes.push(`${plural(scan.gaps, "transcript line")} skipped: longer than 512 KiB or not readable.`);
+  if (scan?.gaps) notes.push(`${plural(scan.gaps, "transcript line")} skipped: longer than 32 MB or not readable. Spend in them is not counted.`);
   if (unplaced) notes.push(`${plural(unplaced, "request")} read from transcripts belong to sessions the Align ledger has not recorded yet, so they cannot be placed in ${mission ? "this mission" : "the sessions this audit counts"} and are not counted.`);
 
   // 4. Focus rows against the person's targets.
@@ -979,12 +990,19 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     recoverable.add(r);
   };
 
-  // 5a. Temp folder automation on frontier models.
+  // 5a. Temp folder automation on frontier models. The folder's whole spend decides whether it is reported. Each line is
+  // about one model, with that model's own cost, days and sessions, because the saving is worked out for that model.
   for (const t of tally.temp.values()) {
     if (t.micros <= 0 || !t.days.size) continue;
     const perDay = t.micros / t.days.size;
     if (perDay <= TEMP_BURN_USD_PER_DAY * 1e6) continue;
-    const savings = new DowngradeSavings();
+    const savings = new Map<string, DowngradeSavings>();
+    const save = (key: string, row: PricedRow): void => {
+      let s = savings.get(row.model);
+      if (!s) savings.set(row.model, (s = new DowngradeSavings()));
+      s.add(row);
+      addRecoverable(key, row);
+    };
     let priced = 0;
     if (db && caps?.spend) {
       let members = 0;
@@ -995,26 +1013,28 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
           : stmt(db, `SELECT request_key, model, retract_group, ${COUNT_COLS} FROM spend_events WHERE session_id IS NULL AND model = ? AND repo_root IS ? AND ts >= ? AND ts < ? AND cost_micros IS NOT NULL`).all(m.model, m.repo_root, win.from, win.to)) as Record<string, unknown>[];
         for (const r of ledgerRows) {
           if (r.retract_group && retracted.has(String(r.retract_group))) continue;
-          const row = { model: String(r.model), counts: countsFrom(r as never) };
-          savings.add(row);
-          addRecoverable(String(r.request_key), row);
+          save(String(r.request_key), { model: String(r.model), counts: countsFrom(r as never) });
           if (++priced % PRICED_ROWS_PER_YIELD === 0) await yieldNow();
         }
       }
     }
     for (const r of settledFor((r) => t.members.has(`${r.session_id ?? ""}\u0000${r.model}\u0000${r.session_id ? "" : (r.repo_root ?? "")}`))) {
-      savings.add(r);
-      addRecoverable(r.key, r);
+      save(r.key, r);
     }
-    const s = savings.result();
-    const top = [...t.models].sort((a, b) => b[1] - a[1] || cmpStr(a[0], b[0]))[0][0];
-    leak("temp_automation_frontier", t.fk.key, {
-      severity: "high",
-      text: `${t.fk.label} (a temp folder) ran ${displayModel(top)}, a frontier model, for ${money(cents(t.micros))} over ${plural(t.days.size, "active day")} (about ${money(cents(perDay))} a day) in ${plural(t.sessions.size, "session")}.${savingsSentence(s)}`,
-      est_savings_usd: s ? cents(s.micros) : null,
-      count: t.sessions.size,
-      evidence: { label: t.fk.label, usd: cents(t.micros), active_days: t.days.size, usd_per_day: cents(perDay), model: displayModel(top), sessions: t.sessions.size, ...(s ? { cheaper_model: displayModel(s.to) } : {}) },
-    });
+    const models = [...t.models].filter(([, m]) => m.micros > 0).sort((a, b) => b[1].micros - a[1].micros || cmpStr(a[0], b[0]));
+    // Without a cheaper model to compare with, one line, for the model that cost most.
+    const saving = models.filter(([model]) => savings.get(model)?.result());
+    for (const [model, m] of saving.length ? saving : models.slice(0, 1)) {
+      const s = savings.get(model)?.result() ?? null;
+      const modelPerDay = cents(m.micros / m.days.size);
+      leak("temp_automation_frontier", `${t.fk.key}\u0000${model}`, {
+        severity: "high",
+        text: `${t.fk.label} (a temp folder) ran ${displayModel(model)}, a frontier model, for ${money(cents(m.micros))} over ${plural(m.days.size, "active day")} (about ${money(modelPerDay)} a day) in ${plural(m.sessions.size, "session")}.${savingsSentence(s)}`,
+        est_savings_usd: s ? cents(s.micros) : null,
+        count: m.sessions.size,
+        evidence: { label: t.fk.label, usd: cents(m.micros), active_days: m.days.size, usd_per_day: modelPerDay, model: displayModel(model), sessions: m.sessions.size, ...(s ? { cheaper_model: displayModel(s.to) } : {}) },
+      });
+    }
   }
   await yieldNow();
 
@@ -1029,9 +1049,10 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     return fk;
   };
 
-  // 5b. Exploration stretches on frontier models. Read one day of stretches per query, two small queries per stretch.
+  // 5b. Exploration stretches on frontier models, one line per folder and model. Read one day of stretches per query,
+  // two small queries per stretch.
   if (db && caps?.spans && caps.spend) {
-    const groups = new Map<string, { fk: FocusKey; spans: number; micros: number; models: Map<string, number>; savings: DowngradeSavings }>();
+    const groups = new Map<string, { fk: FocusKey; model: string; spans: number; micros: number; savings: DowngradeSavings }>();
     const spanQ = `SELECT span_id, session_id, repo_root, workstream_id, cost_micros FROM exec_spans WHERE kind = 'exploration' AND cost_micros > ? AND ended_at >= ? AND ended_at < ? AND started_at < ?${inMission("session_id")}`;
     let seen = 0;
     for (const [a, b] of [...slicesOf(win.from, win.to, AUDIT_SPAN_SLICE_MS), [win.to, Number.MAX_SAFE_INTEGER] as [number, number]]) {
@@ -1041,12 +1062,12 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
         const dom = stmt(db, "SELECT model, SUM(cost_micros) AS m FROM spend_events WHERE span_id = ? AND cost_micros IS NOT NULL GROUP BY model ORDER BY m DESC, model LIMIT 1").get(sp.span_id) as { model: string; m: number } | undefined;
         if (!dom || tally.tier(dom.model) !== "frontier") continue;
         const fk = placeOf(sp.session_id, sp.repo_root, sp.workstream_id);
-        let g = groups.get(fk.key);
-        if (!g) groups.set(fk.key, (g = { fk, spans: 0, micros: 0, models: new Map(), savings: new DowngradeSavings() }));
+        const gk = `${fk.key}\u0000${dom.model}`;
+        let g = groups.get(gk);
+        if (!g) groups.set(gk, (g = { fk, model: dom.model, spans: 0, micros: 0, savings: new DowngradeSavings() }));
         g.spans++;
         g.micros += num(sp.cost_micros);
-        g.models.set(dom.model, (g.models.get(dom.model) ?? 0) + num(sp.cost_micros));
-        for (const r of stmt(db, `SELECT request_key, model, ${COUNT_COLS} FROM spend_events WHERE span_id = ? AND cost_micros IS NOT NULL`).all(sp.span_id) as Record<string, unknown>[]) {
+        for (const r of stmt(db, `SELECT request_key, model, ${COUNT_COLS} FROM spend_events WHERE span_id = ? AND model = ? AND cost_micros IS NOT NULL`).all(sp.span_id, dom.model) as Record<string, unknown>[]) {
           const row = { model: String(r.model), counts: countsFrom(r as never) };
           g.savings.add(row);
           addRecoverable(String(r.request_key), row);
@@ -1054,15 +1075,14 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
       }
       await yieldNow();
     }
-    for (const g of groups.values()) {
+    for (const [key, g] of groups) {
       const s = g.savings.result();
-      const top = [...g.models].sort((a, b) => b[1] - a[1] || cmpStr(a[0], b[0]))[0][0];
-      leak("frontier_exploration", g.fk.key, {
+      leak("frontier_exploration", key, {
         severity: "medium",
-        text: `${g.fk.label}: ${plural(g.spans, "exploration stretch", "exploration stretches")} (reading and searching, no edits) cost more than ${money(EXPLORATION_FRONTIER_USD)} each on ${displayModel(top)}, ${money(cents(g.micros))} in total.${savingsSentence(s)}`,
+        text: `${g.fk.label}: ${plural(g.spans, "exploration stretch", "exploration stretches")} (reading and searching, no edits) cost more than ${money(EXPLORATION_FRONTIER_USD)} each on ${displayModel(g.model)}, ${money(cents(g.micros))} in total.${savingsSentence(s)}`,
         est_savings_usd: s ? cents(s.micros) : null,
         count: g.spans,
-        evidence: { label: g.fk.label, usd: cents(g.micros), stretches: g.spans, model: displayModel(top) },
+        evidence: { label: g.fk.label, usd: cents(g.micros), stretches: g.spans, model: displayModel(g.model) },
       });
     }
   }
@@ -1161,15 +1181,15 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     }
     await yieldNow();
 
-    // Runs of edits to one file with no passing test between them (a passing test ends every run in the session). Each
+    // Runs of edits to one file with no passing check between them (a passing check ends every run in the session). Each
     // session keeps its own counts across slices, so a run that crosses an hour boundary is still one run.
     const runs = new Map<string, { file: string; repo_root: string | null; session_id: string; edits: number; sessions: Set<string> }>();
-    const editQ = `SELECT session_id, repo_root, kind, target, is_test FROM exec_events
-                     WHERE ts >= ? AND ts < ? AND ((kind = 'file_edit' AND target IS NOT NULL) OR is_test = 1) AND status IN ('ok','unconfirmed')${inMission("session_id")}
+    const editQ = `SELECT session_id, repo_root, kind, target FROM exec_events
+                     WHERE ts >= ? AND ts < ? AND ((kind = 'file_edit' AND target IS NOT NULL AND status IN ('ok','unconfirmed')) OR (is_verify = 1 AND status = 'ok'))${inMission("session_id")}
                      ORDER BY ts, event_id`;
     const bySession = new Map<string, Map<string, number>>();
     for (const [a, b] of slicesOf(editStart, win.to, AUDIT_EVENT_SLICE_MS)) {
-      for (const r of stmt(db, editQ).all(a, b, ...mArgs) as { session_id: string; repo_root: string | null; kind: string; target: string | null; is_test: number }[]) {
+      for (const r of stmt(db, editQ).all(a, b, ...mArgs) as { session_id: string; repo_root: string | null; kind: string; target: string | null }[]) {
         if (r.kind === "file_edit" && r.target) {
           let counts = bySession.get(r.session_id);
           if (!counts) bySession.set(r.session_id, (counts = new Map()));
@@ -1183,7 +1203,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
             run.session_id = r.session_id;
           }
           if (n >= THRASH_ALERT) run.sessions.add(r.session_id);
-        } else if (num(r.is_test)) bySession.delete(r.session_id);
+        } else if (!looksOnly(r.target)) bySession.delete(r.session_id);
       }
       await yieldNow();
     }
@@ -1209,7 +1229,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
       const file = fileLabel(run.file, run.repo_root, pa);
       leak("file_thrash", k, {
         severity: "medium",
-        text: `${file} in ${fk.label} was edited ${run.edits} times in a row with no passing test in between. Running the tests between edits shows whether a change worked.`,
+        text: `${file} in ${fk.label} was edited ${run.edits} times in a row with no passing check in between. Running a test or type check between edits shows whether a change worked.`,
         est_savings_usd: null,
         count: run.edits,
         evidence: { file, label: fk.label, edits: run.edits, sessions: Math.max(1, run.sessions.size) },
@@ -1262,7 +1282,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   // Null when no leak has an estimate; else every priced row behind an estimate, each counted once.
   const recoverable_usd = leaks.some((l) => l.est_savings_usd != null) ? cents(recoverable.result()?.micros ?? 0) : null;
 
-  // 6. Shipped and verified, per place, from the exec log's stretches (commit subjects are never read out). One day of
+  // 6. Shipped and tested, per place, from the exec log's stretches (commit subjects are never read out). One day of
   //    stretches per query, oldest first, so the last test result per place is the newest one.
   const shipped: RepoOutcome[] = [];
   if (db && caps?.spans) {
@@ -1273,7 +1293,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
                       FROM exec_spans p ${join ? "LEFT JOIN sessions s ON s.session_id = p.session_id" : ""}
                       WHERE p.ended_at >= ? AND p.ended_at < ? AND p.started_at < ?${inMission("p.session_id")} ORDER BY p.ended_at, p.span_id`;
     const slices = [...slicesOf(win.from, win.to, AUDIT_SPAN_SLICE_MS), [win.to, Number.MAX_SAFE_INTEGER] as [number, number]];
-    const groups = new Map<string, { fk: FocusKey; shas: Set<string>; files: Set<string>; passed: number; failed: number; last: number; lastTestOk: boolean | null }>();
+    const groups = new Map<string, { fk: FocusKey; shas: Set<string>; files: Set<string>; passed: number; failed: number; open: number; last: number; lastTestAt: number; lastTestOk: boolean | null }>();
     const parse = <T>(v: unknown, d: T): T => {
       if (typeof v !== "string" || !v) return d;
       try {
@@ -1286,7 +1306,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
       for (const r of stmt(db, shippedQ).all(a, b, win.to, ...mArgs) as Record<string, unknown>[]) {
         const fk = tally.key((r.cwd as string | null) ?? null, (r.repo_root as string | null) ?? null, (r.workstream_id as string | null) ?? null);
         let g = groups.get(fk.key);
-        if (!g) groups.set(fk.key, (g = { fk, shas: new Set(), files: new Set(), passed: 0, failed: 0, last: 0, lastTestOk: null }));
+        if (!g) groups.set(fk.key, (g = { fk, shas: new Set(), files: new Set(), passed: 0, failed: 0, open: 0, last: 0, lastTestAt: 0, lastTestOk: null }));
         const milestones = parse<unknown[]>(r.milestones, []);
         if (Array.isArray(milestones)) for (const m of milestones) if (m && typeof (m as { sha?: unknown }).sha === "string") g.shas.add((m as { sha: string }).sha);
         const files = parse<unknown[]>(r.files, []);
@@ -1296,7 +1316,14 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
         const failed = num(st?.tests_failed);
         g.passed += passed;
         g.failed += failed;
-        if (passed + failed > 0) g.lastTestOk = passed > 0 && r.status !== "failing";
+        g.open += Math.max(0, num(st?.tests) - passed - failed);
+        const testAt = typeof st?.last_test_at === "number" ? st.last_test_at : num(r.ended_at);
+        if (passed + failed > 0 && testAt >= g.lastTestAt) {
+          g.lastTestAt = testAt;
+          // A span from before the last run was kept says it by its counts alone, unless it had runs of both kinds. Its own
+          // status is about the last command, whatever that was.
+          g.lastTestOk = typeof st?.last_test_failed === "boolean" ? !st.last_test_failed : passed && failed ? null : passed > 0;
+        }
         g.last = Math.max(g.last, num(r.ended_at));
       }
       await yieldNow();
@@ -1304,8 +1331,8 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     for (const g of groups.values()) {
       if (!g.shas.size && !g.files.size && !(g.passed + g.failed)) continue;
       shipped.push({
-        label: g.fk.label, commits: g.shas.size, files_edited: g.files.size, tests_passed: g.passed, tests_failed: g.failed,
-        verified: g.passed > 0 && g.lastTestOk === true, last_activity: new Date(g.last).toISOString(),
+        label: g.fk.label, commits: g.shas.size, files_edited: g.files.size, tests_passed: g.passed, tests_failed: g.failed, tests_no_result: g.open,
+        last_tests_passed: g.passed + g.failed ? g.lastTestOk : false, last_activity: new Date(g.last).toISOString(),
       });
     }
     shipped.sort((a, b) => b.commits - a.commits || b.files_edited - a.files_edited || cmpStr(a.label, b.label));
@@ -1370,9 +1397,10 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
     actions.push({ command: `align audit --cold${windowFlag}`, why: "Read every transcript in this window, including compressed Codex rollouts, with no time limit. It can take a few minutes." });
   }
   if (leaks.length) {
-    actions.push({ command: `align audit${missionFlag} --window 24h`, why: "Run it a day after you change a model or an automation, to see whether the spend moved." });
+    // Read the way this report was, so the two compare: --cold stays, and with no ledger the default reads transcripts.
+    actions.push({ command: `align audit${mode === "cold" && db ? " --cold" : ""}${missionFlag} --window 24h`, why: "Run it a day after you change a model or an automation, to see whether the spend moved." });
   }
-  if (disk?.low) {
+  if (disk?.low && db) {
     actions.push({ command: "align clean --preview", why: "Free disk space is low. It lists build caches that can be regenerated, with their sizes, and deletes nothing." });
   }
   if (db && rawFrom != null && rawFrom > win.from) {
@@ -1411,6 +1439,7 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
       bytes_unread,
       compressed_unread: compressedCount,
       ...(unplaced ? { unplaced_requests: unplaced } : {}),
+      ...(db ? {} : { no_ledger: true as const, ...(walk.some((w) => w.parser !== "cursor") ? {} : { looked_in: lookedIn(deps.roots, deps.home ?? pa.homeDir()) }) }),
       notes,
       elapsed_ms: Math.round(performance.now() - started),
     },
@@ -1447,25 +1476,40 @@ const MODE_TEXT: Record<AuditReport["mode"], string> = {
   cold: "every transcript in the window, plus the Align ledger",
 };
 
+/** The folders the coding apps whose spend can be read keep their transcripts in, with ~ for the home folder. */
+function lookedIn(roots: TranscriptRoots, home: string): string[] {
+  return [path.join(roots.claudeDir, "projects"), path.join(roots.codexHome, "sessions"), roots.geminiDir]
+    .map((p) => (p === home || p.startsWith(home + path.sep) ? `~${p.slice(home.length)}` : p));
+}
+
 /** The audit as plain English for a terminal. */
 export function renderAuditText(r: AuditReport): string {
   const out: string[] = [];
   const when = (s: string): string => `${s.slice(0, 10)} ${s.slice(11, 16)} UTC`;
   out.push("align audit: read-only local scan. Nothing leaves this machine.");
-  out.push(`Window: ${r.window.key} (${when(r.window.from)} to ${when(r.window.to)}). Read from ${MODE_TEXT[r.mode]}, in ${(r.coverage.elapsed_ms / 1000).toFixed(1)} s.`);
+  const { no_ledger: noLedger, files_read: files, bytes_read: bytes, elapsed_ms: ms } = r.coverage;
+  const source = !noLedger ? MODE_TEXT[r.mode] : files ? `${plural(files, "session log")} (${sizeText(bytes)})` : null;
+  out.push(`Window: ${r.window.key} (${when(r.window.from)} to ${when(r.window.to)}).${source ? ` Read from ${source}, in ${(ms / 1000).toFixed(1)} s.` : ""}`);
   if (r.mission) {
     out.push(`Mission: ${plain(r.mission.title)} (${r.mission.id}), ${plural(r.mission.sessions, "session")} on record. Spend, waste and shipped work count only this mission's sessions; disk space and temp folder burn cover the whole machine.`);
   }
+  if (r.coverage.looked_in) {
+    out.push(`No session logs of this window were found, so there is no spend to show. Looked for Claude Code, Codex, Gemini CLI and Antigravity logs in ${r.coverage.looked_in.map(plain).join(", ")}. Cursor keeps no token counts in its logs, so its spend cannot be read.`);
+    return `${out.join("\n")}\n`;
+  }
   const t = r.totals;
-  const spend = [`Spend: ${money(t.priced_usd)} priced across ${plural(t.sessions, "session")}`];
   const noUsage = t.usage_not_reported_steps;
+  const any = t.sessions || t.priced_usd || t.unpriced_requests || noUsage;
+  const spend = [any ? `Spend: ${money(t.priced_usd)} priced across ${plural(t.sessions, "session")}` : "Spend: no token use was found in this window"];
   if (t.unpriced_requests) {
     const part = noUsage && noUsage <= t.unpriced_requests ? `, ${noUsage.toLocaleString("en-US")} of them Antigravity steps with no usage reported` : "";
     spend.push(`${plural(t.unpriced_requests, "request")} not priced (${t.unpriced_tokens.toLocaleString("en-US")} tokens${part})`);
   }
   if (noUsage && !(t.unpriced_requests && noUsage <= t.unpriced_requests)) spend.push(`${plural(noUsage, "Antigravity step")} with no usage reported`);
-  out.push(`${spend.join("; ")}.`);
-  if (r.coverage.files_read) out.push(`Read ${plural(r.coverage.files_read, "transcript file")} (${sizeText(r.coverage.bytes_read)}) during this audit.`);
+  out.push(`${spend.join("; ")}.${t.priced_usd ? " Fees for web search are not included." : ""}`);
+  if (files && !noLedger) out.push(`Read ${plural(files, "transcript file")} (${sizeText(bytes)}) during this audit.`);
+  // align audit reads the logs themselves, so the two totals for the same days can differ.
+  if (t.priced_usd && !noLedger && !r.mission) out.push(`Note: the Align ledger keeps the price each request had when it was recorded${r.mode === "cold" ? "" : ", and leaves out log lines over 512 KiB"}, so align audit, which reads the logs again, can show another total for the same days.`);
   for (const n of r.coverage.notes) out.push(`Note: ${plain(n)}`);
 
   out.push("", "FOCUS");
@@ -1481,7 +1525,7 @@ export function renderAuditText(r: AuditReport): string {
     out.push(line);
   }
   // Targets are shares of all spend: a mission audit compares none, so it does not suggest adding one either.
-  if (!r.mission && !r.focus.some((f) => f.target_pct != null)) out.push("  No focus targets set. align focus set <focus key> <percent> adds one.");
+  if (!r.mission && !noLedger && !r.focus.some((f) => f.target_pct != null)) out.push("  No focus targets set. align focus set <focus key> <percent> adds one.");
 
   out.push("", "SAVINGS AND WASTE");
   if (!r.leaks.length) out.push("  Nothing found in this window.");
@@ -1497,11 +1541,11 @@ export function renderAuditText(r: AuditReport): string {
     if (r.models.length > 12) out.push(`    and ${plural(r.models.length - 12, "more model")} (--json lists them all)`);
   }
 
-  out.push("", "SHIPPED AND VERIFIED");
-  if (!r.shipped.length) out.push("  No edits, commits or test runs recorded in this window.");
+  out.push("", "SHIPPED AND TESTED");
+  if (noLedger) out.push("  Not known without the Align background service, which records edits, commits and test runs.");
+  else if (!r.shipped.length) out.push("  No edits, commits or test runs recorded in this window.");
   for (const s of r.shipped) {
-    const tests = s.tests_passed + s.tests_failed ? `tests ${s.tests_passed} passed, ${s.tests_failed} failed` : "no test runs";
-    out.push(`  ${plain(s.label)}: ${plural(s.commits, "commit")}, ${plural(s.files_edited, "file")} edited, ${tests}; ${s.verified ? "verified" : "not verified"}`);
+    out.push(`  ${plain(s.label)}: ${plural(s.commits, "commit")}, ${plural(s.files_edited, "file")} edited, ${testsLine(s)}`);
   }
 
   out.push("", "RESOURCES");
@@ -1514,7 +1558,7 @@ export function renderAuditText(r: AuditReport): string {
     const folders = c.findings.length + (c.omitted_findings ?? 0);
     if (!folders) out.push(`  Build caches: none found in the repositories used in the last 30 days${c.partial ? " (the scan stopped early)" : ""}.`);
     else out.push(`  Build caches: ${c.partial ? "at least " : ""}${sizeText(c.total_bytes)} in ${plural(folders, "folder")}${top ? `; largest: ${top}` : ""}.`);
-  } else if (res?.disk?.low) out.push("  Build caches: not scanned yet.");
+  } else if (res?.disk?.low && !noLedger) out.push("  Build caches: not scanned yet.");
   for (const b of res?.temp_burn ?? []) out.push(`  Last 24 hours: ${plain(b.label)} spent ${money(b.usd_24h)} on ${displayModel(b.model)} from a temp folder.`);
 
   out.push("", "ACTIONS");
@@ -1537,6 +1581,8 @@ export interface AuditReceiptOptions {
   readonly title: string;
   /** The first line (default AUDIT_RECEIPT_MARKER). */
   readonly marker?: string;
+  /** What the record behind it lacks (align-d is off), in one clause. */
+  readonly missing?: string;
 }
 
 /**
@@ -1590,21 +1636,29 @@ export function receiptUnplaced(r: AuditReport): string | null {
   return `${plural(n, "request")} read from transcripts could not be matched to this ${r.mission ? "mission" : "repository"}'s sessions (the Align ledger has not recorded them), so the figures here leave ${n === 1 ? "it" : "them"} out.`;
 }
 
+/** The test runs of one place: how many passed and failed, then how the newest ended, when known. A pass is not proof of the work. */
+function testsLine(s: RepoOutcome): string {
+  const open = s.tests_no_result;
+  if (!(s.tests_passed + s.tests_failed)) return open ? `${plural(open, "test run")} with no result` : "no finished test run";
+  const last = s.last_tests_passed == null ? "" : `; the last ${open ? "one with a result" : "run"} ${s.last_tests_passed ? "passed" : "failed"}`;
+  return `tests ${s.tests_passed} passed, ${s.tests_failed} failed${open ? `, ${open} with no result` : ""}${last}`;
+}
+
 /** One shipped row as a sentence. */
 function shippedLine(s: RepoOutcome): string {
-  const tests = s.tests_passed + s.tests_failed ? `tests ${s.tests_passed} passed, ${s.tests_failed} failed` : "no test runs";
-  return `${inert(placeName(s.label), 80)}: ${plural(s.commits, "commit")}, ${plural(s.files_edited, "file")} edited, ${tests}; ${s.verified ? "verified" : "not verified"}`;
+  return `${inert(placeName(s.label), 80)}: ${plural(s.commits, "commit")}, ${plural(s.files_edited, "file")} edited, ${testsLine(s)}`;
 }
 
 /**
  * The audit as a sticky pull request comment (Markdown): the marker first, spend, where it went, models, shipped and
- * verified, savings and waste folded in a details block, and the footer last. Machine-wide figures (disk, build caches,
+ * tested, savings and waste folded in a details block, and the footer last. Machine-wide figures (disk, build caches,
  * temp folder burn, actions) are never in it: the caller limits the audit to one repository's or one mission's
  * sessions (AuditInput.sessions or .mission), and only those sessions' figures are shown. Deterministic for a report.
  */
 export function renderAuditReceipt(r: AuditReport, o: AuditReceiptOptions): string {
   const out: string[] = [o.marker ?? AUDIT_RECEIPT_MARKER, `## Align audit: ${inert(o.title, 80) || "this repository"}`];
   out.push(`Window: ${r.window.key} (${utcText(r.window.from)} to ${utcText(r.window.to)}). Counts only the agent sessions of this ${r.mission ? "mission" : "repository"}.`);
+  if (o.missing) out.push("", `${inert(o.missing, 400)}.`);
   out.push("", `**Agent spend:** ${receiptSpend(r)}`);
   const unplaced = receiptUnplaced(r);
   if (unplaced) out.push("", `**Not counted:** ${unplaced}`);
@@ -1624,7 +1678,7 @@ export function renderAuditReceipt(r: AuditReport, o: AuditReceiptOptions): stri
     }
     if (r.models.length > AUDIT_RECEIPT_ROWS_MAX) out.push(`- and ${plural(r.models.length - AUDIT_RECEIPT_ROWS_MAX, "more model")}`);
   }
-  out.push("", "**Shipped and verified**");
+  out.push("", "**Shipped and tested**");
   if (!r.shipped.length) out.push("- No edits, commits or test runs recorded in this window.");
   for (const s of r.shipped.slice(0, AUDIT_RECEIPT_ROWS_MAX)) out.push(`- ${shippedLine(s)}`);
   if (r.shipped.length > AUDIT_RECEIPT_ROWS_MAX) out.push(`- and ${plural(r.shipped.length - AUDIT_RECEIPT_ROWS_MAX, "more place")}`);
@@ -1642,9 +1696,10 @@ export function renderAuditReceipt(r: AuditReport, o: AuditReceiptOptions): stri
  * checked by Align), Unresolved), in Markdown. An audit reads tool results and spend only, never what an agent said,
  * so the agent section says so. Limited to the caller's sessions, like renderAuditReceipt.
  */
-export function renderAuditRubric(r: AuditReport, o: { readonly title: string }): string {
+export function renderAuditRubric(r: AuditReport, o: Omit<AuditReceiptOptions, "marker">): string {
   const out: string[] = [`## Security and Ops Review: ${inert(o.title, 80) || "this repository"}`];
   out.push(`Window: ${r.window.key} (${utcText(r.window.from)} to ${utcText(r.window.to)}). Counts only the agent sessions of this ${r.mission ? "mission" : "repository"}.`);
+  if (o.missing) out.push("", `${inert(o.missing, 400)}.`);
   out.push("", "### Source-Verified", `- Agent spend: ${receiptSpend(r)}`);
   for (const s of r.shipped.slice(0, AUDIT_RECEIPT_ROWS_MAX)) out.push(`- ${shippedLine(s)}`);
   for (const m of r.models.slice(0, 5)) out.push(`- ${inert(m.display, 80)} on ${harnessLabel(m.harness)}: ${plural(m.requests, "request")}`);
@@ -1654,7 +1709,7 @@ export function renderAuditRubric(r: AuditReport, o: { readonly title: string })
   for (const l of r.leaks.slice(0, AUDIT_RECEIPT_ROWS_MAX)) open.push(`- ${l.severity.toUpperCase()}: ${inert(receiptLeakText(r, l), 400)}`);
   for (const s of r.shipped) {
     if (open.length >= 2 * AUDIT_RECEIPT_ROWS_MAX) break;
-    if (!s.verified && s.files_edited > 0) open.push(`- ${inert(placeName(s.label), 80)}: files were edited and no passing test checked the latest of them.`);
+    if (s.last_tests_passed === false && s.files_edited > 0) open.push(`- ${inert(placeName(s.label), 80)}: files were edited and no passing test checked the latest of them.`);
   }
   if (r.totals.unpriced_requests) open.push(`- ${plural(r.totals.unpriced_requests, "request")} could not be priced, so the spend above is incomplete.`);
   const unplaced = receiptUnplaced(r);

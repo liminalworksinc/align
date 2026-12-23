@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { mostlyRedacted, redactForEgress, REDACTED } from "../../src/supervision/v3/redact.ts";
 import type { RedactionReport } from "../../src/supervision/v3/types.ts";
-import { ALNUM, BASE64, CARRIERS, DIGITS, HEX, LOWER, UPPER, j, mixed, pick, plantedCorpus, seeded } from "./v3-corpus/planted.ts";
+import { ALNUM, BASE64, BASE64URL, CARRIERS, DIGITS, HEX, LOWER, UPPER, j, mixed, pick, plantedCorpus, seeded } from "./v3-corpus/planted.ts";
 import type { PlantedCase } from "./v3-corpus/planted.ts";
 
 const ENGINE_DIR = path.join(import.meta.dirname, "..", "..", "src", "supervision", "engine");
@@ -564,11 +564,24 @@ test("passwords in the arguments of a command are redacted", () => {
     [`docker login -u me -p ${p} registry.example`, `docker login -u me -p ${REDACTED} registry.example`],
     [`helm registry login -p ${p} registry.example`, `helm registry login -p ${REDACTED} registry.example`],
     [`redis-cli -h cache -a ${p} ping`, `redis-cli -h cache -a ${REDACTED} ping`],
+    ...[
+      (v: string) => `zip -r -P ${v} out.zip dir`, (v: string) => `unzip -P ${v} in.zip`, (v: string) => `7z a -p${v} out.7z dir`,
+      (v: string) => `smbclient //files/share -U app%${v}`, (v: string) => `ipmitool -H bmc -U root -P ${v} power on`, (v: string) => `useradd -m -p ${v} app`,
+      (v: string) => `az sql server create -u admin -p ${v}`, (v: string) => `rabbitmqctl add_user app ${v}`, (v: string) => `nmcli dev wifi connect home password ${v}`,
+      (v: string) => `networksetup -setairportnetwork en0 home ${v}`, (v: string) => `erl -setcookie ${v}`, (v: string) => `ssh-keygen -t ed25519 -N "${v}" -f key`,
+      (v: string) => `gh secret set DB_PASSWORD --body "${v}"`, (v: string) => `echo "${v}" | wrangler secret put DB_PASSWORD`, (v: string) => `mosquitto_passwd -b file app ${v}`,
+      // The words of a command as strings of a list.
+      (v: string) => `subprocess.run(["curl", "-H", "Accept: text/html", "-u", "admin:${v}", url])`, (v: string) => `spawn("mysql", ["-uroot", "-p${v}", "shop"])`,
+      (v: string) => `["docker", "login", "-u", "app", "-p", "${v}"]`, (v: string) => `["apt install zip", "mysql -uroot -p${v} shop"]`,
+    ].map((shape): [string, string] => [shape(p), shape(REDACTED)]),
   ], [p, chosen]);
   expectKept([
     "curl -u admin https://api.example.test", 'curl -u "$USER:$PASS" https://api.example.test', "curl -u ${USER}:${PASS} https://api.example.test",
     "curl -u <user>:<password> https://api.example.test", "curl https://api.example.test -o out.json", "mysql -u root -p app", "mysql -p$MYSQL_PASS app",
     "docker run --name mysql -p3306:3306 mysql:8", "docker run --name mysql -p127.0.0.1:3306:3306 mysql:8", "sort -u names:values", "use curl; tar -u a:bcdef",
+    'run(["unzip a.zip -d out", "wget -P downloads https://files.example.test/a.zip"])', "unzip -o in.zip -d out", "useradd -m -s /bin/bash app", "zip the folder and send it",
+    "rabbitmqctl set_permissions -p shop app .* .* .*", "networksetup -setdnsservers Wi-Fi 10.0.0.2 10.0.0.3", 'ssh-keygen -t ed25519 -N "" -f key', "gh secret set DB_PASSWORD < file",
+    "gh secret set reads the value on stdin when no --body (or --env-file) gives it.",
   ]);
 });
 
@@ -622,15 +635,25 @@ test("a hex literal that a call decodes into bytes is a key, unless a word for a
   ]);
 });
 
-test("an env-style value that starts with a symbol is still the value", () => {
+test("a value that starts with a symbol is still the value", () => {
   const rng = seeded(0x00c0ffe7);
   const values = ["*", "&", "(", "<", "|", "{", "["].map((symbol) => [symbol, mixed(rng, 12)].join(""));
   const listed = ["(", mixed(rng, 12)].join("");
+  const equals = ["=", mixed(rng, 11), "7"].join("");
+  const dashes = [["-", mixed(rng, 11), "!"].join(""), ["-", mixed(rng, 19)].join("")];
   expectRedacted([
     ...values.map((value): [string, string] => [`DB_PASSWORD=${value}`, `DB_PASSWORD=${REDACTED}`]),
+    ...dashes.flatMap((value): [string, string][] => [
+      [`- name: DB_PASSWORD\n  value: ${value}\n`, `- name: DB_PASSWORD\n  value: ${REDACTED}\n`],
+      [`define('DB_PASSWORD', '${value}');`, `define('DB_PASSWORD', '${REDACTED}');`],
+      [`spawn("db", ["--password", "${value}"]);`, `spawn("db", ["--password", "${REDACTED}"]);`],
+      [`  - --password\n  - ${value}\n`, `  - --password\n  - ${REDACTED}\n`],
+      [`db-client --password ${value} --verbose`, `db-client --password ${REDACTED} --verbose`],
+    ]),
     [`export API_TOKEN=${values[4]}`, `export API_TOKEN=${REDACTED}`],
     [`  - POSTGRES_PASSWORD=${listed}`, `  - POSTGRES_PASSWORD=${REDACTED}`],
-  ], [...values, listed]);
+    [`DB_PASSWORD=${equals}`, `DB_PASSWORD=${REDACTED}`],
+  ], [...values, listed, equals, ...dashes]);
   // Placeholders, templates, heredocs, empty lists and YAML anchors stay.
   expectKept([
     "API_KEY=<your-key>",
@@ -646,6 +669,10 @@ test("an env-style value that starts with a symbol is still the value", () => {
     'var API_KEYS={prod:"abcdef",dev:"x"};',
     'export const DEFAULT_TOKEN_OPTIONS={expiresIn:3600,algorithm:"HS256"};',
     "TOKEN_LIST=[alpha, beta]",
+    // The next option of a command is no value.
+    "db-client --password --no-cache --token -v build",
+    "  - --password\n  - --config-dir=/etc/app\n",
+    'spawn("java", ["--keystore-password", "-Dapp.profiles.active=prod"]);',
     "e.CONNECTION_TOKEN_CHARS=[...e.HTAB,...e.SP,33,34,35];",
   ]);
 });
@@ -841,13 +868,62 @@ test("512 KB is scanned well inside the time limit, hostile shapes included", (t
     ["quotes and blanks", fill(`"a"${" ".repeat(150)}`)],
     ["pass and nothing", fill("pass: ")],
     ["reference pieces", fill("password=\"#{${{a}{}%s<%$(\"\n")],
+    ["names in a list", fill('"password", ')],
+    ["names and nothing else", fill("password ")],
+    ["names that fall back", fill('password ?? "')],
+    ["defaults with no end", fill("${password:-")],
+    ["name fields", fill("name: password\n")],
+    ["name fields of JSON", fill('{"name":"password",')],
+    ["blocks with no end", fill("password {")],
+    ["names over fields", fill("password:\n  a: b\n  c: d\n")],
+    ["a name before blanks", fill(`password${" ".repeat(500)}`)],
+    ["a name before line breaks", fill(`password${"\n".repeat(500)}`)],
+    ["Secret manifests", fill("kind: Secret\ndata:\n  a: bcdefgh1\n")],
+    ["quoted words after a name", fill("password 'x' ")],
+    ["dash words after a name", fill("--password -b1C2d3E4f5 ")],
+    ["machine entries", fill("machine a login b password ")],
+    ["lists of numbers", fill("[1,2,3,4,5,6,7,8,9,")],
+    ["calls with no argument", fill("setPassword(")],
+    ["calls with many", fill('setPassword("a","b",')],
+    ["pairs", fill('auth=("a",')],
+    ["statements", fill("create user a identified by ")],
+    ["pipes", fill("echo abc | ")],
+    ["words of a wallet", fill("mnemonic: abc abc abc ")],
+    ["sentences", fill("password is login: a / ")],
+    ["command words", fill("htpasswd -b docker login vault login mongo -p ")],
+    ["options of a password", fill("-pass pass:")],
+    ["rows of a table", fill("| password | x |\n|---|---|\n")],
+    ["cells with no end", fill("| password ")],
+    ["rows of a CSV file", fill("password,b\nx1234567,c\n")],
+    ["INSERT with no end", fill("INSERT INTO t (password) VALUES (")],
+    ["INSERT with an open string", fill("INSERT INTO t (a, password) VALUES ('a', '")],
+    ["rows of an INSERT", `INSERT INTO t (password) VALUES ${fill("('a'), ")}`],
+    ["rows of a COPY", fill("COPY t (a, password) FROM stdin;\nx\tabcd1234\n")],
+    ["call arguments with no end", fill("mysqli_real_connect(a,")],
+    ["call arguments in brackets", fill('jwt.sign({ a: "b", ')],
+    ["addresses of a MySQL server", fill("@tcp(")],
+    ["labels", fill("**password:** ,,,,,,")],
+    ["labels of HTML", fill("password</td>\n<td ")],
+    ["declarations", fill("password { get; ")],
+    ["fields before a name", fill('"value": "x", "name": "password", ')],
+    ["hashed values", fill("password = a.b.md5(")],
+    ["lines of settings", fill("\nusername a password ")],
+    ["hosts and names", fill("\na.b:25 x:")],
+    ["users of chpasswd", fill("chpasswd <<E\na:abcd1234\n")],
+    ["words of a sign-in", fill("log in with admin:")],
+    ["words of other languages", fill("contrase\u00f1a: ")],
+    ["user names and no password", fill("curl -u admin ")],
+    ["commands in a list", fill('"mysql", ')],
+    ["literals of a Secret", fill("--from-literal=a=")],
   ];
   redactForEgress(realistic.slice(0, 64 * 1024)); // Warm the code paths so the first measurement is not compile time.
   for (const [name, input] of shapes) {
     assert.ok(input.length >= INPUT_LIMIT);
-    const started = performance.now();
+    // CPU time: on a busy computer the clock measures the other programs too.
+    const started = process.cpuUsage();
     const report = redactForEgress(input);
-    const elapsed = performance.now() - started;
+    const used = process.cpuUsage(started);
+    const elapsed = (used.user + used.system) / 1000;
     t.diagnostic(`${name}: ${elapsed.toFixed(1)} ms for ${input.length} characters, ${report.count} redactions`);
     assert.ok(elapsed < 1500, `${name} took ${elapsed.toFixed(0)} ms`);
     assert.ok(report.kinds.fallback === undefined, `${name} fell back to redacting everything`);
@@ -932,4 +1008,374 @@ test("URL-encoded base64 signatures, sig/signature keys, new KEY_QUALIFIERS, upp
   assert.equal(redactForEgress(`DB_PASSWORD=${slashShort}`).text, `DB_PASSWORD=${REDACTED}`);
   assert.equal(redactForEgress("SSL_KEY=/etc/ssl/certs/ca.pem").text, "SSL_KEY=/etc/ssl/certs/ca.pem");
   assert.equal(redactForEgress("AUTH_KEY=/usr/local/share/app/config.json").text, "AUTH_KEY=/usr/local/share/app/config.json");
+});
+
+test("a password that stands beside its name is redacted: arguments, defaults, name and value fields, calls and commands", () => {
+  const rng = seeded(0x00c0ffb1);
+  const strong = mixed(rng, 18);
+  // What people type: a word and digits, which no rule about randomness finds.
+  const weak = [pick(rng, UPPER, 1), pick(rng, LOWER, 6), pick(rng, DIGITS, 4)].join("");
+  for (const p of [strong, weak]) {
+    const shapes: readonly ((value: string) => string)[] = [
+      // The argument after the name.
+      (v) => `define('DB_PASSWORD', '${v}');`,
+      (v) => `define( "DB_PASSWORD", "${v}" );`,
+      (v) => `pw = os.getenv("DB_PASSWORD", "${v}")`,
+      (v) => `password = config.get("db_password", default="${v}")`,
+      (v) => `props.put("password", "${v}");`,
+      (v) => `fetch(:db_password, "${v}")`,
+      (v) => `args: ["--password", "${v}"]`,
+      (v) => `args:\n  - --password\n  - ${v}\n`,
+      // What a variable falls back to.
+      (v) => `const pw = process.env.DB_PW ?? "${v}";`,
+      (v) => `password: process.env.DB_PASSWORD || "${v}",`,
+      (v) => `$pw = getenv('DB_PASSWORD') ?: '${v}';`,
+      (v) => `pw = os.environ.get("DB_PASSWORD") or "${v}"`,
+      (v) => `let pw = env::var("DB_PASSWORD").unwrap_or("${v}".into());`,
+      (v) => `password: {{ db_password | default('${v}') }}`,
+      (v) => `password: {{ default "${v}" .Values.db.password }}`,
+      (v) => `spring.datasource.password=\${DB_PASSWORD:${v}}`,
+      (v) => `DB_PASSWORD="\${DB_PASSWORD:-${v}}"`,
+      (v) => `      POSTGRES_PASSWORD: \${POSTGRES_PASSWORD:-${v}}`,
+      (v) => `password: \${oc.env:DB_PASSWORD,${v}}`,
+      (v) => `if (password === "${v}") return true;`,
+      // A name and its value in two fields.
+      (v) => `- name: DB_PASSWORD\n  value: "${v}"\n`,
+      (v) => `+            - name: DB_PASSWORD\n+              value: ${v}\n`,
+      (v) => `{"name":"DB_PASSWORD","value":"${v}"}`,
+      (v) => `{"name": "DB_PASSWORD", "slotSetting": false, "value": "${v}"}`,
+      (v) => `[{"ParameterKey": "DBPassword", "ParameterValue": "${v}"}]`,
+      (v) => `variable "db_password" {\n  type      = string\n  sensitive = true\n  default   = "${v}"\n}`,
+      (v) => `DB_PASSWORD:\n  description: what the app signs in with\n  value: ${v}\n`,
+      // A call named for it.
+      (v) => `.password("${v}")`,
+      (v) => `ds.setPassword("${v}");`,
+      (v) => `client.WithPassword("${v}")`,
+      (v) => `cy.get("#password").type("${v}")`,
+      (v) => `await page.fill("#password", "${v}");`,
+      (v) => `driver.find_element(By.ID, "password").send_keys("${v}")`,
+      // A user name, then a password.
+      (v) => `requests.get(url, auth=("admin", "${v}"))`,
+      (v) => `HTTPBasicAuth("admin", "${v}")`,
+      (v) => `await login("admin", "${v}")`,
+      (v) => `jdbc:oracle:thin:scott/${v}@//db:1521/x`,
+      (v) => `sqlplus scott/${v}@db`,
+      // The word after the name.
+      (v) => `ENV DB_PASSWORD ${v}`,
+      (v) => `aws configure set aws_secret_access_key ${v}`,
+      (v) => `requirepass ${v}`,
+      (v) => `machine api.example.test login app password ${v}`,
+      (v) => `machine api.example.test\n  login app\n  password ${v}\n`,
+      (v) => `CREATE USER app WITH PASSWORD '${v}';`,
+      (v) => `CREATE USER 'app'@'%' IDENTIFIED BY '${v}';`,
+      (v) => `ALTER ROLE app PASSWORD '${v}';`,
+      // Commands.
+      (v) => `mongosh -u admin -p ${v} db`,
+      (v) => `sqlcmd -S db -U sa -P ${v}`,
+      (v) => `ldapsearch -D cn=admin -w ${v}`,
+      (v) => `htpasswd -b users admin ${v}`,
+      (v) => `htpasswd -nb admin ${v}`,
+      (v) => `az login -u app -p ${v}`,
+      (v) => `openssl rsa -passin pass:${v} -in key.pem`,
+      (v) => `echo "${v}" | docker login --username app --password-stdin`,
+      (v) => `echo "root:${v}" | chpasswd`,
+      (v) => `ConvertTo-SecureString "${v}" -AsPlainText -Force`,
+      (v) => `keytool -storepass ${v} -keypass ${v}`,
+      // A declaration with a type, and what stands for `=` elsewhere.
+      (v) => `var password string = "${v}"`,
+      (v) => `const PASSWORD: &str = "${v}";`,
+      (v) => `const PASSWORD: &'static str = "${v}";`,
+      (v) => `static const char password[] = "${v}";`,
+      (v) => `public string Password { get; set; } = "${v}";`,
+      (v) => `Dim password As String = "${v}"`,
+      (v) => `param adminPassword string = '${v}'`,
+      (v) => `password <- "${v}"`,
+      (v) => `DB_PASSWORD ?= ${v}`,
+      (v) => `password: &db_password ${v}`,
+      (v) => `#define DB_PASSWORD "${v}"`,
+      (v) => `(setq password "${v}")`,
+      (v) => `{password, "${v}"}`,
+      (v) => `    password { "${v}" }`,
+      (v) => `"{\\\"password\\\":\\\"${v}\\\"}"`,
+      // The value first, and then its name.
+      (v) => `{"value": "${v}", "name": "DB_PASSWORD"}`,
+      (v) => `{ "Value": "${v}", "Type": "SecureString", "Key": "MasterPassword" }`,
+      (v) => `env:\n  - value: ${v}\n    name: DB_PASSWORD\n`,
+      // A label in Markdown and in HTML.
+      (v) => `- **Password:** ${v}`,
+      (v) => `**Password**: \`${v}\``,
+      (v) => `Password: **${v}**`,
+      (v) => `<b>Password:</b> ${v}<br>`,
+      (v) => `<tr><td>Password</td>\n  <td><code>${v}</code></td></tr>`,
+      (v) => `<AdministratorPassword>\n  <Value>${v}</Value>\n  <PlainText>true</PlainText>\n</AdministratorPassword>`,
+      // A call that hashes it on the way.
+      (v) => `UPDATE users SET password = MD5('${v}') WHERE id = 1;`,
+      (v) => `'password' => Hash::make('${v}'),`,
+      (v) => `password: await bcrypt.hash("${v}", 10),`,
+      (v) => `password: "{{ '${v}' | password_hash('sha512') }}"`,
+      (v) => `SET PASSWORD FOR 'app'@'%' = '${v}';`,
+      (v) => `SELECT crypt('${v}', gen_salt('bf'));`,
+      (v) => `EXEC sp_addlogin 'app', '${v}';`,
+      // Fields a test fills in.
+      (v) => `await user.type(screen.getByLabelText(/password/i), "${v}");`,
+      (v) => `await page.getByLabel(/password/i).fill("${v}");`,
+      (v) => `fill_in "Password", with: "${v}"`,
+      (v) => `passwordInput.sendKeys("${v}");`,
+      (v) => `fireEvent.change(passwordInput, { target: { value: "${v}" } });`,
+      // Short names of the same thing.
+      (v) => `pw: ${v}`,
+      (v) => `rootpw ${v}`,
+      (v) => `binddn_passwd ${v};`,
+      (v) => `psk="${v}"`,
+      (v) => `userpass: ${v}`,
+    ];
+    expectRedacted(shapes.map((shape): [string, string] => [shape(p), shape(REDACTED)]), [p]);
+  }
+});
+
+test("a password whose name heads its column or opens its row is redacted: tables, CSV files, INSERT and COPY", () => {
+  const rng = seeded(0x00c0ffb5);
+  const strong = mixed(rng, 18);
+  const weak = [pick(rng, UPPER, 1), pick(rng, LOWER, 6), pick(rng, DIGITS, 4)].join("");
+  for (const p of [strong, weak]) {
+    const shapes: readonly ((value: string) => string)[] = [
+      (v) => `| Password | ${v} |`,
+      (v) => `| **Admin password** | \`${v}\` |`,
+      (v) => `| Name | Value |\n|---|---|\n| DB_PASSWORD | ${v} |\n`,
+      (v) => `| Variable | What it is | Default |\n| :--- | :--- | ---: |\n| \`DB_PASSWORD\` | of the database | \`${v}\` |\n`,
+      (v) => `+| Environment | User | Password |\n+|---|---|---|\n+| staging | admin | ${v} |\n+| preview | guest | ${v} (until Friday) |\n`,
+      (v) => `User | Password\n--- | ---\nadmin | ${v}\n`,
+      (v) => `email,password,role\nana@example,${v},admin\nbo@example,"${v}",member\n`,
+      (v) => `name;pwd\nadmin;${v}\n`,
+      (v) => `INSERT INTO users (email, password) VALUES ('ana', '${v}');`,
+      (v) => `INSERT INTO "users" ("id", "bio", "password", "role")\nVALUES\n  (1, 'likes (tea), it''s true', '${v}', 'admin'),\n  (2, NULL, '${v}', 'member');`,
+      (v) => `+INSERT INTO users (name, password) VALUES ('ana', crypt('${v}', gen_salt('bf'))), ('bo', MD5('${v}'));`,
+      (v) => `COPY public.users (id, email, password) FROM stdin;\n1\tana\t${v}\n2\tbo\t${v}\n\\.\n`,
+    ];
+    expectRedacted(shapes.map((shape): [string, string] => [shape(p), shape(REDACTED)]), [p]);
+  }
+  expectKept([
+    "| Name | Type | Description |\n|---|---|---|\n| password | string | The password of the person |\n| token | string(64) | Sent in a header |\n",
+    "| Variable | Default |\n|---|---|\n| `PASSWORD_MIN_LENGTH` | 12 |\n| `DB_PASSWORD` | none |\n| `SESSION_SECRET` | *required* |\n",
+    "| password | varchar(255) | not null |",
+    "| password | min:12 | Argon2id |",
+    "| Password | Token |\n|---|---|\n| sha256 | HS256 |\n",
+    '  | "password"\n  | "passkey2024";',
+    "  | grep password | base64 -d | head -n1",
+    "id,email,password\n",
+    "  host, user, password,\n  port, base1234, extra9876,\n",
+    "SELECT id, email, password FROM users WHERE id = 'user-1234';",
+    "INSERT INTO users (email, password) VALUES ($1, $2)",
+    "INSERT INTO users (email, password) VALUES (:email, :password), ('${email}', '${hash}')",
+    "INSERT INTO sessions (id, session_key, started_at) VALUES ('ws_1', 'sess_1', '2026-01-01');",
+    "COPY users (id, password) FROM stdin;\n1\t\\N\n\\.\n",
+  ]);
+});
+
+test("a password that a call or a line of settings takes by its place is redacted", () => {
+  const rng = seeded(0x00c0ffb6);
+  const strong = mixed(rng, 18);
+  const weak = [pick(rng, UPPER, 1), pick(rng, LOWER, 6), pick(rng, DIGITS, 4)].join("");
+  for (const p of [strong, weak]) {
+    const shapes: readonly ((value: string) => string)[] = [
+      (v) => `$c = mysqli_connect("localhost", "app", "${v}", "shop");`,
+      (v) => `$c = new mysqli("localhost", "app", "${v}", "shop");`,
+      (v) => `$db = new PDO('mysql:host=db;dbname=shop', 'app', '${v}');`,
+      (v) => `Connection c = DriverManager.getConnection(url(host, 5432), "app", "${v}");`,
+      (v) => `my $dbh = DBI->connect("dbi:mysql:shop", "app", "${v}");`,
+      (v) => `pymysql.connect("db", "app", "${v}", "shop")`,
+      (v) => `User.objects.create_superuser('admin', 'admin', '${v}')`,
+      (v) => `sql.Open("mysql", "app:${v}@tcp(db:3306)/shop")`,
+      (v) => `const t = jwt.sign({ id: user.id, name: "a, b" }, "${v}");`,
+      (v) => `crypto.createHmac("sha256", "${v}")`,
+      (v) => `const hash = await bcrypt.hash("${v}", 10);`,
+      (v) => `ks.load(in, "${v}".toCharArray());`,
+      (v) => `username admin privilege 15 password 0 ${v}`,
+      (v) => `enable secret ${v}`,
+      (v) => `snmp-server community ${v} RO`,
+      (v) => `  user admin insecure-password ${v}`,
+      (v) => `[smtp.example.test]:587 app:${v}`,
+      (v) => `net use Z: \\\\files\\share /user:corp\\app ${v}`,
+      (v) => `expect "assword:"\nsend "${v}\\r"`,
+      (v) => `child.expect('assword')\nchild.sendline('${v}')`,
+      (v) => `chpasswd:\n  list: |\n    root:${v}\n    app:${v}\n`,
+      (v) => `chpasswd <<EOF\nroot:${v}\nEOF\n`,
+      (v) => `test: ["CMD", "mysqladmin", "ping", "-uroot", "-p${v}"]`,
+      (v) => `kubectl create secret generic app --from-literal=db=${v} --from-literal='api=${v}'`,
+    ];
+    expectRedacted(shapes.map((shape): [string, string] => [shape(p), shape(REDACTED)]), [p]);
+  }
+  expectKept([
+    "mysqli_connect($host, $user, $password, $db)",
+    'new PDO($dsn, "app", getenv("DB_PASSWORD"))',
+    "DriverManager.getConnection(url, user, password)",
+    'mysqli_connect("localhost", "app", "", "shop")',
+    "jwt.verify(token, publicKey)",
+    "jwt.sign(payload, process.env.JWT_SECRET)",
+    'createHmac("sha256", key).update("user-1234")',
+    'bcrypt.compare(password, "hash")',
+    'auth_pass = openssl.encrypt("AES-128-CBC", key, nil, pass)',
+    "enable password encryption",
+    "username admin password required",
+    "snmp-server community public RO",
+    "localhost:5432 name:value1234",
+    'token_data["client_assertion_type"] = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"',
+    'aws cognito-idp admin-update-user-attributes --user-attributes Name="custom:CustomAttr1",Value="Purple"',
+    "main.ts:25:3 error:TS2345",
+    "net use Z: /delete",
+    "chpasswd:\n  expire: false\n",
+    'test: ["CMD", "mysqladmin", "ping", "-p$$MYSQL_ROOT_PASSWORD"]',
+    "kubectl create secret generic app --from-literal=username=admin",
+    "kubectl create configmap app --from-literal=region=eu-west-1",
+  ]);
+});
+
+test("a password that a comment or a sentence gives away is redacted, and sentences about passwords stay", () => {
+  const rng = seeded(0x00c0ffb2);
+  const p = [pick(rng, UPPER, 1), pick(rng, LOWER, 6), pick(rng, DIGITS, 4), "!"].join("");
+  const words = Array.from({ length: 12 }, () => pick(rng, LOWER, 5)).join(" ");
+  expectRedacted([
+    [`# staging login: admin / ${p}`, `# staging login: admin / ${REDACTED}`],
+    [`The staging password is ${p} until Friday.`, `The staging password is ${REDACTED} until Friday.`],
+    [`// password -> ${p}`, `// password -> ${REDACTED}`],
+    [`Log in as admin with password ${p}`, `Log in as admin with password ${REDACTED}`],
+    [`I set the staging password to ${p} for now.`, `I set the staging password to ${REDACTED} for now.`],
+    [`# test account: admin:${p}`, `# test account: admin:${REDACTED}`],
+    [`The credentials are admin:${p}`, `The credentials are admin:${REDACTED}`],
+    [`Sign in to staging (admin / ${p}).`, `Sign in to staging (admin / ${REDACTED}).`],
+    [`Use \`admin\` / \`${p}\` to sign in.`, `Use \`admin\` / \`${REDACTED}\` to sign in.`],
+    ...["Passwort: ", "Kennwort: ", "contrase\u00f1a: ", "mot_de_passe = ", "senha=", "has\u0142o: ", "\u043f\u0430\u0440\u043e\u043b\u044c: ", "\u5bc6\u7801\uff1a",
+      "\u30d1\u30b9\u30ef\u30fc\u30c9: ", "\ube44\ubc00\ubc88\ud638: ", "m\u1eadt kh\u1ea9u: ", "\u015fifre: "].map((label): [string, string] => [`${label}${p}`, `${label}${REDACTED}`]),
+    [`MNEMONIC="${words}"`, `MNEMONIC="${REDACTED}"`],
+    [`seed phrase: ${words}`, `seed phrase: ${REDACTED}`],
+  ], [p, words]);
+  expectKept([
+    "The password is stored as a bcrypt-hashed string.",
+    "The password is base64-encoded before it is sent.",
+    "Your password is required. Ask the owner for it.",
+    "The password was changed on 2026-11-20.",
+    "The token is sent in the header, and the password is never logged.",
+    "user: the person who signs in / the owner of the workspace",
+    "Each group identified by `key` has its own queue, and a user is identified by their id.",
+    "Unwrap the pass `--timeout` option, then pass \"--verbose\" on.",
+    "Sign in with password authentication, or with password-less login.",
+    "Set the password to a value of your own.",
+    "Log in as the owner: admin or member.",
+    "import type { user } from types:UserResponse2",
+    "Use `Button` / `ButtonV2Props` in the form.",
+    "Passwort: mindestens 12 Zeichen",
+    "contrase\u00f1a: obligatoria",
+    "\u5bc6\u7801\uff1a\u8bf7\u8f93\u5165",
+    "**Password:** at least 12 characters",
+    "**Password**: string, 12 to 64 characters",
+    "<td>Password</td><td>string</td>",
+    "Read `password` and then &#x2014; the token.",
+  ]);
+});
+
+test("every value in a Kubernetes Secret is redacted, and other manifests stay", () => {
+  const rng = seeded(0x00c0ffb3);
+  const a = mixed(rng, 20);
+  const b = [pick(rng, LOWER, 7), pick(rng, DIGITS, 2)].join("");
+  const secret = (x: string, y: string): string =>
+    `apiVersion: v1\nkind: Secret\nmetadata:\n  name: app\nstringData:\n  username: admin\n  db: ${x}\n  region: "${y}"\n`;
+  const plain = "---\nkind: ConfigMap\ndata:\n  db: postgres01\n  region: eu-west-1\n";
+  expectRedacted([[secret(a, b) + plain, secret(REDACTED, REDACTED) + plain], [plain + `---\n${secret(a, b)}`, plain + `---\n${secret(REDACTED, REDACTED)}`]], [a, b]);
+});
+
+test("tokens of Airtable, Sentry and Buildkite, an encrypted JWT and the bytes of a wallet key are redacted", () => {
+  const rng = seeded(0x00c0ffb4);
+  const part = (length: number): string => mixed(rng, length, BASE64URL);
+  const airtable = j("pa", "t", mixed(rng, 14), ".", pick(rng, HEX, 64));
+  const sentry = j("sntr", "yu_", pick(rng, HEX, 64));
+  const buildkite = j("bk", "ua_", pick(rng, HEX, 40));
+  const wandb = pick(rng, HEX, 40);
+  const jwe = [Buffer.from('{"alg":"RSA-OAEP","enc":"A256GCM"}').toString("base64url"), part(86), part(16), part(60), part(22)].join(".");
+  const bytes = Array.from({ length: 64 }, (_, k) => (k * 37 + 11) % 256).join(",");
+  expectRedacted([
+    [`"${airtable}"`, `"${REDACTED}"`],
+    [`"${sentry}"`, `"${REDACTED}"`],
+    [`"${buildkite}"`, `"${REDACTED}"`],
+    [`wandb login ${wandb}`, `wandb login ${REDACTED}`],
+    [`"${jwe}"`, `"${REDACTED}"`],
+    [`[${bytes}]`, `[${REDACTED}]`],
+  ], [airtable, sentry, buildkite, wandb, ...jwe.split(".")]);
+  // An image, a table of numbers and a list of ids are no key.
+  expectKept([`const table = [${bytes}];`, `[${Array.from({ length: 64 }, () => 7).join(",")}]`]);
+});
+
+test("code that names a password without holding one still reaches the model", () => {
+  expectKept([
+    "password = getPassword()",
+    "password: string",
+    "password?: string;",
+    "PASSWORD_MIN_LENGTH = 12",
+    "const PASSWORD_MIN_LENGTH = 12;",
+    "  PASSWORD==expected_password",
+    'PASSWORD=="$OTHER"',
+    'spawn("db", ["--password", "-v", "--token", "--level=2"]);',
+    'password: "<your password>"',
+    'password = "changeme"',
+    // Lists of names.
+    'const FIELDS = ["password", "username", "token"];',
+    'pick(user, "password", "token")',
+    'delete headers["authorization"], headers["cookie"];',
+    'select("password", "created_at")',
+    // Calls that read a secret, or say something about one.
+    'getPassword("db")',
+    'const pw = await vault.readSecret("payments-db");',
+    'getenv("DB_PASSWORD")',
+    'os.environ["DB_PASSWORD"]',
+    'setError("password", "Too short")',
+    'form.setError("password", { message: "Too short" });',
+    'expect(validatePassword("short")).toBe(false);',
+    'label("Password", "Repeat it")',
+    'input.setAttribute("type", "password");',
+    'params["password"].required = true;',
+    // A name beside a name, a type or a lookup.
+    "env:\n  - name: DB_PASSWORD\n    valueFrom:\n      secretKeyRef:\n        name: app-db\n        key: password\n",
+    '{"name": "DB_PASSWORD", "valueFrom": "arn:aws:ssm:eu-west-1:1:parameter/db"}',
+    "- name: DB_PASSWORD\n  value: $(DB_PASSWORD)\n",
+    "- ParameterKey: DBPassword\n  ParameterValue: !Ref DBPassword\n",
+    "- name: password\n  type: string\n  required: true\n",
+    'variable "db_password" {\n  type      = string\n  sensitive = true\n}',
+    'variable "db_password" {\n  default = ""\n}',
+    "const token = process.env.API_TOKEN ?? readToken();",
+    'const token = process.env.API_TOKEN ?? "";',
+    "${DB_PASSWORD:?set the password}",
+    "${TOKEN:0:8}",
+    "${DB_PASSWORD:-}",
+    'if (kind === "password") return "text";',
+    'if (token === "utf8") next();',
+    // Commands that ask for the password, or whose options mean something else.
+    "mysql -u app -p shop",
+    "mongosh -u admin -p --host db",
+    "docker run -p 8080:80 web",
+    "htpasswd -c users admin",
+    "vault login -method=oidc",
+    "cargo login",
+    "openssl rsa -passin env:KEY_PASSWORD -in key.pem",
+    "-password is required\\n+password is optional",
+    "Set it with the -password option.",
+    'echo "$DOCKER_PASSWORD" | docker login --username app --password-stdin',
+    "CREATE USER app WITH PASSWORD :'password';",
+    "ENV DB_PASSWORD $DB_PASSWORD",
+    'resource "random_password" "db" {\n  length  = 24\n  special = false\n}',
+    "for _, token := range tokens {",
+    // Types, sizes and names of a password, and no value.
+    "var password string",
+    "char password[64];",
+    "fn login(password: &str) -> bool {",
+    "public string Password { get; set; }",
+    "Dim password As String",
+    "#define MAX_PASSWORD_LENGTH 64",
+    '#define LDAP_MODIFY_PASSWD "1.3.6.1.4.1"',
+    'psk = b"\\x00" * 32',
+    "CREATE USER app IDENTIFIED BY RANDOM PASSWORD EXPIRE;",
+    "{ user: dbUser, password: dbPassword2 }",
+    'await user.type(screen.getByLabelText(/password/i), password);',
+    'expect(passwordInput).toHaveAttribute("type", "password");',
+    '{"value": "text", "name": "password"}',
+    "- value: $(DB_PASSWORD)\n  name: DB_PASSWORD\n",
+  ]);
 });

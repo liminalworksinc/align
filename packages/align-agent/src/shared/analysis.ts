@@ -60,8 +60,12 @@ export interface DriftFeedback {
 
 export const RESULTS_PREVIEW = "Derived findings stay on this machine with hosted Align. A local Align server can receive them only if you turn sharing on in your browser. Model checks and excerpts require separate consent. Run `align data-sharing` to review it.";
 
+/** What goes up about files with work signals on or off, and which files count as the agent's (`src/activity.ts`). */
+const FILES_SENT =
+  "for each file the agent changes or claims, Align receives the time and hashes of the repository and the file's path. A file counts when one of the agent's tools changed it, or when it changed while one of the agent's turns was running, so a file you change at that moment counts too. These are plain hashes, because computers in the workspace must get the same value to match files. Someone who can read the workspace's activity and guesses a repository and a path can check the guess.";
+
 export function signalsPreview(enabled: boolean): string {
   return enabled
-    ? "Work signals ON: repo-relative paths of edited files, commit subjects, task labels and the branch name, plus claim labels, go to Align and people who can read the goal, once you also press 'Share file names' for the session in your browser and if the workspace allows it. Run `align data-sharing signals <session> off` to turn it off for a session."
-    : "Work signals OFF: Align can receive file hashes for edits and claims. Add --signals to share paths and labels with people who can read the goal.";
+    ? `Work signals ON: ${FILES_SENT} Repo-relative paths of those files, commit subjects if you also accept the notice about commits, task labels and the branch name, plus claim labels, go to Align and people who can read the goal, once you also press 'Share file names' for the session in your browser and if the workspace allows it. Run \`align data-sharing signals <session> off\` to turn it off for a session.`
+    : `Work signals OFF: ${FILES_SENT} Add --signals to share paths and labels with people who can read the goal.`;
 }

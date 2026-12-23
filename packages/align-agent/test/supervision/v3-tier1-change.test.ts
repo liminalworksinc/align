@@ -659,13 +659,13 @@ test("statement helpers surface honest execution_tier labels and pass isSafeStat
       key: "abc123def456",
     },
     dailyLimitUsd: "5.00",
-    firstAsk: { action: "change", files: 2, bytes: 2048, secretsRemoved: 1, leftOut: 0 },
+    firstAsk: { action: "change", files: 2, bytes: 2048, secretsRemoved: 1, leftOut: 0 }, requestsPerChange: 20,
     executionTier: "patch_worktree",
   });
   assert.equal(isSafeStatement(ruleWithTier.statement), true);
   assert.doesNotMatch(ruleWithTier.statement, /\u2014/);
   assert.match(ruleWithTier.statement, /Anthropic may review and edit this repository\./);
-  assert.match(ruleWithTier.statement, new RegExp(executionTierLabel("patch_worktree").replace(/[()]/g, "\\$&")));
+  assert.match(ruleWithTier.statement, new RegExp(executionTierLabel("patch_worktree").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });
 
 test("validate-changes blocks .gitattributes, .vscode/tasks.json, and .envrc; worktree preview neutralizes arbitrary git filters", () => {

@@ -22,6 +22,7 @@ import { inspectAnalysis, pathMatches, runAnalysis, turnResultsOff } from "../sr
 import { syncOnce } from "../src/sync.ts";
 import { sessionKey } from "../src/keys.ts";
 import { layout, localId } from "../src/shared/layout.ts";
+import { answerCommits } from "../src/shared/commits-notice.ts";
 import { readJson } from "../src/shared/fsx.ts";
 import type { AsksFile, HotState } from "../src/shared/types.ts";
 import { FakeServer } from "./fake-server.ts";
@@ -144,15 +145,13 @@ describe("e2e", () => {
     assert.equal(runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "p2b", prompt: "quiet", cwd }).stdout, "");
 
     // The race: the goals feed delivers v3 before its goal_version directive is polled. The directive must still count
-    // as received (not stale) and be reported applied once the context is at v3.
+    // as received (not stale), and as applied at once: the context is at v3 already.
     const gRace = fake.bumpGoal("ws_acme", "g_ship", { title: "Ship the v2 onboarding flow with SSO and SCIM" });
     runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "p3a", prompt: "go on", cwd });
     await waitFor(() => hot(t, SID)?.goal?.version === 3, 15_000, "feed delivers v3 first");
     runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "p3b", prompt: "go on", cwd });
     const dRace = fake.pushDirective({ ws: "ws_acme", kind: "goal_version", session_keys: [skey], goal: gRace, binding: null });
     await waitFor(() => fake.receipts.some((r) => r.id === dRace.id && r.state === "received"), 5000, "received dRace");
-    await waitFor(() => (hot(t, SID)?.pending_directives || []).includes(dRace.id), 5000, "race directive pending, not stale");
-    runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "p3c", prompt: "next", cwd });
     await waitFor(() => fake.receipts.some((r) => r.id === dRace.id && r.state === "applied"), 5000, "applied after the feed raced it");
 
     // binding_changed: new epoch opens at the next root turn; later usage carries it.
@@ -293,7 +292,7 @@ describe("e2e", () => {
     // In-session bind to a goal that is not the person's own or their team's is refused locally, without claiming an
     // alignment would make it bindable (an alignment moves its sessions by itself).
     const refused = JSON.parse(runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "x3", prompt: "::align bind Someone" }).stdout);
-    assert.match(refused.reason, /isn't a goal you can bind: only your own goals and your team's goals\. If an approved alignment lists this session, Align moves it there by itself\./);
+    assert.match(refused.reason, /you can't share sessions on "Someone else's private plan": it has no team, so only the goal's owner, Sean, can\. Ask Sean to give it a team you are in\. If an approved alignment lists this session, Align moves it there by itself\./);
     assert.doesNotMatch(refused.reason, /needs an approved alignment/);
     void skey;
     await halt();
@@ -416,6 +415,7 @@ describe("e2e", () => {
     const { fake, t } = await world();
     fake.namesApproved = true; // the person allows names in the browser; the hashed folder still never sends them
     await login(t);
+    answerCommits(t.home, "ws_acme", true); // and accepted the notice about commits
     const mkRepo = (name: string) => {
       const dir = path.join(t.root, name);
       fs.mkdirSync(path.join(dir, ".git"), { recursive: true });
@@ -428,11 +428,17 @@ describe("e2e", () => {
     const hashed = mkRepo("infra");
     const on = await runCliAsPerson(t, ["share", "--dir", named, "--workspace", "ws_acme", "--goal", "g_ship", "--signals", "--yes"]);
     assert.equal(on.code, 0, on.stderr);
-    assert.match(on.stdout, /Work signals ON: repo-relative paths of edited files, commit subjects, task labels and the branch name/);
+    assert.match(on.stdout, /Work signals ON: for each file [\s\S]*Repo-relative paths of those files, commit subjects if you also accept the notice about commits, task labels and the branch name/);
     assert.match(on.stdout, /Never sent: prompts, responses, tool input or output\./);
     assert.match(on.stdout, /A local Align server can receive them only if you turn sharing on in your browser/);
     const off = await runCli(t, ["share", "--dir", hashed, "--workspace", "ws_acme", "--goal", "g_ship", "--yes"]);
-    assert.match(off.stdout, /Work signals OFF: Align can receive file hashes for edits and claims/);
+    assert.match(off.stdout, /Work signals OFF: for each file /);
+    for (const said of [on.stdout, off.stdout]) {
+      assert.match(said, /for each file the agent changes or claims, Align receives the time and hashes of the repository and the file's path\./);
+      assert.match(said, /or when it changed while one of the agent's turns was running, so a file you change at that moment counts too\./);
+      assert.match(said, /These are plain hashes, [^.]*\. Someone who can read the workspace's activity and guesses a repository and a path can check the guess\./);
+      assert.doesNotMatch(said, /keyed repo|keyed hash/);
+    }
     assert.match(off.stdout, /A local Align server can receive them only if you turn sharing on in your browser/);
     assert.match((await runCli(t, ["rules"])).stdout, /app +-> +Acme \/ Ship.*work signals on/);
     const { halt } = await startSyncing(t);
@@ -493,7 +499,8 @@ describe("e2e", () => {
     const pv = JSON.parse(runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "x", cwd: repo, prompt: "::align share --dir Ship" }).stdout);
     assert.equal(pv.decision, "block");
     assert.match(pv.reason, /folder share preview/);
-    assert.match(pv.reason, /Work signals OFF: Align can receive file hashes for edits and claims\. Add --signals to share paths and labels with people who can read the goal\./);
+    assert.match(pv.reason, /Work signals OFF: for each file the agent changes or claims, Align receives the time and hashes [^\n]*can check the guess\. Add --signals to share paths and labels with people who can read the goal\./);
+    assert.doesNotMatch(pv.reason, /keyed repo|keyed hash/);
     assert.equal((await runCli(t, ["rules"])).stdout.includes("repo-b"), false);
     const ok = JSON.parse(runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "x2", cwd: repo, prompt: "::align share --dir Ship confirm" }).stdout);
     assert.match(ok.reason, /now shared with Acme/);
@@ -544,7 +551,7 @@ describe("e2e", () => {
     await waitFor(() => fake.receipts.some((r) => r.id === d.id && r.state === "received"), 5000, "received");
     await waitFor(() => hot(t, SID)?.goal?.version === 2, 15_000, "hot v2");
     const delta = JSON.parse(runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "l2", prompt: "next", cwd: repo }).stdout).hookSpecificOutput.additionalContext as string;
-    assert.equal(delta, `[Align] Goal "Ship the v2 onboarding flow" is now v2 (active). New limit: Must not "The two models must not both fit on the GPU at once." No added authority.`);
+    assert.equal(delta, `[Align] Goal "Ship the v2 onboarding flow" is now v2 (active). Changed limit: Must not "The two models must not both fit on the GPU at once." (was "The three models must not all fit on the GPU at once.") The rest of the goal is unchanged. No added authority.`);
     await waitFor(() => fake.receipts.some((r) => r.id === d.id && r.state === "applied"), 5000, "applied");
 
     // The team accepts the open ask on the server: the next pass refetches, the next prompt tells it once.
@@ -555,11 +562,12 @@ describe("e2e", () => {
     assert.ok(told.length <= 300);
     assert.equal(runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "l4", prompt: "go", cwd: repo }).stdout, "");
 
-    // Nothing changed: a 304 that updates only fetched_at.
+    // Nothing changed: a 304 that updates only when it was asked and read.
     const before = asksFile()!;
     await waitFor(() => asksFile()!.fetched_at !== before.fetched_at, 5000, "revalidated");
     const afterRe = asksFile()!;
-    assert.deepEqual({ ...afterRe, fetched_at: "" }, { ...before, fetched_at: "" });
+    assert.ok(afterRe.asked_at! > before.asked_at!);
+    assert.deepEqual({ ...afterRe, fetched_at: "", asked_at: 0 }, { ...before, fetched_at: "", asked_at: 0 });
     assert.ok(fake.log.some((l) => l.path === "/api/v2/workspaces/ws_acme/asks" && l.status === 304), "If-None-Match answered 304");
 
     // `align team` shows what was asked of the person's teams, quoted, under the information-not-instructions line.
@@ -602,7 +610,7 @@ describe("e2e", () => {
     assert.equal(fake.sessionHits(), 0);
     const denied = await runCli(t, ["share", SID.slice(0, 8), "--workspace", "ws_acme", "--goal", "g_theirs", "--yes"]);
     assert.notEqual(denied.code, 0);
-    assert.match(denied.stderr, /isn.t one you can bind: only your own goals and your team.s goals/);
+    assert.match(denied.stderr, /you can't share sessions on "Someone else's private plan": it has no team, so only the goal's owner, Sean, can\. Ask Sean to give it a team you are in\./);
     const ok = await runCli(t, ["share", SID.slice(0, 8), "--workspace", "ws_acme", "--goal", "g_perf", "--alias", "align-repo", "--yes"]);
     assert.equal(ok.code, 0, ok.stderr);
     assert.match(ok.stdout, /is shared/);
@@ -1495,6 +1503,44 @@ test("activity rechecks consent after refresh and retries a rejected name as a h
   }
 });
 
+
+test("file names allowed on this computer and not taken by the server: sync, status and data-sharing say why, until they are", async () => {
+  const { fake, t } = await world();
+  await login(t);
+  const ctx = ctxFor(t);
+  const sid = "names-not-sent", lid = localId("claude-code", sid);
+  try {
+    fs.mkdirSync(path.join(t.root, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(t.root, ".git", "HEAD"), "ref: refs/heads/main\n");
+    runHook(t, "claude", "SessionStart", { session_id: sid, cwd: t.root, source: "startup" });
+    await syncOnce(ctx, { tailBudgetMs: 200 });
+    assert.equal((await runCliAsPerson(t, ["share", sid, "--goal", "g_ship", "--signals", "--yes"])).code, 0);
+    fs.writeFileSync(path.join(t.root, "notes.md"), "words");
+    const said = async () => {
+      record(t.home, lid, [{ t: "edit", p: path.join(t.root, "notes.md"), at: new Date().toISOString(), g: "g_ship", via: "git" }]);
+      const lines = async (command: string) => (await runCli(t, [command])).stdout.split("\n").filter((l) => /^\s*File names:/.test(l)).map((l) => l.trim().replace(/\.$/, ""));
+      const sync = await lines("sync");
+      assert.deepEqual(await lines("status"), sync);
+      assert.deepEqual(await lines("data-sharing"), sync);
+      return sync;
+    };
+    // The web asks as well, and a server that is updated to ask for each send starts again at no.
+    assert.deepEqual(await said(), [`File names: allowed on this computer for 1 shared session, and not sent. Press "Share file names" for it at ${fake.url}/app/w/ws_acme/sessions`]);
+    assert.equal(fake.activity.at(-1)?.path, null);
+    fake.released.delete("activity_names");
+    assert.deepEqual(await said(), ["File names: allowed on this computer for 1 shared session, and not sent, because this Align server does not take file names"]);
+    fake.released.add("activity_names");
+    fake.workSignals.add(getShare(ctx, lid)!.session_key);
+    assert.deepEqual(await said(), []);
+    assert.equal(fake.activity.at(-1)?.path, "notes.md");
+    fake.workSignals.clear();
+    assert.equal((await said()).length, 1);
+    assert.equal((await runCli(t, ["data-sharing", "signals", sid, "off"])).code, 0);
+    assert.deepEqual(await said(), [], "a person who turned them off here is not asked");
+  } finally {
+    ctx.db.close();
+  }
+});
 
 test("path patterns match whole segments at every supported wildcard boundary", () => {
   assert.equal(pathMatches("a/*/sample.ts", "a/group/sample.ts"), true);

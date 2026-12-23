@@ -6,7 +6,7 @@ import {
   decisionAssurance, deviceIdFor, isApprovalAssurance, isApprovalKeyAlg, isAssuranceCompatible, keyAlgFor, verifyDecision,
 } from "./helper.ts";
 import type { VerifiedDecisionPayload } from "./helper.ts";
-import { enrollScope, enrollStatement, isSafeStatement, ruleScope, scopeChallengeId } from "./statement.ts";
+import { contentNonce, enrollScope, enrollStatement, isSafeStatement, ruleScope, scopeChallengeId } from "./statement.ts";
 import type { DecisionScope } from "./statement.ts";
 import { bumpPolicyRev, policyRev, v3Tx } from "./store.ts";
 import type { V3Db } from "./store.ts";
@@ -157,8 +157,9 @@ export async function enroll(db: V3Db, cfg: V3Config, helper: HelperPort): Promi
 // ---- Challenges and decisions ----------------------------------------------------------------------------------
 
 /**
- * Issue and store a challenge for one window. Its id commits to a fresh nonce and to `scope`, which says what the
- * decision is for, so the signature the helper returns cannot be used for anything else. Throws TypeError when the
+ * Issue and store a challenge for one window. Its nonce is fresh and commits to the exact content (`detail`), and its
+ * id commits to that nonce and to `scope`, which says what the decision is for, so the signature the helper returns
+ * cannot be used for anything else, or for other content. Throws TypeError when the
  * input could never be approved: an unknown kind, no valid choice, no scope, or a statement the approval window
  * refuses to show (see isSafeStatement).
  */
@@ -177,11 +178,13 @@ export function createChallenge(db: V3Db, cfg: V3Config, input: {
   const issuedAt = cfg.now();
   const expiresAt = issuedAt + cfg.limits.challengeMs;
   if (!isTime(issuedAt) || !isTime(expiresAt) || expiresAt <= issuedAt) throw new TypeError("createChallenge: the clock or lifetime is not usable");
-  const nonce = randomBytes(16).toString("hex");
+  const salt = randomBytes(16).toString("hex");
+  const nonce = contentNonce(salt, input.detail);
   const challenge: Challenge = Object.freeze({
     v: 1 as const,
     id: scopeChallengeId(nonce, input.scope),
     nonce,
+    salt,
     kind: input.kind,
     issuedAt,
     expiresAt,
@@ -252,12 +255,6 @@ function acceptWith<T>(
           payload.device_id !== target.deviceId || !challenge.choices.includes(payload.decision)) {
         return "decision_invalid";
       }
-      // A software key says which exact content it was shown with, because that text may have come through a file
-      // another program of this user can write. It must be the content this challenge was issued with.
-      if (payload.v === 2 && payload.assurance === "software-key" &&
-          payload.detail_sha256 !== (challenge.detail === undefined ? undefined : sha256Hex(challenge.detail))) {
-        return "decision_invalid";
-      }
       // The stored row is the challenge that was issued. The object passed in must still be that challenge.
       const row = db.prepare("SELECT * FROM v3_challenges WHERE id = ?").get(challenge.id) as ChallengeRow | undefined;
       if (!row || row.kind !== challenge.kind || row.nonce !== challenge.nonce || row.statement_sha256 !== challenge.statementSha256 ||
@@ -308,7 +305,8 @@ async function ask(db: V3Db, cfg: V3Config, helper: HelperPort, input: {
   voidRefused(db, challenge, cfg.now());
   if (outcome?.status === "cancelled") return "decision_cancelled";
   if (outcome?.status === "timeout") return "decision_expired";
-  return currentEnrollment(db) ? "decision_invalid" : "not_enrolled";
+  if (!currentEnrollment(db)) return "not_enrolled";
+  return outcome?.status === "unavailable" && outcome.reason === "no_terminal" ? "no_terminal" : "decision_invalid";
 }
 
 // ---- Rules -----------------------------------------------------------------------------------------------------

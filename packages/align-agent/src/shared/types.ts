@@ -23,6 +23,13 @@ export interface Limit {
   example_within?: string;
 }
 
+/** A limit as a session remembers it. Files written before the kind was kept have no `type`. */
+export interface SeenLimit {
+  id: string;
+  text: string;
+  type?: Limit["type"];
+}
+
 export interface Goal {
   id: string;
   version: number;
@@ -199,6 +206,12 @@ export interface HoldLatch {
   holds: { goal_id: string; goal_title: string; by: string; reason: string | null; directive_id: string; seq: number; at: string }[];
 }
 
+/** plan-read.json: when the last read of the plan ended, and why the server could not be reached (absent when it could). */
+export interface PlanRead {
+  at: string;
+  error?: string;
+}
+
 export interface AddedText {
   lower_bound?: boolean;
   characters: number;
@@ -230,8 +243,10 @@ export interface InjectedState {
   context_seen?: Record<string, number>;
   /** Related goal id -> its measures (as compared) at that version, so a change note can say what changed. */
   context_measures?: Record<string, string[]>;
-  /** The bound goal's limits (id and text) last put into context, so a version's delta can name a changed limit. */
-  limits_seen?: { id: string; text: string }[];
+  /** The bound goal's title last put into context, so a version's delta can say what it replaces. */
+  title_seen?: string;
+  /** The bound goal's limits last put into context, so a version's delta can name a changed limit. */
+  limits_seen?: SeenLimit[];
   /** The accepted asks of the bound goal's team last put into context (D3); a change is told once as a delta. */
   asks_seen?: { team_id: string; team_name?: string; ids: string[]; member?: boolean };
   /** Before E2E acycle2: limit ids a drift notice was shown for (once per limit per session). No longer read. */
@@ -318,6 +333,8 @@ export interface FeedFile {
   version: string;
   etag: string | null;
   fetched_at: string;
+  /** When the request this answers was sent (epoch ms), so an older answer that arrives later is dropped. */
+  asked_at?: number;
   goals: Goal[];
   due_expectations?: { goal_id: string; measure_id: string; measure_text?: string; due_on: string }[];
   /** The workspace's steering switch (absent from older servers, which means off). */
@@ -353,6 +370,8 @@ export interface AsksFile {
   version: string;
   etag: string | null;
   fetched_at: string;
+  /** When the request this answers was sent (epoch ms), so an older answer that arrives later is dropped. */
+  asked_at?: number;
   asks: Ask[];
   /** Teams whose accepted asks were kept because this machine's sessions count toward one of their goals. */
   followed?: string[];
@@ -399,6 +418,8 @@ export interface MeFile {
   other_workspaces?: { id: string; name: string }[];
   /** Set when this machine signed out (logout, or the server revoked the device), so hooks refuse to share. */
   signed_out?: boolean;
+  /** When the request this answers was sent (epoch ms), so an older answer that arrives later is dropped. */
+  asked_at?: number;
 }
 
 export type SpoolRecord =

@@ -8,6 +8,7 @@ import { initCodexState, parseCodexLine, type CodexFileState } from "../spend/co
 import { CODEX_HOT } from "./hot.ts";
 import { binaryOnPath, stripMatcherGroupHooks, walkFiles } from "./shared/config-editor.ts";
 import { hookCommand } from "./shared/command-hooks.ts";
+import { codexHooksOff } from "./shared/hooks-off.ts";
 import { probeToDoctorCheck, runSyntheticHookProbe } from "./shared/probe.ts";
 import type {
   AdapterDoctorContext,
@@ -96,13 +97,6 @@ export const codexAdapter: HarnessAdapter = {
     lines.push("  Codex will list the new hooks as needing review. Open /hooks in Codex and trust them; Align never writes trust entries.");
     actionsNeeded.push("Codex: open /hooks in Codex and trust the Align hooks (hosted web_search remains outside PreToolUse).");
 
-    const configFile = path.join(ctx.paths.codexHome, "config.toml");
-    if (fs.existsSync(configFile) && /^\s*hooks\s*=\s*false/m.test(fs.readFileSync(configFile, "utf8"))) {
-      const msg = "  Warning: config.toml sets hooks = false under [features]; Codex will not run any hooks until that is removed.";
-      lines.push(msg);
-      warnings.push(msg.trim());
-    }
-
     return {
       harness: "codex",
       changed: res.status === "written",
@@ -150,6 +144,8 @@ export const codexAdapter: HarnessAdapter = {
     return lines;
   },
 
+  hooksOff: (paths) => codexHooksOff(paths.codexHome, path.join(paths.alignHome, "bin", "current", "hook.js")),
+
   async doctor(ctx: AdapterDoctorContext): Promise<DoctorCheck[]> {
     const checks: DoctorCheck[] = [];
     const hooksFile = path.join(ctx.paths.codexHome, "hooks.json");
@@ -168,11 +164,6 @@ export const codexAdapter: HarnessAdapter = {
       });
     } catch {
       checks.push({ level: "fail", name: "codex hooks", detail: `unreadable ${hooksFile}` });
-    }
-
-    const configFile = path.join(ctx.paths.codexHome, "config.toml");
-    if (fs.existsSync(configFile) && /^\s*hooks\s*=\s*false/m.test(fs.readFileSync(configFile, "utf8"))) {
-      checks.push({ level: "warn", name: "codex config.toml", detail: "hooks = false under [features] disables all hooks" });
     }
 
     if (ctx.runSyntheticProbes !== false) {

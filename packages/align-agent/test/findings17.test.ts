@@ -212,7 +212,7 @@ describe("A1-local-2: a commit does not re-credit edits a hook saw", () => {
     // recorded is past).
     await new Promise((r) => setTimeout(r, 5200));
     await sync(t);
-    fs.writeFileSync(cut, "export const b = 3;\n");
+    ranTool(t, B, "Bash", { command: "node gen.mjs" }, () => fs.writeFileSync(cut, "export const b = 3;\n"));
     lastActive(t, B, new Date());
     await sync(t);
     const git = [...rawActs(t.home, A.lid), ...rawActs(t.home, B.lid)].filter((a) => a.via === "git").map((a) => path.basename(a.p!));

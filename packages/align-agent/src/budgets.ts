@@ -47,6 +47,14 @@ export function budgetFailure(status: number, code?: string): string {
   return messages[code ?? ""] ?? (status === 401 ? "Sign in to Align again, then try this command." : status === 403 ? "This action is unavailable to you. Check your access in Align." : "The budget request could not be completed. Try again later.");
 }
 export const budgetMonthLabel = (month: string) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long", year: "numeric" }).format(new Date(`${month}-01T00:00:00Z`));
+/** What a month without a budget says, as Home and the Spend page say it: with the amount of the month before, when that
+ *  month had one. An older server does not say. */
+export function noBudgetWords(team: string, month: string, previous: { month?: unknown; amount_usd_micros?: unknown } | null | undefined): string {
+  const before = previous?.month, micros = previous?.amount_usd_micros;
+  if (typeof before !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(before) || typeof micros !== "number" || !Number.isSafeInteger(micros)) return "No team budget for this month.";
+  const name = (m: string) => budgetMonthLabel(m).split(" ")[0];
+  return `${team} has no budget for ${name(month)}. ${name(before)}'s was $${(micros / 1_000_000).toFixed(2).replace(/\.00$/, "")}.`;
+}
 export const budgetReadLabel = (at: string) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" }).format(new Date(at));
 
 export function requestAmount(value: string | undefined): number {
@@ -58,7 +66,8 @@ export function requestAmount(value: string | undefined): number {
 /** Budget reads use the current access token only: no refresh, retry or lock wait under the sync lock. */
 export const BUDGET_READS_MAX = 120, BUDGET_PASS_MS = 2_000;
 const WINDOW_MS = 5 * 60_000, REFUSAL_MS = 30_000;
-type ObservedBudget = Pick<BudgetSnapshot, "team" | "month" | "as_of" | "effective_budget_usd_micros" | "estimated_spend_usd_micros" | "spend_bound" | "clock_offset_ms">;
+type ObservedBudget = Pick<BudgetSnapshot, "team" | "month" | "as_of" | "effective_budget_usd_micros" | "estimated_spend_usd_micros" | "spend_bound" | "clock_offset_ms"> &
+  { crossings?: { threshold: number; observed_at: string }[] };
 type Share = { local_id: string; workspace_id: string; session_key: string; binding_epoch: string | null };
 type Attribution = { workspace_id: string; session_key: string; epoch_id: string | null; month: string; at: number; team: BudgetSnapshot["team"] | null; refused?: boolean };
 type TeamRead = { at: number; stamp?: string | null; budget: ObservedBudget | null; refused?: boolean };
@@ -66,7 +75,8 @@ const teamFields = (team: BudgetSnapshot["team"]) => ({ id: team.id, name: team.
 function budgetFields(b: ObservedBudget, offset = b.clock_offset_ms ?? 0): ObservedBudget {
   return { team: teamFields(b.team), month: b.month, as_of: b.as_of, clock_offset_ms: offset,
     effective_budget_usd_micros: b.effective_budget_usd_micros, estimated_spend_usd_micros: b.estimated_spend_usd_micros,
-    spend_bound: b.spend_bound };
+    spend_bound: b.spend_bound, ...(Array.isArray(b.crossings) ? { crossings: b.crossings.flatMap((c) => c && typeof c.threshold === "number" &&
+      typeof c.observed_at === "string" && Number.isFinite(Date.parse(c.observed_at)) ? [{ threshold: c.threshold, observed_at: c.observed_at }] : []) } : {}) };
 }
 const teamReads = (home: string) => Object.fromEntries(Object.entries(readJson<Record<string, TeamRead>>(path.join(home, "budgets-cache", "teams.json")) ?? {})
   .map(([key, value]) => [key, { at: value.at, ...(value.stamp !== undefined ? { stamp: value.stamp } : {}), budget: value.budget ? budgetFields(value.budget) : null, ...(value.refused ? { refused: true } : {}) }]));
@@ -104,7 +114,7 @@ function applyFigure(ctx: Ctx, s: Share, attr: Attribution, read: TeamRead, now:
     fetched_at: new Date(read.at).toISOString(), attribution_at: new Date(attr.at).toISOString(), as_of: b.as_of, clock_offset_ms: b.clock_offset_ms ?? 0,
     month: b.month, team: b.team, effective_budget_usd_micros: b.effective_budget_usd_micros,
     estimated_spend_usd_micros: b.estimated_spend_usd_micros, spend_bound: b.spend_bound };
-  snapshot.crossings = observedCrossings(snapshot, cached?.effective_budget_usd_micros === snapshot.effective_budget_usd_micros ? cached : null, now);
+  snapshot.crossings = observedCrossings(snapshot, cached?.effective_budget_usd_micros === snapshot.effective_budget_usd_micros ? cached : null, now, b.crossings);
   writeJsonAtomic(file, snapshot);
 }
 

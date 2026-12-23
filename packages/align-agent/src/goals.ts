@@ -1,7 +1,9 @@
 import type { Ctx } from "./context.ts";
 import { renderEndedShares, renderHot, snapshot } from "./hot.ts";
 import { endSharesWithoutAccess, noticeWorkspacesAdded } from "./share.ts";
-import { api, apiOk, HttpError } from "./api.ts";
+import { api, apiOk, DeviceChanged, HttpError, loadCredentials, NetworkError } from "./api.ts";
+import { tx } from "./db.ts";
+import { clean } from "./shared/envelope.ts";
 import { layout } from "./shared/layout.ts";
 import { readJson, writeJsonAtomic } from "./shared/fsx.ts";
 import type { FeedFile, Goal, MeFile } from "./shared/types.ts";
@@ -10,11 +12,40 @@ export function loadMe(home: string): MeFile | null {
   return readJson<MeFile>(layout.me(home));
 }
 
-export async function refreshMe(ctx: Ctx): Promise<MeFile> {
-  const me = (await apiOk(ctx, "GET", "/api/v2/me")) as MeFile;
+/**
+ * Writes the server's answer to a request sent at `asked`, unless the file already holds the answer to a later one.
+ * Several processes read the server side by side (a hook's pass, a read of the plan, a command), so a slow answer can
+ * arrive after a newer one: written, it would undo a hold, a launch or a workspace that already got here, until the next
+ * pass. Returns what the file holds then. A time ahead of the clock (the clock was set back) counts as no time.
+ */
+export function storeAnswer<T extends { asked_at?: number }>(ctx: Ctx, file: string, asked: number, make: (cur: T | null) => T | null): { stored: boolean; value: T | null } {
+  return tx(ctx.db, () => {
+    const cur = readJson<T>(file);
+    if (cur?.asked_at !== undefined && cur.asked_at > asked && cur.asked_at <= Date.now()) return { stored: false, value: cur };
+    const next = make(cur);
+    if (!next) return { stored: false, value: cur };
+    const value = { ...next, asked_at: asked };
+    writeJsonAtomic(file, value);
+    return { stored: true, value };
+  });
+}
+
+/** The server's answer said it worked and lacks what was asked for: it was cut off, or another page came in its place.
+ *  Stored, it would empty what is cached here, and with the real ETag it would stay empty. */
+const unread = (what: string) => new NetworkError(`the Align server's answer about ${what} could not be read`);
+
+/** `deadline`: when to stop waiting for the server (a time in ms), for a command that has a saved copy to show. */
+export async function refreshMe(ctx: Ctx, deadline?: number): Promise<MeFile> {
+  const asked = Date.now();
+  const device = loadCredentials(ctx.home)?.device_id;
+  const me = (await apiOk(ctx, "GET", "/api/v2/me", { deadline })) as MeFile;
+  if (!Array.isArray(me?.workspaces)) throw unread("your workspaces");
+  const now = loadCredentials(ctx.home);
+  if (!now || now.signed_out || now.device_id !== device) throw new DeviceChanged("this machine's Align pairing changed while its workspaces were read");
   const prev = loadMe(ctx.home);
-  const next: MeFile = { ...me, default_workspace: defaultWorkspace(ctx, me) };
-  writeJsonAtomic(layout.me(ctx.home), next);
+  const { stored, value } = storeAnswer<MeFile>(ctx, layout.me(ctx.home), asked, () => ({ ...me, default_workspace: defaultWorkspace(ctx, me) }));
+  const next = value as MeFile;
+  if (!stored) return next;
   // A workspace this device can no longer reach (its person was removed or left): its shares here end now.
   endSharesWithoutAccess(ctx, next);
   // One this same device could not reach at the last read and can now (given to it when an invite was accepted): said
@@ -64,35 +95,42 @@ export function loadFeed(home: string, ws: string): FeedFile | null {
   return readJson<FeedFile>(layout.feed(home, ws));
 }
 
-export async function refreshFeed(ctx: Ctx, ws: string): Promise<{ changed: boolean; feed: FeedFile | null }> {
+export async function refreshFeed(ctx: Ctx, ws: string, deadline?: number): Promise<{ changed: boolean; feed: FeedFile | null }> {
+  const asked = Date.now();
   const prev = loadFeed(ctx.home, ws);
   const me = loadMe(ctx.home);
   const name = me?.workspaces.find((w) => w.id === ws)?.name || prev?.workspace_name || ws;
-  const r = await api(ctx, "GET", `/api/v2/workspaces/${encodeURIComponent(ws)}/goals`, { headers: prev?.etag ? { "if-none-match": prev.etag } : {} });
+  const r = await api(ctx, "GET", `/api/v2/workspaces/${encodeURIComponent(ws)}/goals`, { headers: prev?.etag ? { "if-none-match": prev.etag } : {}, deadline });
   if (r.status === 304 && prev) {
-    const next = { ...prev, fetched_at: new Date().toISOString() };
-    writeJsonAtomic(layout.feed(ctx.home, ws), next);
-    return { changed: false, feed: next };
+    // Unchanged since `prev`: said of the file only while that is still what it holds.
+    const same = storeAnswer<FeedFile>(ctx, layout.feed(ctx.home, ws), asked, (cur) => (cur?.etag === prev.etag ? { ...cur, fetched_at: new Date().toISOString() } : null));
+    if (same.value) syncSnapshots(ctx, same.value, false);
+    return { changed: false, feed: same.value };
   }
   if (r.status !== 200) throw new HttpError(r.status, r.json?.error ?? null, r.json);
-  const feed: FeedFile = {
+  if (!Array.isArray(r.json?.goals)) throw unread("the workspace's goals");
+  const answer: FeedFile = {
     workspace_id: ws,
     workspace_name: name,
     version: String(r.json?.version ?? ""),
     etag: r.headers.get("etag"),
     fetched_at: new Date().toISOString(),
-    goals: Array.isArray(r.json?.goals) ? (r.json.goals as Goal[]) : [],
+    goals: r.json.goals as Goal[],
     due_expectations: Array.isArray(r.json?.due_expectations) ? r.json.due_expectations : undefined,
     steering: r.json?.steering === "on" ? "on" : "off",
     questions: r.json?.questions === "on" ? "on" : "off",
   };
-  writeJsonAtomic(layout.feed(ctx.home, ws), feed);
-  syncSnapshots(ctx, feed);
-  return { changed: true, feed };
+  const { stored, value: feed } = storeAnswer<FeedFile>(ctx, layout.feed(ctx.home, ws), asked, () => answer);
+  if (feed) syncSnapshots(ctx, feed, stored);
+  return { changed: stored, feed };
 }
 
-/** Bring bound and pending goal snapshots up to the feed's version (never backwards). */
-export function syncSnapshots(ctx: Ctx, feed: FeedFile): void {
+/**
+ * Bring bound and pending goal snapshots up to the feed's version (never backwards). Also when this read changed
+ * nothing: a session shared while another process was reading the goals has its copy from before that read, and no
+ * directive told it of the new version, since it was not shared when that was launched.
+ */
+function syncSnapshots(ctx: Ctx, feed: FeedFile, changed: boolean): void {
   const byId = new Map(feed.goals.map((g) => [g.id, g]));
   const touched = new Set<string>();
   const shares = ctx.db.prepare("SELECT local_id, binding_goal, goal_json FROM shares WHERE workspace_id=? AND binding_goal IS NOT NULL").all(feed.workspace_id) as {
@@ -120,7 +158,7 @@ export function syncSnapshots(ctx: Ctx, feed: FeedFile): void {
     }
   }
   // Every shared session in this workspace re-reads its parents and dependencies from the new feed.
-  const all = ctx.db.prepare("SELECT local_id FROM shares WHERE workspace_id=?").all(feed.workspace_id) as { local_id: string }[];
+  const all = changed ? (ctx.db.prepare("SELECT local_id FROM shares WHERE workspace_id=?").all(feed.workspace_id) as { local_id: string }[]) : [];
   for (const s of all) touched.add(s.local_id);
   for (const lid of touched) renderHot(ctx, lid);
 }
@@ -140,8 +178,9 @@ export function resolveWorkspace(home: string, ref: string | null | undefined): 
 
 export class GoalRefError extends Error {}
 
-/** Resolve a goal by id, or by a unique case-insensitive title prefix among goals in the feed. */
-export function resolveGoal(feed: FeedFile | null, ref: string): Goal {
+/** The goal `ref` names: by id, or by a case-insensitive title or the start of one, when only one goal has it. Null when
+ *  none does. */
+export function findGoal(feed: FeedFile | null, ref: string): Goal | null {
   const goals = feed?.goals || [];
   const byId = goals.find((g) => g.id === ref);
   if (byId) return byId;
@@ -150,6 +189,15 @@ export function resolveGoal(feed: FeedFile | null, ref: string): Goal {
   if (exact.length === 1) return exact[0];
   const prefix = goals.filter((g) => g.title.toLowerCase().startsWith(q));
   if (prefix.length === 1) return prefix[0];
-  if (prefix.length > 1) throw new GoalRefError(`"${ref}" matches ${prefix.length} goals; use the goal id`);
-  throw new GoalRefError(`no goal matches "${ref}" in the cached feed; try \`align goals --refresh\``);
+  if (prefix.length > 1) {
+    const some = prefix.slice(0, 5).map((g) => `"${clean(g.title, 80)}" (${g.id})`);
+    throw new GoalRefError(`"${ref}" matches ${prefix.length} goals: ${some.join(", ")}${prefix.length > some.length ? ", and more" : ""}. Use the id of the one you mean`);
+  }
+  return null;
+}
+
+export function resolveGoal(feed: FeedFile | null, ref: string): Goal {
+  const goal = findGoal(feed, ref);
+  if (!goal) throw new GoalRefError(`no goal matches "${ref}" among the goals saved on this computer; \`align goals\` reads them again`);
+  return goal;
 }

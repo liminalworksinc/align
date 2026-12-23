@@ -71,7 +71,8 @@ Source: https://code.claude.com/docs/en/hooks (markdown at https://code.claude.c
   exits non-zero fires `PostToolUseFailure` though its file was written, and `mv` keeps the source's change time. Hence
   a shell write is decided by its file's content (hashed at `PreToolUse`) on either event, a commit by HEAD's reflog on
   either event, and a call with no verdict by its content evidence at the session's next hook or, a minute on, by the
-  sync pass (A3-local-1, 5, 6). Claude Code runs a hook command through `/bin/sh -c`, so the hook's parent process is
+  sync pass (A3-local-1, 5, 6). A call refused at the prompt leaves the same traces, so what such a call shows is
+  uploaded only when its file last changed before a later hook of the same turn. Claude Code runs a hook command through `/bin/sh -c`, so the hook's parent process is
   that shell, not Claude Code (checked 11-02 with a logging hook): the hook cannot cheaply tell whether its session's
   process is still alive, so liveness is not used.
 - Plugins: a folder in `~/.claude/skills/` "that contains a `.claude-plugin/plugin.json` is a skills-directory plugin"
@@ -79,6 +80,21 @@ Source: https://code.claude.com/docs/en/hooks (markdown at https://code.claude.c
   the settings `hooks` shape. `claude plugin disable <name>@skills-dir` turns it off. Checked with 2.1.309:
   `claude plugin list` shows `align@skills-dir` loaded and its hooks fire. A hook in both settings.json and a plugin
   "runs twice", hence install removes older Align handlers from settings.json.
+- Read 2026-12-22: shell commands arrive as `Bash`, as `PowerShell` (`tool_input.command`; "On Windows without Git Bash
+  ... Claude Code doesn't register the Bash tool at all") and as `Monitor` with a `command`. Align reads all three as
+  shell commands.
+- Read 2026-12-22: a command a skill runs while it loads fires `PreSkillShellCommand` (2.1.332 and later) and never
+  `PreToolUse`. Align does not register it, so a stop does not block it. An older version that finds the name in a
+  settings file "opens each interactive terminal session with a warning dialog", and no page says what it does with an
+  unknown name in a plugin's `hooks/hooks.json`, which is where Align's hooks are.
+- Read 2026-12-22: `onFailure: "block"` (2.1.295 and later) blocks the action when the hook fails or times out. Align
+  does not set it, so a crashed hook lets the call go on.
+- What keeps the plugin from loading, read 2026-12-22 in managed-settings.md, settings.md and plugins/loading.md:
+  `disableAllHooks`; `enabledPlugins` with `"align@skills-dir": false`; and in managed settings
+  `strictPluginOnlyCustomization` with any kind, `strictKnownMarketplaces` without `{ "source": "skills-dir" }`,
+  `blockedMarketplaces` with it, and `allowManagedHooksOnly` unless managed `enabledPlugins` turns the plugin on.
+  `claude plugin disable align@skills-dir` was run with 2.1.357 and writes the `enabledPlugins` form.
+- A cloud session does not read `~/.claude` ("your copies aren't read in the cloud environment"), so Align is not there.
 
 ### Budget warnings at a tool call (2026-11-17)
 
@@ -144,6 +160,16 @@ Source: https://learn.chatgpt.com/docs/hooks (markdown at https://learn.chatgpt.
 - Model-visible hook output defaults to "roughly 2,500 tokens" (`additionalContextLimit`). `timeout` is seconds,
   default 600. `matcher` `"*"` matches everything; UserPromptSubmit ignores matchers.
 - Background hooks: "Finishing a background hook doesn't start a new turn." Align uses no background hooks.
+- Trust, run with Codex 0.179.0 on 2026-12-22 in an isolated home: `hooks/list` calls Align's four hooks `untrusted`
+  after `align install`. Trusting one writes `[hooks.state."<hooks.json>:<event>:<group>:<handler>"]` with
+  `trusted_hash` to `config.toml`; turning one off writes `enabled = false`. Doctor computes the same hash
+  (`src/adapters/shared/hooks-off.ts`) and reads `hooks = false` under `[features]` (older name `codex_hooks`) and
+  `allow_managed_hooks_only` in `requirements.toml`.
+- Release notes 0.166.0 (2026-10-29): a shell call's `cwd` in `PreToolUse` is the folder the command runs in, no longer
+  the session's. So a folder rule is matched on the folder recorded at the session's start.
+- Release notes 0.173.0 (2026-12-02): "Supported synchronous command and MCP tool hooks can set `onFailure` to `block`."
+  Align does not set it.
+- Codex in the cloud "does not support command ... handlers, hooks from local configuration", so Align is not there.
 - Re-read 11-02 (E2E acycle2 A2-local-1). Events now listed: `PreToolUse`, `PermissionRequest`, `PostToolUse`,
   `PreCompact`, `PostCompact`, `UserPromptSubmit`, `SubagentStop`, `Stop`. `PreToolUse` and `PostToolUse` input carry
   `tool_use_id` ("Tool-call id for this invocation"); `PostToolUse` adds `tool_response` ("Tool-specific output ...
@@ -163,11 +189,11 @@ Source: https://learn.chatgpt.com/docs/hooks (markdown at https://learn.chatgpt.
   HEAD's reflog has its subject after the reflog length recorded at `PreToolUse`. No Codex binary or account was
   available here, so these were exercised through the installed `hook.js codex <event>`, as the acycle2 and acycle3
   testers did. A Codex shell write counts when its file's content changed, whatever the command's exit status.
-- Remaining limits of that content evidence (11-03): Codex tells hooks nothing about a refused `apply_patch`, so when
-  the user or a script writes exactly the patch's content between its `PreToolUse` and the session's next hook
+- Remaining limits of that content evidence (11-03, 12-23): Codex tells hooks nothing about a refused `apply_patch`, so
+  when the user or a script writes the patch's content between its `PreToolUse` and a later hook of the same turn
   (usually seconds), it counts; when another change meets it in the same file in that window, neither counts for it
-  (missed credit); a Codex session killed mid-call has no next hook, so its edit is decided by the sync pass within the
-  hour, from content. The rollout records the outcome, but reading it is outside a hook's 300 ms and was not verified
+  (missed credit); a Codex session killed or interrupted mid-call has no later hook in that turn, so its edit counts for
+  the cards and holds on this computer and is never uploaded. The rollout records the outcome, but reading it is outside a hook's 300 ms and was not verified
   here.
 
 ## Codex telemetry
@@ -192,6 +218,16 @@ Sources: https://learn.chatgpt.com/docs/config-file/config-reference.md, https:/
   `session_meta.payload` has `id`, `session_id`, `parent_thread_id`, `source`, `thread_source`
   (`user | subagent | guardian_review`); guardian threads run `codex-auto-review`. Across 78,161 records,
   `cache_write_input_tokens` was always 0 and `total_tokens = input_tokens + output_tokens`.
+- Codex rollouts, read 2026-12-23 in the source of 0.180.0 (`protocol/src/protocol.rs`, `rollout/src/policy.rs`,
+  `core/src/session`):
+  - The speed of a session is `event_msg/thread_settings_applied.thread_settings.service_tier`: `priority` (Fast),
+    `ultrafast`, `flex` or `default`, left out for standard. It is written at the first turn, on a change and on resume;
+    `thread_id` names its owner, also in copied history. Versions around 0.130 do not write it. No usage record names a
+    speed.
+  - A paginated log keeps a typed prompt as `event_msg/item_completed` with `item.type: "UserMessage"` and has no
+    `user_message` event. The user `response_item` lines hold text the app adds too.
+  - An automatic approval review is `raw_response_completed` with `guardian` (0.175.0 and later), under the same response
+    id as in the review's own log.
 - Claude transcripts: user lines carry `promptId`; assistant lines carry `requestId` and repeat usage per content block.
   950 of 1,255 requests had several finalized rows, never with differing usage. Subagent transcripts often never set
   `stop_reason` (154 of 565 requests in 20 files), so unfinalized rows are billed from their last copy after 10 idle
@@ -240,6 +276,16 @@ Sources: https://learn.chatgpt.com/docs/config-file/config-reference.md, https:/
   - `Stop` continue: `{"decision":"continue","reason":...}` (exit 0).
 - The prompt arrives as `lastUserInput` and the model as `modelName`. `PreInvocation` runs before every model call and
   documents no turn id, so each call of a turn is recorded as its own root turn.
+- Subagents have a conversation of their own. The page (read again on 2026-12-22) says of `rootConversationId`: "In a
+  subagent, this is the ID of the top-level conversation it belongs to, so you can treat a conversation and all of its
+  subagents as one unit", equal to `conversationId` otherwise, sent by the app from 2.38.0 and the command line from
+  1.5.22. So the hook reads the session as `rootConversationId` and the subagent as `conversationId`. In an older build a
+  subagent cannot be told apart from a session of its own, and a stop does not reach it.
+- This computer's service knows each conversation as a session of its own. While it runs, a rule, a lock or a message for
+  one session is for the conversation it names, so one for the main conversation does not hold its subagents. One for the
+  repository holds in both.
+- Only the hooks see that field. The log of a subagent is still read as a conversation of its own, so its tokens are not
+  counted with the session it works for.
 - The output contract and field names were read in Antigravity's hook documentation
   (`https://antigravity.google/docs/hooks`) on 2026-12-21 and are covered by tests of the bytes Align writes. They were
   not tried in a running Antigravity.
@@ -249,6 +295,29 @@ Sources: https://learn.chatgpt.com/docs/config-file/config-reference.md, https:/
 
 ## Cursor hooks and metering honesty (verified 2026-12-07)
 
+- New name, announced 2026-11-30 (https://forum.cursor.com/t/cursor-is-now-grok-build/179623): "Cursor becomes the Grok
+  Build desktop app", and Grok Build's terminal app takes the place of Cursor's command line. The desktop app keeps
+  `~/.cursor/hooks.json` and the contract below (https://docs.grok.com/build/agents-window/hooks, read 2026-12-22). Not
+  run here, like the terminal app.
+- The terminal app has a contract of its own (https://docs.grok.com/build/features/hooks), also for hooks from a
+  `.cursor/hooks.json`: camelCase input (`hookEventName`, `sessionId`, `toolName`, `toolInput`) and no
+  `conversation_id`; exit 2 or `{"decision":"deny","reason":...}` blocks a tool call; a blocked prompt is
+  `{"decision":"block","reason":...}`; "For passive events, stdout is ignored". Nothing a hook prints reaches the model.
+  So Align answers a refusal in both spellings with exit 2, prints no other text there and never records a plan version or
+  a notice as told: both stay on the computer. UNKNOWN: whether it reads the file in the home folder (its page names only
+  `.cursor/`), and what a hook gets as `toolName`. Its settings page (https://docs.grok.com/build/settings/reference, read
+  2026-12-23) names the tools `write` and `web_fetch`, and `bash`, `edit`, `read` and `grep` in permission rules. Align's
+  rules read all six.
+- Of the earlier command line, staff wrote on 2026-11-11 that it reads `~/.cursor/hooks.json`, answering a person whose
+  hooks there never ran, and that with `-p` it runs no `stop`, `beforeSubmitPrompt` or `afterAgentResponse`
+  (https://forum.cursor.com/t/177989).
+- On Windows the command line put a byte order mark before the JSON (staff, 2026-08-14,
+  https://forum.cursor.com/t/168407). The hook drops one leading mark for every app.
+- The app can also run the hooks it finds in Claude Code's settings and gives them its own payload
+  (https://docs.grok.com/build/agents-window/reference/third-party-hooks). So the Claude Code route ignores a payload
+  with `conversation_id`, `cursor_version` or `hookEventName`: Cursor's own hooks answer for that conversation.
+- Cloud agents do not run hooks from the home folder ("User-level hooks (`~/.cursor/hooks.json`) are not available in
+  cloud agents"), only those in the repository.
 - Config target: `~/.cursor/hooks.json` (`"version": 1`) and `~/.cursor/mcp.json`.
 - Detection: `~/.cursor/`, `~/Library/Application Support/Cursor` (macOS), `~/.config/Cursor` (Linux), or `cursor` on
   `PATH`.
@@ -267,6 +336,7 @@ Sources: https://learn.chatgpt.com/docs/config-file/config-reference.md, https:/
     hook that allows the prompt prints `{}`. Goal changes, sibling notes and budget notes reach the model after the main
     agent's next tool call, and `applied` is recorded then. Notices to the person and requests are not shown in Cursor.
   - `stop` continue: `{"followup_message":...}` (exit 0).
+- `postToolUse` carries the result as JSON text in `tool_output`; a shell call's has `exitCode`.
   - Read in Cursor's hook documentation (`https://cursor.com/docs/agent/hooks`) on 2026-12-21 and covered by tests of the
     bytes Align writes. Not tried in a running Cursor.
 - Local metering boundary: `partial_unmetered`. Local transcripts under
@@ -276,6 +346,12 @@ Sources: https://learn.chatgpt.com/docs/config-file/config-reference.md, https:/
 
 ## Gemini CLI hooks, MCP, and metering (verified 2026-12-07)
 
+- Who still has it (https://github.com/google-gemini/gemini-cli, read 2026-12-22): "Enterprise Code Assist only", plus
+  paid API and Vertex keys. Free and Google AI Pro and Ultra accounts moved to Antigravity's command line on 2026-06-18.
+  Not run here.
+- A hook that exits with a code other than 0 or 2 is a warning and "the CLI continues", so a crashed hook lets the call go
+  on (`docs/hooks/reference.md`). `hooksConfig.enabled: false` runs no hook, and `hooksConfig.disabled` lists hooks by
+  name (`docs/reference/configuration.md`); doctor reads both.
 - Config target: `~/.gemini/settings.json` (top-level `"hooks"` and optional `"mcpServers.align"`).
 - Disambiguation from Antigravity: detection probes `~/.gemini/settings.json`, `~/.gemini/tmp/`, or `gemini` on `PATH`,
   and never triggers from `~/.gemini/antigravity/` or `~/.gemini/config/` alone. Install never touches `~/.gemini/config/`.
@@ -290,14 +366,24 @@ Sources: https://learn.chatgpt.com/docs/config-file/config-reference.md, https:/
   - `SessionStart` / `BeforeAgent` context injection:
     `{"hookSpecificOutput":{"hookEventName":<event>,"additionalContext":...}}` (capped at 9,000 characters).
   - Default allow: `{}` (exit 0).
+- `AfterTool` carries the result as `tool_response.llmContent`, the text its model reads. For `run_shell_command` that is
+  `Output: <text>`, then lines such as `Exit Code: 1` or `Signal: 9`; an exit code of 0 can be left out. No call id.
+  Covered by tests of these texts, not tried in a running Gemini CLI.
 - MCP registration: `mcpServers.align = { "httpUrl": "<origin>/api/mcp", "oauth": { "enabled": true }, "timeout": 10000 }`.
   Requires a one-time `/mcp auth align` inside Gemini CLI.
 - Local metering: `exact_tokens` from `~/.gemini/tmp/<hash>/chats/*.jsonl` and legacy whole-session `*.json` snapshots
-  (supporting `GEMINI_DATA_DIR` and `GEMINI_CLI_HOME` overrides). Thought tokens are folded into `output_tokens`
+  (supporting `GEMINI_DATA_DIR` and `GEMINI_CLI_HOME` overrides). A subagent's log is `chats/<session id>/<its id>.jsonl`
+  and names its session nowhere else (`chatRecordingService.ts`), so its requests count to the session of the folder. Thought tokens are folded into `output_tokens`
   (consistent with Codex `reasoning_output_tokens`), keyed deterministically by `gemini-cli:<session_id>:<message_id>`.
 
 ## OpenCode plugin adapter (verified 2026-12-07)
 
+- Local only: its sessions cannot be shared, so a team's plan, hold or stop does not reach them.
+- One file serves both versions, as https://opencode.ai/docs/build/plugins/migrate-v1/ describes (read 2026-12-22): the
+  default export has `id`, `server` (OpenCode 1, from 1.18.29) and `setup` (OpenCode 2). "V1 plugin implementations do not
+  run in V2." Version 2 gives `ctx.session.hook("context")`, `ctx.tool.hook("execute.before" | "execute.after")`,
+  `ctx.session.context`, `ctx.session.prompt` and `ctx.event.subscribe`; a turn's end is `session.execution.succeeded`,
+  `.failed` or `.interrupted` (source of 2.6.7). Neither version was run here.
 - Config target: `${XDG_CONFIG_HOME:-~/.config}/opencode/plugins/align.ts` (managed shim re-exporting Align's compiled
   `opencode-plugin.js`) and optional `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.json` remote MCP registration.
 - Enforcement and metering: `hard_fail_closed` via `tool.execute.before` throws and `plugin_reported` metering via

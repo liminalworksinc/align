@@ -67,6 +67,8 @@ const directiveGets = (fake: FakeServer) => fake.log.filter((l) => l.method === 
 describe("E2E findings: server side of the agent", () => {
   test("B1: a regressed cursor moves past stored directives and honours next_cursor; a stop after them is enforced; the count is what was processed", async () => {
     const { fake, t, SID, skey, lid } = await sharedWorld();
+    // The share's own: the goal's version, which a session shared from a terminal has not been told yet.
+    assert.match((await runCli(t, ["sync"])).stdout, /, 1 directives,/);
     for (let i = 0; i < 110; i++) fake.pushDirective({ ws: "ws_acme", kind: i % 2 ? "resume" : "stop", session_keys: [skey], goal: null, binding: null });
     const first = await runCli(t, ["sync"]);
     assert.equal(first.code, 0, first.stderr);
@@ -101,7 +103,7 @@ describe("E2E findings: server side of the agent", () => {
     fake.setOffline(true);
     const down = await runCli(t, ["sync"]);
     assert.equal(down.code, 1, down.stdout);
-    assert.match(down.stderr, new RegExp(`align: could not reach the Align server at ${fake.url.replace(/[.]/g, "\\.")} \\(`));
+    assert.match(down.stderr, new RegExp(`align: could not reach the Align server at ${fake.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`));
     assert.match(down.stderr, /stay on this machine; the next sync retries/);
     const status = await runCli(t, ["status"]);
     assert.match(status.stdout, /Server: {5}unreachable since .*: could not reach the Align server at http:\/\/127\.0\.0\.1:\d+/);
@@ -186,7 +188,7 @@ describe("E2E findings: server side of the agent", () => {
     // `align stop-sharing` still stops sharing, but the stop holds (LIM-2441): still blocked, and said so.
     const unshare = await runCli(t, ["stop-sharing", id8]);
     assert.equal(unshare.code, 0);
-    assert.match(unshare.stdout, new RegExp(`Session ${id8.replace(/[-]/g, "\\-")} stays stopped`));
+    assert.match(unshare.stdout, new RegExp(`Session ${id8} stays stopped`));
     assert.equal(json(runHook(t, "claude", "PreToolUse", { session_id: SID, tool_name: "Bash", cwd }).stdout).hookSpecificOutput.permissionDecision, "deny");
   });
 
@@ -493,7 +495,7 @@ describe("E2E findings: install, Node, warnings", () => {
     assert.equal(r.code, 1);
     assert.equal(r.stdout, "");
     assert.equal(r.stderr.trim().split("\n").length, 1, r.stderr);
-    assert.match(r.stderr, new RegExp(`^align: Align needs Node 24 or later, and .* is Node ${process.version.replace(/\./g, "\\.")}\\. Install Node 24 or later`));
+    assert.match(r.stderr, new RegExp(`^align: Align needs Node 24 or later, and .* is Node ${process.version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\. Install Node 24 or later`));
     const start = json(runHook(t, "claude", "SessionStart", { session_id: "s-old", source: "startup" }, strict).stdout);
     assert.match(start.systemMessage, /^Align: Align needs Node 24 or later.*Align is off in this session/);
     assert.equal(runHook(t, "claude", "UserPromptSubmit", { session_id: "s-old", prompt_id: "p", prompt: "hello" }, strict).stdout, "");

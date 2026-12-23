@@ -1,5 +1,5 @@
 import type { Harness } from "../shared/types.ts";
-import type { Counts } from "./prices.ts";
+import type { Counts, Fast } from "./prices.ts";
 
 export type QuerySource = "main" | "subagent" | "auxiliary" | "unknown";
 export type UsageSource = "transcript" | "rollout";
@@ -18,8 +18,8 @@ export interface UsageEvent {
   counts: Counts | null;
   /** Provider's full input count when it differs from fresh input (OpenAI includes cached tokens). */
   total_input?: number;
-  /** The provider served it in fast mode, which has its own price. */
-  fast?: boolean;
+  /** The speed it ran at when not the standard one, which has its own price: true is fast mode. */
+  fast?: Fast;
   finalized: boolean;
   root_turn: string | null;
   source: UsageSource;

@@ -574,7 +574,8 @@ test("D46, the real CLI under a pseudo-terminal with a key that terminal cannot 
   const answer = await v3ApprovalPort({ HOME: l.home, ALIGN_HOME: l.sup }, { helper: softwareHelper(Date.now, { assurance: "software-key" }), platform: "darwin", io: { err: () => {} } })
     .confirm({ kind: "mission_pass", what: relaxWhat("mission_pass", { mission_id: "ms_0000aaaa0000aaaa", until: Date.now() + HOUR }), statement: "Let agents work on relay-refactor?" });
   assert.ok(!("refused" in answer));
-  const env = mcChildEnv({ PATH: process.env.PATH, HOME: l.home, ALIGN_HOME: path.join(l.home, ".align"), ALIGN_SUPERVISION_HOME: l.sup, ALIGN_ALLOW_UNSUPPORTED_NODE: "1" });
+  // ALIGN_ALLOW_SOFTWARE_KEY: without it a Mac counts that key as no key.
+  const env = mcChildEnv({ PATH: process.env.PATH, HOME: l.home, ALIGN_HOME: path.join(l.home, ".align"), ALIGN_SUPERVISION_HOME: l.sup, ALIGN_ALLOW_UNSUPPORTED_NODE: "1", ALIGN_ALLOW_SOFTWARE_KEY: "1" });
   const command = [process.execPath, CLI, "watch", "cancel", lease.watch_id];
   const quote = (x: string) => `'${x.replaceAll("'", "'\\''")}'`;
   const [file, args] = process.platform === "darwin" ? ["script", ["-q", "/dev/null", ...command]] : ["script", ["-qec", command.map(quote).join(" "), "/dev/null"]];

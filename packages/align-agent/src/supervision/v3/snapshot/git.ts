@@ -339,33 +339,78 @@ export function eachBlob(
 const DENY_ALLOWED = new Set([".env.example", ".env.sample"]);
 const DENY_NAMES = new Set([
   ".env", ".npmrc", ".netrc", "_netrc", ".pypirc", ".git-credentials", ".pgpass", "pgpass.conf", ".htpasswd", ".htdigest", ".dockercfg",
-  ".my.cnf", ".mylogin.cnf", ".vault-token", "kubeconfig", "credentials",
+  ".my.cnf", ".mylogin.cnf", ".vault-token", ".secrets", ".token", "token.json", ".s3cfg", ".boto", "rclone.conf", ".databrickscfg",
+  ".terraformrc", "terraform.rc", "pip.conf", "pip.ini", "key.properties", "keystore.properties", "keystore.json",
+  "local.settings.json", "application_default_credentials.json", "accesstokens.json", "msal_token_cache.json",
+  "sftp-config.json", ".ftpconfig", ".ftppass", "sitemanager.xml", "recentservers.xml", "filezilla.xml",
+  "config.inc.php", "localsettings.php", "settings.local.php", "connectionstrings.config", "secret_token.rb",
+  ".msmtprc", ".fetchmailrc", ".offlineimaprc", "getmailrc", "wpa_supplicant.conf", "cookies.txt", "mnemonic.txt", "consolehost_history.txt",
 ]);
-const DENY_SUFFIXES = Object.freeze([".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".tfstate", ".tfvars", ".tfvars.json", ".ppk", ".kubeconfig"]);
+const DENY_SUFFIXES = Object.freeze([
+  ".pem", ".key", ".p8", ".p12", ".pfx", ".keystore", ".jks", ".tfstate", ".tfvars", ".tfvars.json", ".ppk", ".kubeconfig", ".ovpn", ".pem.txt",
+]);
 const DENY_PREFIXES = Object.freeze(["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]);
-const DENY_DIRECTORIES = new Set([".aws", ".ssh", ".gnupg", ".kube"]);
-/** Names with a part that varies: `prod.env`, `secrets.yaml`, `credentials.yml.enc`, `gcp-key.json`, `wg0.conf`. */
+const DENY_DIRECTORIES = new Set([".aws", ".ssh", ".gnupg", ".kube", ".oci", ".snowflake", ".snowsql", ".password-store", ".vnc"]);
+/**
+ * Names with a part that varies: `prod.env`, `db-secrets.prod.yaml`, `credentials.yml.enc`, `gcp-key.json`, `openai_key.txt`,
+ * `client_secret_12.json`, `.bash_history`, `vault_password.txt`, `deploy_key`, `appsettings.Production.json`.
+ */
 const DENY_PATTERNS = Object.freeze([
   /^(?!(?:.*[._-])?(?:example|sample|template|dist)\.env$).+\.env$/,
-  /^(?:secrets?|credentials?)\.(?:ya?ml|json|toml|ini|conf|env|properties|txt|csv|xml)(?:\.enc)?$/,
-  /^(?:.*[._-])?service[._-]?account(?:[._-].*)?\.json$/,
-  /^(?:.*[._-])?(?:gcp|gcloud|google|firebase)(?:[._-].*)?[._-]key\.json$/,
-  /^wg\d+\.conf$/,
+  /^\.dev\.vars(?!\.(?:example|sample)$)/,
+  /^env\.(?:local|staging|prod(?:uction)?|live)$/,
+  /^(?!(?:external|sealed)[._-])(?:.*[._-])?(?:secrets?|credentials?)(?:[._-](?:prod(?:uction)?|stag(?:e|ing)|dev(?:elopment)?|local|live|qa|enc|dec))?\.(?:ya?ml|json|toml|ini|conf|env|properties|txt|csv|xml|db)(?:\.enc)?$/,
+  // Not a script that does something with one, such as `get-credentials` or `rotate-deploy-key`.
+  /^(?!(?:get|fetch|load|make|create|generate|gen|new|add|rotate|refresh|renew|update|check|clear|delete|remove)[._-])(?:.*[._-])?(?:credentials|(?:secret|private|deploy)[._-]?keys?)$/,
+  /^(?!(?:.*[._-])?(?:forgot(?:ten)?|reset|changed?|lost|set|update|your)[._-]password)(?:.*[._-])?(?:(?:api)?key|token|password|passwd|passphrase|secret)\.txt$/,
+  /^(?:.*[._-])?(?:secret|private|deploy)[._-]?keys?\.(?:txt|json|b64)$/,
+  /^(?:.*[._-])?(?:recovery|backup)[._-]?codes?\.txt$/,
+  /^(?:.*[._-])?service[._-]?account(?:[._-]?key)?(?:[._-].*)?\.json$/,
+  /^client[._-]?secrets?(?:[._-].*)?\.json$/,
+  /[._-]firebase-adminsdk[._-].*\.json$/,
+  /^(?:.*[._-])?(?:gcp|gcloud|google|firebase|play[._-]?store)(?:[._-].*)?[._-]key\.json$/,
+  /^(?:.*[._-])?id_(?:rsa|dsa|ecdsa|ed25519)$/,
+  /^(?:\.(?:[a-z0-9]+_)*|fish_)history$/,
+  /^\.?(?:ansible[._-])?vault[._-]?pass(?:word|wd)?(?:[._-]file)?(?:\.txt)?$/,
+  /^(?:[a-z0-9]+[._-])*kubeconfig(?:[_-][a-z0-9_-]+)?(?:\.(?:ya?ml|json|conf))?$/,
+  /^appsettings\.(?:prod(?:uction)?|staging|release|live)\.json$/,
+  /^wp-config(?:[._-]local)?\.php$/,
+  /^(?:wg\d+|wireguard)\.conf$/,
+  /^utc--\d{4}-/,
 ]);
 /** A file whose name says nothing by itself, and says it in this folder. */
-const DENY_PATHS = Object.freeze([/(?:^|\/)\.docker\/config\.json$/]);
+const DENY_PATHS = Object.freeze([
+  /(?:^|\/)\.docker\/config\.json$/,
+  /^(?:(?:.*\/)?(?:\.|dot_)?config\/|dotfiles\/)?gh\/hosts\.ya?ml$/,
+  /(?:^|\/)config\/database\.ya?ml$/,
+  /(?:^|\/)gcloud\/(?:legacy_credentials\/|access_tokens\.db$)/,
+  /(?:^|\/)(?:\.vscode\/sftp\.json|\.gradle\/gradle\.properties|\.(?:config\/)?nuget\/nuget\.config|\.dbt\/profiles\.ya?ml|\.config\/hub)$/,
+  /(?:^|\/)(?:group|host)_vars\/(?:.*\/)?vault\.ya?ml$/,
+  // Maven's.
+  /^(?:(?:.*\/)?\.m2\/)?settings\.xml$/,
+  // Not the text of a page about passwords, in a folder of translations.
+  /^(?!(?:.*\/)?(?:locales?|i18n|lang(?:s|uages?)?|translations?|messages)\/)(?:.*\/)?\.?(?:passwords?|passwd)\.(?:ya?ml|json|toml|ini|conf|env|properties|txt|csv|xml)(?:\.enc)?$/,
+]);
+/** In a folder called `secrets`: the values it holds, not the code of a package with that name. */
+const DENY_IN_SECRETS = /^(?!(?:readme|license|makefile|dockerfile|build)$)(?:[^.]+|.+\.(?:ya?ml|txt|ini|conf|env|properties|csv|b64)(?:\.enc)?)$/;
+/** An editor's or a person's copy holds what the file held. */
+const BACKUP = /(?:\.(?:bak|backup|old|orig|save|swp)|~)$/;
 
 /** True when a repository-relative path names a file that usually holds credentials. Never sent, never snapshotted. */
 export function isDenyListed(relPath: string): boolean {
-  const parts = relPath.split("/");
-  for (let i = 0; i < parts.length - 1; i++) if (DENY_DIRECTORIES.has(parts[i].toLowerCase())) return true;
-  const base = parts[parts.length - 1].toLowerCase();
+  const rel = relPath.toLowerCase().replace(BACKUP, "");
+  const parts = rel.split("/");
+  const base = parts.pop()!;
+  if (parts.some(dir => DENY_DIRECTORIES.has(dir))) return true;
   if (DENY_ALLOWED.has(base)) return false;
   // `.env*`: `.env.local` and also `.envrc`, `.env-prod` and `.env_staging`.
   if (DENY_NAMES.has(base) || base.startsWith(".env")) return true;
   if (DENY_SUFFIXES.some((suffix) => base.endsWith(suffix)) || base.includes(".tfstate.")) return true;
   if (DENY_PREFIXES.some((prefix) => base.startsWith(prefix))) return true;
-  if (DENY_PATTERNS.some((pattern) => pattern.test(base)) || DENY_PATHS.some((pattern) => pattern.test(relPath.toLowerCase()))) return true;
+  if (DENY_PATTERNS.some((pattern) => pattern.test(base)) || DENY_PATHS.some((pattern) => pattern.test(rel))) return true;
+  if (parts.some(dir => dir === "secrets" || dir === ".secrets") && DENY_IN_SECRETS.test(base)) return true;
+  // Composer's and the coding apps' own are at the top of a project or in a folder of settings. Elsewhere it is a schema or a translation.
+  if (base === "auth.json" && (parts.length === 0 || parts.some(dir => dir.startsWith(".")))) return true;
   return base.startsWith("credentials") && base.endsWith(".json");
 }
 
@@ -500,8 +545,8 @@ const KEPT_PER_REPO = 4;
  * goes up by one whenever the code of a rule changes without its lists changing.
  */
 const RULES_ID = (): string => createHash("sha256")
-  .update(JSON.stringify([5, MAX_FILE_BYTES, SNIFF_BYTES, [...DENY_ALLOWED], [...DENY_NAMES], DENY_SUFFIXES, DENY_PREFIXES, [...DENY_DIRECTORIES],
-    DENY_PATTERNS.map(String), DENY_PATHS.map(String)])).digest("hex");
+  .update(JSON.stringify([6, MAX_FILE_BYTES, SNIFF_BYTES, [...DENY_ALLOWED], [...DENY_NAMES], DENY_SUFFIXES, DENY_PREFIXES, [...DENY_DIRECTORIES],
+    DENY_PATTERNS.map(String), DENY_PATHS.map(String), String(DENY_IN_SECRETS), String(BACKUP)])).digest("hex");
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const FILE_MODE = /^100(?:644|755)$/;
 const REASONS: ReadonlySet<string> = new Set<ExclusionReason>(["deny_list", "symlink", "submodule", "binary", "too_large"]);

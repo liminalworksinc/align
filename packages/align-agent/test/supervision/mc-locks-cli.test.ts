@@ -38,6 +38,7 @@ import { lockMirrorPresent } from "../../src/supervision/lock-refusal.ts";
 import { MC_COMMANDS } from "../../src/supervision/mc-cli.ts";
 import { LOCK_OWN, lockOwnCommand } from "../../src/supervision/engine/own-args.ts";
 import { missionCommand } from "../../src/supervision/mission-cli.ts";
+import { layout as align, localId } from "../../src/shared/layout.ts";
 import { tmpDir } from "./helpers.ts";
 import { MC_T0, fakeApprovalPort, fakeClock, fakeVerifier, fakeWorktreeRepo, seedEvent, seedMission, seedPendingSend, seedSession, type FakeApprovalPort } from "./mc-support/fixtures.ts";
 import { assertNoShimRun, mcChildEnv } from "./mc-support/no-network.ts";
@@ -173,6 +174,7 @@ test("with a lock live and a key this terminal cannot use, a person's supervise 
   const answer = await v3ApprovalPort({ HOME: m.home, ALIGN_HOME: m.sup }, { helper: softwareHelper(Date.now, { assurance: "software-key" }), platform: "darwin", io: { err: () => {} } })
     .confirm({ kind: "mission_pass", what: relaxWhat("mission_pass", { mission_id: "ms_0000aaaa0000aaaa", until: Date.now() + 3_600_000 }), statement: "Let agents work on relay-refactor?" });
   assert.ok(!("refused" in answer));
+  m.env.ALIGN_ALLOW_SOFTWARE_KEY = "1"; // or a Mac counts it as no key
   const r = runAsPerson(m, ["supervise", "uninstall"]);
   assert.equal(r.out, `align: ${NEEDS_KEY("align supervise uninstall")} The approval did not verify, so nothing changed. Run the command again.\n`);
   assert.equal(r.status, 1);
@@ -407,6 +409,24 @@ test("tightening works for an agent and records agent_cli: mode design-only for 
   assert.equal(port.requests.length, 0, "tightening never asks for a confirmation");
   assert.ok(fs.existsSync(path.join(l.sup, "mission-locks.json")), "the lock mirror was written");
   assert.equal(fs.statSync(path.join(l.sup, "mission-locks.json")).mode & 0o777, 0o600);
+});
+
+test("fleet call on and pause-all say how many of the sessions go on, since Align only reads their log; one whose hooks run is stopped", async () => {
+  const l = lab();
+  const workspaceHome = fs.realpathSync(tmpDir("align-mc-locks-ws-"));
+  const agent: LocksCliDeps = { personPresent: false, approval: fakeApprovalPort(), verifier: fakeVerifier(), now: fakeClock().now, workspaceHome };
+  const log = (session_id: string) => seedSession(l.db, { session_id, harness: "codex", capture_tier: "watcher", last_active_at: MC_T0 - MIN });
+  log("ses_synthetic_net");
+  seedEvent(l.db, { session_id: "ses_synthetic_net", ts: MC_T0 - MIN, kind: "shell", target: "npm install", cmd_prefix: null, is_test: 0, is_verify: 0 });
+  assert.match((await lock(l, "fleet", ["call", "on"], agent)).out, /: ses_synthetic_net\. It goes on: Align only reads its log and cannot stop it\.\n/);
+  seedSession(l.db, { session_id: "ses_synthetic_claude", last_active_at: MC_T0 - MIN });
+  log("ses_synthetic_codex");
+  log("ses_synthetic_codex_hooked");
+  // Align's hooks left this session's file in the Align home; the ledger row says `watcher` all the same.
+  const hot = align.hot(workspaceHome, localId("codex", "ses_synthetic_codex_hooked"));
+  fs.mkdirSync(path.dirname(hot), { recursive: true });
+  fs.writeFileSync(hot, "{}");
+  assert.equal((await lock(l, "fleet", ["pause-all"], agent)).out, "Paused 3 sessions. 1 of them goes on: Align only reads its log and cannot stop it. align fleet resume-all resumes them.\n");
 });
 
 test("every loosening command is refused without a person, and with each agent marker at a terminal: no window, nothing changed", async () => {
@@ -1038,6 +1058,7 @@ test("as a person at a terminal without a key this terminal can use, every loose
     const answer = await v3ApprovalPort({ HOME: l.home, ALIGN_HOME: l.sup }, { helper: softwareHelper(Date.now, { assurance: "software-key" }), platform: "darwin", io: { err: () => {} } })
       .confirm({ kind: "mission_pass", what: relaxWhat("mission_pass", { mission_id: "ms_0000aaaa0000aaaa", until: now + HOUR }), statement: "Let agents work on relay-refactor?" });
     assert.ok(!("refused" in answer));
+    env.ALIGN_ALLOW_SOFTWARE_KEY = "1"; // or a Mac counts it as no key
     hint = "The approval did not verify, so nothing changed. Run the command again.";
   } else {
     hint = notEnrolledHint("linux"); // no key set up, and no --allow-software-key

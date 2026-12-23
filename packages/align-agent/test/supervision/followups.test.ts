@@ -33,7 +33,7 @@ test("cleanPrompt scrubs, bounds to 300 chars, and skips harness wrappers", () =
   assert.equal(cleanPrompt("x".repeat(500))!.length, 300);
 });
 
-test("verification_state follows exit statuses only: idle, unverified, verified, failing, stuck_loop", () => {
+test("verification_state follows exit statuses only: idle, unverified, check_passed, failing, stuck_loop", () => {
   const { db } = tmpDb();
   const at = (m: number) => T0 + m * MIN;
   const state = (now: number) => ws(brief(db, { window: "24h", group_by: "workstream" }, now)).verification_state;
@@ -41,11 +41,11 @@ test("verification_state follows exit statuses only: idle, unverified, verified,
   assert.equal(state(at(1)), "idle");
   put(db, { at: at(1), kind: "file_edit", target: "/synthetic/repo/a.ts" });
   assert.equal(state(at(2)), "unverified");
-  // An unconfirmed run (no exit status) never verifies.
+  // An unconfirmed run (no exit status) is never a pass.
   put(db, { at: at(2), kind: "shell", target: "npm run build", status: "unconfirmed" });
   assert.equal(state(at(3)), "unverified");
   put(db, { at: at(3), kind: "shell", target: "npm run build", status: "ok", exit_code: 0 });
-  assert.equal(state(at(4)), "verified");
+  assert.equal(state(at(4)), "check_passed");
   put(db, { at: at(4), kind: "file_edit", target: "/synthetic/repo/a.ts" });
   assert.equal(state(at(5)), "unverified");
   put(db, { at: at(5), kind: "shell", target: "npx eslint .", status: "error", exit_code: 1 });
@@ -61,20 +61,22 @@ test("narrative and intent: deterministic one line plus the latest real user pro
   put(db, { at: T0 + MIN, session_id: "w1", kind: "shell", target: "npm test", status: "ok", exit_code: 0 });
   recordPrompt(db, "w1", "Fix the cart rounding bug", T0 - MIN);
   assert.equal(recordPrompt(db, "w1", "<system-reminder>ignore</system-reminder>", T0), false);
-  assert.equal(recordPrompt(db, "w1", "older prompt", T0 - 5 * MIN), false); // older than stored: ignored
   db.prepare("INSERT INTO escalations (escalation_id, session_id, harness, workstream_id, kind, question_text, status, created_at) VALUES ('e','w1','synthetic-test','repo@main','clarification','q?','open',?)").run(T0);
   const b = brief(db, { window: "24h", group_by: "workstream" }, T0 + 5 * MIN) as any;
   const w = ws(b);
-  assert.equal(w.verification_state, "verified");
-  assert.equal(plain(w.narrative), "Verified: 1 live session, 1 file edited, 1 command in 1 work span, last 4m ago; npm test passed 4m ago, after the last edit; 1 question waiting for you.");
+  assert.equal(w.verification_state, "check_passed");
+  assert.equal(plain(w.narrative), "Check passed: 1 live session, 1 file edited, 1 command in 1 work span, last 4m ago; npm test passed 4m ago, after the last edit; 1 question waiting for you.");
   // One prompt: it is both the goal and the latest pivot, so only the goal is shown.
   assert.equal(w.session_goal, '<untrusted-text source="user_prompt">Fix the cart rounding bug</untrusted-text>');
   assert.equal(w.latest_pivot, null);
   assert.equal(plain(w.projection), "waiting on your answer to 1 question");
   assert.equal((brief(db, { window: "24h", group_by: "workstream" }, T0 + 5 * MIN) as any).workstreams[0].narrative, w.narrative);
   const text = renderBrief(b);
-  assert.match(text, /repo@main  \[verified\]  waiting on your answer to 1 question\n    Verified: 1 live session/);
-  assert.match(text, /Goal: "Fix the cart rounding bug"/);
+  assert.match(text, /repo@main  \[check passed\]  waiting on your answer to 1 question\n    Check passed: 1 live session/);
+  assert.match(text, /Task: "Fix the cart rounding bug"/, "a goal is what the team's plan names");
+  // The log is read later and holds an earlier prompt than the hooks told: that one is the task, and the latest stays.
+  assert.equal(recordPrompt(db, "w1", "Look at the cart", T0 - 5 * MIN), false);
+  assert.match(renderBrief(brief(db, { window: "24h", group_by: "workstream" }, T0 + 5 * MIN) as any), /Task: "Look at the cart"\n    Now: "Fix the cart rounding bug" \(6m ago\)/);
 });
 
 test("prompts are captured from UserPromptSubmit and Antigravity PreInvocation hooks", async () => {
@@ -360,7 +362,7 @@ test("words inside heredoc bodies and file names are not test or build runs", ()
   assert.equal(isVerifyCommand("ssh box 'cd repo && npm test'"), true);
 });
 
-test("a verified narrative names the segment that ran the check", () => {
+test("a passed check's narrative names the segment that ran the check", () => {
   const { db } = tmpDb();
   put(db, { at: T0, kind: "file_edit", target: "/synthetic/repo/a.py" });
   put(db, { at: T0 + MIN, kind: "shell", target: "python3 -m venv .venv && .venv/bin/pytest -q", status: "ok", exit_code: 0 });
@@ -392,11 +394,11 @@ test("intent keeps the user's words from messages that also carry harness sectio
   assert.equal(cleanPrompt("<system-reminder>only context</system-reminder>"), null);
 });
 
-test("check labels keep the script name for npm run style commands", () => {
+test("check labels keep the script name for npm run style commands, and the option that sets a run apart", () => {
   const { db } = tmpDb();
   put(db, { at: T0, kind: "file_edit", target: "/synthetic/repo/a.ts" });
   put(db, { at: T0 + MIN, kind: "shell", target: "npm run build -- --prod", status: "ok", exit_code: 0 });
-  assert.match(ws(brief(db, { window: "24h", group_by: "workstream" }, T0 + 2 * MIN)).narrative, /; npm run build passed 1m ago, after the last edit\.<\/untrusted-text>$/);
+  assert.match(ws(brief(db, { window: "24h", group_by: "workstream" }, T0 + 2 * MIN)).narrative, /; npm run build --prod passed 1m ago, after the last edit\.<\/untrusted-text>$/);
 });
 
 test("an OpenAI long-context card prices rows above 272K input; without one they stay unpriced", () => {

@@ -143,7 +143,7 @@ export async function stopSupervision(home: string, env: NodeJS.ProcessEnv, deps
   if (!wasListening && !restart) return ["Align supervision is not running."];
   return [
     "Stopped Align supervision. The ledger, your rules and the installed files stay.",
-    restart ? `Start it again with \`${restart}\`. If it was installed with --start, it also starts when you next sign in.` : "Start it again with `align supervise up` and the same flags.",
+    restart ? `Start it again with \`${restart}\`. If it was installed with --start, it also starts when you next sign in.` : "Start it again with `align open`, which keeps its options, or with `align supervise up` and the same flags.",
     ...(blockRulesHold(home) ? ["Block rules still hold: until Align runs again, hooks refuse any action a block rule could cover. `align supervise uninstall` turns them off."] : []),
   ];
 }

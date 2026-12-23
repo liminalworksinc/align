@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Ctx } from "./context.ts";
 import { loadCredentials, signedIn } from "./api.ts";
-import { kvGet, kvSet, nowIso } from "./db.ts";
+import { kvGet, kvSet, nowIso, tx } from "./db.ts";
 import { getSession } from "./ledger.ts";
 import { layout } from "./shared/layout.ts";
 import { removeFile, writeJsonAtomic } from "./shared/fsx.ts";
@@ -152,7 +152,41 @@ function resumedBy(ctx: Ctx, lid: string): string | null {
   return latch && !latch.stopped && id && latch.directive_id === id ? id : null;
 }
 
+/**
+ * Write the files the hooks read for `lid` (hot, stop latch, goal holds) from the database. A command and the background
+ * sync do this at the same time, in processes of their own, so reading and writing happen under the database's write
+ * lock: without it the slower one put an older state back, "pending" over "shared", or no stop over a stop just heard.
+ */
 export function renderHot(ctx: Ctx, lid: string): HotState | null {
+  const write = () => {
+    const hot = renderHotNow(ctx, lid);
+    ctx.db.prepare("DELETE FROM render_due WHERE local_id=?").run(lid);
+    return hot;
+  };
+  return ctx.db.isTransaction ? write() : tx(ctx.db, write);
+}
+
+/** Writes the files a process that ended too early left behind their rows (`render_due`). How many sessions that was. */
+export function renderDue(ctx: Ctx): number {
+  const due = ctx.db.prepare("SELECT local_id FROM render_due").all() as { local_id: string }[];
+  for (const { local_id } of due) renderHot(ctx, local_id);
+  return due.length;
+}
+
+/** How long a session's file stays as it is while nothing in it changed. Its time also says that the session was in use
+ *  lately (hooks/handlers.ts recentSharedSibling). */
+const SAME_FOR_MS = 3_600_000;
+
+/** A changed goal has the file of every shared session worked out again, hundreds of them on some computers, and each
+ *  write waits for the disk: one that says the same already is left. */
+function writeHot(ctx: Ctx, hot: HotState): void {
+  const file = layout.hot(ctx.home, hot.local_id);
+  const cur = readJson<HotState>(file);
+  if (cur && Date.now() - Date.parse(cur.updated_at) < SAME_FOR_MS && JSON.stringify(cur) === JSON.stringify({ ...hot, updated_at: cur.updated_at })) return;
+  writeJsonAtomic(file, hot);
+}
+
+function renderHotNow(ctx: Ctx, lid: string): HotState | null {
   const s = getSession(ctx.db, lid);
   if (!s) return null;
   const share = getShare(ctx, lid);
@@ -232,7 +266,7 @@ export function renderHot(ctx: Ctx, lid: string): HotState | null {
   // A newer build has written here: the hot file is its to write (cycle 14). Marked, so it rewrites it; a stop or hold
   // is still enforced below, whatever build hears it.
   if (ctx.superseded) kvSet(ctx.db, `${OLDER_RENDER}${lid}`, nowIso());
-  else writeJsonAtomic(layout.hot(ctx.home, lid), hot);
+  else writeHot(ctx, hot);
   // A latch whose share has ended (this machine signed out, or the server no longer has the share) can't be lifted from
   // the web any more: the latch says so, so the deny says what happens now (a hold: `align stop-sharing` frees it; a stop
   // holds and the session stays stopped, LIM-2441). When the

@@ -15,7 +15,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { canonicalJson } from "../../src/supervision/v3/canonical.ts";
 import { swiftHelper } from "../../src/supervision/v3/helper.ts";
-import { enrollStatement } from "../../src/supervision/v3/statement.ts";
+import { contentNonce, enrollStatement } from "../../src/supervision/v3/statement.ts";
 import type { Challenge } from "../../src/supervision/v3/types.ts";
 
 const PACKAGE = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "native", "align-confirm-helper");
@@ -33,14 +33,14 @@ function challenge(over: Partial<Challenge> = {}): Challenge {
   const statement = over.statement ?? enrollStatement();
   const issuedAt = over.issuedAt ?? Date.now();
   return {
-    v: 1, id: "ch_" + "a".repeat(64), nonce: "b".repeat(32), kind: "enroll", issuedAt, expiresAt: issuedAt + 120_000, policyRev: 1,
+    v: 1, id: "ch_" + "a".repeat(64), nonce: contentNonce("00", over.detail), salt: "00", kind: "enroll", issuedAt, expiresAt: issuedAt + 120_000, policyRev: 1,
     statement, statementSha256: sha256Hex(statement), choices: ["always"], ...over,
   };
 }
 let files = 0;
-function challengeFile(value: Challenge): string {
+function challengeFile({ salt: _, ...fields }: Challenge): string {
   const file = path.join(root, `challenge-${files++}.json`);
-  fs.writeFileSync(file, canonicalJson({ ...value }), { mode: 0o600 });
+  fs.writeFileSync(file, canonicalJson(fields), { mode: 0o600 }); // As swiftHelper writes it: the salt stays with the service.
   return file;
 }
 /** Run the helper with a short limit. A case that opened a window would be killed here and fail on its status. */

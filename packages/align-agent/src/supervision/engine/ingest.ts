@@ -13,13 +13,13 @@ import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { tx, stmt } from "../db/open.ts";
 import { redactArgs, redactError, scrubPrefix, truncateBytes } from "../scrub.ts";
-import { MIN, toMs } from "../time.ts";
+import { DAY, MIN, toMs } from "../time.ts";
 import { anchoredNogitCwd, resolveRepo } from "../workstream.ts";
 import { ledgerWorkstreamId, plainWorkstreamId } from "./workstream-name.ts";
-import { commandPrefix, gitSubcommands, isTestCommand, isVerifyCommand, judgeCheck } from "./commands.ts";
+import { commandPrefix, gitSubcommands, isTestCommand, isVerifyCommand, judgeCheck, looksOnly } from "./commands.ts";
 import { recordOutcome } from "./outcomes.ts";
 import { isCodeFile } from "./codefiles.ts";
-import { compactEvent, hasLaterSpan, markWaste } from "./compactor.ts";
+import { clearWaste, compactEvent, hasLaterSpan, markWaste } from "./compactor.ts";
 import { checkGuardrails, recordHits, type CheckResult } from "./guardrails.ts";
 import { bumpEvent, detectCollision } from "./rollup.ts";
 import { copyStartFields, openCall, pendingCompletion, terminalForLateStart } from "./maintenance.ts";
@@ -30,6 +30,8 @@ import { recordActionResult } from "./actions.ts";
 import { classifyEvent } from "./outbound.ts";
 import { afterVerifyIngest, missionVerifyInfo, verifyTail } from "./verify-gate.ts";
 import { registerLeases } from "./leases.ts";
+import { endPermissionPrompts } from "./mailbox.ts";
+import { checkPlaces, editCheckout, followed, type CheckPlaces } from "./places.ts";
 
 export type EventKind = "file_edit" | "file_read" | "shell" | "mcp" | "git" | "search" | "subagent_spawn" | "model_step" | "steer_delivered" | "control";
 export type EventStatus = "started" | "ok" | "error" | "denied" | "unconfirmed";
@@ -45,6 +47,8 @@ export interface ExecEventInput {
   harness: string;
   capture_tier?: CaptureTier;
   cwd?: string | null;
+  /** The folder the tool was told to run the command in, when that is not `cwd` (normalize.ts ToolItem.folder); null when Align cannot tell. */
+  folder?: string | null;
   repo_root?: string | null;
   git_branch?: string | null;
   steering_snapshot_id?: string | null;
@@ -56,6 +60,8 @@ export interface ExecEventInput {
   args?: unknown;
   status: EventStatus;
   exit_code?: number | null;
+  /** The app says that the command ended, and not how: a check whose output reports failures then failed. */
+  exit_unknown?: boolean;
   error?: unknown;
   duration_ms?: number | null;
   file_hash_before?: string | null;
@@ -140,7 +146,7 @@ function sessionWorkstream(db: Db, existing: SessionRow | undefined, repo_root: 
 }
 
 /** Create or refresh the session row and return the effective repo context for this event. */
-export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.now()): SessionRow & { historical?: boolean } {
+export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.now()): SessionRow & { historical?: boolean; created?: boolean } {
   const existing = stmt(db, "SELECT * FROM sessions WHERE session_id = ?").get(ev.session_id) as SessionRow | undefined;
   let repo_root = ev.repo_root ?? null;
   let git_branch = ev.git_branch ?? null;
@@ -192,12 +198,12 @@ export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.
       `INSERT INTO sessions (session_id, harness, capture_tier, repo_root, git_branch, workstream_id, cwd, model, transcript_path, current_steering_id, status, started_at, last_active_at, mission_id)
        VALUES (?,?,?,?,?,?,?,?,?,?,?, ?, ?, ?)`,
     ).run(ev.session_id, ev.harness, ev.capture_tier ?? "native", repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ev.steering_snapshot_id ?? null, status, ts, ts, mission_id);
-    return { session_id: ev.session_id, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? null, current_steering_id: ev.steering_snapshot_id ?? null, status, last_active_at: ts, mission_id, historical: ev.report };
+    return { session_id: ev.session_id, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? null, current_steering_id: ev.steering_snapshot_id ?? null, status, last_active_at: ts, mission_id, historical: ev.report, created: true };
   }
   stmt(db,
     `UPDATE sessions SET repo_root = ?, git_branch = ?, workstream_id = ?, cwd = ?, model = COALESCE(?, model),
        transcript_path = COALESCE(?, transcript_path), last_active_at = MAX(last_active_at, ?),
-       idle_since = CASE WHEN status IN ('idle','ended') AND ? THEN NULL ELSE idle_since END,
+       idle_since = CASE WHEN ? THEN NULL ELSE idle_since END,
        status = CASE WHEN status IN ('idle','ended') AND ? THEN 'active' ELSE status END,
        mission_id = CASE WHEN ? THEN ? ELSE mission_id END
      WHERE session_id = ?`,
@@ -217,7 +223,7 @@ export function cleanTarget(target: string | null | undefined): string | null {
 
 /**
  * Successful edits (status ok or unconfirmed) of one file by one session with a time in [since, ts]: the count
- * detectSpin judges, shared with the thrash breaker (engine/breakers.ts), which counts from the last passing test.
+ * detectSpin judges, shared with the thrash breaker (engine/breakers.ts), which counts from the last passing check.
  */
 export function recentEditCount(db: Db, session_id: string, target: string, since: number, ts: number): number {
   return (
@@ -245,10 +251,33 @@ function detectSpin(db: Db, session_id: string, kind: string, status: string, ta
     const since = ts - SPIN_EDIT_WINDOW_MS;
     const edits = recentEditCount(db, session_id, target, since, ts);
     if (edits < SPIN_EDITS) return null;
-    const passed = stmt(db, "SELECT 1 FROM exec_events WHERE session_id = ? AND is_test = 1 AND ts >= ? AND ts <= ? AND status = 'ok' LIMIT 1").get(session_id, since, ts);
-    return passed ? null : `${edits} edits to ${target} within 15m with no passing test`;
+    return lastPassAt(db, session_id, since, ts) !== null ? null : `${edits} edits to ${target} within 15m with no passing check`;
   }
   return null;
+}
+
+/** When a test, build, lint or type check of the session last passed within [since, ts]. */
+export function lastPassAt(db: Db, session_id: string, since: number, ts: number): number | null {
+  const passes = stmt(db, "SELECT ts, target FROM exec_events WHERE session_id = ? AND ts >= ? AND ts <= ? AND is_verify = 1 AND status = 'ok' ORDER BY ts DESC LIMIT 50")
+    .all(session_id, since, ts) as { ts: number; target: string | null }[];
+  return passes.find((p) => !looksOnly(p.target))?.ts ?? null;
+}
+
+/**
+ * A command that succeeded at `ts` ends the loops it answers, and their spend is no waste: a passing check ends a run
+ * of edits, and a command that kept failing is over when it succeeds. A result read late from the log counts the same.
+ */
+function endLoops(db: Db, session_id: string, cmd_prefix: string | null, ends_edits: boolean, ts: number): void {
+  const loops = stmt(db, "SELECT span_id, waste_reason, ended_at FROM exec_spans INDEXED BY spans_waste WHERE is_waste = 1 AND ended_at >= ? AND session_id = ?")
+    .all(ts - DAY, session_id) as { span_id: string; waste_reason: string | null; ended_at: number }[];
+  for (const l of loops) {
+    const failing = /^\d+ consecutive failures of "(.+)"$/s.exec(l.waste_reason ?? "")?.[1];
+    const over = failing === undefined
+      ? ends_edits && ts >= l.ended_at - SPIN_EDIT_WINDOW_MS
+      : failing === cmd_prefix
+        && (stmt(db, "SELECT COUNT(*) AS n FROM exec_events WHERE session_id = ? AND ts > ? AND ts <= ? AND cmd_prefix = ? AND status = 'error'").get(session_id, ts, l.ended_at, failing) as { n: number }).n < SPIN_FAILS;
+    if (over) clearWaste(db, l.span_id);
+  }
 }
 
 export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): IngestResult {
@@ -278,14 +307,22 @@ function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: st
     const full = typeof ev.target === "string" ? ev.target : target;
     const cmd_prefix = isCommand ? commandPrefix(full) : null;
     const is_test = isCommand && isTestCommand(full);
+    // The checkout this worked in: a line can move to another one, and an edit can name a file in it.
+    const own = session.repo_root ?? session.cwd;
+    const from = ev.folder === null ? own : ev.folder ?? ev.cwd ?? session.cwd;
+    let ran: CheckPlaces | null = null;
+    const places = (): CheckPlaces => (ran ??= checkPlaces(full ?? "", own, from, now));
     // A run of the mission's own check command is a check too (PR 4): one prepared lookup, only for a mission session.
-    const mission = isCommand && session.mission_id ? missionVerifyInfo(db, ev.session_id, full, ev.args) : null;
+    const mission = isCommand && session.mission_id ? missionVerifyInfo(db, ev.session_id, full, ev.args, () => followed(places().dirs)) : null;
     const is_verify = isCommand && (isVerifyCommand(full) || mission?.matches === true);
+    const checkout = is_verify ? places().checkout : ev.kind === "file_edit" ? editCheckout(full, own, from, now) : null;
+    const check_dirs = is_verify ? places().dirs : null;
     // A check's exit status can belong to a filter (`npm test | tail`): its output decides what the run proved. The
     // mission command's own segments are checks for masking too (`./scripts/check.sh | tail` without pipefail).
-    const judged = is_verify ? judgeCheck(full, ev.status, ev.output, mission?.checkWords ?? undefined) : null;
+    const judged = is_verify ? judgeCheck(full, ev.status, ev.output, mission?.checkWords ?? undefined, ev.exit_unknown) : null;
     const status = (judged?.status ?? ev.status) as EventStatus;
-    const error = status === "error" && ev.status !== "error" ? judged?.reason : ev.error;
+    const error = (status !== ev.status ? judged?.reason : null) ?? ev.error;
+    const ends_edits = is_verify && status === "ok" && !looksOnly(full);
     const steering = ev.steering_snapshot_id ?? session.current_steering_id ?? null;
 
     const checkInput = {
@@ -305,7 +342,7 @@ function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: st
       if (terminal) {
         copyStartFields(db, {
           ts, args_redacted: storedArgs, file_hash_before: ev.file_hash_before ?? null,
-          subagent_id: ev.subagent_id ?? null, tool_name: ev.tool_name ?? null,
+          subagent_id: ev.subagent_id ?? null, tool_name: ev.tool_name ?? null, checkout, check_dirs,
         }, terminal);
         return {
           event_id: terminal.event_id, span_id: terminal.span_id, session_id: ev.session_id,
@@ -316,14 +353,14 @@ function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: st
 
     const span_id = compactEvent(db, {
       ts, session_id: ev.session_id, harness: ev.harness, workstream_id: session.workstream_id, repo_root: session.repo_root,
-      git_branch: session.git_branch, steering_snapshot_id: steering, kind: ev.kind, target, status, cmd_prefix, is_test,
+      git_branch: session.git_branch, steering_snapshot_id: steering, kind: ev.kind, target, status, cmd_prefix, is_test, ends_edits,
     }, historical);
 
     const res = stmt(db,
         `INSERT INTO exec_events (ts, session_id, subagent_id, harness, workstream_id, repo_root, git_branch, steering_snapshot_id, span_id, call_id,
            kind, tool_name, target, args_redacted, status, exit_code, error_summary, duration_ms, file_hash_before, file_hash_after, cmd_prefix, is_test, is_verify,
-           verify_tail)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+           verify_tail, checkout, check_dirs)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         ts, ev.session_id, ev.subagent_id ?? null, ev.harness, session.workstream_id, session.repo_root, session.git_branch, steering, span_id,
@@ -332,7 +369,7 @@ function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: st
         Number.isFinite(ev.duration_ms) ? Math.round(ev.duration_ms as number) : null, ev.file_hash_before ?? null, ev.file_hash_after ?? null,
         cmd_prefix, is_test ? 1 : 0, is_verify ? 1 : 0,
         // The check's last lines (scrubbed, at most 10 lines and 1 KB): what the Proof Gate shows for a failing run.
-        is_verify ? verifyTail(ev.output ?? null) : null,
+        is_verify ? verifyTail(ev.output ?? null) : null, checkout, check_dirs,
       );
     const event_id = Number(res.lastInsertRowid);
     if (call && ev.status === "started") {
@@ -351,6 +388,7 @@ function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: st
 
     const spin = detectSpin(db, ev.session_id, ev.kind, status, target, ts);
     if (spin && !historical) markWaste(db, ev.session_id, spin);
+    if (isCommand && status === "ok") endLoops(db, ev.session_id, cmd_prefix, ends_edits, ts);
     // Circuit breakers (B4.4): live edits and shell commands only. A breaker fault never undoes the event.
     if ((ev.kind === "file_edit" || ev.kind === "shell") && isRecent(ts, now)) {
       breakerSafely(db, () => updateBreakers(db, { session_id: ev.session_id, kind: ev.kind, status, target, full, completion, ts, repo_root: session.repo_root }, now));
@@ -474,13 +512,14 @@ export function cleanPrompt(text: unknown): string | null {
 }
 
 /**
- * Record a genuine user prompt: the session's latest pivot (only if newer than what is stored) and, the first time,
- * its goal (the first genuine prompt, never overwritten). Returns true when the pivot was stored.
+ * Record a genuine user prompt: the session's latest pivot (only if newer than what is stored) and its goal, the first
+ * genuine prompt by its own time: a log read late can hold an earlier one than a hook told. Returns true when the pivot
+ * was stored.
  */
 export function recordPrompt(db: Db, session_id: string, text: unknown, ts: number, now = Date.now()): boolean {
   const clean = cleanPrompt(text);
   if (!clean) return false;
-  const goalSet = Number(stmt(db, "UPDATE sessions SET session_goal = ?, session_goal_at = ? WHERE session_id = ? AND session_goal IS NULL").run(clean, ts, session_id).changes) > 0;
+  const goalSet = Number(stmt(db, "UPDATE sessions SET session_goal = ?, session_goal_at = ? WHERE session_id = ? AND (session_goal IS NULL OR session_goal_at > ?)").run(clean, ts, session_id, ts).changes) > 0;
   // A session outside git with no project folder gets its mission from its first genuine prompt.
   if (goalSet) {
     const s = stmt(db, "SELECT cwd FROM sessions WHERE session_id = ? AND mission_id IS NULL AND repo_root IS NULL").get(session_id) as { cwd: string | null } | undefined;
@@ -548,16 +587,21 @@ export function recordContextTokens(db: Db, session_id: string, tokens: number, 
   breakerSafely(db, () => checkContextBloat(db, session_id, { tokens: before.context_tokens ?? null, bytes: null }, { tokens, bytes: null }, ts, now));
 }
 
-/** A finished turn: the session waits at its prompt (an idle target for active wake-up). Paused and waiting stay. */
-export function markIdle(db: Db, session_id: string, now: number): void {
-  stmt(db, "UPDATE sessions SET status = 'idle', idle_since = ? WHERE session_id = ? AND status = 'active'").run(now, session_id);
-  endOpenCalls(db, session_id);
+/**
+ * A finished turn: the session waits at its prompt (an idle target for active wake-up). Paused and waiting stay; a
+ * paused one keeps the time, so that it is not taken for a working session once the pause ends. So does one the person
+ * interrupted: an agent that was just told to stop is no target to wake until the half-hour sweep (compactor.ts).
+ */
+export function markIdle(db: Db, session_id: string, now: number, interrupted = false): void {
+  endOpenCalls(db, session_id, now);
+  stmt(db, "UPDATE sessions SET status = CASE WHEN status = 'active' AND ? THEN 'idle' ELSE status END, idle_since = ? WHERE session_id = ? AND status IN ('active','paused')").run(interrupted ? 0 : 1, now, session_id);
 }
 
 /**
- * The turn ended, so no tool call of this session is still running: its open calls are cleared. markIdle does this, and
- * so does a stop the Proof Gate holds (the session goes on working, so it is not marked idle).
+ * The turn ended, so no tool call of this session is still running, and no permission prompt is open: both are cleared.
+ * markIdle does this, and so does a stop the Proof Gate holds (the session goes on working, so it is not marked idle).
  */
-export function endOpenCalls(db: Db, session_id: string): void {
+export function endOpenCalls(db: Db, session_id: string, now = Date.now()): void {
+  endPermissionPrompts(db, session_id, now);
   stmt(db, "DELETE FROM open_calls WHERE session_id = ?").run(session_id);
 }

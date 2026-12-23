@@ -58,12 +58,13 @@ export function positionalWords(args: readonly string[], valued: readonly string
  * harness, and spend there, with nobody asked; `--auto off` and a switch the person asks for now are not in the list.
  * `watch add --auto-heal` (PR 5) makes Align send its own forced message to a session and wake it when a check fails,
  * and opens the person's approval window; a watch without `--auto-heal`, `watch list` and `watch cancel` are not in
- * the list. `update --post-pr` and `audit --post-pr` (PR 6) post a receipt to a GitHub pull request from the person's
+ * the list. `mission check` is the form with a command, which sets what lands a lane and always asks for the person's
+ * key; without one it only prints. `update --post-pr` and `audit --post-pr` (PR 6) post a receipt to a GitHub pull request from the person's
  * own GitHub account: an outbound send an agent must not make in their name. Printing an update or a receipt without
  * --post-pr is not in the list. `clean --caches` and `clean --archive-to` (PR 6) delete folders, or pack and then
  * remove them, after the person approves the printed list; `clean --preview` only reads and is not in the list.
  */
-export const LOCK_OWN = ["approve-action", "mission pass", "mission enable", "mission failover --auto on", "mode off", "mode unrestricted", "boundary remove",
+export const LOCK_OWN = ["approve-action", "mission pass", "mission enable", "mission check", "mission failover --auto on", "mode off", "mode unrestricted", "boundary remove",
   "fleet call off", "fleet resume-all", "fleet quiet-hours", "remote slack setup", "watch add --auto-heal", "lane land --unverified", "lane drop --force",
   "update --post-pr", "audit --post-pr", "clean --caches", "clean --archive-to"] as const;
 export type LockOwn = (typeof LOCK_OWN)[number];
@@ -100,6 +101,7 @@ export function lockOwnCommand(args: readonly string[]): LockOwn | null {
       return "approve-action";
     case "mission":
       if (a1 === "enable") return "mission enable";
+      if (a1 === "check" && pos.length > 3) return "mission check";
       if (a1 === "pass" && !pos.slice(2).some((x) => x === "off" || x === "status")) return "mission pass";
       if (a1 === "failover") {
         for (let i = 0; i < sub.length; i++) {

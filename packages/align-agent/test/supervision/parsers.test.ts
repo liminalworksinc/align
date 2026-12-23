@@ -103,6 +103,47 @@ test("Codex rollouts: token_usage_record keyed by response_id, model from turn_c
   assert.deepEqual({ ...ev }, { kind: "git", target: "git push origin main", status: "error", exit_code: 1 });
 });
 
+test("Gemini CLI: a subagent's log is read and counts to the session its folder names", () => {
+  const { db } = tmpDb();
+  const r = roots();
+  const chats = path.join(r.geminiDir, "tmp", "synthetic-project", "chats");
+  for (const [file, sessionId, kind] of [["session-2026-11-24T11-00-gem-main.jsonl", "gem-main", "main"], ["gem-main/gem-sub.jsonl", "gem-sub", "subagent"]]) {
+    write(path.join(chats, file), [
+      { sessionId, projectHash: "synthetic", startTime: iso(0), kind },
+      { id: `m-${kind}`, type: "gemini", timestamp: iso(1), model: "gemini-3.8-flash", tokens: { input: 1000, output: 100, cached: 0 } },
+    ]);
+  }
+  new Tailer(db, r).poll(NOW);
+  assert.deepEqual(spend(db).map((x) => [x.request_key, x.session_id, x.query_source]).sort(), [["gemini-cli:gemini-cli:gem-main:m-main", "gem-main", "main"], ["gemini-cli:gemini-cli:gem-sub:m-subagent", "gem-main", "subagent"]]);
+  assert.deepEqual(db.prepare("SELECT session_id FROM sessions").all().map((x: any) => x.session_id), ["gem-main"]);
+});
+
+test("Codex's paginated log: the prompt the person typed, the price at the log's speed, and an approval review without a price", () => {
+  const { db } = tmpDb();
+  const r = roots();
+  const msg = (min: number, payload: object) => ({ timestamp: iso(min), ordinal: min, type: "event_msg", payload });
+  const item = (min: number, item: object) => msg(min, { type: "item_completed", thread_id: "thr-p", turn_id: "t1", item, completed_at_ms: 0 });
+  write(path.join(r.codexHome, "sessions", "2026", "11", "24", "rollout-synthetic-paginated.jsonl"), [
+    { type: "session_meta", timestamp: iso(0), payload: { id: "thr-p", session_id: "thr-p", cwd: "/synthetic/repo", thread_source: "user", history_mode: "paginated" } },
+    msg(0, { type: "thread_settings_applied", thread_id: "thr-p", thread_settings: { model: "gpt-6.2-sol", service_tier: "ultrafast" } }),
+    { type: "turn_context", timestamp: iso(0), payload: { model: "gpt-6.2-sol", turn_id: "t1" } },
+    { type: "response_item", timestamp: iso(0), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>synthetic</environment_context>" }] } },
+    item(1, { type: "UserMessage", id: "i1", content: [{ type: "text", text: "Add a synthetic export button", text_elements: [] }, { type: "local_image", path: "/synthetic/a.png" }] }),
+    item(2, { type: "CommandExecution", id: "i2", command: ["cat", "notes"], aggregated_output: 'a synthetic "type": "UserMessage" in the output' }),
+    { type: "token_usage_record", timestamp: iso(3), payload: { response_id: "resp_1", usage: { input_tokens: 100_000, cached_input_tokens: 0, output_tokens: 10_000, cache_write_input_tokens: 0 } } },
+    msg(3, { type: "raw_response_completed", response_id: "resp_g1", guardian: { parent_turn_id: "t1", model: "codex-auto-review" }, token_usage: { input_tokens: 20_000, cached_input_tokens: 0, output_tokens: 300 } }),
+  ]);
+  const t = new Tailer(db, r);
+  t.poll(NOW);
+  assert.equal(t.stats.gaps, 0);
+  const s = db.prepare("SELECT session_goal, latest_user_prompt FROM sessions WHERE session_id = 'thr-p'").get() as any;
+  assert.deepEqual({ ...s }, { session_goal: "Add a synthetic export button", latest_user_prompt: "Add a synthetic export button" });
+  assert.deepEqual(spend(db).map((x) => [x.request_key, x.model, x.query_source, x.input_tokens, x.cost_micros, x.unpriced_reason, x.source]), [
+    ["codex:resp:resp_1", "gpt-6.2-sol", "main", 100_000, 900_000, null, "codex:rollout:ultrafast"],
+    ["codex:resp:resp_g1", "codex-auto-review", "auxiliary", 20_000, null, "auto_review_unpriced", "codex:rollout"],
+  ]);
+});
+
 test("the tailer is incremental: appended lines only, partial lines wait, truncation restarts", () => {
   const { db } = tmpDb();
   const r = roots();

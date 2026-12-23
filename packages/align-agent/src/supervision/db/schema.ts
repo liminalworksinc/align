@@ -730,6 +730,16 @@ export const ADDED_COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "sessions", column: "proof_gate_retries", ddl: "ALTER TABLE sessions ADD COLUMN proof_gate_retries INTEGER NOT NULL DEFAULT 0" },
   { table: "sessions", column: "proof_gate_state", ddl: "ALTER TABLE sessions ADD COLUMN proof_gate_state TEXT" },
   { table: "sessions", column: "proof_gate_at", ddl: "ALTER TABLE sessions ADD COLUMN proof_gate_at INTEGER" },
+  // The time the hooks took over a session that was already under way, until its transcript has filled in what came
+  // before (hooks/handler.ts, workers/tailer.ts). Null: recorded from its start, as far as Align can tell.
+  { table: "sessions", column: "recorded_from", ddl: "ALTER TABLE sessions ADD COLUMN recorded_from INTEGER" },
+  // Tool calls the hooks could not hand over and no log filled in (engine/missed.ts): how many, and from when to when.
+  { table: "sessions", column: "missed_calls", ddl: "ALTER TABLE sessions ADD COLUMN missed_calls INTEGER NOT NULL DEFAULT 0" },
+  { table: "sessions", column: "missed_from", ddl: "ALTER TABLE sessions ADD COLUMN missed_from INTEGER" },
+  { table: "sessions", column: "missed_to", ddl: "ALTER TABLE sessions ADD COLUMN missed_to INTEGER" },
+  // The checkout an edit or a check worked in, when that is not the session's own, and the folders of the checks of its line (engine/places.ts).
+  { table: "exec_events", column: "checkout", ddl: "ALTER TABLE exec_events ADD COLUMN checkout TEXT" },
+  { table: "exec_events", column: "check_dirs", ddl: "ALTER TABLE exec_events ADD COLUMN check_dirs TEXT" },
   // v14, added by PR 2 (D12, additive): a v14 ledger made before it gets the column too.
   { table: "dispatches", column: "from_session_id", ddl: "ALTER TABLE dispatches ADD COLUMN from_session_id TEXT" },
   // v14, added by PR 2 (D12, additive): the harness and folder of an agent peer message's sender, so senders Align could
@@ -748,11 +758,15 @@ export const POST_MIGRATION = `
 CREATE UNIQUE INDEX IF NOT EXISTS sessions_handoff_retry ON sessions(handoff_retry_hash) WHERE handoff_retry_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS spans_milestone ON exec_spans(milestone_at) WHERE milestone_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS sessions_idle_since ON sessions(idle_since) WHERE idle_since IS NOT NULL;
+CREATE INDEX IF NOT EXISTS sessions_recorded_from ON sessions(recorded_from) WHERE recorded_from IS NOT NULL;
 CREATE INDEX IF NOT EXISTS mailbox_delivered ON mailbox_messages(delivered_at) WHERE delivered_at IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS mailbox_directive ON mailbox_messages(directive_id) WHERE directive_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS escalations_question ON escalations(question_id) WHERE question_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ev_ws_verify ON exec_events(workstream_id, is_verify, ts);
+CREATE INDEX IF NOT EXISTS ev_ws_checkout ON exec_events(workstream_id, ts) WHERE checkout IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ev_checkout ON exec_events(checkout, ts) WHERE checkout IS NOT NULL;
 CREATE INDEX IF NOT EXISTS spans_ws_cover ON exec_spans(workstream_id, ended_at, started_at, commands_run, commands_failed);
+CREATE INDEX IF NOT EXISTS spans_ws_repo ON exec_spans(workstream_id, repo_root, ended_at);
 CREATE INDEX IF NOT EXISTS sessions_by_ws_prompt ON sessions(workstream_id, latest_user_prompt_at);
 CREATE INDEX IF NOT EXISTS spans_ws_outcome ON exec_spans(workstream_id, ended_at) WHERE outcome_tail IS NOT NULL OR git_milestones_json IS NOT NULL;
 CREATE INDEX IF NOT EXISTS spans_ws_milestone ON exec_spans(workstream_id, ended_at) WHERE git_milestones_json IS NOT NULL;

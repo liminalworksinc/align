@@ -37,6 +37,9 @@ export interface SpanStats {
   tests: number;
   tests_failed: number;
   tests_passed: number;
+  /** When the newest finished test run of this span ended, and whether it failed. Absent in spans recorded before 0.6.0. */
+  last_test_at?: number;
+  last_test_failed?: boolean;
   mcp: number;
   mcp_failed: number;
   git: number;
@@ -50,7 +53,7 @@ export interface SpanStats {
   /** Shell commands that only wait (sleep, wait, a loop around sleep): isPollingCommand. */
   polls: number;
   /**
-   * Most successful edits one file got with no passing test between them, as counted at an edit in this span. The count
+   * Most successful edits one file got with no passing check between them, as counted at an edit in this span. The count
    * runs on across the session's spans (edits_since_pass), so a run that crosses a span boundary is one run here, as the
    * audit's raw path counts it.
    */
@@ -58,7 +61,7 @@ export interface SpanStats {
   /** The file that reached max_file_edits, once that is at least THRASH_NUDGE; null below it. */
   thrashed_file: string | null;
   /**
-   * Successful edits per file since the session's last passing test (at most 50 files). Kept in stats_json on the open
+   * Successful edits per file since the session's last passing check (at most 50 files). Kept in stats_json on the open
    * span, and on the session's newest closed span until its next span opens and takes it over (createSpan); so at most
    * one span per session holds it, and a run of edits continues across a gap, the 40-event limit or any other boundary.
    */
@@ -98,6 +101,8 @@ export interface CompactorEvent {
   status: string;
   cmd_prefix: string | null;
   is_test: boolean;
+  /** A test, build, lint or type check that passed: it ends every file's run of edits. */
+  ends_edits: boolean;
 }
 
 const emptyStats = (): SpanStats => ({
@@ -157,7 +162,8 @@ export function summarize(s: SpanState): string {
   if (st.reads) parts.push(`read ${plural(st.reads, "file")}`);
   if (st.searches) parts.push(plural(st.searches, "search", "searches"));
   if (st.shells) parts.push(`ran ${plural(st.shells, "command")}${st.shell_failed ? ` (${st.shell_failed} failed)` : ""}`);
-  if (st.tests) parts.push(`${plural(st.tests, "test run")} (${st.tests_passed} passed, ${st.tests_failed} failed)`);
+  const open = st.tests - st.tests_passed - st.tests_failed;
+  if (st.tests) parts.push(`${plural(st.tests, "test run")} (${st.tests_passed} passed, ${st.tests_failed} failed${open > 0 ? `, ${open} with no result` : ""})`);
   if (st.mcp) parts.push(`${plural(st.mcp, "MCP call")}${st.mcp_failed ? ` (${st.mcp_failed} failed)` : ""}`);
   if (st.git) parts.push(plural(st.git, "git op"));
   if (st.spawns) parts.push(plural(st.spawns, "subagent"));
@@ -213,7 +219,7 @@ export function closeSpan(db: Db, s: SpanState, reason: string): void {
 
 /**
  * Take the per-file edit counts (edits_since_pass) off the session's newest closed span, for the span about to open: a
- * run of edits with no passing test goes on across span boundaries, as the audit's raw path counts it. The closed span's
+ * run of edits with no passing check goes on across span boundaries, as the audit's raw path counts it. The closed span's
  * stats_json is written back without them, so only one span per session ever holds them.
  */
 function takeEditCarry(db: Db, session_id: string): Record<string, number> | undefined {
@@ -308,13 +314,16 @@ function accumulate(s: SpanState, ev: CompactorEvent): string | null {
         st.last_failed_prefix = ev.cmd_prefix;
       }
       st.last_shell_failed = failed;
+      if (ev.ends_edits) delete st.edits_since_pass;
       if (ev.is_test) {
         st.tests++;
+        if ((failed || ev.status === "ok") && ev.ts >= (st.last_test_at ?? 0)) {
+          st.last_test_at = ev.ts;
+          st.last_test_failed = failed;
+        }
         if (failed) st.tests_failed++;
-        else {
+        else if (ev.status === "ok") {
           st.tests_passed++;
-          // A passing test ends every file's run of edits.
-          delete st.edits_since_pass;
           if (st.tests_failed > 0) return "tests_passed_after_failures";
         }
       }
@@ -331,7 +340,7 @@ function accumulate(s: SpanState, ev: CompactorEvent): string | null {
   return null;
 }
 
-/** One more successful edit of file since the last passing test; raises max_file_edits and names the thrashed file. */
+/** One more successful edit of file since the last passing check; raises max_file_edits and names the thrashed file. */
 function countEditSincePass(st: SpanStats, file: string): void {
   const counts = (st.edits_since_pass ??= {});
   // Own-property reads and defineProperty writes: a file named "__proto__" must count like any other.
@@ -395,6 +404,12 @@ export function markWaste(db: Db, session_id: string, reason: string): string | 
     persist(db, s, true, null);
   }
   return s.span_id;
+}
+
+/** The loop of a span is over: its spend is no waste, and its kind and summary say what the work was. */
+export function clearWaste(db: Db, span_id: string): void {
+  const r = stmt(db, "SELECT * FROM exec_spans WHERE span_id = ?").get(span_id) as (SpanRow & { is_open: number; close_reason: string | null }) | undefined;
+  if (r?.is_waste) persist(db, { ...fromRow(r), is_waste: 0, waste_reason: null }, r.is_open === 1, r.close_reason);
 }
 
 function weaker(a: Basis | null, b: Basis): Basis {

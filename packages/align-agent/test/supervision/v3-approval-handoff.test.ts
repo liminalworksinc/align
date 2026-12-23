@@ -12,6 +12,7 @@ import { OPENAI_HOST, OPENAI_PATH, TEST_MODEL } from "../../src/supervision/v3/c
 import { enroll, listRules } from "../../src/supervision/v3/rules.ts";
 import { createRuntime, softwareKeyPath } from "../../src/supervision/v3/runtime.ts";
 import type { V3Runtime } from "../../src/supervision/v3/runtime.ts";
+import { contentNonce } from "../../src/supervision/v3/statement.ts";
 import { bumpPolicyRev, policyRev } from "../../src/supervision/v3/store.ts";
 import { setV3RuntimeForTests } from "../../src/supervision/v3/tools.ts";
 import { mockTransport } from "../../src/supervision/v3/transport.ts";
@@ -37,15 +38,21 @@ interface Service {
   readonly home: string; readonly waiting: string; readonly rt: V3Runtime; readonly transport: MockTransport; readonly repo: SyntheticRepo;
   readonly clock: { skewMs: number };
   call(name: string, args: object): Promise<Reply>;
-  /** Run `align ...` where a person types `lines` into the approval. */
-  person(argv: string[], lines?: (string | null)[]): Promise<{ code: number; printed: string; shown: string }>;
+  /** Run `align ...` where a person types `lines` into the approval, after `meanwhile` while they read it. */
+  person(argv: string[], lines?: (string | null)[], meanwhile?: () => Promise<unknown>): Promise<{ code: number; printed: string; shown: string }>;
 }
 
-function terminal(keyPath: string, now: () => number, lines: (string | null)[], shown: string[], env = PERSON_ENV) {
+function terminal(keyPath: string, now: () => number, lines: (string | null)[], shown: string[], meanwhile?: () => Promise<unknown>) {
   const queue = [...lines];
+  const readLine = async (): Promise<string | null> => {
+    const first = meanwhile;
+    meanwhile = undefined;
+    await first?.();
+    return queue.shift() ?? null;
+  };
   return ttySoftwareHelper({
-    keyPath, now, env, generateCode: () => CODE,
-    openTty: () => ({ isTTY: true, write: text => { shown.push(text); }, readLine: async () => queue.shift() ?? null, close: () => {} }),
+    keyPath, now, env: PERSON_ENV, generateCode: () => CODE,
+    openTty: () => ({ isTTY: true, write: text => { shown.push(text); }, readLine, close: () => {} }),
   });
 }
 
@@ -79,11 +86,11 @@ async function service(): Promise<Service> {
       const result = (response as { result: { isError?: boolean; content: { text: string }[]; structuredContent?: Record<string, any> } }).result;
       return { isError: result.isError, out: result.structuredContent ?? {}, text: result.content[0].text };
     },
-    person: async (argv, lines = []) => {
+    person: async (argv, lines = [], meanwhile) => {
       const printed: string[] = [], shown: string[] = [];
       const print = (text: string): void => { printed.push(text); };
       const code = await v3Command(argv, personEnv, {
-        helper: terminal(softwareKeyPath(rt.cfg), now, lines, shown), now, transport, out: print, err: print, health: async () => null,
+        helper: terminal(softwareKeyPath(rt.cfg), now, lines, shown, meanwhile), now, transport, out: print, err: print, health: async () => null,
       });
       return { code, printed: printed.join("\n"), shown: shown.join("") };
     },
@@ -190,23 +197,61 @@ test("a waiting approval whose text or policy changed is not shown", async () =>
   s.clock.skewMs = 121_000; // ends the wait
 });
 
-test("exact content that was changed or removed in the waiting file approves nothing", async () => {
-  for (const alter of [(c: { detail?: string }) => { c.detail = "something harmless"; }, (c: { detail?: string }) => { delete c.detail; }]) {
+test("exact content that was changed or removed in the waiting file is not shown, and an answer to it approves nothing", async () => {
+  const s = await service();
+  const asked = await ask(s);
+  const id = asked.out.approval_needed as string;
+  assert.ok(id, asked.text);
+  const file = path.join(s.waiting, `${id}.json`);
+  const original = fs.readFileSync(file, "utf8");
+  type Held = { salt: string; nonce: string; detail?: string };
+  const forge = (c: Held, detail: string | undefined): void => {
+    if (detail === undefined) delete c.detail; else c.detail = detail;
+    c.nonce = contentNonce(c.salt, detail);
+  };
+  const alterations: [string, (c: Held) => void][] = [
+    ["other text", c => { c.detail = "something harmless"; }],
+    ["no text", c => { delete c.detail; }],
+    ["other text with a nonce made to match", c => { forge(c, "something harmless"); }],
+  ];
+  let last: Record<string, any> = {};
+  for (const [why, alter] of alterations) {
+    const held = JSON.parse(original);
+    assert.ok(held.challenge.detail.length > 0, "the request itself can be viewed");
+    alter(held.challenge);
+    last = held.challenge;
+    fs.writeFileSync(file, JSON.stringify(held));
+    const answered = await s.person(["approve", id], [`always ${CODE}`, PASSPHRASE]);
+    assert.equal(answered.code, 1, why);
+    assert.equal(answered.shown, "", why);
+    assert.match(answered.printed, /No approval with that id is waiting/, why);
+  }
+  // Even an answer that the person's own key signed over the forged text is not an answer to what the service asked.
+  const signed = await terminal(softwareKeyPath(s.rt.cfg), Date.now, [`always ${CODE}`, PASSPHRASE], []).decide(last as Parameters<ReturnType<typeof terminal>["decide"]>[0]);
+  assert.equal(signed.status, "decided");
+  fs.writeFileSync(path.join(s.waiting, `${id}.answer`),
+    JSON.stringify({ v: 1, challenge_id: last.id, outcome: "decided", decision: (signed as { decision: object }).decision }), { mode: 0o600 });
+  const done = await s.call("align_wait", { handle: asked.out.handle, wait_sec: 20 });
+  assert.match(done.text, /could not be verified, so nothing was sent/);
+  assert.equal(s.transport.sent.length, 0);
+  assert.deepEqual(listRules(s.rt.db), []);
+});
+
+test("an approval answered in one terminal is over in another, which does not say that nothing was sent", async () => {
+  for (const typed of [["cancel"], [`always ${CODE}`, PASSPHRASE]]) {
     const s = await service();
     const asked = await ask(s);
     const id = asked.out.approval_needed as string;
     assert.ok(id, asked.text);
-    const file = path.join(s.waiting, `${id}.json`);
-    const held = JSON.parse(fs.readFileSync(file, "utf8"));
-    assert.ok(held.challenge.detail.length > 0, "the request itself can be viewed");
-    alter(held.challenge);
-    fs.writeFileSync(file, JSON.stringify(held));
-    // The person approves with the right key and passphrase, over text the service did not issue.
-    await s.person(["approve", id], [`always ${CODE}`, PASSPHRASE]);
-    const done = await s.call("align_wait", { handle: asked.out.handle, wait_sec: 20 });
-    assert.match(done.text, /could not be verified, so nothing was sent/);
-    assert.equal(s.transport.sent.length, 0);
-    assert.deepEqual(listRules(s.rt.db), []);
+    const late = await s.person(["approve", id], typed, async () => {
+      const first = await s.person(["approve", id], [`always ${CODE}`, PASSPHRASE]);
+      assert.equal(first.code, 0, first.printed);
+      await s.call("align_wait", { handle: asked.out.handle, wait_sec: 20 });
+    });
+    assert.equal(s.transport.sent.length, 1, "the first answer counted");
+    assert.equal(late.code, 1, late.printed);
+    assert.match(late.printed, /no longer waited when your answer arrived, so this answer changed nothing/);
+    assert.doesNotMatch(late.printed, /[Nn]othing was (?:sent|approved)/);
   }
 });
 
@@ -235,7 +280,8 @@ test("cancelling in the terminal, or not answering in two minutes, approves noth
 test("the software key never prompts in a shell with a coding app's mark", async () => {
   const home = fs.mkdtempSync(path.join(scratch, "marks-"));
   const now = Date.now();
-  const challenge = { v: 1, id: `ch_${"0".repeat(64)}`, nonce: "0".repeat(32), kind: "enroll", issuedAt: now, expiresAt: now + 120_000, policyRev: 1,
+  const salt = "0".repeat(32);
+  const challenge = { v: 1, id: `ch_${"0".repeat(64)}`, nonce: contentNonce(salt, undefined), salt, kind: "enroll", issuedAt: now, expiresAt: now + 120_000, policyRev: 1,
     statement: "x", statementSha256: "x", choices: ["always"] } as Parameters<ReturnType<typeof terminal>["enroll"]>[0];
   for (const mark of ["CLAUDECODE", "CODEX_SANDBOX", "CURSOR_AGENT", "GEMINI_CLI", "OPENCODE", "ANTIGRAVITY_AGENT"]) {
     let opened = false;

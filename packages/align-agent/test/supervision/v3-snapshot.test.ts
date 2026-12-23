@@ -196,8 +196,36 @@ test("files that hold credentials by convention are on the deny list, and files 
     ".kube/config", "kubeconfig", "staging.kubeconfig", "deploy/secrets.yaml", "secrets.json", "secret.yml", ".streamlit/secrets.toml", "config/credentials",
     "credentials.yml", "config/credentials.yml.enc", "service-account.json", "gcp-service-account-prod.json", "gcp-key.json", "deploy.ppk", "wg0.conf",
     ".my.cnf", ".mylogin.cnf", ".vault-token", "_netrc",
+    // One kind of secret, one environment or one app in the name.
+    ".dev.vars", "env.production", "secrets.prod.yaml", "k8s/db-secret.yaml", "app-secrets.json", "secrets.enc.yaml", "aws_credentials", "aws-credentials.txt",
+    "api_key.txt", "apikey.txt", "openai_key.txt", "private-key.txt", "slack-token.txt", "db_password.txt", "token.json", "recovery-codes.txt", "cookies.txt",
+    "secrets/prod.yaml", "secrets/db_password", "k8s/secrets/api.yaml",
+    // Cloud and service accounts.
+    "serviceAccountKey.json", "config/service_account_key.json", "application_default_credentials.json", "client_secret.json",
+    "client_secret_12-ab.apps.googleusercontent.com.json", "shop-firebase-adminsdk-x1y2z-0a1b2c.json", "AuthKey_ABC123.p8", ".oci/config",
+    ".config/gcloud/credentials.db", ".azure/accessTokens.json", ".snowflake/config.toml", "kubeconfig-prod", "kubeconfig.yaml",
+    // Command histories hold what was typed after a password option.
+    ".bash_history", "home/.zsh_history", ".psql_history", ".node_repl_history", ".history", ".local/share/fish/fish_history",
+    // Settings files of tools and frameworks that carry passwords.
+    ".config/gh/hosts.yml", "dotfiles/gh/hosts.yaml", "android/key.properties", "local.settings.json", "appsettings.Production.json",
+    "appsettings.Staging.json", ".s3cfg", ".boto", "rclone.conf", ".secrets.toml", ".secrets", ".terraformrc", "pip.conf", ".m2/settings.xml", "settings.xml",
+    "auth.json", ".codex/auth.json", ".config/composer/auth.json", "config/database.yml", "api/config/database.yaml", "wp-config.php", "config.inc.php",
+    ".vscode/sftp.json", ".gradle/gradle.properties", ".nuget/NuGet.Config", "group_vars/all/vault.yml", "office.ovpn",
+    // Plain lists of passwords and keys.
+    ".vault_pass", "vault_password.txt", "ansible/vault-password-file", "passwords.txt", "password.csv", "secret.key.txt", "secret_key", "tls.pem.txt",
+    "deploy_key", "my_id_rsa",
+    // A copy an editor or a person left.
+    ".npmrc.bak", "credentials.json~", ".bash_history.old", "terraform.tfstate.backup",
   ]) assert.equal(isDenyListed(name), true, name);
   for (const name of [
+    "locales/en/auth.json", "public/i18n/auth.json", "src/auth.json", "schemas/auth.json", "src/auth.ts", "auth.schema.json", "appsettings.json",
+    ".yarnrc.yml", "res/xml/settings.xml", ".idea/settings.xml", "src/gh/hosts.yml", "locales/en/passwords.json", "tokens.json", "design/tokens.json",
+    "emails/reset-password.txt", "templates/forgot_password.txt", "secrets.example.yaml", ".dev.vars.example", "external-secret.yaml",
+    "internal/secrets/manager.go", "packages/secrets/package.json", "secrets/README.md", "src/kubeconfig_test.go", "nuget.config", "gradle.properties",
+    "k8s/configmap.yaml", "src/api-key.ts", "bin/get-credentials", "scripts/rotate-deploy-key", "docs/token.md", "group_vars/all/main.yml", "src/env.production.ts", "notes.bak",
+    "appsettings.Development.json", "wp-config-sample.php", "config/database.ts", "config/database.yml.example", "db/database.yml", "hosts.yml",
+    "src/history.ts", "docs/history.md", "history", "client_secret.ts", "src/passwords.ts", "password.md", "settings.xml.md", "settings.json",
+    "secret_key.ts", "secret_keys.md", "docs/vault_password.md", "vault.txt", "key.properties.md", "public.key.md",
     ".env.example", "example.env", "prod.example.env", "template.env", "src/env.ts", "environment.md", "lib/secret.ts", "secrets.go", "src/credentials.ts",
     "app/api/credentials/route.ts", "docker/config.json", "config.json", "kube/config", "service-accounts.md", "translation-key.json", "schema/primary-key.json",
     "nginx.conf", "wg.conf.md", "package-lock.json",
@@ -1256,7 +1284,7 @@ test("a committed file that is mostly secrets does not come back in the diff whe
   assert.ok(selection.diff?.includes("+export const app = 2;"), "the other change is still shown");
   assert.deepEqual(selection.included.map((file) => file.path), ["app.ts"]);
   assert.doesNotMatch(rendered, /API_KEY/, "no old text of the secrets files reaches the request through the diff");
-  assert.doesNotMatch(rendered, new RegExp(REDACTED.replace(/[[\]]/g, "\\$&")), "not even as redacted lines");
+  assert.doesNotMatch(rendered, new RegExp(REDACTED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "not even as redacted lines");
 });
 
 test("the files of a change are judged for secrets only up to a fixed total, and past it the diff is dropped", (t) => {

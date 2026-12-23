@@ -2,7 +2,7 @@
 import { ALL_ACTIONS, RELAY_ACTIONS } from "../relay-client.ts";
 import type { RelayDirectory, RelayRefused } from "../relay-client.ts";
 import { currentEnrollment, listRules, requestRule, revokeRules, ruleStillValid } from "../rules.ts";
-import { itemHash, personRuleStatement, personSubject as subjectOf, relayItem } from "../statement.ts";
+import { SENT_TEXT, itemHash, personRuleStatement, personSubject as subjectOf, relayItem } from "../statement.ts";
 import { relayMeta, setRelayMeta } from "../store.ts";
 import type { DecisionChoice, PersonRuleBinding, RefusalCode, RelayAction, RelayDirection, RuleRecord, SignedDecision } from "../types.ts";
 import {
@@ -75,23 +75,31 @@ export interface About {
   readonly shownId?: string;
   /** The summary this computer sends with the request. Only for a send: a sender's words are never shown here. */
   readonly summary?: string;
+  /** The request is a link (`align ask`): its summary can be read by anyone who has the link, before anyone accepts. */
+  readonly link?: boolean;
   /** The files the request carries, by their names in the folder it was made in. */
   readonly files?: readonly string[];
+  /** The exact text that leaves this computer, secrets removed: the message, or the request with its files. */
+  readonly text?: string;
 }
 const KIND_WORDS: Record<RelayAction, string> = { message: "a message", review: "a review request", change: "a change request" };
 /**
- * What the window says about the one request it is about. It is not part of what is signed (the signed statement
- * must match the server's own byte for byte); the request's id, kind and size are, through the item hash. Only
- * this computer's own facts are named here, never the sender's words.
+ * What the window says about the one request it is about, under "exact content". The signed statement cannot carry it
+ * (it must match the server's own byte for byte): the challenge's nonce commits to it, and the item hash to the
+ * request's id, kind, size and digest. What this person sends is shown word for word. A request sent to them is
+ * described by this computer's own facts, never in the sender's words.
  */
 function aboutText(about: About): string {
   const what = `${KIND_WORDS[about.action]} of ${about.bytes} bytes, request ${about.shownId ?? about.id}`;
-  if (about.purpose === "release") return `This releases one request only: ${what}.`;
+  const text = about.text === undefined ? "" : `${SENT_TEXT}${about.text}`;
+  if (about.purpose === "release") return `This releases one request only: ${what}.${text}`;
   const files = about.files?.length ? `\nFiles in it (${about.files.length}): ${about.files.join(", ")}.` : "";
   const rest = about.purpose === "accept"
     ? `\nClosing this without an answer leaves the request waiting. To decline it, run: align decline ${about.shownId ?? about.id}`
-    : about.summary !== undefined ? `\nThe summary they see before they accept: ${about.summary}` : "";
-  return `Allow once ${about.purpose === "send" ? "sends" : "accepts"} this one request only: ${what}.${files}${rest}`;
+    : about.summary === undefined ? ""
+      : about.link ? `\nThe Align server gets the summary now, and anyone who has the link can read it: ${about.summary}${about.files?.length ? "\nThe files stay on this computer until the link is accepted." : ""}`
+        : `\nThe summary they see before they accept: ${about.summary}`;
+  return `Allow once ${about.purpose === "send" ? "sends" : "accepts"} this one request only: ${what}.${files}${rest}${text}`;
 }
 
 /**
@@ -111,15 +119,17 @@ export async function askPersonRule(relay: Relay, input: {
   });
   const about = input.about;
   const made = await oneWindow(relay, async () => {
-    if (rt.paused()) return "paused" as const;
+    const stopped = rt.stopped();
+    if (stopped) return stopped;
     return requestRule(rt.db, rt.cfg, rt.helper, {
       kind: "person", subject: subjectOf(input.workspace.id, input.person.id, input.direction), binding, statement, choices: input.choices,
       item: about ? relayItem({ purpose: about.purpose, id: about.id, action: about.action, digest: about.digest, bytes: about.bytes }) : null,
       ...(about ? { detail: aboutText(about) } : {}),
     });
   });
+  if (typeof made === "string") return made === "decision_cancelled" ? made : rt.stopped() ?? made;
   // Only a standing rule is registered with the server. "Allow once" travels with the one request it answers.
-  if (typeof made === "string" || made.scope !== "always") return made;
+  if (made.scope !== "always") return made;
   // A new standing rule replaced the old one for this subject: the old one's server rule goes when this one registers.
   try {
     rt.db.prepare(`INSERT INTO v3_relay_rules(rule_id, workspace, person, direction, person_label, workspace_label) VALUES (?, ?, ?, ?, ?, ?)
@@ -162,7 +172,7 @@ export async function registerRule(relay: Relay, ruleId: string, turnOn: boolean
     { binding: string; item: string | null } | undefined;
   const binding = row ? readBinding(row.binding) : null;
   const signed = signedOf(relay, ruleId);
-  if (!link || !row || !binding || !signed) return { ok: false, status: 409, code: "rule_gone", message: "That rule no longer exists on this Mac." };
+  if (!link || !row || !binding || !signed) return { ok: false, status: 409, code: "rule_gone", message: "That rule no longer exists on this computer." };
   if (link.remote_id) return { ok: true, accepted: [] };
   if (turnOn) {
     const on = await client.setAccount(link.workspace, { opted_in: true });
@@ -209,6 +219,7 @@ export async function settleRules(relay: Relay): Promise<void> {
     let ended = true;
     if (link.remote_id) {
       const done = await client.revokeRule(link.workspace, link.remote_id);
+      if (!done.ok && done.status === 0) return; // No answer. The rest would each wait for one too.
       ended = done.ok;
       // Not found may mean the rule is already gone, or that the relay is off for now or this computer lost the
       // workspace. Only the server's own list, read now, tells those apart. Anything else is tried again later.
@@ -232,6 +243,7 @@ export async function settleDenials(relay: Relay): Promise<void> {
     const row = inRow(relay, id);
     if (!row || row.expires_at <= relay.rt.cfg.now()) { mark(relay, "deny", id, null); continue; }
     const answer = await relay.client.decide(workspace, id, "deny");
+    if (!answer.ok && answer.status === 0) return;
     if (answer.ok || answer.code === "relay_conflict") mark(relay, "deny", id, null);
   }
 }
@@ -264,16 +276,88 @@ export function personRules(relay: Relay): PersonRuleView[] {
     if (!binding || !link || link.revoke_pending) continue;
     out.push({ workspace: link.workspace_label, workspace_id: link.workspace, person: link.person_label, person_id: link.person,
       direction: link.direction, actions: binding.actions, draft_branch: binding.draftBranch, registered: link.remote_id !== null,
-      created_at: rule.createdAt });
+      created_at: rule.createdAt, given: "here" });
   }
   return out;
 }
 
+/** This computer's links to rules on the server, by the server's id for each. */
+const linksByRemote = (relay: Relay, workspace: string): Map<string, RuleLink> => new Map((relay.rt.db
+  .prepare("SELECT * FROM v3_relay_rules WHERE workspace = ? AND remote_id IS NOT NULL").all(workspace) as unknown as RuleLink[]).map(l => [l.remote_id!, l]));
+
 /**
- * Forget a person: revoke this computer's rules for them, at once, and tell the server. The local revocation does not
- * wait for the server. Returns how many rules ended.
+ * The standing rules that only the Align server has: given in the browser, or on another of this person's computers.
+ * They work without this computer's own rules, so whoever lists or ends permissions looks here too. `unread` names
+ * each workspace whose list could not be read.
  */
-export async function revokePerson(relay: Relay, input: { workspace: string; person: string; direction?: RelayDirection }): Promise<number> {
+export async function serverRules(relay: Relay): Promise<{ readonly rules: PersonRuleView[]; readonly unread: Named[] }> {
+  const rules: PersonRuleView[] = [], unread: Named[] = [];
+  for (const { id, name } of relay.options.workspaces()) {
+    const dir = await relay.client.directory(id);
+    if (!dir.ok) { unread.push({ id, label: name }); continue; }
+    reconcileRules(relay, id, dir.value.rules);
+    const links = linksByRemote(relay, id);
+    for (const rule of dir.value.rules) {
+      const link = links.get(rule.id);
+      if (link && !link.revoke_pending) continue;
+      rules.push({ workspace: dir.value.workspace.label, workspace_id: id, person_id: rule.person_id,
+        person: dir.value.people.find(p => p.id === rule.person_id)?.label ?? rule.person_id, direction: rule.direction, actions: rule.actions,
+        draft_branch: rule.draft_branch, registered: true, created_at: rule.created_at,
+        given: link ? "ended_here" : rule.source === "browser" ? "browser" : "elsewhere" });
+    }
+  }
+  return { rules, unread };
+}
+
+/**
+ * End what the Align server holds for this person, wherever it was given: every standing rule in a workspace, or the
+ * ones for one other person. Returns how many of them this computer did not have, whether the server confirmed that
+ * none is left, and whether it answered at all.
+ */
+export async function endServerRules(relay: Relay, workspace: string, person?: string): Promise<{
+  readonly ended: number; readonly confirmed: boolean; readonly answered: boolean;
+}> {
+  const { client } = relay;
+  let answered = true;
+  const read = async (): Promise<string[] | null> => {
+    const listed = await client.rules(workspace);
+    if (listed.ok) return listed.value.filter(r => person === undefined || r.person_id === person).map(r => r.id);
+    if (listed.status === 0) answered = false;
+    return null;
+  };
+  const there = await read();
+  if (!there) return { ended: 0, confirmed: false, answered };
+  const links = linksByRemote(relay, workspace);
+  let left = false;
+  for (const id of there) {
+    const done = await client.revokeRule(workspace, id);
+    if (done.ok) continue;
+    left = true;
+    if (done.status === 0) break;
+  }
+  // An answer may have been lost, or the rule removed in the browser meanwhile. The server's list, read again, tells.
+  const still = left ? await read() : [];
+  return { ended: still ? there.filter(id => !still.includes(id) && !links.has(id)).length : 0, confirmed: still?.length === 0, answered };
+}
+
+/** `endServerRules` for everyone, in each workspace. Once the server gives no answer it is not asked about the rest. */
+export async function endRulesEverywhere(relay: Relay): Promise<{ readonly ended: number; readonly open: Named[] }> {
+  let ended = 0, away = false;
+  const open: Named[] = [];
+  for (const { id, name } of relay.options.workspaces()) {
+    if (!away) {
+      const there = await endServerRules(relay, id);
+      ended += there.ended;
+      away = !there.answered;
+      if (there.confirmed) continue;
+    }
+    open.push({ id, label: name });
+  }
+  return { ended, open };
+}
+
+/** Forget a person on this computer: this computer's rules for them end now. The server is still to be told. Returns how many ended. */
+export function forgetPersonHere(relay: Relay, input: { workspace: string; person: string; direction?: RelayDirection }): number {
   const { rt } = relay;
   const directions: readonly RelayDirection[] = input.direction ? [input.direction] : ["send", "receive"];
   let count = 0;
@@ -289,24 +373,43 @@ export async function revokePerson(relay: Relay, input: { workspace: string; per
       .all(input.workspace, input.person) as unknown as InRow[];
     for (const row of open) { setIn(relay, row.id, "denied"); mark(relay, "deny", row.id, row.workspace); }
   }
+  return count;
+}
+
+/**
+ * Forget a person: revoke this computer's rules for them, at once, and tell the server. The local revocation does not
+ * wait for the server. Returns how many rules ended.
+ */
+export async function revokePerson(relay: Relay, input: { workspace: string; person: string; direction?: RelayDirection }): Promise<number> {
+  const count = forgetPersonHere(relay, input);
   await settleRules(relay);
   await settleDenials(relay);
   return count;
 }
 
+const draftRepoKey = (relay: Relay, workspace: string, person: string): string => `relay_draft_repo:${relay.options.server}:${workspace}:${person}`;
+/** The repository this person picked for the drafts of one other person's change requests, by its id, or null. */
+export const draftRepo = (relay: Relay, workspace: string, person: string): string | null => relayMeta(relay.rt.db, draftRepoKey(relay, workspace, person));
+/** The pick widens nothing: a draft still needs that repository to be shared and to have a saved permission. */
+export function setDraftRepo(relay: Relay, workspace: string, person: string, repoId: string | null): void {
+  setRelayMeta(relay.rt.db, draftRepoKey(relay, workspace, person), repoId);
+}
+
 /**
  * Let, or stop letting, change requests from one person draft a branch. This is a new standing rule, so it shows the
- * approval window with the new sentence. Returns true when the rule now says what was asked.
+ * approval window with the new sentence. `actions` are the kinds of request it covers, every kind unless given. It
+ * replaces a rule given in the browser. Returns true when the rule now says what was asked.
  */
-export async function setDraftBranch(relay: Relay, input: { workspace: string; person: string; on: boolean }): Promise<boolean> {
+export async function setDraftBranch(relay: Relay, input: { workspace: string; person: string; on: boolean; actions?: readonly RelayAction[] }): Promise<boolean> {
   const { rt } = relay;
-  if (rt.paused()) throw refusal("paused");
+  const stopped = rt.stopped();
+  if (stopped) throw refusal(stopped);
   if (!currentEnrollment(rt.db)) throw refusal("not_enrolled");
   const dir = await directory(relay, input.workspace);
   const person = dir.people.find(p => p.id === input.person);
   if (!person) throw refusal("person_unknown", "That person is not in this workspace.", "Check the name and the workspace, then ask again.");
   const made = await askPersonRule(relay, {
-    workspace: dir.workspace, person, direction: "receive", draftBranch: input.on, choices: ["always"], about: null,
+    workspace: dir.workspace, person, direction: "receive", draftBranch: input.on, choices: ["always"], about: null, actions: input.actions,
   });
   if (typeof made === "string") throw refusal(made);
   const registered = await registerRule(relay, made.id, true);
@@ -333,7 +436,8 @@ export async function ensureApprovalKey(relay: Relay): Promise<ApprovalKeyState>
     expires_at: answer.value.expires_at ?? 0 };
 }
 
-const onKey = (relay: Relay, workspace: string): string => `relay_on:${relay.options.server}:${workspace}`;
+/** Whether this computer switched requests on in a workspace ("1") or off ("off"). Null when it has done neither. */
+export const onKey = (relay: Relay, workspace: string): string => `relay_on:${relay.options.server}:${workspace}`;
 
 /**
  * Turn requests on for this person in each workspace this computer is paired for, once per workspace. `align v3 on`
@@ -361,14 +465,6 @@ export async function turnOn(relay: Relay): Promise<ApprovalKeyState> {
   const key = await ensureApprovalKey(relay);
   await switchOn(relay, true);
   return key;
-}
-
-/** What `align v3 off` does: stop taking and sending requests in this computer's workspaces. Rules stay until revoked. */
-export async function turnOff(relay: Relay): Promise<void> {
-  for (const { id } of relay.options.workspaces()) {
-    const answer = await relay.client.setAccount(id, { opted_in: false });
-    if (answer.ok) setRelayMeta(relay.rt.db, onKey(relay, id), "off");
-  }
 }
 
 export async function directory(relay: Relay, workspace: string): Promise<RelayDirectory> {

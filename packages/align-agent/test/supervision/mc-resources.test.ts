@@ -586,6 +586,7 @@ test("transcriptPatterns: the tailer's globs by default; audit adds archived and
     [path.join(home, ".gemini/antigravity/brain/*/transcript.jsonl"), "antigravity"],
     [path.join(home, ".gemini/antigravity/*/transcript.jsonl"), "antigravity"],
     [path.join(home, ".gemini/tmp/*/chats/*.jsonl"), "gemini-cli"],
+    [path.join(home, ".gemini/tmp/*/chats/*/*.jsonl"), "gemini-cli"],
     [path.join(home, ".cursor/projects/*/agent-transcripts/*.jsonl"), "cursor"],
   ]);
   const audit = transcriptPatterns(roots, { audit: true });

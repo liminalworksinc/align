@@ -60,6 +60,29 @@ test("the tailer records code-mode work from a rollout with per-command outcomes
   ]);
 });
 
+test("a Codex check without an exit status failed when its own output says so, and has no result otherwise", () => {
+  const { db } = tmpDb();
+  const base = tmpHome();
+  const f = path.join(base, ".codex", "sessions", "2026", "11", "24", "rollout-synthetic-out.jsonl");
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  const ts = new Date(Date.now() - 3600_000).toISOString();
+  const call = (call_id: string, cmds: string[], output: string) => [
+    { type: "response_item", timestamp: ts, payload: { type: "custom_tool_call", name: "exec", call_id, input: cmds.map((cmd) => `text((await tools.exec_command({ cmd: "${cmd}" })).output);`).join("\n") } },
+    { type: "response_item", timestamp: ts, payload: { type: "custom_tool_call_output", call_id, output: [{ type: "input_text", text: `Script completed\nOutput:\n${output}` }] } },
+  ];
+  fs.writeFileSync(f, [
+    { type: "session_meta", timestamp: ts, payload: { id: "t", session_id: "cm-2", cwd: "/synthetic/repo", thread_source: "user" } },
+    ...call("x1", ["npm test"], "Tests  3 failed | 9 passed (12)"), ...call("x2", ["npm test"], "Tests  12 passed (12)"),
+    ...call("x3", ["npm run lint", "npm test"], "Tests  3 failed | 9 passed (12)"), ...call("x4", ["npm run report"], "3 failed"),
+  ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+  new Tailer(db, { claudeDir: path.join(base, ".claude"), codexHome: path.join(base, ".codex"), geminiDir: path.join(base, ".gemini"), manifests: new Map() }).poll();
+  const rows = db.prepare("SELECT target, status, exit_code, error_summary FROM exec_events WHERE status <> 'started' ORDER BY event_id").all() as any[];
+  assert.deepEqual(rows.map((r) => [r.target, r.status, r.exit_code, r.error_summary]), [
+    ["npm test", "error", null, "check output reports failures (its exit status is not known)"], ["npm test", "unconfirmed", null, null],
+    ["npm run lint", "unconfirmed", null, null], ["npm test", "unconfirmed", null, null], ["npm run report", "unconfirmed", null, null],
+  ]);
+});
+
 test("a blocked git push inside a code-mode script denies the whole script at the hook", async () => {
   const d = await daemon();
   try {

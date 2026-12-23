@@ -1,7 +1,9 @@
 // `align install` / `uninstall` against sandboxed CLAUDE_CONFIG_DIR and CODEX_HOME.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
 import { FakeServer } from "./fake-server.ts";
@@ -29,6 +31,47 @@ function counts(settings: any, marker: string) {
 }
 
 describe("install", () => {
+  test("a hook that starts during a reinstall finds a whole copy, the copy it runs from stays, and the same build is left alone", async (c) => {
+    const t = makeEnv();
+    envs.push(t);
+    assert.equal((await runCli(t, ["install", "--claude"])).code, 0);
+    const current = path.join(t.home, "bin", "current");
+    const copies = () => fs.readdirSync(path.join(t.home, "bin")).filter((n) => n !== "current");
+    // Another process looks for the hook's files without a break while the same version is installed again.
+    const watch = spawn(process.execPath, ["-e", `
+      const fs = require("node:fs"), path = require("node:path");
+      const files = ["hook.js", "hooks/handlers.js", "cli.js", "package.json"].map((f) => path.join(${JSON.stringify(current)}, f));
+      let missing = 0, looks = 0;
+      // macOS can say "no such file" for an instant while a rename replaces a link, so a miss counts when it lasts.
+      const there = () => files.every((f) => fs.existsSync(f));
+      const look = () => { for (let i = 0; i < 200; i++) { looks++; if (!there() && !there()) missing++; } setImmediate(look); };
+      process.stdin.once("data", () => { process.stdout.write(JSON.stringify({ missing, looks })); process.exit(0); });
+      process.stdout.write("ready\\n");
+      look();
+    `], { stdio: ["pipe", "pipe", "inherit"] });
+    // It never ends by itself, and the test runner waits for it: a check that fails below must not leave it running.
+    c.after(() => watch.kill());
+    let said = "";
+    watch.stdout.on("data", (d) => (said += d));
+    while (!said.includes("ready")) await new Promise((r) => setTimeout(r, 10));
+    let left = fs.realpathSync(current);
+    assert.equal((await runCli(t, ["install", "--claude"])).code, 0);
+    assert.equal(fs.realpathSync(current), left, "the same build stays where it is");
+    for (let i = 0; i < 3; i++) {
+      left = fs.realpathSync(current);
+      fs.appendFileSync(path.join(left, "cli.js"), "\n// changed\n");
+      assert.equal((await runCli(t, ["install", "--claude"])).code, 0);
+    }
+    watch.stdin.write("stop");
+    await once(watch, "close");
+    const seen = JSON.parse(said.split("\n")[1]);
+    assert.ok(seen.looks > 1000, said);
+    assert.equal(seen.missing, 0, said);
+    assert.notEqual(fs.realpathSync(current), left);
+    assert.ok(fs.existsSync(path.join(left, "hook.js")), "the copy just left is still there");
+    assert.equal(copies().length, 2, `older ones are gone: ${copies()}`);
+  });
+
   test("Claude Code plugin + Codex merge, idempotent, user config untouched, uninstall reverts only Align changes", async () => {
     const t = makeEnv();
     envs.push(t);
@@ -138,7 +181,7 @@ describe("server default", () => {
     const t = installed();
     const r = await runCli(t, ["config"]);
     assert.equal(r.code, 0, r.stderr);
-    assert.match(r.stdout, new RegExp(`server ${HOSTED.replace(/[.]/g, "\\.")}`));
+    assert.match(r.stdout, new RegExp(`server ${HOSTED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
     assert.doesNotMatch(r.stdout, /127\.0\.0\.1/);
     assert.equal("server_url" in JSON.parse(fs.readFileSync(configFile(t), "utf8")), false, "the build's default applies until a login chooses one");
   });
@@ -194,6 +237,28 @@ describe("server default", () => {
       const viaEnv = await runCli(env, ["login", "--name", "Test Mac"]);
       assert.equal(viaEnv.code, 0, viaEnv.stderr);
       assert.ok(viaEnv.stdout.startsWith(`Pairing with ${origin} (from ALIGN_SERVER).\n`), viaEnv.stdout);
+    } finally {
+      await fake.stop();
+    }
+  });
+  test("`align login` says which name it sends for this computer before it sends it, and how to send another", async () => {
+    const fake = new FakeServer({ accessTtl: 3600 });
+    await fake.start();
+    try {
+      const t = installed({ ALIGN_SERVER: fake.url, ALIGN_DEVICE_POLL_SCALE_MS: "10" });
+      const asked = () => String(JSON.parse(fake.raw.filter((r) => r.path === "/api/v2/device/authorize").at(-1)!.text).device_name);
+      const own = await runCli(t, ["login"]);
+      assert.equal(own.code, 0, own.stderr);
+      assert.equal(asked(), `${os.userInfo().username}'s ${os.hostname().replace(/\.local$/, "")}`);
+      const line = `Name sent to Align for this computer: ${asked()} (your user name and the computer's name). To send another, run \`align login --name <name>\`.\n`;
+      assert.ok(own.stdout.includes(line) && own.stdout.indexOf(line) < own.stdout.indexOf("To connect this device"), own.stdout);
+      fs.writeFileSync(configFile(t), JSON.stringify({ ...JSON.parse(fs.readFileSync(configFile(t), "utf8")), device_name: "Studio" }));
+      const saved = await runCli(t, ["login"]);
+      assert.equal(asked(), "Studio");
+      assert.ok(saved.stdout.includes("Name sent to Align for this computer: Studio. To send another, run `align login --name <name>`.\n"), saved.stdout);
+      const named = await runCli(t, ["login", "--name", "Test Mac"]);
+      assert.equal(asked(), "Test Mac");
+      assert.ok(named.stdout.includes("Name sent to Align for this computer: Test Mac.\n"), named.stdout);
     } finally {
       await fake.stop();
     }

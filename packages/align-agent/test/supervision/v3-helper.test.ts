@@ -22,7 +22,7 @@ function sha256Hex(text: string): string {
 function challengeAt(issuedAt: number, over: Partial<Challenge> = {}): Challenge {
   const statement = over.statement ?? "Repository: example (/synthetic/example)\nCodex may review and edit this repository.";
   return {
-    v: 1, id: "ch_000102030405060708090a0b0c0d0e0f", nonce: "f0e0d0c0b0a090807060504030201000", kind: "repo_rule",
+    v: 1, id: "ch_000102030405060708090a0b0c0d0e0f", nonce: "f0e0d0c0b0a090807060504030201000", salt: "00", kind: "repo_rule",
     issuedAt, expiresAt: issuedAt + 120_000, policyRev: 7, statement, statementSha256: sha256Hex(statement),
     choices: ["always", "once"], ...over,
   };
@@ -289,9 +289,10 @@ test("swiftHelper.decide passes the challenge in a private file and returns the 
   assert.deepEqual(seen.dirEntries, [path.basename(seen.file)]);
   assert.equal(path.dirname(path.dirname(seen.file)), fake.tmpDir);
   assert.equal(fs.statSync(fake.tmpDir).mode & 0o777, 0o700);
-  // The file holds exactly the contract fields, as canonical JSON.
-  assert.equal(seen.challenge, canonicalJson({ ...challenge }));
-  assert.deepEqual(JSON.parse(seen.challenge), challenge);
+  // The file holds exactly the contract fields, as canonical JSON. The helper refuses any other, so the salt stays here.
+  const { salt: _, ...contract } = challenge;
+  assert.equal(seen.challenge, canonicalJson(contract));
+  assert.deepEqual(JSON.parse(seen.challenge), contract);
   // The temp file and its directory are gone once the call returns.
   assert.equal(fs.existsSync(seen.file), false);
   assert.deepEqual(fs.readdirSync(fake.tmpDir), []);
@@ -418,10 +419,10 @@ test("swiftHelper.decide cuts an oversized detail short with a note, and never t
   assert.deepEqual(await helper.decide(challengeAt(Date.now(), { detail: "a\ud800b" })), { status: "cancelled" });
   assert.equal((JSON.parse(fake.observed()?.challenge ?? "{}") as Challenge).detail, "a�b");
 
-  // Unsafe bidi/control scalars are stripped from detail and CRLF is normalized, while tabs and newlines stay.
+  // Unsafe bidi/control scalars are stripped from detail, which says so, and CRLF is normalized, while tabs and newlines stay.
   fake.behave({ stdout: line({ status: "cancelled" }) });
   assert.deepEqual(await helper.decide(challengeAt(Date.now(), { detail: "line1\r\n\tline2 \u202e\u2066\u0000\u0085\u2028end" })), { status: "cancelled" });
-  assert.equal((JSON.parse(fake.observed()?.challenge ?? "{}") as Challenge).detail, "line1\n\tline2 end");
+  assert.equal((JSON.parse(fake.observed()?.challenge ?? "{}") as Challenge).detail, "(Not shown in it: 5 invisible or control characters.)\n\nline1\n\tline2 end");
 
   // A statement that is itself too large cannot be shortened, so nothing is shown.
   fake.behave({ stdout: line({ status: "cancelled" }) });
@@ -452,7 +453,8 @@ test("swiftHelper.enroll shows the enrollment window and returns the new key wit
   assert.deepEqual(seen.argv, ["--enroll", "--challenge", seen.file, "--key", fake.keyPath, "--force"]);
   assert.equal(seen.fileMode, 0o600);
   assert.equal(seen.dirMode, 0o700);
-  assert.equal(seen.challenge, canonicalJson({ ...challenge }));
+  const { salt: _, ...contract } = challenge;
+  assert.equal(seen.challenge, canonicalJson(contract));
   assert.equal(fs.existsSync(seen.file), false);
   assert.deepEqual(fs.readdirSync(fake.tmpDir), []);
 

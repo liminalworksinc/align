@@ -155,6 +155,7 @@ test("the page is self-contained: under 150 KB, no inline handlers, no outside U
   assert.equal(POPOVER_SCRIPT.includes("</script"), false);
   assert.ok(POPOVER_HTML.includes(`<script>${POPOVER_SCRIPT}</script>`));
   assert.ok(POPOVER_HTML.includes(`<style>${POPOVER_STYLE}</style>`));
+  assert.match(POPOVER_STYLE, /\nmain\{[^}]*overflow-wrap:anywhere/, "a very long word an agent wrote breaks; it does not widen the page");
   assert.equal((POPOVER_HTML.match(/<script\b/g) ?? []).length, 1, "one script");
   const hash = (s: string) => `'sha256-${crypto.createHash("sha256").update(s, "utf8").digest("base64")}'`;
   assert.equal(
@@ -182,6 +183,7 @@ test("the page maps each mission action to its /ui route: Lock to design only po
   const mission = { id: "ms_00000000000000ab" };
   assert.deepEqual(routeFor("mission", mission, { id: "mode" }), { path: "/ui/mission/ms_00000000000000ab/mode", body: { mode: "design_only" } });
   assert.deepEqual(routeFor("mission", mission, { id: "pause" }), { path: "/ui/mission/ms_00000000000000ab/pause", body: {} });
+  assert.deepEqual(routeFor("mission", mission, { id: "resume" }), { path: "/ui/mission/ms_00000000000000ab/resume", body: {} });
   assert.deepEqual(routeFor("mission", mission, { id: "revoke_pass" }), { path: "/ui/mission/ms_00000000000000ab/pass", body: { hours: 0 } });
   assert.equal(routeFor("mission", mission, { id: "failover" }), null, "shown as its terminal command");
   assert.equal(routeFor("mission", { id: "ms_short" }, { id: "mode" }), null, "an id without its shape builds no path");
@@ -400,6 +402,11 @@ test("every request passes Host, method, Sec-Fetch-Site, Origin, content type an
   const ok = await get();
   assert.equal(ok.status, 200, ok.text);
   assert.equal(ok.json.v, 1);
+  // A pause pressed here says so in every view (ui/routes.ts UI_PAUSE_REASON).
+  const mission = String(seedMission(w.d.ctx.db, { title: "relay-refactor-pressed", updated_at: Date.now() }).mission_id);
+  seedSession(w.d.ctx.db, { mission_id: mission, last_active_at: Date.now() });
+  assert.equal((await onWeb(port, "POST", `/ui/mission/${mission}/pause`, { token, body: {} })).json.paused, 1);
+  assert.equal((await get()).json.missions.find((m: any) => m.id === mission).paused[0].paused_by_label, "paused on the Mission Control page");
   for (const [h, v] of [["cache-control", "no-store"], ["x-content-type-options", "nosniff"], ["referrer-policy", "no-referrer"], ["cross-origin-resource-policy", "same-origin"]]) {
     assert.equal(ok.headers[h], v, h);
   }

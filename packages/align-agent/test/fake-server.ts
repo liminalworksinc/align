@@ -20,6 +20,8 @@ interface Device {
   createdAt?: string;
   refresh: string | null;
   oldRefresh: Set<string>;
+  /** The latest rotation: the token it replaced, when that request was signed, and the access token it issued. */
+  rotation?: { token: string; ts: string; access: string };
 }
 
 interface Pending {
@@ -28,7 +30,8 @@ interface Pending {
   name: string;
   publicKey: string;
   polls: number;
-  issued: boolean;
+  /** The device its approval made, and the access token it was last answered with. */
+  issued: { device: string; access: string } | null;
   denied: boolean;
 }
 
@@ -98,6 +101,10 @@ export class FakeServer {
   /** Hold matching calls (before the server looks at them) until `release` settles; `left` of them, when set (C4). */
   beforeReply?: (method: string, path: string, status: number, body: any) => Promise<void>;
   holdCalls: { match: (method: string, path: string) => boolean; release: Promise<void>; left?: number; drop?: boolean } | null = null;
+  /** Process matching calls, but their answers never arrive (see `lostAs`). */
+  loseAnswers: ((method: string, path: string) => boolean) | null = null;
+  /** What arrives in place of a lost answer: nothing (the connection goes first), its first half, or a proxy's 502. */
+  lostAs: "nothing" | "half" | "502" = "nothing";
   /** Answer matching calls 503 without processing them (a proxy in front of a failing route, C4-3). */
   failCalls: ((method: string, path: string) => boolean) | null = null;
   /** Refuse every session DELETE with 404 not_found (history this device may not delete, C4-1). */
@@ -121,6 +128,8 @@ export class FakeServer {
   pending = new Map<string, Pending>();
   devices = new Map<string, Device>();
   access = new Map<string, { device: string; exp: number }>();
+  /** Access tokens presented at least once (`v2_device_tokens.used_at`). */
+  usedAccess = new Set<string>();
   /** `ended`: why a stopped session ended when its person did not stop it (as `v2_sessions.ended_reason`). */
   sessions = new Map<string, { ws: string; device: string; body: any; state: string; ended?: "member_removed" | "device_signed_out" | null; stopped_at?: string }>();
   /** As the server: the directives answer lists the person's ended sessions, of every device of theirs (`ended_sessions`,
@@ -172,12 +181,16 @@ export class FakeServer {
   requestBodies: unknown[] | null = null;
   epochs = new Map<string, any>();
   dropEpochOrigin = false;
+  /** As servers up to 0.5.0: `in_context` is not read, and a period starts at the goal's version whatever the agent has. */
+  olderPeriods = false;
   /** AskView per workspace, as `GET /api/v2/workspaces/:ws/asks` returns them (the reader's `can` flags included). */
   asks = new Map<string, (Ask & { can: Record<string, boolean> })[]>();
   usage = new Map<string, any>();
   /** Stamps as received (LIM-2510), each with how many receipts of its session had arrived before it. */
   stamps: any[] = [];
   stampsUnavailable = false;
+  /** The database version `GET /api/v2/health` gives (undefined: a server that gives none). */
+  schemaVersion: number | undefined = undefined;
   /** When set, a stamp upload it returns a status for is answered that status and stores nothing. */
   stampsRefuse: ((stamps: any[], key: string) => number | null) | null = null;
   /** The answer to `GET …/allocation` (one week); unset: no shared agent time, every active goal with its target. */
@@ -236,6 +249,10 @@ export class FakeServer {
   timeRefusals = 0;
   /** Every poll of /device/token answers access_denied (the person denied the pairing in the browser). */
   denyLogins = false;
+  /** The next pairing started stays unapproved until `heldPairing` is set back to null: another login can finish first,
+   *  however slow this machine is. */
+  holdNextPairing = false;
+  heldPairing: string | null = null;
   /** Hold every /device/refresh, before it is processed ("request") or after the server rotated ("answer"), until
    *  `release` settles: a refresh in flight while something else runs (C3-1). */
   holdRefresh: { phase: "request" | "answer"; release: Promise<void> } | null = null;
@@ -244,6 +261,12 @@ export class FakeServer {
   authorizeLimited: { retryAfter: number; message?: string } | null = null;
   /** The next n polls of /device/token answer 502 (a server restarting behind a proxy). */
   failTokenPolls = 0;
+  /** The next n polls of /device/token that give the sign-in are worked out, and the answer is lost (see `lostAs`). */
+  loseSignIns = 0;
+  /** How long a pairing code is good for, in seconds. */
+  codeTtl = 600;
+  /** As servers up to 0.5.0: a code that was answered with a sign-in is never answered with one again. */
+  answersCodesOnce = false;
   /** Answer without a Date header, so a device can learn its clock offset only from a clock_skew answer. */
   noDate = false;
   /** Refuse every epoch as clock_skew, whatever time it carries (a clock the device can't correct). */
@@ -452,6 +475,15 @@ export class FakeServer {
     res.end(body !== undefined ? JSON.stringify(body) : undefined);
   }
 
+  /** The call was worked out; what the caller gets instead of its answer. */
+  private lose(req: http.IncomingMessage, res: http.ServerResponse, status: number, body?: unknown): void {
+    if (this.lostAs === "502") return this.send(res, 502, { error: "bad_gateway" });
+    if (this.lostAs === "nothing") return void req.socket.destroy();
+    const text = Buffer.from(JSON.stringify(body ?? {}));
+    res.writeHead(status, { "content-type": "application/json", "content-length": String(text.length) });
+    res.write(text.subarray(0, text.length >> 1), () => req.socket.destroy());
+  }
+
   private async body(req: http.IncomingMessage): Promise<any> {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
@@ -466,7 +498,9 @@ export class FakeServer {
     const a = this.access.get(m[1]);
     if (!a || a.exp < Date.now()) return null;
     const d = this.devices.get(a.device);
-    return d && !d.revoked ? d : null;
+    if (!d || d.revoked) return null;
+    this.usedAccess.add(m[1]);
+    return d;
   }
 
   private issue(d: Device): { access_token: string; expires_in: number; refresh_token: string } {
@@ -485,6 +519,7 @@ export class FakeServer {
     this.beforeRequest?.(req.method || "", p);
     const send = (status: number, body?: unknown, headers?: Record<string, string>) => {
       entry.status = status;
+      if (this.loseAnswers?.(entry.method, p)) return this.lose(req, res, status, body);
       if (this.beforeReply) {
         void this.beforeReply(entry.method, p, status, body).then(() => this.send(res, status, body, headers));
       } else this.send(res, status, body, headers);
@@ -506,6 +541,7 @@ export class FakeServer {
       const body = req.method === "GET" || req.method === "DELETE" ? null : await this.body(req);
       if (body) this.requestBodies?.push(body);
       // ---- device flow ----
+      if (req.method === "GET" && p === "/api/v2/health") return send(200, { ok: true, schemaVersion: this.schemaVersion });
       if (req.method === "POST" && p === "/api/v2/device/authorize" && this.authorizeLimited) {
         const lim = this.authorizeLimited;
         return send(429, { error: "rate_limited", ...(lim.message ? { message: lim.message, retry_after: lim.retryAfter } : {}) }, { "retry-after": String(lim.retryAfter) });
@@ -513,10 +549,14 @@ export class FakeServer {
       if (req.method === "POST" && p === "/api/v2/device/authorize") {
         // As lib/v2/validate.ts oneLine: a character with more than 6 combining marks is refused (cycle 9).
         if (String(body.device_name).normalize("NFD").match(/\p{M}{7,}/u)) return send(400, { error: "bad_request", message: "device_name has a character with too many accents or marks on it (at most 6 on one character)" });
-        const pend: Pending = { device_code: b64u(crypto.randomBytes(33)), user_code: "BCDF-GHJK", name: body.device_name, publicKey: body.public_key, polls: 0, issued: false, denied: false };
+        const pend: Pending = { device_code: b64u(crypto.randomBytes(33)), user_code: "BCDF-GHJK", name: body.device_name, publicKey: body.public_key, polls: 0, issued: null, denied: false };
         if (Buffer.from(String(body.public_key), "base64url").length !== 32) return send(400, { error: "invalid_public_key" });
         this.pending.set(pend.device_code, pend);
-        return send(200, { device_code: pend.device_code, user_code: pend.user_code, verification_uri: `${this.url}/app/device`, expires_in: 600, interval: 1 });
+        if (this.holdNextPairing) {
+          this.holdNextPairing = false;
+          this.heldPairing = pend.device_code;
+        }
+        return send(200, { device_code: pend.device_code, user_code: pend.user_code, verification_uri: `${this.url}/app/device`, expires_in: this.codeTtl, interval: 1 });
       }
       if (req.method === "POST" && p === "/api/v2/device/token") {
         if (this.failTokenPolls > 0) {
@@ -524,12 +564,25 @@ export class FakeServer {
           return send(502, { error: "bad_gateway" });
         }
         const pend = this.pending.get(body?.device_code);
-        if (!pend || pend.issued) return send(400, { error: "expired_token" });
+        // As lib/v2/devices.ts: a spent code is answered again, for the same device, while nobody has used its answer.
+        const signIn = (d: Device) => {
+          const pair = this.issue(d);
+          pend!.issued = { device: d.id, access: pair.access_token };
+          const answer = { device_id: d.id, ...pair, user: this.user };
+          return this.loseSignIns-- > 0 ? this.lose(req, res, 200, answer) : send(200, answer);
+        };
+        if (pend?.issued) {
+          const d = this.devices.get(pend.issued.device);
+          if (this.answersCodesOnce || !d || d.revoked || this.usedAccess.has(pend.issued.access)) return send(400, { error: "expired_token" });
+          this.access.delete(pend.issued.access);
+          return signIn(d);
+        }
+        if (!pend) return send(400, { error: "expired_token" });
         if (this.denyLogins) return send(400, { error: "access_denied" });
+        if (pend.device_code === this.heldPairing) return send(400, { error: "authorization_pending" });
         pend.polls++;
         if (pend.polls === 1 && this.opts.slowDownFirst) return send(400, { error: "slow_down" });
         if (pend.polls < this.opts.approveAfterPolls) return send(400, { error: "authorization_pending" });
-        pend.issued = true;
         // As lib/v2/devices.ts: a name none of the person's live devices has ("Test Mac (2)" next to a live "Test Mac").
         // The device this pairing replaces (`replaces`) does not count: a re-login keeps its name.
         this.replacesSeen.push(body?.replaces ?? null);
@@ -538,7 +591,7 @@ export class FakeServer {
         for (let n = 2; taken.has(name); n++) name = `${pend.name} (${n})`;
         const d: Device = { id: rid("dv_"), name, publicKey: pend.publicKey, revoked: false, refresh: null, oldRefresh: new Set(), createdAt: new Date().toISOString() };
         this.devices.set(d.id, d);
-        return send(200, { device_id: d.id, ...this.issue(d), user: this.user });
+        return signIn(d);
       }
       if (req.method === "POST" && p === "/api/v2/device/refresh") {
         const hold = this.holdRefresh;
@@ -548,11 +601,15 @@ export class FakeServer {
         // As lib/v2/devices.ts: an unknown device (its account was deleted) and a revoked one say why.
         if (!d) return answer(401, { error: "invalid_grant", reason: "unknown_device" });
         if (d.revoked) return answer(401, { error: "invalid_grant", reason: d.revokedReason || "revoked_on_web" });
-        if (d.oldRefresh.has(body.refresh_token)) {
+        // As lib/v2/devices.ts: the token of the latest rotation is let through again, signed later, while the pair it
+        // issued is unused. Any other token used before revokes the device.
+        const last = d.rotation;
+        const retry = last?.token === body.refresh_token && Date.parse(body.ts) > Date.parse(last?.ts ?? "") && !this.usedAccess.has(last?.access ?? "");
+        if (d.oldRefresh.has(body.refresh_token) && !retry) {
           d.revoked = true;
           return answer(401, { error: "invalid_grant" });
         }
-        if (body.refresh_token !== d.refresh) return answer(401, { error: "invalid_grant" });
+        if (body.refresh_token !== d.refresh && !retry) return answer(401, { error: "invalid_grant" });
         if (Number.isNaN(Date.parse(body.ts))) return answer(401, { error: "invalid_grant" });
         const msg = `align-refresh\n${d.id}\n${crypto.createHash("sha256").update(body.refresh_token).digest("hex")}\n${body.ts}`;
         const key = crypto.createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: d.publicKey }, format: "jwk" });
@@ -563,7 +620,9 @@ export class FakeServer {
           return answer(400, { error: "clock_skew", message: "This device's clock is off", server_time: new Date().toISOString() });
         }
         this.refreshes++;
-        return answer(200, this.issue(d));
+        const pair = this.issue(d);
+        d.rotation = { token: body.refresh_token, ts: body.ts, access: pair.access_token };
+        return answer(200, pair);
       }
       // ---- authenticated device routes ----
       const dev = this.auth(req);
@@ -807,9 +866,12 @@ export class FakeServer {
           const floor = [sess.body.started_at, ...mine.map((e) => e.ends_at || e.starts_at)].filter(Boolean).sort().pop();
           if (floor && body.starts_at < floor) return send(409, { error: "epoch_overlap" });
           for (const e of this.epochs.values()) if (e.session_key === key && !e.ends_at) e.ends_at = body.starts_at;
-          const epoch = { epoch_id: body.epoch_id, goal_id: body.goal_id, goal_version_at_start: goal ? goal.version : null, starts_at: body.starts_at, ends_at: null, root_turn: body.root_turn, cause: body.cause, origin: this.dropEpochOrigin ? null : body.origin ?? null, session_key: key };
-          this.epochs.set(body.epoch_id, epoch);
+          // As lib/v2/sessions.ts: the version its agent has, and the goal's own sent to a session whose agent lacks it.
+          const has: number | null | undefined = this.olderPeriods ? undefined : body.in_context;
+          const epoch = { epoch_id: body.epoch_id, goal_id: body.goal_id, goal_version_at_start: goal ? Math.min(has || goal.version, goal.version) : null, starts_at: body.starts_at, ends_at: null, root_turn: body.root_turn, cause: body.cause, origin: this.dropEpochOrigin ? null : body.origin ?? null, session_key: key };
+          this.epochs.set(body.epoch_id, { ...epoch, in_context: body.in_context });
           if (sess.state === "suspended") sess.state = "shared";
+          if (goal && has !== undefined && has !== goal.version) this.pushDirective({ ws, kind: "goal_version", session_keys: [key], goal: { ...goal }, binding: null });
           const { session_key: _k, root_turn: _r, cause: _c, ...wire } = epoch;
           return send(200, wire);
         }

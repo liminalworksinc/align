@@ -94,7 +94,7 @@ export const SLACK_APP_STEPS = `In your Slack app's settings (api.slack.com/apps
 `;
 export const SETUP_DONE_TEXT = "Slack is set up. Align picks this up within a minute. Run `align remote slack test` to try a button.";
 /** Printed (exit 1) when nothing answers at the service's socket. */
-export const SERVICE_DOWN_TEXT = "The Align background service is not running. Start it with `align supervise up`.";
+export const SERVICE_DOWN_TEXT = "The Align background service is not running. Start it with `align open` (in the background) or `align supervise up` (in this terminal).";
 /** Why a running service has no watches, alerts or Slack remote, and what to do. The causes cannot be told apart from outside. */
 export const SERVICE_WITHOUT_MC_HINT =
   "Mission Control is off until a person turns it on with `align mission enable`. If it is on, the service is an earlier version or was started with --no-mission-control or ALIGN_MISSION_CONTROL=0: stop it and start it again with `align supervise up`.";

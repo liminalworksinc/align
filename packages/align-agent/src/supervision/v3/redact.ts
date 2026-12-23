@@ -1,13 +1,12 @@
-// Secrets are removed on this machine before anything on the live v3 path is hashed or sent. This builds on
-// src/redact.ts: same marker, same kind names where they overlap, more detectors, and a per-detector count.
+// The one secret filter for every request Align sends to a model and every text it sends to a person: known secret
+// formats are removed on this machine before anything is hashed or sent. It cannot know every secret, so no text may say
+// that it removes them all. The local service cleans what it stores with `../scrub.ts`, which knows fewer formats.
 //
 // Every scan is linear in the input length. Regular expressions start at a literal and carry no nested quantifier.
 // The contextual detectors (assignments, URLs, emails, random-looking strings) are hand scans with bounded look
-// around each anchor. src/redact.ts is not called from here because three of its patterns can backtrack
-// quadratically on long runs of identifier characters.
-import { REDACTED } from "../../redact.ts";
+// around each anchor.
 import type { RedactionReport } from "./types.ts";
-import { MAX_PASSES } from "./redact/patterns.ts";
+import { MAX_PASSES, REDACTED } from "./redact/patterns.ts";
 import { applySpans, buildReport, redactEverything, type Placed } from "./redact/normalize.ts";
 import { scanAll } from "./redact/scanners.ts";
 
@@ -15,7 +14,7 @@ export { REDACTED };
 export type { RedactionKind } from "./redact/patterns.ts";
 
 /**
- * Remove secrets from text before it is hashed or sent. Pure, never throws, and idempotent: the result contains
+ * Remove known secrets from text before it is hashed or sent. Pure, never throws, and idempotent: the result contains
  * nothing this function would redact, so a second call reports zero redactions.
  */
 export function redactForEgress(input: string): RedactionReport {

@@ -1,8 +1,7 @@
 // Whether the person accepted the notice about commits (LIM-2510), kept on this machine for each workspace. Until they
 // do, nothing about a commit is recorded for a stamp, not even here. Hook-safe: no process, no database.
-import fs from "node:fs";
 import path from "node:path";
-import { readJson, writeJsonAtomic } from "./fsx.ts";
+import { oneWriter, readJson, writeJsonAtomic } from "./fsx.ts";
 import { layout } from "./layout.ts";
 import type { MeFile } from "./types.ts";
 
@@ -22,29 +21,7 @@ const SHOWN_MS = 10 * 60_000;
 
 const file = (home: string): string => path.join(home, "commits-notice.json");
 
-/** One writer at a time, so an answer is never overwritten by a write that read the file before it. Held only for a
- *  read and a write. A lock left by a process that died is taken over after a moment, so an answer is never lost. */
-function locked(home: string, write: () => void): void {
-  const dir = `${file(home)}.lock`;
-  for (const until = Date.now() + 2_000; ; ) {
-    try {
-      fs.mkdirSync(dir, { mode: 0o700 });
-      break;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") break;
-      if (Date.now() > until) {
-        fs.rmSync(dir, { recursive: true, force: true });
-        continue;
-      }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-    }
-  }
-  try {
-    write();
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-}
+const locked = (home: string, write: () => void): void => oneWriter(file(home), write);
 const user = (home: string): string | null => readJson<MeFile>(layout.me(home))?.user?.id ?? null;
 
 /** The signed-in person's answer for one workspace, or null when they have not answered this notice. Another person's

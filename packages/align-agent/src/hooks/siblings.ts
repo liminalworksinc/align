@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { HOT_ADAPTERS } from "../adapters/hot.ts";
+import { readableCommand } from "../adapters/shared/hook-wire.ts";
 import { gitInfo } from "../shared/anchors.ts";
 import { asksSection } from "../shared/asks.ts";
 import { readJson, writeFileAtomic } from "../shared/fsx.ts";
@@ -51,6 +52,9 @@ export interface Act {
   u?: string;
   /** The tool itself reported this outcome. */
   tool_verdict?: 1;
+  /** ran: its file (HEAD's reflog, for a commit) last changed when the turn that made the call was not known to run, so
+   *  the person may have done it. It counts for the cards and holds on this computer and is never uploaded. */
+  o?: 1;
   /** edit, commit: recorded by a Claude Code plugin that installs PostToolUse, so it counts only once that hook saw
    *  its own call run (A2-local-1). */
   c?: 1;
@@ -182,7 +186,7 @@ const isDir = (p: string) => {
  * never taken for redirections (A3-local-11). `git add` stages a file and changes nothing in it, so it is no edit
  * (A1-local-1).
  */
-const SHELL_TOOLS = new Set(["Bash", "Shell", "run_command", "run_shell_command", "run_terminal_cmd", "bash", "shell", "exec_command"]);
+const SHELL_TOOLS = new Set(["Bash", "Shell", "PowerShell", "Monitor", "run_command", "run_shell_command", "run_terminal_cmd", "bash", "shell", "exec_command"]);
 
 function shellCommandString(tool: string | undefined, input: Record<string, unknown> | undefined): string | null {
   if (!tool || !SHELL_TOOLS.has(tool) || !input) return null;
@@ -197,7 +201,7 @@ export function shellWrites(tool: string | undefined, input: Record<string, unkn
   const out = new Set<string>();
   const add = pathAdder(out, cwd);
   const abs = (p: string) => path.resolve(cwd || "/", p);
-  for (const c of parseShell(command)) {
+  for (const c of parseShell(readableCommand(tool, command))) {
     for (const r of c.redirs) if (WRITE_REDIRS.has(r.op) && r.target !== null && !(r.op === ">&" && /^(\d+|-)$/.test(r.target))) add(r.target);
     const [name, ...args] = commandWords(c.words);
     if (name === "tee") positional(args, new Set()).pos.forEach(add);
@@ -236,7 +240,7 @@ export function readPaths(harness: Harness, tool: string | undefined, input: Rec
   if (!command) return [];
   const out = new Set<string>();
   const add = pathAdder(out, cwd);
-  for (const c of parseShell(command)) {
+  for (const c of parseShell(readableCommand(tool, command))) {
     const [name, ...words] = commandWords(c.words);
     const args = words.filter((x) => !x.startsWith("-"));
     if (SHELL_READERS.has(name)) args.forEach(add);

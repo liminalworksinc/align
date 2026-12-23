@@ -4,8 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { budgetNotes, observedCrossings, BUDGET_FRESH_MS, type BudgetSnapshot } from "../src/shared/budget-notes.ts";
-import { BUDGET_PASS_MS, cacheBudgetRead, receiveBudgetStamps, budgetFailure, budgetMonthLabel, budgetReadLabel, cacheTeamBudget, refreshSessionBudgets, requestAmount, budgetTeam } from "../src/budgets.ts";
+import { budgetNotes, claimBudgetNotes, observedCrossings, BUDGET_FRESH_MS, type BudgetSnapshot } from "../src/shared/budget-notes.ts";
+import { BUDGET_PASS_MS, cacheBudgetRead, receiveBudgetStamps, budgetFailure, budgetMonthLabel, budgetReadLabel, cacheTeamBudget, refreshSessionBudgets, requestAmount, budgetTeam, noBudgetWords } from "../src/budgets.ts";
 import { readJson, writeJsonAtomic } from "../src/shared/fsx.ts";
 import { layout, localId } from "../src/shared/layout.ts";
 import type { HotState } from "../src/shared/types.ts";
@@ -41,11 +41,11 @@ test("80 then 100 are each delivered once per session/month, across restarts, bu
     assert.deepEqual(budgetNotes(f.home, f.lid, f.hot, f.now), []);
     const next = new Date(`${f.snapshot.month}-01T00:00:00Z`); next.setUTCMonth(next.getUTCMonth() + 1);
     f.snapshot.month = next.toISOString().slice(0, 7); f.snapshot.fetched_at = f.snapshot.as_of = next.toISOString(); f.save();
-    assert.equal(budgetNotes(f.home, f.lid, f.hot, next.getTime()).length, 2);
+    assert.equal(budgetNotes(f.home, f.lid, f.hot, next.getTime()).length, 1, "a new month tells once more, the higher of the two");
   } finally { f.cleanup(); }
 });
 
-test("a leap past both thresholds delivers two notes; an unknown, stale or mismatched observation delivers none", () => {
+test("a leap past both thresholds delivers one note, for the higher; an unknown, stale or mismatched observation delivers none", () => {
   const cases: Partial<BudgetSnapshot>[] = [
     { spend_bound: "unknown", unpriced_requests: 1 }, { spend_bound: "unknown", unpriced_requests: null }, { estimated_spend_usd_micros: null }, { effective_budget_usd_micros: null },
     { effective_budget_usd_micros: 0 }, { epoch_id: "ep_old" }, { workspace_id: "ws_other" }, { session_key: "key_other" }, { month: "2000-01" },
@@ -58,7 +58,8 @@ test("a leap past both thresholds delivers two notes; an unknown, stale or misma
       const good = structuredClone(f.snapshot); Object.assign(f.snapshot, patch); f.save();
       assert.deepEqual(budgetNotes(f.home, f.lid, f.hot, f.now), [], JSON.stringify(patch));
       Object.assign(f.snapshot, good, { estimated_spend_usd_micros: 120_000_000 }); f.save();
-      assert.equal(budgetNotes(f.home, f.lid, f.hot, f.now).length, 2); // Refused observations never consume dedupe.
+      const notes = budgetNotes(f.home, f.lid, f.hot, f.now); // Refused observations never consume dedupe.
+      assert.equal(notes.length, 1); assert.match(notes[0], /used \$120\.00 of \$100\.00 \(120%\)/);
     } finally { f.cleanup(); }
   }
 });
@@ -86,7 +87,7 @@ test("the real next-turn hook delivers information without blocking or writing a
     const result = userPromptSubmit(f.home, "claude-code", { session_id: f.sid, prompt: "Continue", prompt_id: "turn1" }) as Record<string, any>;
     assert.match(result.hookSpecificOutput.additionalContext, /80%/); assert.notEqual(result.decision, "block");
     assert.match(result.systemMessage, /80%/, "the claimed person-only message is returned even with no goal or other notice");
-    assert.match(result.systemMessage, /Your work continues.*Spend tab.*align budget request/);
+    assert.match(result.systemMessage, /Your work continues.*Spend page.*align budget request/);
     assert.doesNotMatch(result.hookSpecificOutput.additionalContext, /align budget request/);
     assert.notEqual(result.systemMessage, result.hookSpecificOutput.additionalContext);
     assert.doesNotMatch(result.systemMessage, /\b\d{4}-\d{2}\b/);
@@ -127,6 +128,159 @@ test("one prompt delivers suggestion, analysis and budget notices together, then
   } finally { f.cleanup(); }
 });
 
+/** Another session on the same computer, with the same figures. */
+function alongside(f: ReturnType<typeof fixture>, sid: string, harness: HotState["harness"] = "claude-code", patch: Partial<BudgetSnapshot> = {}) {
+  const lid = localId(harness, sid), hot = { ...f.hot, local_id: lid, native_session_id: sid, harness };
+  writeJsonAtomic(layout.hot(f.home, lid), hot);
+  writeJsonAtomic(layout.budgetCache(f.home, lid), { ...f.snapshot, ...patch });
+  return { sid, lid, hot, prompt: (id: string) => userPromptSubmit(f.home, harness, { session_id: sid, prompt: "Continue", prompt_id: id, turn_id: id }) as Record<string, any> | null };
+}
+
+test("a person hears one line per computer and threshold however many sessions run, and each session's model its own", () => {
+  const f = fixture();
+  try {
+    const [one, two, three] = ["one", "two", "three"].map((sid) => alongside(f, sid));
+    const first = one.prompt("a")!;
+    assert.match(first.systemMessage, /80%/); assert.match(first.hookSpecificOutput.additionalContext, /80%/);
+    const second = two.prompt("a")!;
+    assert.match(second.hookSpecificOutput.additionalContext, /80%/, "each model still hears it once");
+    assert.equal(second.systemMessage, undefined, "the person heard it in the first session");
+    assert.equal(preToolUse(f.home, "claude-code", { session_id: three.sid, tool_name: "Read", tool_input: {} }), null);
+    const codex = alongside(f, "in-codex", "codex").prompt("a")!;
+    assert.match(codex.hookSpecificOutput.additionalContext, /80%/); assert.equal(codex.systemMessage, undefined, "nor in another tool");
+    // Another team's budget is another line.
+    const other = alongside(f, "elsewhere", "claude-code", { team: { id: "pod_docs", name: "Docs" } });
+    assert.match((preToolUse(f.home, "claude-code", { session_id: other.sid, tool_name: "Read", tool_input: {} }) as any).systemMessage, /"Docs" used/);
+    // 100% is a new threshold: once more, in whichever session comes first.
+    const full = { estimated_spend_usd_micros: 100_000_000 };
+    for (const s of [one, two, three]) writeJsonAtomic(layout.budgetCache(f.home, s.lid), { ...f.snapshot, ...full });
+    assert.match((preToolUse(f.home, "claude-code", { session_id: three.sid, tool_name: "Read", tool_input: {} }) as any).systemMessage, /\(100%\)/);
+    assert.equal(one.prompt("b")!.systemMessage, undefined); assert.equal(two.prompt("b")!.systemMessage, undefined);
+  } finally { f.cleanup(); }
+});
+
+test("both thresholds due make one line, for the higher, and the lower one is then told too", () => {
+  const f = fixture();
+  try {
+    f.snapshot.estimated_spend_usd_micros = 100_000_000; f.save(); writeJsonAtomic(layout.hot(f.home, f.lid), f.hot);
+    const out = userPromptSubmit(f.home, "claude-code", { session_id: f.sid, prompt: "Continue", prompt_id: "a" }) as Record<string, any>;
+    for (const text of [out.systemMessage, out.hookSpecificOutput.additionalContext]) {
+      assert.equal(text.match(/team budget/g).length, 1); assert.match(text, /\(100%\)/);
+    }
+    f.snapshot.effective_budget_usd_micros = 110_000_000; f.save(); // 90%: the lower one, reached before the higher was told
+    assert.deepEqual(budgetNotes(f.home, f.lid, f.hot, f.now), []); assert.deepEqual(budgetNotes(f.home, f.lid, f.hot, f.now, "message"), []);
+  } finally { f.cleanup(); }
+});
+
+test("a tool that shows its person no line never uses up the computer's one, and neither does a line that was not shown", () => {
+  const f = fixture();
+  try {
+    for (const harness of ["cursor", "antigravity", "opencode"] as const) {
+      const s = alongside(f, `in-${harness}`, harness);
+      assert.deepEqual(budgetNotes(f.home, s.lid, s.hot, f.now, "message"), []);
+      assert.equal(budgetNotes(f.home, s.lid, s.hot, f.now).length, 1);
+    }
+    // Two sessions' hooks at the same moment: the first takes the line, and gives it back when it never showed it.
+    const [one, two] = ["one", "two"].map((sid) => alongside(f, sid));
+    const ask = (s: typeof one) => budgetNotes(f.home, s.lid, s.hot, f.now, "message", false).length;
+    assert.equal(ask(one), 1); assert.equal(ask(two), 0); assert.equal(ask(one), 1);
+    const hold = `${layout.budgetShown(f.home, f.snapshot.team.id, f.snapshot.month, 80)}-hold`, earlier = new Date(Date.now() - 3_000);
+    fs.utimesSync(hold, earlier, earlier);
+    assert.equal(ask(two), 1); assert.equal(ask(one), 0);
+    assert.equal(budgetNotes(f.home, two.lid, two.hot, f.now, "message").length, 1); assert.ok(!fs.existsSync(hold));
+    assert.equal(ask(one), 0); assert.equal(ask(two), 0);
+  } finally { f.cleanup(); }
+});
+
+test("a line taken by a session that ends before showing it is shown in another, whose model may have heard it already", () => {
+  const f = fixture();
+  try {
+    const [ended, other] = ["ended", "other"].map((sid) => alongside(f, sid));
+    assert.equal(budgetNotes(f.home, ended.lid, ended.hot, f.now, "message", false).length, 1); // and no more from it
+    const first = other.prompt("a")!;
+    assert.match(first.hookSpecificOutput.additionalContext, /80%/); assert.equal(first.systemMessage, undefined, "the other session has it");
+    const hold = `${layout.budgetShown(f.home, f.snapshot.team.id, f.snapshot.month, 80)}-hold`, earlier = new Date(Date.now() - 3_000);
+    fs.utimesSync(hold, earlier, earlier);
+    const next = other.prompt("b")!;
+    assert.match(next.systemMessage, /80%/); assert.equal(next.hookSpecificOutput, undefined);
+    assert.equal(other.prompt("c"), null); assert.equal(alongside(f, "later").prompt("a")!.systemMessage, undefined);
+  } finally { f.cleanup(); }
+});
+
+test("a session no person reads leaves the computer's one line to a session a person reads", () => {
+  const names = ["CLAUDE_CODE_ENTRYPOINT", "CLAUDE_JOB_DIR"], before = names.map((name) => process.env[name]);
+  const run = (env: Record<string, string>) => { for (const name of names) delete process.env[name]; Object.assign(process.env, env); };
+  try {
+    // `claude -p`, the Agent SDK, and a session working in the background.
+    for (const env of [{ CLAUDE_CODE_ENTRYPOINT: "sdk-cli" }, { CLAUDE_CODE_ENTRYPOINT: "sdk-ts" }, { CLAUDE_CODE_ENTRYPOINT: "cli", CLAUDE_JOB_DIR: "job" }]) {
+      const f = fixture();
+      try {
+        const [unread, read] = ["unread", "read"].map((sid) => alongside(f, sid));
+        run(env);
+        const first = unread.prompt("a")!;
+        assert.match(first.hookSpecificOutput.additionalContext, /80%/, "its model hears the line");
+        assert.equal(first.systemMessage, undefined, JSON.stringify(env));
+        assert.equal(preToolUse(f.home, "claude-code", { session_id: unread.sid, tool_name: "Read", tool_input: {} }), null);
+        run({ CLAUDE_CODE_ENTRYPOINT: "cli" });
+        assert.match(read.prompt("a")!.systemMessage, /80%/, JSON.stringify(env));
+        assert.equal(alongside(f, "later").prompt("a")!.systemMessage, undefined, "and once is enough");
+      } finally { f.cleanup(); }
+    }
+  } finally { for (const [i, name] of names.entries()) if (before[i] === undefined) delete process.env[name]; else process.env[name] = before[i]; }
+});
+
+test("a threshold is told again only when the server records it anew, and once a month when the server gives no time", () => {
+  const f = fixture();
+  try {
+    const at = (ms: number) => new Date(f.now + ms).toISOString();
+    const read = (spent: number, budget: number, recorded?: Record<number, string>) => {
+      Object.assign(f.snapshot, { estimated_spend_usd_micros: spent * 1_000_000, effective_budget_usd_micros: budget * 1_000_000 });
+      f.snapshot.crossings = observedCrossings(f.snapshot, null, f.now, recorded && Object.entries(recorded).map(([t, observed_at]) => ({ threshold: Number(t), observed_at })));
+      f.save();
+      const { context, messages } = claimBudgetNotes(f.home, f.lid, f.hot, f.now);
+      return [...context, ...messages].map((n) => n.match(/\((\d+)%\)/)![1]).join();
+    };
+    assert.equal(read(8, 10, {}), "", "reached, and not recorded yet: it waits for the next read");
+    assert.equal(read(8, 10, { 80: at(-50_000) }), "80,80", "the model and the person, once each");
+    assert.equal(read(10, 10, { 80: at(-50_000), 100: at(-40_000) }), "100,100");
+    assert.equal(read(10, 20, {}), "", "raised: 50%");
+    assert.equal(read(10, 10, { 80: at(-50_000), 100: at(-40_000) }), "", "back down: the same crossings");
+    assert.equal(read(10, 12, { 80: at(-50_000) }), "");
+    assert.equal(read(16, 20, { 80: at(-10_000) }), "80,80", "reached again by work: told once more");
+    assert.equal(read(17, 20, { 80: at(-10_000) }), "");
+    // An older server gives no times: what was told stays told for the month.
+    fs.renameSync(path.join(f.home, "budget-shown"), path.join(f.home, "before"));
+    assert.equal(read(8, 10), "80,80"); assert.equal(read(8, 20), ""); assert.equal(read(16, 20), "");
+    // After an update of the server, those markers cover what was recorded before them and nothing later.
+    assert.equal(read(16, 20, { 80: at(-10_000) }), ""); assert.equal(read(24, 30, { 80: at(10_000) }), "80,80");
+  } finally { f.cleanup(); }
+});
+
+test("a note names the amounts, the percentage and what it can't count", () => {
+  const f = fixture();
+  try {
+    const line = (spent: number, budget: number, bound = "exact") => {
+      fs.renameSync(path.join(f.home, "budget-shown"), path.join(f.home, `shown-${Math.random()}`));
+      Object.assign(f.snapshot, { estimated_spend_usd_micros: spent, effective_budget_usd_micros: budget, spend_bound: bound }); f.save();
+      return budgetNotes(f.home, f.lid, f.hot, f.now).join().match(/used (.*?) of its team budget/)?.[1];
+    };
+    fs.mkdirSync(path.join(f.home, "budget-shown"));
+    assert.equal(line(8_000_000, 10_000_000), "$8.00 of $10.00 (80%)");
+    assert.equal(line(9_999_999, 10_000_000), "$10.00 of $10.00 (99%)");
+    assert.equal(line(123_456_789, 100_000_000), "$123.46 of $100.00 (123%)");
+    assert.equal(line(8_000, 10_000), "$0.0080 of $0.01 (80%)");
+    assert.equal(line(8_100_000, 10_000_000, "lower"), "at least $8.10 of $10.00 (81%)");
+  } finally { f.cleanup(); }
+});
+
+test("a month without a budget says what the month before had, as Home and Spend do", () => {
+  const before = { month: "2026-12", amount_usd_micros: 10_000_000 };
+  assert.equal(noBudgetWords("Platform", "2027-01", before), "Platform has no budget for January. December's was $10.");
+  assert.equal(noBudgetWords("Platform", "2027-01", { ...before, amount_usd_micros: 10_500_000 }), "Platform has no budget for January. December's was $10.50.");
+  for (const previous of [undefined, null, {}, { ...before, month: "last month" }, { ...before, amount_usd_micros: "10" }])
+    assert.equal(noBudgetWords("Platform", "2027-01", previous), "No team budget for this month.");
+});
+
 test("terminal team selection follows explicit choice, goal team or sole membership; ambiguity and bad amounts fail", () => {
   assert.equal(budgetTeam({ team: { id: "pod_goal", name: "Build" } }, undefined, [{ id: "pod_member" }]), "pod_goal");
   assert.equal(budgetTeam(null, "pod_explicit", []), "pod_explicit"); assert.equal(budgetTeam(null, undefined, [{ id: "pod_one" }]), "pod_one");
@@ -155,7 +309,7 @@ test("priced lower bounds cross thresholds while an unpriced request alone does 
     assert.deepEqual(budgetNotes(f.home, f.lid, f.hot, f.now), []);
     f.snapshot.estimated_spend_usd_micros = 100_000_000; f.save();
     const notes = budgetNotes(f.home, f.lid, f.hot, f.now);
-    assert.equal(notes.length, 2); assert.ok(notes.every((n) => n.startsWith("[Align] ")));
+    assert.equal(notes.length, 1); assert.match(notes[0], /^\[Align\] "Build" used at least \$100\.00 of \$100\.00 \(100%\) of its team budget/);
     assert.ok(notes.every((n) => !n.includes("--") && !n.includes("align budget") && n.includes("The person can ask for more in Align.")));
   } finally { f.cleanup(); }
 });
@@ -191,7 +345,7 @@ test("sync bounds attribution reads, rotates sessions, reads each team/month onc
 });
 
 
-test("an observed crossing survives a long pause and a later budget change, with the read time in the next prompt", () => {
+test("an observed crossing survives a long pause and a new period, with the read time in the next prompt; a raised budget takes it away", () => {
   const f = fixture();
   try {
     const at = new Date().toISOString().slice(0, 7) + "-02T10:00:00.000Z";
@@ -199,7 +353,10 @@ test("an observed crossing survives a long pause and a later budget change, with
     f.snapshot.as_of = f.snapshot.fetched_at = at;
     f.snapshot.crossings = observedCrossings(f.snapshot, null, observed);
     const previous = structuredClone(f.snapshot);
-    f.snapshot.effective_budget_usd_micros *= 2;
+    const doubled = { ...f.snapshot, effective_budget_usd_micros: f.snapshot.effective_budget_usd_micros! * 2 };
+    assert.deepEqual(observedCrossings(doubled, previous, observed), [], "40% of the raised budget: the note is no longer true");
+    writeJsonAtomic(layout.budgetCache(f.home, f.lid), { ...doubled, crossings: previous.crossings });
+    assert.deepEqual(budgetNotes(f.home, f.lid, f.hot, next), [], "nor from a file an earlier version left");
     f.snapshot.as_of = f.snapshot.fetched_at = new Date(observed + 60_000).toISOString();
     f.snapshot.epoch_id = "ep_new"; // A sync confirmed a different period in the same team.
     f.snapshot.crossings = observedCrossings(f.snapshot, previous, observed + 60_000);
@@ -207,12 +364,12 @@ test("an observed crossing survives a long pause and a later budget change, with
     f.save();
     const notes = budgetNotes(f.home, f.lid, f.hot, next);
     assert.equal(notes.length, 1); assert.match(notes[0], /80%/);
-    assert.match(notes[0], /estimate was read on .*2, .*10:00.*UTC/);
+    assert.match(notes[0], /estimate was read on .*2, .*10:01.*UTC/, "when the amounts it names were read");
     assert.deepEqual(budgetNotes(f.home, f.lid, f.hot, next), []);
     fs.rmSync(layout.budgetShown(f.home, f.lid, f.snapshot.month, 80));
     f.snapshot.epoch_id = "ep_changed"; f.save();
     assert.deepEqual(budgetNotes(f.home, f.lid, f.hot, next), []);
-    f.snapshot.epoch_id = "ep_new"; f.snapshot.crossings[0].as_of = new Date(next + 1000).toISOString(); f.save();
+    f.snapshot.epoch_id = "ep_new"; f.snapshot.crossings![0].as_of = new Date(next + 1000).toISOString(); f.save();
     assert.deepEqual(budgetNotes(f.home, f.lid, f.hot, next), []);
   } finally { f.cleanup(); }
 });
@@ -310,8 +467,10 @@ test("a matching older snapshot read fresh at the time retains its crossing afte
     const next = Date.parse(at) + 2 * 24 * 3600000;
     assert.equal(budgetNotes(f.home, f.lid, f.hot, next).length, 1);
     fs.rmSync(layout.budgetShown(f.home, f.lid, f.snapshot.month, 80));
-    const newer = { ...f.snapshot, effective_budget_usd_micros: 200_000_000, fetched_at: new Date(next).toISOString(), as_of: new Date(next).toISOString() };
-    assert.equal(observedCrossings(newer, f.snapshot, next)[0].threshold, 80);
+    // Applied long after it was read: what an earlier fresh figure showed stays due, and nothing new is taken from it.
+    const later = { ...f.snapshot, estimated_spend_usd_micros: 100_000_000 };
+    assert.deepEqual(observedCrossings(later, f.snapshot, next), [{ threshold: 80, as_of: at }]);
+    assert.deepEqual(observedCrossings({ ...later, effective_budget_usd_micros: 200_000_000 }, f.snapshot, next), []);
   } finally { f.cleanup(); }
 });
 

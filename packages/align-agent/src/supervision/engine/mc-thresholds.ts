@@ -3,7 +3,7 @@
 //
 // This module imports nothing. It is loaded on hook paths (the span compactor), so it must stay import-light.
 
-/** Edits to one file in a span with no passing test: nudge at THRASH_NUDGE, alert at THRASH_ALERT. */
+/** Edits to one file in a span with no passing check in between: nudge at THRASH_NUDGE, alert at THRASH_ALERT. */
 export const THRASH_NUDGE = 4, THRASH_ALERT = 6;
 
 /** Polling commands (sleep or wait loops) in a span: nudge, alert, and the window they are counted over. */
@@ -16,6 +16,10 @@ export const POLL_NUDGE = 5, POLL_ALERT = 10, POLL_WINDOW_MS = 15 * 60_000;
  * stay equal. The ALIGN_COMPACT_WARN_TOKENS override applies where brief.ts reads it (compactAt), not to this constant.
  */
 export const BLOAT_TOKENS = 500_000;
+
+/** The longest log line `align audit` reads, in bytes: a reply or a file written in one piece can pass the 512 KiB that
+ *  the background service reads. A longer one is skipped and counted. */
+export const AUDIT_LINE_MAX_BYTES = 32 * 1024 * 1024;
 
 /** A Codex transcript above this size counts as context bloat. */
 export const BLOAT_TRANSCRIPT_BYTES = 50 * 1024 * 1024;

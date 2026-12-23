@@ -5,7 +5,7 @@ import { stmt } from "../db/open.ts";
 import type { Db } from "../db/open.ts";
 import { iso, resolveWindow, type ResolvedWindow, type WindowSpec } from "../time.ts";
 import { envelopeResult, untrusted } from "../untrusted.ts";
-import { allAttention, BLOCKED_FRESH_MS, blockedFilterSql, detectorConfig, QUIET_QUESTION_MS, quietQuestion, type Attention } from "./detectors.ts";
+import { allAttention, BLOCKED_FRESH_MS, blockedFilterSql, detectorConfig, limitedSessions, QUIET_QUESTION_MS, quietQuestion, type Attention } from "./detectors.ts";
 import { filterSql, GROUP_COL, resolveCwd, type Filter, type GroupBy } from "./filter.ts";
 import { splitWindow } from "./rollup.ts";
 import { unclassified } from "./projects.ts";
@@ -95,10 +95,13 @@ function summarySection(db: Db, win: ResolvedWindow, f: Filter | undefined, now:
   // something of the person; blocked_limited (a usage or rate limit) and blocked_unstated are reported beside it.
   const wb = blockedFilterSql(f);
   const blocked = stmt(db,
-      `SELECT COUNT(*) AS n, SUM(b.ask_kind IN ('needs_input','question')) AS asking, SUM(b.ask_kind = 'limit') AS limited FROM agent_blocked b WHERE b.seen_at >= ?
+      `SELECT COUNT(*) AS n, SUM(b.ask_kind IN ('needs_input','question')) AS asking, SUM(b.ask_kind = 'limit') AS limited,
+         json_group_array(b.session_id) FILTER (WHERE b.ask_kind = 'limit') AS limited_ids FROM agent_blocked b WHERE b.seen_at >= ?
          AND NOT EXISTS (SELECT 1 FROM escalations e WHERE e.session_id = b.session_id AND e.status = 'open' AND e.kind <> 'owner_question')${wb.sql}`,
     )
-    .get(now - BLOCKED_FRESH_MS, ...wb.args) as { n: number; asking: number | null; limited: number | null };
+    .get(now - BLOCKED_FRESH_MS, ...wb.args) as { n: number; asking: number | null; limited: number | null; limited_ids: string };
+  // Held by a limit: what `claude agents` reports, and the sessions whose own log says so.
+  const limited = new Set([...(JSON.parse(blocked.limited_ids) as string[]), ...limitedSessions(db, now, f).map((h) => h.session_id)]);
   const byHarness = stmt(db, `SELECT harness, COUNT(*) AS n FROM sessions WHERE last_active_at >= ? AND started_at < ?${w.sql} GROUP BY harness ORDER BY n DESC LIMIT 8`)
     .all(win.from, win.to, ...w.args) as any[];
   const events = windowRows(
@@ -162,7 +165,7 @@ function summarySection(db: Db, win: ResolvedWindow, f: Filter | undefined, now:
     spend.unpriced_models = models.sort((a, b) => b.n - a.n).slice(0, LIMITS.unpriced_models).map((r) => ({ model: r.model, requests: r.n }));
   }
   return {
-    sessions: { total: sess.total ?? 0, live: sess.live ?? 0, waiting_for_input: (sess.waiting ?? 0) + (blocked.asking ?? 0), blocked: blocked.n ?? 0, blocked_limited: blocked.limited ?? 0, blocked_unstated: (blocked.n ?? 0) - (blocked.asking ?? 0) - (blocked.limited ?? 0), paused: sess.paused ?? 0, ...(unanswered ? { unanswered_quiet: unanswered } : {}), by_harness: Object.fromEntries(byHarness.map((r) => [r.harness, r.n])) },
+    sessions: { total: sess.total ?? 0, live: sess.live ?? 0, waiting_for_input: (sess.waiting ?? 0) + (blocked.asking ?? 0), blocked: blocked.n ?? 0, blocked_limited: limited.size, blocked_unstated: (blocked.n ?? 0) - (blocked.asking ?? 0) - (blocked.limited ?? 0), paused: sess.paused ?? 0, ...(unanswered ? { unanswered_quiet: unanswered } : {}), by_harness: Object.fromEntries(byHarness.map((r) => [r.harness, r.n])) },
     exec_events: events,
     exec_spans: spans.n ?? 0,
     spend,
@@ -252,6 +255,13 @@ function groupsSection(db: Db, win: ResolvedWindow, f: Filter | undefined, group
     }
     groups.set(id, g);
   }
+  // A session that lived only while align-d was off has no event, just a count of its lost calls: its line says so.
+  const lost = stmt(db, `SELECT ${col} AS g, SUM(missed_calls) AS n FROM sessions WHERE missed_calls > 0 AND missed_to >= ? AND missed_from < ?${w.sql} GROUP BY 1`).all(win.from, win.to, ...w.args) as { g: string | null; n: number }[];
+  for (const r of lost) {
+    const id = toGroup(r.g);
+    if (!groups.has(id)) groups.set(id, { id, events: r.n, work: blank(), members: new Set() });
+    groups.get(id)!.members.add(r.g);
+  }
   const ranked = [...groups.values()].sort((a, b) => b.events - a.events);
   const top = ranked.slice(0, LIMITS.groups);
   if (!top.length) return { groups: [], more: 0 };
@@ -308,6 +318,7 @@ function groupsSection(db: Db, win: ResolvedWindow, f: Filter | undefined, group
       groupBy === "project"
         ? { sql: `${col} IN (${members.map(() => "?").join(",") || "NULL"})`, args: members.filter((m): m is string => m != null) }
         : g.id === "(none)" ? { sql: `${col} IS NULL`, args: [] } : { sql: `${col} = ?`, args: [g.id] };
+    if (col === "workstream_id") where.workstreams = where.args as string[];
     const topFiles = files.filter((r) => r.g === g.id).sort((a, b) => b.n - a.n).slice(0, LIMITS.top_files).map((r) => ({ path: r.target, edits: r.n }));
     const byHarness: Record<string, { usd: number; requests: number; unpriced: number }> = {};
     const byModel = new Map<string, { usd: number; requests: number; unpriced: number }>();
@@ -441,6 +452,7 @@ const TRIMS: Trim[] = [
   // Repeats: the narrative already states the deciding check; latest_pivot is the current intent; per-model spend is
   // in align_spend. All go before any worker's latest output or any project.
   { label: "verification<=0", apply: (o) => dropField(o.workstreams, "verification") },
+  { label: "activity<=0", apply: (o) => dropField(o.workstreams, "activity") },
   { label: "spend<=totals", apply: (o) => spendTotals(o.workstreams) },
   { label: "session_goal<=0", apply: (o) => dropField(o.workstreams, "session_goal") },
   { label: "pivot_meta<=0", apply: (o) => dropField(o.workstreams, "intent_session") && (dropField(o.workstreams, "pivot_at"), true) },
@@ -609,13 +621,13 @@ export function sinceLastBrief(db: Db, viewer: string, now: number, f?: Filter) 
       const { state, last_check } = verificationFor(db, where, window, now);
       if (!last_check?.span_id || last_check.status !== "ok") return [];
       // With no code edits since recovery the window is idle even after a pass.
-      if (state !== "idle" && state !== "verified") return [];
+      if (state !== "idle" && state !== "check_passed") return [];
       const tail = checkOutcomeTail(db, last_check.span_id);
       return [{ workstream_id, span_id: last_check.span_id, ...(tail ? { outcome_tail: untrusted("exec_log", tail) } : {}) }];
     });
     const failing = (stmt(db, `SELECT workstream_id, span_id, failure_onset_event_id, outcome_tail FROM exec_spans WHERE ended_at > ? AND ended_at <= ? AND status = 'failing'${w.sql} ORDER BY ended_at DESC LIMIT 5`).all(since, now, ...w.args) as any[])
       .map((r) => ({ workstream_id: r.workstream_id, span_id: r.span_id, failure_onset_event_id: r.failure_onset_event_id, ...(r.outcome_tail ? { outcome_tail: untrusted("exec_log", r.outcome_tail) } : {}) }));
-    const idle = (stmt(db, `SELECT session_id, workstream_id FROM sessions WHERE idle_since > ? AND idle_since <= ?${w.sql} ORDER BY idle_since DESC LIMIT 5`).all(since, now, ...w.args) as any[]).map((r) => ({ ...r }));
+    const idle = (stmt(db, `SELECT session_id, workstream_id FROM sessions WHERE idle_since > ? AND idle_since <= ? AND status NOT IN ('paused','waiting_for_input')${w.sql} ORDER BY idle_since DESC LIMIT 5`).all(since, now, ...w.args) as any[]).map((r) => ({ ...r }));
     const delivered = (stmt(db, `SELECT message_id, to_session_id, mode, delivery_channel, delivery_state FROM mailbox_messages WHERE delivered_at > ? AND delivered_at <= ?${inScope} ORDER BY delivered_at DESC LIMIT 5`).all(since, now, ...(inScope ? ws.args : [])) as any[]).map((r) => ({ ...r }));
     if (!commits.length && !passing.length && !failing.length && !idle.length && !delivered.length) return null;
     return {

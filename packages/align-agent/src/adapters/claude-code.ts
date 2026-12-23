@@ -15,6 +15,7 @@ import {
   walkFiles,
 } from "./shared/config-editor.ts";
 import { CLAUDE_POST_FLAG, hookCommand } from "./shared/command-hooks.ts";
+import { claudeHooksOff } from "./shared/hooks-off.ts";
 import { probeToDoctorCheck, runSyntheticHookProbe } from "./shared/probe.ts";
 import type {
   AdapterDoctorContext,
@@ -253,6 +254,8 @@ export const claudeCodeAdapter: HarnessAdapter = {
 
     return lines;
   },
+
+  hooksOff: (paths) => claudeHooksOff(paths.claudeDir),
 
   async doctor(ctx: AdapterDoctorContext): Promise<DoctorCheck[]> {
     const checks: DoctorCheck[] = [];

@@ -116,9 +116,9 @@ test("RelayClient distinguishes paused, DeviceChanged, and SignedOut from generi
   const paused = await client.poll(0);
   assert.deepEqual(paused, { ok: false, status: 0, code: "paused", message: "Align is paused." });
   const changed = await client.poll(0);
-  assert.deepEqual(changed, { ok: false, status: 401, code: "device_changed", message: "This Mac's Align pairing changed." });
+  assert.deepEqual(changed, { ok: false, status: 401, code: "device_changed", message: "This computer's Align pairing changed." });
   const signedOut = await client.poll(0);
-  assert.deepEqual(signedOut, { ok: false, status: 401, code: "signed_out", message: "This Mac is signed out of Align." });
+  assert.deepEqual(signedOut, { ok: false, status: 401, code: "signed_out", message: "This computer is signed out of Align." });
   const net = await client.poll(0);
   assert.deepEqual(net, { ok: false, status: 0, code: "unreachable", message: "The Align server could not be reached." });
 });

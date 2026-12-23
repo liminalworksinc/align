@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { commandHelp } from "../../src/commands/common.ts";
 import { auditCommand } from "../../src/supervision/audit-cli.ts";
 import { openDb, type Db } from "../../src/supervision/db/open.ts";
-import { confirmationCovers, KEY_WITHOUT_PASSPHRASE_TEXT, relaxWhat, v3ApprovalPort, v3ProofVerifier } from "../../src/supervision/engine/confirm.ts";
+import { confirmationCovers, KEY_WITHOUT_PASSPHRASE_TEXT, keyAccepted, relaxWhat, v3ApprovalPort, v3ProofVerifier } from "../../src/supervision/engine/confirm.ts";
 import { missionModeCheck } from "../../src/supervision/engine/lock-watch.ts";
 import { HANDOFF_HEADER, PACKET_JSON_MAX_BYTES, readPacket } from "../../src/supervision/engine/handoff.ts";
 import { steer } from "../../src/supervision/engine/mailbox.ts";
@@ -130,7 +130,7 @@ test("mission list: plain words (title, sessions per coding app, last activity),
   const mainAt = out.indexOf(w.m.main);
   assert.ok(flowAt > 0 && mainAt > flowAt, "the feature branch (5 minutes ago) comes before main (10 minutes ago)");
   assert.ok(!out.includes(w.m.old), "a mission last active 10 days ago is not listed without --all");
-  assert.match(out, new RegExp(`\\n  sample-app \\(main\\)  ${w.m.main}\\n    Claude Code: 1 session, 1 live; Codex: 1 session\\n    last activity 2026-11-20 09:50 UTC \\(10 minutes ago\\)\\n`));
+  assert.match(out, new RegExp(`\\n  sample-app \\(main\\)  ${w.m.main}\\n    Claude Code: 1 session, 1 live; Codex: 1 session\\n    last activity 2026-11-20 09:50 UTC \\(10 minutes ago\\); now: working\\n`));
   assert.match(out, new RegExp(`\\n  sample-app \\(feature/sample-flow\\)  ${w.m.flow}\\n    Codex: 1 session, 1 live\\n`));
   assert.match(out, /align mission show <mission id> shows one; align handoff <mission id> prints its handoff\.\n$/);
   assert.doesNotMatch(out, /[\u2013\u2014]/);
@@ -605,13 +605,14 @@ test("mission enable on Linux: no key and no --allow-software-key is refused wit
     assert.equal(await missionCommand(argv, env, { personPresent: true, io: u.io }), 2, argv.join(" "));
   }
   const ok = io();
-  assert.equal(await asTerminal(() => missionCommand(["enable", "--allow-software-key"], env, { personPresent: true, approvalPort: portFor(true), now, io: ok.io })), 0, ok.o.err);
+  // The verifier of Linux too: on a Mac a software key counts as no key (keyAccepted).
+  const v = v3ProofVerifier(sup, { now, accepts: (key) => keyAccepted(key, "linux") });
+  assert.equal(await asTerminal(() => missionCommand(["enable", "--allow-software-key"], env, { personPresent: true, approvalPort: portFor(true), verifier: v, now, io: ok.io })), 0, ok.o.err);
   assert.match(ok.o.out, /^Mission mode is on\./);
   const mode = readMissionMode(sup)!;
   assert.match(mode.proof_id ?? "", /^hc_[0-9a-f]{16}$/);
   // The proof verifies against the key in <supervision home>/approvals, for exactly this enable.
   const db = openDb(path.join(sup, "align.db"));
-  const v = v3ProofVerifier(sup, { now });
   try {
     const target = missionEnableTarget(sup);
     const covers = (sha: string) => confirmationCovers(db, v, mode.proof_id, "cli_override", (w) => {

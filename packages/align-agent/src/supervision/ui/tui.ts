@@ -3,20 +3,20 @@
 // every action goes through the same /ui routes (ui/routes.ts), so align-d decides what each action needs.
 //
 // Sections, as in the spec 3.1 mockup: a header with ALIGN MISSION CONTROL and [On a Call: ON|OFF], NEEDS YOUR CALL
-// (held sends, open questions, high alerts), ACTIVE MISSIONS (two lines each, plus an action line for the selected
-// one), EXTERNAL RECEIPTS (TODAY), RESOURCES, then one line of keys. Under the header: the client-error banner, the
-// result of the last action, the offline banner and the state's warnings. Status words are ASCII in both character sets:
-// OK (passed, sent), !! (failing, needs you), .. (waiting, running, not checked) (D9: no emoji). Box drawing characters
-// appear only in Unicode mode; ASCII mode draws with + - |.
+// (the rows and the order of engine/needs-you.ts, as on the page), MISSIONS (two lines each, its goals and task where it
+// is shared, and an action line for the selected one), EXTERNAL RECEIPTS (TODAY), RESOURCES, then one line of keys. Under
+// the header: the client-error banner, the result of the last action, the offline banner and the state's warnings. Status
+// words are ASCII in both character sets: OK (passed, sent), !! (failing, needs you), .. (waiting, running, not checked)
+// (D9: no emoji). Box drawing characters appear only in Unicode mode; ASCII mode draws with + - |.
 //
 // Every string from the state passes cleanText before it is drawn: terminal escape sequences (OSC 52 clipboard writes
 // and title changes included), controls, bidi and zero-width characters removed, em and en dashes replaced, emoji
 // dropped, white space folded. align-d already cleans the state (ui/state.ts); this is the second pass pr6.md 6.5 asks
 // for, so a frame never holds an ESC byte unless color is on, and then only Align's own color codes.
 //
-// Keys: q quit; j and k (or the arrows) move; Enter details; h handoff notes; c On a Call on or off; p pause the mission;
-// P Mission Pass for 24 hours (or end it); a approve and d deny the selected held send; o open the browser page; r
-// refresh; ? help; Esc back. align top has no key for "Lock to design only" (the page's button, POST
+// Keys: q quit; j and k (or the arrows) move; Enter details; h handoff notes; c On a Call on or off; p pause and u resume
+// the mission; P Mission Pass for 24 hours (or end it); a approve and d deny the selected held send; x dismiss an alert;
+// o open the browser page; r refresh; ? help; Esc back. align top has no key for "Lock to design only" (the page's button, POST
 // /ui/mission/:id/mode): Enter shows it with its command, the person's own lock, to run in their terminal. Every
 // action calls its /ui route first. A 202 means the approval window opened on this
 // Mac, and align top asks GET /ui/confirm/<id> on each refresh until it is answered. A 409 that carries argv means
@@ -35,14 +35,15 @@
 // once (BEL) when the status badge's needs_call or high count rises from one refresh to the next. Never on the first
 // state, never in --once, --json or a snapshot.
 import { replaceEmDashes, stripUnsafeText } from "../engine/text-checks.ts";
+import { allowTerminalCodes } from "../terminal-text.ts";
 import type { UiClient } from "./client.ts";
-import type { UiMission, UiNeedsCall, UiReceipt, UiResources, UiStateV1 } from "./state.ts";
+import type { UiGoal, UiMission, UiNeedsCall, UiReceipt, UiResources, UiSend, UiStateV1, UiStep } from "./state.ts";
 
 // ---- Texts and limits -----------------------------------------------------------------------------------------------
 
 export const TOP_USAGE = [
   "Usage: align top [--once] [--json] [--interval <n>s] [--ascii] [--no-color] [--offline]",
-  "Mission Control in this terminal: what needs your call, active missions, today's external receipts and resources.",
+  "Mission Control in this terminal: what needs your call, your missions, today's external receipts and resources.",
   "  --once        print one snapshot and exit",
   "  --json        print the state as JSON and exit",
   "  --interval    how often to refresh, from 0.5s to 3600s (default 1s)",
@@ -55,19 +56,21 @@ export const TOP_USAGE = [
  * The B7 text for a background service that is not there. The same words as remote-cli.ts SERVICE_DOWN_TEXT (a test
  * pins them equal); kept here so the terminal view does not load the remote command module.
  */
-export const SERVICE_DOWN_TEXT = "The Align background service is not running. Start it with `align supervise up`.";
+export const SERVICE_DOWN_TEXT = "The Align background service is not running. Start it with `align open` (in the background) or `align supervise up` (in this terminal).";
 /** The banner of `align top --offline`. */
 export const OFFLINE_BANNER = "Background service is not running; showing saved state.";
 /** What an action key says while --offline. */
-export const ACTIONS_OFF_TEXT = "Actions are off: the background service is not running. Start it with `align supervise up`.";
+export const ACTIONS_OFF_TEXT = "Actions are off: the background service is not running. Start it with `align open`.";
 /** A service that answers but serves no /ui routes. */
-export const NO_UI_TEXT = "This Align background service does not serve Mission Control: it is an earlier version. Restart it with `align supervise up`.";
+export const NO_UI_TEXT = "This Align background service does not serve Mission Control: it is an earlier version. Stop it with `align supervise stop`, then run `align open`.";
 /** A service that is closing. */
-export const STOPPING_TEXT = "The Align background service is stopping. Start it again with `align supervise up`.";
+export const STOPPING_TEXT = "The Align background service is stopping. Start it again with `align open`.";
 /** A reply that is not a state this version reads. */
-export const BAD_STATE_TEXT = "The background service sent a state this version of align top cannot read. Restart it with `align supervise up`.";
+export const BAD_STATE_TEXT = "The background service sent a state this version of align top cannot read. Stop it with `align supervise stop`, then run `align open`.";
 /** --offline with no ledger to read. */
 export const NO_SAVED_STATE_TEXT = "There is no saved state to show: Align has not recorded anything in this supervision home yet.";
+/** P on a mission no pass would change (ui/state.ts missionActions). */
+export const NO_GATE_TEXT = "A Mission Pass lets agents go on under a gated lock, and this mission has none.";
 /** A 202 from a loosening: the approval window is open on this Mac (ui/confirm.ts UI_TOUCH_ID_TEXT). */
 export const TOUCH_ID_WAIT_TEXT = "Confirm with Touch ID on this Mac.";
 
@@ -97,7 +100,9 @@ const MISSION_ID = /^ms_[a-f0-9]{16}$/;
 const ACTION_ID = /^ea_[0-9a-f]{12}$/;
 const CONFIRM_ID = /^cf_[0-9a-f]{16}$/;
 
-const SERVICE_DOWN_CODES: ReadonlySet<string> = new Set(["ENOENT", "ECONNREFUSED", "ETIMEDOUT"]);
+const SERVICE_DOWN_CODES: ReadonlySet<string> = new Set(["ENOENT", "ECONNREFUSED"]);
+/** Said of a service that took the connection and did not answer before the time limit (ui/client.ts). */
+export const SERVICE_SLOW_TEXT = "The Align background service is running but did not answer in time.";
 
 // ---- Text width and cleaning ----------------------------------------------------------------------------------------
 
@@ -300,6 +305,16 @@ function clock(ms: number, utc: boolean): string {
   return utc ? `${two(d.getUTCHours())}:${two(d.getUTCMinutes())}` : `${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** clock(), with the date before it when the time is not on the same day as now: "Dec 23 14:30". */
+function when(ms: number, now: number, utc: boolean): string {
+  const d = new Date(ms);
+  const date = (x: Date): string => (utc ? `${MONTHS[x.getUTCMonth()]} ${x.getUTCDate()}` : `${MONTHS[x.getMonth()]} ${x.getDate()}`);
+  const day = date(d);
+  return `${day === date(new Date(now)) ? "" : `${day} `}${clock(ms, utc)}`;
+}
+
 /** A span such as 45m, 3h or 2d (rounded up to the minute). */
 function span(ms: number): string {
   const m = Math.max(1, Math.ceil(ms / 60_000));
@@ -319,14 +334,30 @@ function bytes(n: number): string {
 }
 
 function missionWord(m: UiMission): { t: string; s: Style } {
-  const state = m.verification?.state;
-  if (state === "failing" || state === "stuck_loop" || m.status === "waiting_human" || m.status === "stalled" || m.pr?.ci === "failing") return { t: "!!", s: "bad" };
-  if (state === "verified") return { t: "OK", s: "ok" };
+  const v = m.verification;
+  const waits = m.now ? m.now.word === "waiting" || m.now.word === "limit" : m.status === "waiting_human";
+  if (v?.passed === false || v?.state === "failing" || v?.state === "stuck_loop" || waits || m.status === "stalled" || m.pr?.ci === "failing") return { t: "!!", s: "bad" };
+  if (v?.state === "check_passed" || (v?.state === "idle" && v.passed)) return { t: "OK", s: "ok" };
   return { t: "..", s: "wait" };
 }
 
 function callWord(c: UiNeedsCall): { t: string; s: Style } {
-  return c.kind === "question" ? { t: "..", s: "wait" } : { t: "!!", s: "bad" };
+  return c.quiet ? { t: "..", s: "wait" } : { t: "!!", s: "bad" };
+}
+
+/** What is known of a mission's sessions (ui/state.ts missionNow), in words; null from a service that does not say. */
+function nowText(m: UiMission, now: number, utc: boolean): string | null {
+  const n = m.now;
+  if (!n || typeof n !== "object") return null;
+  const at = num(n.at);
+  switch (n.word) {
+    case "waiting": return `waiting for you${at !== null ? ` since ${when(at, now, utc)}` : ""}`;
+    case "working": return "working";
+    case "quiet": return `no activity${at !== null ? ` for ${span(now - at)}` : ""}`;
+    case "limit": return at !== null ? `usage limit until ${when(at, now, utc)}` : "stopped at a usage limit";
+    case "paused": return `paused${at !== null ? ` since ${when(at, now, utc)}` : ""}`;
+    default: return at !== null ? `stopped ${span(now - at)} ago` : "no sessions yet";
+  }
 }
 
 function receiptWord(r: UiReceipt): { t: string; s: Style } {
@@ -335,15 +366,30 @@ function receiptWord(r: UiReceipt): { t: string; s: Style } {
   return { t: "OK", s: "ok" };
 }
 
-function verificationText(m: UiMission, utc: boolean): Seg[] {
+function verificationText(m: UiMission, now: number, utc: boolean): Seg[] {
+  const v = m.verification;
+  const open = cleanText(v?.no_result);
+  const more = [
+    open && `${open} ${v.no_result_why === "no_tests" ? "ran no tests" : v.no_result_why ? "exited 0, but its output reports failures" : "has no result"}`,
+    v?.beside && `does not count: ${cleanText(v.beside)}`, v?.checkouts && `checkouts: ${cleanText(v.checkouts)}`,
+  ].filter(Boolean).join("; ");
+  if (!more) return decidingCheckText(m, now, utc);
+  // With no edit and no finished check, the one that started is all there is to say.
+  const said = open && v.state === "idle" && v.passed === undefined ? [] : decidingCheckText(m, now, utc);
+  return [...said, seg(`${said.length ? "; " : ""}${more}`)];
+}
+
+/** The check that decides: what ran, how it ended and when, and what changed after it. The words of the page's checkWords. */
+function decidingCheckText(m: UiMission, now: number, utc: boolean): Seg[] {
   const v = m.verification ?? ({} as UiMission["verification"]);
   const check = cleanText(v.check) || "the check";
   const at = num(v.at);
-  if (v.state === "verified") return [seg("OK", "ok"), seg(` ${check} passed${at !== null ? ` ${clock(at, utc)}` : ""}`)];
-  if (v.state === "failing") return [seg("!!", "bad"), seg(` ${check} failed`)];
-  if (v.state === "stuck_loop") return [seg("!!", "bad"), seg(" repeating a failing step")];
-  if (v.state === "unverified") return [seg(".."), seg(" changed since the last passing check")];
-  return [seg("no check today")];
+  const ran = at !== null ? ` ${when(at, now, utc)}` : "";
+  if (v.state === "stuck_loop") return [seg("!!", "bad"), seg(` keeps repeating: ${cleanText(v.loop) || "the same step"}`)];
+  if (v.passed === false || v.state === "failing") return [seg("!!", "bad"), seg(` ${check} failed${ran}`)];
+  if (v.state === "check_passed" || (v.state === "idle" && v.passed)) return [seg("OK", "ok"), seg(` ${check} passed${ran}`)];
+  if (v.state === "unverified") return [seg(".."), seg(v.passed ? ` changed since ${check} passed${ran}` : " changed, and no check has passed since")];
+  return [seg("no check in 24h")];
 }
 
 function harnessText(m: UiMission): string {
@@ -361,23 +407,24 @@ function harnessText(m: UiMission): string {
 function pausedText(m: UiMission): string | null {
   const n = num(m.paused_sessions) ?? 0;
   if (n <= 0) return null;
-  const labels = [...new Set(arr<UiMission["paused"][number]>(m.paused).map((p) => cleanText(p?.paused_by_label).replace(/^paused,?\s+/i, "")).filter(Boolean))];
+  const labels = [...new Set(arr<UiMission["paused"][number]>(m.paused).filter((p) => !p?.note).map((p) => cleanText(p?.paused_by_label).replace(/^paused,?\s+/i, "")).filter(Boolean))];
   if (!labels.length) return `${n} paused`;
   return `${n} paused (${labels[0]}${labels.length > 1 ? `, +${labels.length - 1} more` : ""})`;
 }
 
-function missionDetailLine(m: UiMission, utc: boolean): Line {
-  const parts: Line[] = [verificationText(m, utc)];
+function missionDetailLine(m: UiMission, now: number, utc: boolean): Line {
+  const known = nowText(m, now, utc);
+  const parts: Line[] = [...(known ? [[seg(known)]] : []), verificationText(m, now, utc)];
   if (m.pr && num(m.pr.number) !== null) parts.push([seg(`PR #${m.pr.number} CI ${cleanText(m.pr.ci) || "unknown"}`)]);
   const spend = num(m.spend_today_usd);
   if (spend !== null) parts.push([seg(`${money(spend)} today${m.unpriced_today ? " + unpriced" : ""}`)]);
   else if (m.unpriced_today) parts.push([seg("unpriced use today")]);
   if (m.mode && typeof m.mode === "object") {
     const until = num(m.mode.expires_at);
-    parts.push([seg(`mode: ${cleanText(m.mode.mode).replace(/_/g, "-")}${until !== null ? ` until ${clock(until, utc)}` : ""}`)]);
+    parts.push([seg(`lock: ${cleanText(m.mode.mode).replace(/_/g, "-")}${until !== null ? ` until ${when(until, now, utc)}` : ""}`)]);
   }
   const pass = num(m.pass_until);
-  if (pass !== null) parts.push([seg(`pass until ${clock(pass, utc)}`)]);
+  if (pass !== null) parts.push([seg(`pass until ${when(pass, now, utc)}`)]);
   const paused = pausedText(m);
   if (paused) parts.push([seg(paused)]);
   const out: Line = [];
@@ -392,35 +439,93 @@ interface Block { key: string; lines: Line[] }
 
 const INDENT = "     ";
 
-function callBlock(c: UiNeedsCall, sel: boolean, now: number): Block {
+/** Whether the state offers an action for this item now. */
+const offers = (item: UiNeedsCall | UiMission, id: string): boolean => arr<{ id?: unknown }>(item.actions).some((a) => a?.id === id);
+
+/** What one row stands for besides itself (UiNeedsCall.folded). */
+function foldedText(c: UiNeedsCall): string {
+  const n = num(c.folded) ?? 0;
+  if (n <= 0) return "";
+  return c.kind === "send_approval" ? `takes the place of ${n} earlier ${n === 1 ? "attempt" : "attempts"}` : `the newest of ${n + 1} alerts about it`;
+}
+
+/** s with its middle left out when it takes more than width columns, so its end stays readable. */
+function cutMiddle(s: string, width: number): string {
+  if (displayWidth(s) <= width) return s;
+  const head = cutTo(s, Math.floor((width - 3) / 2));
+  const tail = cutTo([...s].reverse().join(""), width - 3 - displayWidth(head));
+  return `${head}...${[...tail].reverse().join("")}`;
+}
+
+/** A held send on one line. Where its target is cut, the number of a pull request comes first; the commit of a push is at the end. */
+function sendLine(s: UiSend, width: number): string {
+  const subject = cleanText(s.subject);
+  const room = Math.max(40, Math.floor((width - INDENT.length) * 0.6));
+  const full = cleanText(s.to);
+  const to = displayWidth(full) <= room ? full : cutMiddle(full.replace(/^(.+?) (#\d{1,10})(?= \(| in |$)/, "$2 of $1"), room);
+  return `${s.local ? "Where" : "To"}: ${to}${subject ? `. ${s.local ? "What" : "Subject"}: ${subject}` : ""}`;
+}
+
+function callBlock(c: UiNeedsCall, sel: boolean, now: number, width: number): Block {
   const word = callWord(c);
-  const head: Line = [seg(sel ? ">" : " ", "sel"), seg(" "), seg(word.t, word.s), seg(` ${cleanText(c.title) || "Something needs you"}`)];
+  // How many attempts or alerts the row stands for comes before the long texts, which are cut.
+  const folded = foldedText(c);
+  const attempts = c.kind === "send_approval" && folded ? ` (+${c.folded} earlier ${c.folded === 1 ? "attempt" : "attempts"})` : "";
+  const head: Line = [seg(sel ? ">" : " ", "sel"), seg(" "), seg(word.t, word.s), seg(` ${cleanText(c.title) || "Something needs you"}${attempts}`)];
   const mission = cleanText(c.mission_title);
   if (mission) head.push(seg(`  (${mission})`));
   const bits: string[] = [];
-  const detail = cleanText(c.detail);
+  const at = num(c.at);
+  if (c.quiet && at !== null) bits.push(`asked ${span(now - at)} ago, its session has done nothing since`);
+  if (folded && !attempts) bits.push(folded);
+  const detail = c.send && typeof c.send === "object" ? sendLine(c.send, width) : cleanText(c.detail);
   if (detail) bits.push(detail);
   const boundary = cleanText(c.boundary);
-  if (boundary) bits.push(`held by: ${boundary}`);
+  if (boundary) bits.push(`held by ${boundary}`);
   const exp = num(c.expires_at);
   if (exp !== null) bits.push(exp > now ? `waits ${span(exp - now)} more` : "expired");
   if (!bits.length) bits.push(c.kind === "question" ? "No question text was recorded." : "No details were recorded.");
   const lines: Line[] = [head, [seg(INDENT + bits.join(" | "))]];
   if (sel) {
-    const keys = c.kind === "send_approval" ? "a approve  d deny  Enter details" : c.mission_id ? "h mission notes  Enter details" : "Enter details";
+    const keys = c.kind === "send_approval" ? "a approve  d deny  Enter details" : `${offers(c, "dismiss") ? "x dismiss  " : ""}${c.mission_id ? "h mission notes  " : ""}Enter details`;
     lines.push([seg(INDENT + keys)]);
   }
   return { key: `call:${cleanText(String(c.id ?? ""))}`, lines };
 }
 
-function missionBlock(m: UiMission, sel: boolean, utc: boolean): Block {
+/**
+ * The goals of the team's plan its sessions are shared toward. A title is the one of the version in force, so that
+ * version's number stands next to it. A title too long for the width gives way, so that the version stays on the line.
+ */
+function goalTexts(m: UiMission, width = Infinity): string[] {
+  return arr<UiGoal>(m.goals).filter((g) => g && typeof g === "object").map((g) => {
+    const has = num(g.version);
+    const newer = num(g.newer);
+    const version = newer ?? has;
+    const which = `${version !== null ? `, version ${version}` : ""}${newer !== null ? ", not delivered yet." : ""}`;
+    const title = cleanText(g.title);
+    const room = width - displayWidth(`Goal: ${which}`);
+    const line = `Goal: ${displayWidth(title) > room ? `${cutTo(title, room - 3).trimEnd()}...` : title}${which}`;
+    const agent = newer !== null && has !== null ? ` The agent has version ${has}.` : "";
+    return displayWidth(line + agent) > width ? line : line + agent;
+  });
+}
+
+function missionBlock(m: UiMission, sel: boolean, now: number, utc: boolean, width: number): Block {
   const word = missionWord(m);
-  const branch = cleanText(m.branch);
-  const head: Line = [seg(sel ? ">" : " ", "sel"), seg(" "), seg(word.t, word.s), seg(` ${cleanText(m.title) || "Untitled mission"}${branch ? ` (${branch})` : ""}`)];
+  const [title, branch] = [cleanText(m.title) || "Untitled mission", cleanText(m.branch)];
+  // Align names a mission without a title of its own after its folder and branch.
+  const head: Line = [seg(sel ? ">" : " ", "sel"), seg(" "), seg(word.t, word.s), seg(` ${title}${branch && !title.endsWith(`(${branch})`) ? ` (${branch})` : ""}`)];
   const apps = harnessText(m);
   if (apps) head.push(seg(`  ${apps}`));
-  const lines: Line[] = [head, [seg(INDENT), ...missionDetailLine(m, utc)]];
-  if (sel) lines.push([seg(`${INDENT}h handoff  p pause  ${num(m.pass_until) !== null ? "P end pass" : "P pass 24h"}  Enter details`)]);
+  // Beside the team's goal stands what the person asked for; without a goal the details view has it.
+  const goals = goalTexts(m, width - INDENT.length);
+  if (goals.length && cleanText(m.task)) goals.push(`Task: ${cleanText(m.task)}`);
+  const lines: Line[] = [head, [seg(INDENT), ...missionDetailLine(m, now, utc)], ...goals.map((g) => [seg(INDENT + g)])];
+  if (sel) {
+    const keys = [["handoff", "h handoff"], ["pause", "p pause"], ["resume", "u resume"], ["revoke_pass", "P end pass"], ["pass", "P pass 24h"]] as const;
+    lines.push([seg(INDENT + [...keys.filter(([id]) => offers(m, id)).map(([, words]) => words), "Enter details"].join("  "))]);
+  }
   return { key: `mission:${cleanText(String(m.id ?? ""))}`, lines };
 }
 
@@ -486,7 +591,7 @@ function allocate(sizes: number[][], budget: number, sel: { s: number; i: number
 
 // The key line: every key when it fits; else the keys that do not depend on the selection (the selected item's own
 // keys are on its action line); at the minimum width the fewest.
-const KEYS_FULL = "q quit  j/k move  Enter details  h handoff  c call  p pause  P pass  a approve  d deny  o open  r refresh  ? help";
+const KEYS_FULL = "q quit  j/k move  Enter details  h handoff  c call  p pause  a approve  d deny  x dismiss  o open  r refresh  ? help";
 const KEYS_MID = "q quit  j/k move  Enter details  c call  o open  r refresh  ? help";
 const KEYS_SHORT = "q quit  j/k move  Enter details  c call  ? help";
 const KEYS_VIEW = "Esc back  j/k scroll  q quit";
@@ -500,9 +605,12 @@ export const TOP_HELP_LINES: readonly string[] = Object.freeze([
   "  h         handoff notes of the selected mission",
   "  c         turn On a Call on; or off (that resumes paused work, so it needs your approval)",
   "  p         pause the selected mission's running sessions",
-  "  P         Mission Pass for 24 hours on the selected mission (needs your approval), or end it",
+  "  u         resume the selected mission's paused sessions",
+  "  P         Mission Pass for 24 hours on the selected mission (needs your approval), or end it;",
+  "            it changes something only under a gated lock",
   "  a         approve the selected held send (needs your approval)",
   "  d         deny the selected held send",
+  "  x         dismiss the selected alert; a new one shows up here again",
   "  o         open Mission Control in your browser",
   "  r         refresh now",
   "  ?         this help; Esc goes back",
@@ -572,23 +680,39 @@ function windowNote(w: { start: number; end: number }, n: number): string {
   return w.end > w.start ? `  showing ${w.start + 1}-${w.end} of ${n}` : `  ${n} not shown (make the window taller)`;
 }
 
-function sections(state: UiStateV1, sel: Selectable | null, now: number, utc: boolean): Section[] {
+/** What to do next while Align has seen no agent on this computer (ui/state.ts firstSteps), one block each. */
+function stepBlocks(steps: UiStep[], width: number): Block[] {
+  return steps.map((s, i) => ({
+    key: `step:${i}`,
+    lines: wrap(`${s.text}${s.command ? ` Run: ${s.command}` : ""}`, Math.max(1, width - INDENT.length)).map((l, n) => [seg(`${n ? "  " : `${i + 1}.`} ${l}`.padStart(l.length + INDENT.length))]),
+  }));
+}
+
+function sections(state: UiStateV1, sel: Selectable | null, now: number, utc: boolean, width: number): Section[] {
   const calls = arr<UiNeedsCall>(state.needs_call).filter((x) => x && typeof x === "object");
   const missions = arr<UiMission>(state.missions).filter((x) => x && typeof x === "object");
   const receipts = arr<UiReceipt>(state.receipts).filter((x) => x && typeof x === "object");
   const more = Math.max(0, num(state.more_missions) ?? 0);
+  const moreCalls = Math.max(0, num(state.more_needs_call) ?? 0);
+  // The counts of the badge: questions and held sends, and beside them the alerts, which nobody waits on.
+  const waiting = num(state.badge?.needs_call) ?? calls.length;
+  const alerts = num(state.badge?.high) ?? 0;
   const isSel = (s: Selectable) => !!sel && sel.kind === s.kind && sel.item === s.item;
+  const steps = arr<UiStep>(state.first_steps).filter((s) => s && typeof s === "object" && cleanText(s.text));
   return [
     {
-      heading: (w) => [seg(`NEEDS YOUR CALL (${calls.length})`, "head"), seg(calls.length ? windowNote(w, calls.length) : "  nothing waiting")],
-      blocks: calls.map((c) => callBlock(c, isSel({ kind: "call", item: c }), now)),
+      heading: (w) => [
+        seg(`NEEDS YOUR CALL (${waiting})${alerts ? `, ${alerts} ${alerts === 1 ? "alert" : "alerts"}` : ""}`, "head"),
+        seg(calls.length ? `${windowNote(w, calls.length)}${moreCalls ? `  ${moreCalls} more not listed` : ""}` : steps.length ? "  no agents yet" : "  nothing waiting"),
+      ],
+      blocks: calls.map((c) => callBlock(c, isSel({ kind: "call", item: c }), now, width)),
     },
     {
       heading: (w) => [
-        seg(`ACTIVE MISSIONS (${missions.length + more})`, "head"),
-        seg(missions.length ? `${windowNote(w, missions.length)}${more ? `  ${more} more not listed` : ""}` : more ? `  ${more} not listed` : "  none"),
+        seg(`MISSIONS (${missions.length + more})`, "head"),
+        seg(missions.length ? `${windowNote(w, missions.length)}${more ? `  ${more} more: align mission list` : ""}` : more ? `  ${more} not listed` : steps.length ? "  what to do first:" : "  none"),
       ],
-      blocks: missions.map((m) => missionBlock(m, isSel({ kind: "mission", item: m }), utc)),
+      blocks: missions.length ? missions.map((m) => missionBlock(m, isSel({ kind: "mission", item: m }), now, utc, width)) : stepBlocks(steps, width),
     },
     {
       heading: (w) => [seg("EXTERNAL RECEIPTS (TODAY)", "head"), seg(receipts.length ? windowNote(w, receipts.length) : "  none yet")],
@@ -672,7 +796,7 @@ export function renderFrame(state: UiStateV1 | null, o: FrameOptions): string[] 
 
   const items = selectableItems(state);
   const sel = o.selected >= 0 && o.selected < items.length ? items[o.selected] : null;
-  const secs = sections(state, sel, o.now, utc);
+  const secs = sections(state, sel, o.now, utc, c.inner);
   // Fixed lines: top, header, banners, separator, three headings and separators, resources, bottom, footer.
   const budget = rows - (lines.length + 3 * 2 + 3);
   // Items list the NEEDS YOUR CALL entries first, then the missions, as the sections do.
@@ -712,7 +836,7 @@ export function renderSnapshot(state: UiStateV1, o: { cols: number; charset: "un
   const lines: string[] = [border(c, c.box.tl, c.box.tr), contentLine(c, headerLine(c, state))];
   for (const b of bannerLines(c, bannerTexts(state, o.banner ?? null, null), 12)) lines.push(contentLine(c, b));
   lines.push(border(c, c.box.lj, c.box.rj));
-  for (const s of sections(state, null, o.now, utc)) {
+  for (const s of sections(state, null, o.now, utc, c.inner)) {
     lines.push(contentLine(c, s.heading({ start: 0, end: s.blocks.length })));
     for (const b of s.blocks) for (const l of b.lines) lines.push(contentLine(c, l));
     lines.push(border(c, c.box.lj, c.box.rj));
@@ -744,29 +868,40 @@ export function detailsText(item: Selectable, now: number, utc = false): string 
     const kind = c.kind === "send_approval" ? "Held send" : c.kind === "question" ? "Question" : "Alert";
     out.push(`${kind}: ${cleanText(c.title)}`);
     if (cleanText(c.mission_title)) out.push(`Mission: ${cleanText(c.mission_title)}`);
-    if (cleanText(c.detail)) out.push(cleanText(c.detail));
-    if (cleanText(c.boundary)) out.push(`Held by: ${cleanText(c.boundary)}`);
+    if (c.send && typeof c.send === "object") {
+      // All of what the person is asked to approve, its lines kept (viewBody cleans and wraps each).
+      out.push(`${c.send.local ? "Where" : "To"}: ${cleanText(c.send.to)}`);
+      if (cleanText(c.send.subject)) out.push(`${c.send.local ? "What" : "Subject"}: ${cleanText(c.send.subject)}`);
+      if (cleanText(c.send.text)) out.push(c.send.local ? "In full:" : "What it sends:", ...String(c.send.text).split(/\r\n|\r|\n/).map((l) => `  ${l}`));
+      if (cleanText(c.send.note)) out.push(cleanText(c.send.note));
+    } else if (cleanText(c.detail)) out.push(cleanText(c.detail));
+    if (cleanText(c.boundary)) out.push(`Held by ${cleanText(c.boundary)}`);
     const at = num(c.at);
-    if (at !== null) out.push(`Since: ${clock(at, utc)}`);
+    if (at !== null) out.push(`Since: ${when(at, now, utc)}${c.quiet ? ". Its session has done nothing after that." : ""}`);
     const exp = num(c.expires_at);
-    if (exp !== null) out.push(exp > now ? `Waits until ${clock(exp, utc)} (${span(exp - now)} more), then expires.` : "Expired.");
+    if (exp !== null) out.push(exp > now ? `Waits until ${when(exp, now, utc)} (${span(exp - now)} more), then expires.` : "Expired.");
+    const folded = foldedText(c);
+    if (folded) out.push(c.kind === "send_approval" ? `It ${folded}. All of them: align sent --pending` : `This is ${folded}.`);
     const acts = actionLines(c.actions);
     if (acts.length) out.push("", "Actions:", ...acts);
     if (c.kind === "send_approval") out.push("", "Keys: a approve, d deny.");
+    else if (offers(c, "dismiss")) out.push("", "Key: x dismiss.");
     return out.join("\n");
   }
   const m = item.item;
   out.push(`Mission: ${cleanText(m.title)}`);
+  if (cleanText(m.task)) out.push(`Task: ${cleanText(m.task)}`);
+  goalTexts(m).forEach((g, i) => out.push(g, ...(cleanText(m.goals[i].url) ? [`  ${cleanText(m.goals[i].url)}`] : [])));
   out.push(`Id: ${cleanText(m.id)}`);
   const repo = cleanText(m.repo);
   const branch = cleanText(m.branch);
   if (repo || branch) out.push(`Folder: ${repo || "unknown"}${branch ? ` on ${branch}` : ""}`);
-  out.push(`Status: ${cleanText(m.status).replace(/_/g, " ") || "unknown"}`);
+  out.push(`Status: ${nowText(m, now, utc) ?? (cleanText(m.status).replace(/_/g, " ") || "unknown")}`);
   const hs = arr<UiMission["harnesses"][number]>(m.harnesses).filter((h) => h && typeof h === "object");
-  if (hs.length) out.push(`Coding apps: ${hs.map((h) => `${cleanText(h.label)}${cleanText(h.model) ? ` ${cleanText(h.model)}` : ""}${h.live ? " (live)" : ""}`).join(", ")}`);
+  if (hs.length) out.push(`Coding apps: ${hs.map((h) => `${cleanText(h.label)}${cleanText(h.model) ? ` ${cleanText(h.model)}` : ""}`).join(", ")}`);
   const v = m.verification;
   if (v && typeof v === "object") {
-    const words = verificationText(m, utc).map((x) => x.t).join("");
+    const words = verificationText(m, now, utc).map((x) => x.t).join("");
     out.push(`Check: ${words}${cleanText(v.tally) ? ` (${cleanText(v.tally)})` : ""}`);
   }
   if (m.pr && num(m.pr.number) !== null) out.push(`Pull request: #${m.pr.number}, CI ${cleanText(m.pr.ci) || "unknown"}`);
@@ -774,16 +909,19 @@ export function detailsText(item: Selectable, now: number, utc = false): string 
   if (spend !== null || m.unpriced_today) out.push(`Spend today: ${spend !== null ? `about ${money(spend)} (estimated)` : "not priced"}${m.unpriced_today && spend !== null ? ", plus unpriced use" : ""}`);
   if (m.mode && typeof m.mode === "object") {
     const until = num(m.mode.expires_at);
-    out.push(`Lock: ${cleanText(m.mode.mode).replace(/_/g, "-")}, set by ${m.mode.human ? "you" : "an agent or Align"}${until !== null ? `, until ${clock(until, utc)}` : ""}`);
+    out.push(`Lock: ${cleanText(m.mode.mode).replace(/_/g, "-")}, set by ${m.mode.human ? "you" : "an agent or Align"}${until !== null ? `, until ${when(until, now, utc)}` : ""}`);
   }
   const pass = num(m.pass_until);
-  if (pass !== null) out.push(`Mission Pass until ${clock(pass, utc)}`);
-  out.push(`Sessions: ${num(m.live_sessions) ?? 0} live, ${num(m.paused_sessions) ?? 0} paused`);
+  if (pass !== null) out.push(`Mission Pass until ${when(pass, now, utc)}`);
+  const held = num(m.paused_sessions) ?? 0;
+  out.push(`Sessions: ${num(m.live_sessions) ?? 0} in the last 24 hours${held ? `, ${held} paused` : ""}`);
   for (const p of arr<UiMission["paused"][number]>(m.paused)) {
     if (!p || typeof p !== "object") continue;
     const at = num(p.at);
-    out.push(`  ${cleanText(p.harness) || "A session"} ${cleanText(p.session)}: ${cleanText(p.paused_by_label) || "paused"}${at !== null ? ` (last active ${clock(at, utc)})` : ""}`);
+    out.push(`  ${cleanText(p.harness) || "A session"} ${cleanText(p.session)}: ${cleanText(p.paused_by_label) || "paused"}${at !== null ? ` at ${when(at, now, utc)}` : ""}${cleanText(p.note) ? `. ${cleanText(p.note)}` : ""}`);
+    if (cleanText(p.resume)) out.push(`    To let it go on, run in your terminal: ${cleanText(p.resume)}`);
   }
+  if (cleanText(m.log_only)) out.push(cleanText(m.log_only));
   const attention = arr<string>(m.attention).map(cleanText).filter(Boolean);
   if (attention.length) out.push("", "Needs attention:", ...attention.map((a) => `  ${a}`));
   const acts = actionLines(m.actions);
@@ -846,17 +984,18 @@ export function colorFor(env: NodeJS.ProcessEnv, noColor: boolean, tty: boolean)
 
 // ---- Errors from the service ----------------------------------------------------------------------------------------
 
-/** Whether a client error means align-d is not there (ENOENT, ECONNREFUSED, ETIMEDOUT, or a failed D40 pipe proof). */
+/** Whether a client error means align-d is not there (ENOENT, ECONNREFUSED, or a failed D40 pipe proof). */
 export function isServiceDown(err: unknown): boolean {
   const e = err as { code?: unknown; proof?: unknown } | null;
   return !!e && typeof e === "object" && (SERVICE_DOWN_CODES.has(String(e.code)) || e.proof !== undefined);
 }
 
-/** One plain sentence for a client error: the B7 not-running text, or the error's own words. */
+/** One plain sentence for a client error: the B7 not-running text, that the service is slow, or the error's own words. */
 export function clientErrorText(err: unknown): string {
   if (isServiceDown(err)) return SERVICE_DOWN_TEXT;
+  if ((err as { code?: unknown } | null)?.code === "ETIMEDOUT") return SERVICE_SLOW_TEXT;
   const t = cleanText((err as Error)?.message ?? "");
-  return t ? (t.length > 300 ? `${t.slice(0, 297)}...` : t) : "Align could not reach its background service.";
+  return t ? (t.length > 600 ? `${t.slice(0, 597)}...` : t) : "Align could not reach its background service.";
 }
 
 /** The sentence for a reply that is not a 200 state. */
@@ -932,7 +1071,7 @@ const ENTER_SCREEN = "\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J";
 const LEAVE_SCREEN = "\x1b[?25h\x1b[?1049l";
 const BEL = "\x07";
 
-type Key = "q" | "j" | "k" | "up" | "down" | "enter" | "esc" | "h" | "c" | "p" | "P" | "a" | "d" | "o" | "r" | "?" | "ctrl-c" | "other";
+type Key = "q" | "j" | "k" | "up" | "down" | "enter" | "esc" | "h" | "c" | "p" | "u" | "P" | "a" | "d" | "x" | "o" | "r" | "?" | "ctrl-c" | "other";
 
 /** The keys in one chunk of raw input. */
 export function parseKeys(chunk: Buffer | string): Key[] {
@@ -956,7 +1095,7 @@ export function parseKeys(chunk: Buffer | string): Key[] {
       if (ch === "\r" && s[i + 1] === "\n") i++;
     }
     else if (ch === "\x03") out.push("ctrl-c");
-    else if ("qjkhcpPador?".includes(ch)) out.push(ch as Key);
+    else if ("qjkhcpuPadxor?".includes(ch)) out.push(ch as Key);
     else out.push("other");
   }
   return out;
@@ -1049,7 +1188,9 @@ function interactive(flags: TopFlags, deps: TopDeps, readState: () => Promise<Ui
   let resolveRun: (code: number) => void = () => {};
   const result = new Promise<number>((resolve) => (resolveRun = resolve));
 
+  let codesOff: () => void = () => {};
   const enter = () => {
+    codesOff = allowTerminalCodes();
     stdout.write(ENTER_SCREEN);
     stdin.setRawMode?.(true);
     stdin.resume();
@@ -1064,6 +1205,7 @@ function interactive(flags: TopFlags, deps: TopDeps, readState: () => Promise<Ui
     } catch {
       /* the terminal is gone; raw mode below still matters */
     }
+    codesOff();
     try {
       stdin.setRawMode?.(false);
     } catch {
@@ -1357,14 +1499,26 @@ function interactive(flags: TopFlags, deps: TopDeps, readState: () => Promise<Ui
         const on = !state.fleet.on_a_call;
         return act(() => deps.client.post("/ui/fleet/call", { on }), on ? NOTHING_RUNS : (a) => sameWords(a, ["fleet", "call", "off"]));
       }
-      case "p": {
+      case "p":
+      case "u": {
         const m = selectedMission();
         if (!m) return needs("a mission");
-        return act(() => deps.client.post(`/ui/mission/${m.id}/pause`, {}));
+        return act(() => deps.client.post(`/ui/mission/${m.id}/${k === "p" ? "pause" : "resume"}`, {}));
+      }
+      case "x": {
+        const s = selected();
+        if (s?.kind !== "call" || !offers(s.item, "dismiss")) return needs("an alert");
+        const { kind, id } = s.item;
+        return act(() => deps.client.post("/ui/dismiss", { kind, id }));
       }
       case "P": {
         const m = selectedMission();
         if (!m) return needs("a mission");
+        const shown = arr<UiMission>(state?.missions).find((x) => x?.id === m.id);
+        if (shown && !offers(shown, "pass") && !offers(shown, "revoke_pass")) {
+          say(NO_GATE_TEXT);
+          break;
+        }
         return act(
           () => deps.client.post(`/ui/mission/${m.id}/pass`, { hours: m.pass ? 0 : 24 }),
           m.pass ? NOTHING_RUNS : (a) => a.length === 4 && sameWords(a.slice(0, 3), ["mission", "pass", m.id]) && PASS_HOURS.test(a[3]),

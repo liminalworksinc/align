@@ -2,7 +2,8 @@
 //   `node <ALIGN_HOME>/bin/current/hook.js <harness> <Event>`
 // Supports Claude Code, OpenAI Codex, Antigravity, Cursor, Gemini CLI, and OpenCode via the
 // hook-safe hot adapter registry (adapters/hot.ts).
-// Contract: offline, zero-credential, internal 300 ms deadline, fail-closed on PreToolUse/BeforeTool
+// Contract: offline, zero-credential, internal 300 ms deadline counted from when its input has arrived (which a busy
+// computer can delay: INPUT_WAIT_MS), fail-closed on PreToolUse/BeforeTool
 // when a stop latch, goal hold, local pause, or v3 gate blocks the call (or cannot be ruled out). While align-d
 // mirrors a live lock (mission-locks.json), a tool call gets LOCKED_DEADLINE_MS instead, and a call the hook could
 // not check in time is refused, never let through. A Stop of the main agent asks align-d for the Proof Gate's answer
@@ -11,18 +12,24 @@ import fs from "node:fs";
 import { carriesContext, resolveHotAdapter } from "./adapters/hot.ts";
 import type { CanonicalHookEvent, FormattedHookResponse, HookDecision } from "./adapters/types.ts";
 import { alignHomeForHook, layout, localId } from "./shared/layout.ts";
-import { kickSync } from "./hooks/autostart.ts";
-import { holdRecords, settleRecords, type Told } from "./hooks/delivery.ts";
+import { kickSync, PLAN_WAIT_MS, readPlan } from "./hooks/autostart.ts";
+import { holdRecords, sendsSoon, settleRecords, type Told } from "./hooks/delivery.ts";
 import { listActivityOnce } from "./hooks/evidence.ts";
+import { noteTurn } from "./hooks/turns.ts";
 import {
   DENY_REASON,
   denyOutput,
+  UNCHECKED_SESSION_REASON,
+  UNKNOWN_SESSION_REASON,
+  UNNAMED_SESSION_REASON,
   failureDeny,
   failureDenyUncounted,
+  fullDiskOutput,
   latchDenyUncounted,
   latchedOnFailure,
   postToolContext,
   postToolUse,
+  planFollowed,
   preToolUse,
   sessionStart,
   settleTurn,
@@ -34,12 +41,29 @@ import {
 import { MIN_NODE, unsupportedNode } from "./node-version.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, inputFolders, uncheckedOnOldNode } from "./supervision/block-rules.ts";
 import { defaultSupervisionHome, FALLBACK_TEXT, HOME_GONE_TEXT, LOCKED_OBSERVATION_TIMEOUT_MS, lockMirrorPresent, notedHomeGone, noteLockSeen, offlineRefusal } from "./supervision/lock-refusal.ts";
+import { missedWhat, noteMissed } from "./supervision/missed-calls.ts";
 import { localPauseReason } from "./supervision/pause.ts";
 import { ipcEndpoint, isAlignPipe } from "./supervision/platform/ipc.ts";
 import { gateArmed, recordedSupervisionHome, supervisionHomeNote } from "./supervision/v3/armed.ts";
 import type { HookDenial, SteeringOffer } from "./supervision/workspace-hook.ts";
 
 const DEADLINE_MS = Number(process.env.ALIGN_HOOK_DEADLINE_MS || 300);
+/**
+ * How long the hook waits for its input, which the app writes after starting it. On a busy computer it can come later
+ * than DEADLINE_MS, and a hook that left without it lost the event: a session's start (it never joined its folder's
+ * goal, so no hold reached it), a prompt, or whose tool call this is. The wait ends when the input is there, so it costs
+ * no more than the app was late. Every app gives a hook 5 s: this, the wait for the plan and the checks stay under it.
+ */
+const INPUT_WAIT_MS = Math.max(DEADLINE_MS, 2_500);
+/** How recent a read of the plan a prompt (or a start) and a tool call settle for. */
+const PROMPT_PLAN_MS = 1_000;
+const TOOL_PLAN_MS = 5_000;
+/** A tool call this long after the last read waits for a new one, as a prompt does, so while reads come back in time no
+ *  tool runs on an older answer about holds and stops. Well above TOOL_PLAN_MS and the time of a read, so a busy turn
+ *  does not wait. */
+const STALE_PLAN_MS = 15_000;
+/** Starting a read and asking the server takes about this long at best: a shorter wait would be for nothing. */
+const SHORTEST_READ_MS = 250;
 /** Time the offline lock check gets: loading its engine modules and reading the call. */
 const OFFLINE_CHECK_MS = 700;
 /**
@@ -73,10 +97,14 @@ function noteLockSeenHere(live: boolean): void {
 }
 
 let settled = false;
+/** The hook has its input, whole or cut at MAX_INPUT. */
+let arrived = false;
 /** The session this tool call is for, once its input has been read. */
 let sessionId: string | null = null;
 /** Canonical event once stdin is parsed. */
 let canonicalEvent: CanonicalHookEvent | null = null;
+/** What this computer's service calls this session: a subagent with a conversation of its own is known by both. */
+const localIds = (): (string | null)[] => (canonicalEvent?.ownSessionId ? [sessionId, canonicalEvent.ownSessionId] : [sessionId]);
 /** Output already decided; a later deadline or failure emits it rather than dropping it. */
 let decided: HookOutput | undefined;
 let supervisionInput: string | undefined;
@@ -86,6 +114,8 @@ let callFolders: string[] | (() => string[]) = [];
 /** The local service has checked this tool call against the guardrails. */
 let guardrailsChecked = false;
 const startedAt = performance.now();
+/** When its checks could start: its input had arrived, and the plan was read if it waited for that. DEADLINE_MS counts from then. */
+let checksFrom = startedAt;
 /** The offline lock check, once offlineLockDenial loaded it (failure() then reads the mirror the way it does). */
 let lockCheck: typeof import("./supervision/mission-lock.ts") | undefined;
 
@@ -138,7 +168,14 @@ function formatWorkspaceOutput(out: HookOutput): FormattedHookResponse {
   if (out && deniedByWorkspace(out)) {
     return adapter.formatFallbackDeny(event, extractDenyReason(out));
   }
-  return { stdout: out ? JSON.stringify(out) : "", stderr: "", exitCode: 0 };
+  return goOn();
+}
+
+/** The app's own answer for "nothing stops this", also when its input was not read: some take an empty one for a failed
+ *  hook, and block the call. */
+function goOn(): FormattedHookResponse {
+  const named = adapter?.parseHookPayload(event, {}, null);
+  return named ? adapter!.formatHookResponse(named, { action: "allow" }) : { stdout: "", stderr: "", exitCode: 0 };
 }
 
 function observerHarnessName(): string {
@@ -154,7 +191,7 @@ function emitWire(
   denied: HookDenial = null,
   reaches: Told = { context: false, message: false },
 ): void {
-  if (settled) process.exit(wire.exitCode);
+  if (settled) leave(wire.exitCode);
   settled = true;
   let wroteAll = true;
   if (wire.stdout) {
@@ -172,8 +209,10 @@ function emitWire(
     }
   }
   settleRecords({ context: wroteAll && reaches.context, message: wroteAll && reaches.message });
+  const sending = sendsSoon() ? kickSync(home, process.argv[1] || "", process.env, "told").catch(() => undefined) : null;
+  const end = (): void => (sending ? void sending.then(() => leave(wire.exitCode)) : leave(wire.exitCode));
   if (wroteAll && acknowledge) {
-    void acknowledge().then(() => process.exit(wire.exitCode), () => process.exit(wire.exitCode));
+    void acknowledge().then(end, end);
     return;
   }
   if (observe && harness && supervisionInput !== undefined) {
@@ -181,12 +220,27 @@ function emitWire(
     if (socketPath) {
       const body = supervisionInput;
       void import("./supervision/workspace-hook.ts")
-        .then(({ observeHook }) => observeHook(socketPath, observerHarnessName(), event, body, denied, postInstalled))
-        .then(() => process.exit(wire.exitCode), () => process.exit(wire.exitCode));
+        .then(({ observeHook }) => observeHook(socketPath, observerHarnessName(), event, body, denied, postInstalled, false, false, null, false, undefined, onTaken))
+        .then(end, end);
       return;
     }
   }
-  process.exit(wire.exitCode);
+  end();
+}
+
+/** Whether the background service has recorded this event: false when it was not sent, null when no answer came in time. */
+let taken: boolean | null = null;
+const onTaken = (t: boolean): void => void (taken = t);
+
+/** End the hook. An event the service did not take is noted, so its record can say what it lacks. */
+function leave(code: number): never {
+  if (!taken && canonicalEvent && adapter) {
+    noteMissed(supervisionHome, {
+      app: adapter.id, what: missedWhat(canonicalEvent.kind, adapter.capabilities.postToolVerdict, !!canonicalEvent.subagentId),
+      session: canonicalEvent.sessionId, call: canonicalEvent.tool?.callId, cwd: canonicalEvent.cwd, unsent: taken === false || supervisionSocket() === undefined,
+    });
+  }
+  process.exit(code);
 }
 
 function emit(
@@ -202,11 +256,13 @@ function emit(
 function reaching(out: HookOutput): Told {
   if (decided === undefined || !canonicalEvent || !adapter) return { context: false, message: false };
   const { action, injectContext, userMessage } = hookOutputToDecision(canonicalEvent, out);
-  const had = hookOutputToDecision(canonicalEvent, decided).injectContext;
+  const told = hookOutputToDecision(canonicalEvent, decided);
+  // Where only a refusal is read, a message for the person is as unseen as text for the agent.
+  const had = told.injectContext || (canonicalEvent.onlyBlocks && told.userMessage);
   return {
-    context: action === "allow" && (!had || (!!injectContext && carriesContext(adapter, canonicalEvent.kind))),
+    context: action === "allow" && (!had || (!!injectContext && carriesContext(adapter, canonicalEvent))),
     // The answer to an `::align` command is a blocked prompt: its person reads it unless another output replaced it.
-    message: action === "allow" || !!userMessage || (action === "block_prompt" && out === decided),
+    message: (!canonicalEvent.onlyBlocks && (action === "allow" || !!userMessage)) || (action === "block_prompt" && out === decided),
   };
 }
 
@@ -233,6 +289,15 @@ function canonicalToHookInput(c: CanonicalHookEvent): HookInput & { stop_hook_ac
   };
 }
 
+/** Why this session is paused on this computer, or null. */
+function pausedHere(): string | null {
+  for (const id of localIds()) {
+    const reason = localPauseReason(supervisionHome, id);
+    if (reason) return reason;
+  }
+  return null;
+}
+
 function pausedOutput(out: HookOutput, reason: string): HookOutput {
   if (canonicalEvent?.kind === "pre_tool" || adapter?.isPreToolEvent(event)) return localDeny(out, reason);
   if (canonicalEvent?.kind === "prompt" || canonicalEvent?.kind === "pre_invocation") return { ...out, decision: "block", reason };
@@ -251,14 +316,15 @@ function steeringOutput(out: HookOutput, offer: SteeringOffer): HookOutput {
   if (kind === "stop") return offer.mode === "stop_gate" ? { decision: "block", reason: offer.text } : null;
   if (kind === "pre_tool" && offer.mode === "mid_turn_interrupt") return localDeny(out, offer.text);
   const isPrompt = kind === "prompt" || kind === "pre_invocation";
+  const carries = !!adapter && !!canonicalEvent && carriesContext(adapter, canonicalEvent);
   // The message stays queued where this hook's context does not reach the model.
-  if (isPrompt && !(adapter && carriesContext(adapter, kind))) return null;
+  if (isPrompt && !carries) return null;
   const canMidTurn = adapter?.capabilities.midTurnContextInject !== false;
   const advisory =
     kind === "session_start"
       ? offer.mode === "next_turn"
       : kind === "post_tool"
-      ? !!adapter && carriesContext(adapter, kind) && (offer.mode === "mid_turn_advisory" || offer.mode === "next_turn")
+      ? carries && (offer.mode === "mid_turn_advisory" || offer.mode === "next_turn")
       : (offer.mode === "mid_turn_advisory" && (kind !== "pre_tool" || canMidTurn)) || (isPrompt && offer.mode === "next_turn");
   if (!advisory) return null;
   const current = out?.hookSpecificOutput as Record<string, unknown> | undefined;
@@ -271,7 +337,7 @@ function steeringOutput(out: HookOutput, offer: SteeringOffer): HookOutput {
 /** This tool call was not checked, and one of this computer's block rules could cover it. */
 function uncheckedBlockRule(): boolean {
   const isPreTool = canonicalEvent ? canonicalEvent.kind === "pre_tool" : (adapter?.isPreToolEvent(event) ?? false);
-  return isPreTool && !guardrailsChecked && blockRuleMayApply(supervisionHome, sessionId, callFolders);
+  return isPreTool && !guardrailsChecked && localIds().some((id) => blockRuleMayApply(supervisionHome, id, callFolders));
 }
 
 /**
@@ -296,9 +362,13 @@ async function offlineLockDenial(late = false): Promise<string | null> {
   extendDeadline(OFFLINE_CHECK_MS);
   try {
     lockCheck = await import("./supervision/mission-lock.ts");
-    return offlineRefusal(await lockCheck.localMissionDenial(supervisionHome, observerHarnessName(), {
-      session_id: canonicalEvent.sessionId, tool_name: canonicalEvent.tool?.name ?? null, tool_input: canonicalEvent.tool?.input ?? null, cwd: canonicalEvent.cwd,
-    }), late);
+    for (const session_id of localIds()) {
+      const locked = await lockCheck.localMissionDenial(supervisionHome, observerHarnessName(), {
+        session_id, tool_name: canonicalEvent.tool?.name ?? null, tool_input: canonicalEvent.tool?.input ?? null, cwd: canonicalEvent.cwd,
+      });
+      if (locked) return offlineRefusal(locked, late);
+    }
+    return null;
   } catch {
     // The check itself would not load (a missing or locked file after a partial upgrade) while a lock is mirrored: a
     // call it could not check under a live lock is not let through, as at the deadline (deadlineLockRefusal).
@@ -323,7 +393,7 @@ function deadlineLockRefusal(): string | null {
 
 async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_hook_active?: boolean }): Promise<void> {
   if (!harness || supervisionInput === undefined || deniedByWorkspace(out)) return emit(out);
-  const paused = localPauseReason(supervisionHome, sessionId);
+  const paused = pausedHere();
   if (paused) return emit(pausedOutput(out, paused), true, undefined, "pause");
   const preTool = canonicalEvent?.kind === "pre_tool";
   const mustCheck = uncheckedBlockRule();
@@ -337,10 +407,14 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
   try {
     // A workspace stop or goal hold of this session: no steering, and no Proof Gate hold to continue it.
     const unlatched = () => !latchDenyUncounted(home, harness, { ...input, tool_name: undefined }, { record: false });
-    const requestSteering = !input.agent_id && !input.stop_hook_active && unlatched();
+    // A message for a subagent with a conversation of its own is addressed to that one, and reaches it here.
+    const inside = !!input.agent_id && !canonicalEvent?.ownSessionId;
+    // An app that only takes a refusal can be told something by a tool call alone, and its stop is a stop.
+    const hears = preTool || !canonicalEvent?.onlyBlocks;
+    const requestSteering = hears && !inside && !input.stop_hook_active && unlatched();
     // The Proof Gate's answer is read at every stop of the main agent, even one a stop hook already continued
     // (stop_hook_active): the gate counts its own bounces. Steering stays behind its continuation guard above.
-    const readsMission = canonicalEvent?.kind === "stop" && !input.agent_id && (requestSteering || unlatched());
+    const readsMission = hears && canonicalEvent?.kind === "stop" && !inside && (requestSteering || unlatched());
     const { observeHook, acknowledgeSteering, MISSION_STOP_TIMEOUT_MS } = await import("./supervision/workspace-hook.ts");
     // While a lock is mirrored align-d gets its locked wait and the offline check runs after it, inside the deadline.
     const lockLive = preTool && lockMirrorPresent(supervisionHome);
@@ -359,13 +433,14 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
       requestSteering,
       supervisionHome,
       readsMission,
-      mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined,
+      mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - checksFrom) : undefined,
+      onTaken,
     );
     guardrailsChecked = reply?.checked === true;
     // A workspace stop or hold may arrive while the hook waits.
     const blocked = preTool && latchDenyUncounted(home, harness, input);
     if (blocked) return emit(blocked, false);
-    const pausedWhileWaiting = localPauseReason(supervisionHome, sessionId);
+    const pausedWhileWaiting = pausedHere();
     if (pausedWhileWaiting) return emit(pausedOutput(out, pausedWhileWaiting), false);
     if (preTool && reply?.denial) return emit(localDeny(out, reply.denial), false);
     if (mustCheck && !guardrailsChecked) return emit(localDeny(out, UNCHECKED_BLOCK_RULE), false);
@@ -419,18 +494,19 @@ function failure(): void {
     if (latched) {
       let out: HookOutput = null;
       try {
-        out = harness ? (unsupportedNode(process.env) ? failureDenyUncounted(home, harness, sessionId, { record: false }) : failureDeny(home, harness, sessionId)) : null;
+        out = harness && sessionId ? (unsupportedNode(process.env) ? failureDenyUncounted(home, harness, sessionId, { record: false }) : failureDeny(home, harness, sessionId)) : null;
       } catch {
-        /* fallback deny wording below */
+        /* the words below */
       }
-      const reason = extractDenyReason(out);
+      // Refused only because the check itself failed: nobody is known to have stopped this session.
+      out ??= denyOutput(sessionId ? UNCHECKED_SESSION_REASON : arrived ? UNNAMED_SESSION_REASON : UNKNOWN_SESSION_REASON);
       if (adapter) {
-        return emitWire(adapter.formatFallbackDeny(event, reason), false);
+        return emitWire(adapter.formatFallbackDeny(event, extractDenyReason(out)), false);
       }
-      return emit(out || denyOutput(), false);
+      return emit(out, false);
     }
   }
-  const paused = localPauseReason(supervisionHome, sessionId);
+  const paused = pausedHere();
   if (!paused && !settled && uncheckedBlockRule()) {
     if (!canonicalEvent && adapter) return emitWire(adapter.formatFallbackDeny(event, UNCHECKED_BLOCK_RULE), false);
     return emit(localDeny(decided ?? null, UNCHECKED_BLOCK_RULE), false);
@@ -438,22 +514,36 @@ function failure(): void {
   if (paused) return emit(pausedOutput(decided ?? null, paused), false);
   // The deadline passed (or the hook failed) before the call was checked while a lock is mirrored: refused.
   const locked = isPreTool && !settled ? deadlineLockRefusal() : null;
-  emit(locked ? localDeny(decided ?? null, locked) : decided ?? null, false);
+  emit(locked ? localDeny(decided ?? null, locked) : decided ?? fullDisk(), false);
+}
+
+/** What a prompt or a session start that could not write anything tells the person. */
+function fullDisk(): HookOutput {
+  if (!harness || !sessionId || (canonicalEvent?.kind !== "prompt" && canonicalEvent?.kind !== "session_start")) return null;
+  try {
+    return fullDiskOutput(home, harness, sessionId);
+  } catch {
+    return null;
+  }
 }
 
 process.on("uncaughtException", () => failure());
 process.on("unhandledRejection", () => failure());
-let deadlineAt = Date.now() + DEADLINE_MS;
-let deadline = setTimeout(() => failure(), DEADLINE_MS);
+let deadlineAt = 0;
+let deadline: NodeJS.Timeout | undefined;
+
+/** The hook has `ms` from now before failure() runs. */
+function setDeadline(ms: number): void {
+  clearTimeout(deadline);
+  deadlineAt = Date.now() + ms;
+  deadline = setTimeout(() => failure(), ms);
+}
 
 /** Gives the hook at least `ms` more from now before failure() runs; never shortens the deadline it has. */
 function extendDeadline(ms: number): void {
-  const at = Date.now() + ms;
-  if (at <= deadlineAt) return;
-  clearTimeout(deadline);
-  deadlineAt = at;
-  deadline = setTimeout(() => failure(), ms);
+  if (Date.now() + ms > deadlineAt) setDeadline(ms);
 }
+setDeadline(INPUT_WAIT_MS);
 
 async function readStdin(): Promise<string> {
   if (process.stdin.isTTY) return "";
@@ -469,7 +559,11 @@ async function readStdin(): Promise<string> {
 
 async function main(): Promise<void> {
   if (!adapter || !harness) return emitWire({ stdout: "", stderr: "", exitCode: 0 }, false);
-  const raw = await readStdin();
+  // Cursor on Windows can put a byte order mark before its JSON (https://forum.cursor.com/t/168407).
+  const raw = (await readStdin()).replace(/^\uFEFF/, "");
+  arrived = true;
+  checksFrom = performance.now();
+  setDeadline(DEADLINE_MS);
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw || "{}");
@@ -480,7 +574,7 @@ async function main(): Promise<void> {
 
   const rawObj = parsed as Record<string, unknown>;
   const canonical = adapter.parseHookPayload(event, rawObj, process.cwd());
-  if (!canonical) return emitWire({ stdout: "", stderr: "", exitCode: 0 }, false);
+  if (!canonical) return emitWire(goOn(), false);
   canonicalEvent = canonical;
   sessionId = canonical.sessionId;
   let folders: string[] | undefined;
@@ -514,7 +608,7 @@ async function main(): Promise<void> {
   if (old) {
     const out = oldNode(old, canonical, input);
     if (deniedByWorkspace(out)) return emit(out);
-    const paused = localPauseReason(supervisionHome, sessionId);
+    const paused = pausedHere();
     if (paused) return emit(pausedOutput(out, paused));
     // The person's Mission Control locks hold on any Node, as the gate does: nothing reaches align-d from here, so the
     // locks it mirrors decide (mission-lock.ts needs only node builtins).
@@ -528,11 +622,16 @@ async function main(): Promise<void> {
   supervisionInput = raw || "{}";
   holdRecords();
   listActivityOnce();
+  // A subagent's own start, model calls and end are not its session's: they share, tell and settle nothing.
+  if (input.agent_id && ["session_start", "prompt", "pre_invocation", "stop", "stop_failure"].includes(canonical.kind)) {
+    return finishWithSupervision((decided = null), input);
+  }
   switch (canonical.kind) {
     case "session_start": {
+      await newestPlan(input, PROMPT_PLAN_MS, true, true);
       const out = (decided = sessionStart(home, harness, input, process.env));
       settleQuietly(input);
-      await kickSync(home, process.argv[1] || "", process.env, startedShare(input) ? "Command" : event).catch(() => undefined);
+      await kickSync(home, process.argv[1] || "", process.env, startedShare(input) ? "command" : canonical.kind).catch(() => undefined);
       return finishWithSupervision(out, input);
     }
     case "prompt":
@@ -540,15 +639,19 @@ async function main(): Promise<void> {
       settleQuietly(input);
       const command = typeof input.prompt === "string" && /^\s*::align\b/i.test(input.prompt);
       // Paused: this prompt starts no turn, so nothing is opened, told or used up for it.
-      const paused = command ? null : localPauseReason(supervisionHome, sessionId);
+      const paused = command ? null : pausedHere();
+      if (!command && !paused) turnQuietly(input, "start");
+      // A hook before every model call (`pre_invocation`) reads it no more often than a tool call does.
+      if (!command && !paused && carriesContext(adapter, canonical)) await newestPlan(input, canonical.kind === "prompt" ? PROMPT_PLAN_MS : TOOL_PLAN_MS, true);
       const out = (decided = paused ? pausedOutput(null, paused) : userPromptSubmit(home, harness, input));
-      await kickSync(home, process.argv[1] || "", process.env, command ? "Command" : event).catch(() => undefined);
+      await kickSync(home, process.argv[1] || "", process.env, command ? "command" : canonical.kind).catch(() => undefined);
       if (paused) return emit(out, true, undefined, "pause");
       return finishWithSupervision(out, input);
     }
     case "stop":
     case "stop_failure": {
       decided = null;
+      turnQuietly(input, "end");
       settleQuietly(input);
       if (canonical.kind === "stop") {
         try {
@@ -557,23 +660,27 @@ async function main(): Promise<void> {
           /* never affects the turn */
         }
       }
-      await kickSync(home, process.argv[1] || "", process.env, event).catch(() => undefined);
+      await kickSync(home, process.argv[1] || "", process.env, canonical.kind).catch(() => undefined);
       return canonical.kind === "stop" ? finishWithSupervision(null, input) : emit(null);
     }
     case "pre_tool": {
+      await newestPlan(input, STALE_PLAN_MS, true);
+      turnQuietly(input, "run");
       const out = (decided = preToolUse(home, harness, input, { post: postInstalled }));
-      await kickSync(home, process.argv[1] || "", process.env, event).catch(() => undefined);
+      await newestPlan(input, TOOL_PLAN_MS, false);
+      await kickSync(home, process.argv[1] || "", process.env, canonical.kind).catch(() => undefined);
       return finishWithSupervision(out, input);
     }
     case "post_tool":
     case "post_tool_failure": {
       decided = null;
+      turnQuietly(input, "run");
       try {
         postToolUse(home, harness, input, canonical.kind === "post_tool_failure");
       } catch {
         /* best effort */
       }
-      if (canonical.kind !== "post_tool" || !carriesContext(adapter, "post_tool")) return emit(null);
+      if (canonical.kind !== "post_tool" || !carriesContext(adapter, canonical)) return emit(null);
       return finishWithSupervision((decided = postToolContext(home, harness, input)), input);
     }
     default:
@@ -587,6 +694,35 @@ function settleQuietly(input: HookInput): void {
     if (harness) settleTurn(home, harness, input);
   } catch {
     /* decided later */
+  }
+}
+
+/** Note when a shared session's turn runs (`hooks/turns.ts`), before its calls are decided by it; without the note it is
+ *  credited with fewer files. */
+function turnQuietly(input: HookInput, mark: "start" | "run" | "end"): void {
+  try {
+    if (harness) noteTurn(home, harness, input, mark);
+  } catch {
+    /* best effort */
+  }
+}
+
+/** Has the plan of a shared session read again unless that was done in the last `every` ms. With `wait` the hook answers
+ *  from what is launched, held or stopped now; without it a later hook uses what this one started. */
+async function newestPlan(input: HookInput, every: number, wait: boolean, starting = false): Promise<void> {
+  try {
+    const plan = harness && planFollowed(home, harness, input, starting);
+    if (!plan) return;
+    // Input that came late has used up part of the time the app gives a hook, so the wait is what is left of that.
+    const left = wait ? Math.min(PLAN_WAIT_MS, INPUT_WAIT_MS / 2 + PLAN_WAIT_MS - (performance.now() - startedAt)) : 0;
+    const waits = left >= SHORTEST_READ_MS;
+    if (waits) extendDeadline(left + DEADLINE_MS);
+    await readPlan(home, process.argv[1] || "", process.env, { every, wait: waits ? left : 0, ...plan });
+    if (!waits) return;
+    extendDeadline(DEADLINE_MS);
+    checksFrom = performance.now();
+  } catch {
+    /* the hook answers from what is here */
   }
 }
 

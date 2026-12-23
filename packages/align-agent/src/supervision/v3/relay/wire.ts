@@ -1,5 +1,6 @@
 // Shared relay types, local row accessors, refusal translation, and single-use grant recording.
 import { randomBytes } from "node:crypto";
+import { shellQuote } from "../../../adapters/shared/hook-wire.ts";
 import { untrusted } from "../../untrusted.ts";
 import { consumeGrant, issueGrant, sha256Hex } from "../grants.ts";
 import { recordTransfer } from "../receipts.ts";
@@ -93,10 +94,11 @@ export interface RelayHooks {
   /** A request arrived and is stored on this computer. */
   readonly onArrived?: (entry: InboxEntry) => void;
   /**
-   * A change request arrived from a person whose rule allows a draft branch. The caller starts `align_change` with
-   * `land: branch` under the repo rule, with the request as untrusted text. Called once per request.
+   * Make the draft branch for one change request, from a person whose rule allows it. True once the result is noted on
+   * the request, false when the service stopped first, so the request keeps its place in line. One runs at a time.
+   * Without this the process makes no drafts: a request stays in line for the one that does.
    */
-  readonly onDraftRequest?: (entry: InboxEntry) => void;
+  readonly makeDraft?: (entry: InboxEntry) => Promise<boolean>;
 }
 
 export interface RelayOptions extends RelayHooks {
@@ -124,9 +126,10 @@ export interface Relay {
   readonly options: RelayOptions;
   /**
    * In-memory only: what this relay is uploading or claiming right now (a lease in the database covers other
-   * processes, see takeLease), and the one approval window at a time.
+   * processes, see takeLease), the one approval window at a time, and the one draft at a time. Closed, it starts no
+   * other draft.
    */
-  readonly live: { readonly busy: Set<string>; window: Promise<void>; polling: Promise<PollReport> | null };
+  readonly live: { readonly busy: Set<string>; window: Promise<void>; polling: Promise<PollReport> | null; draft: Promise<void> | null; closed: boolean };
 }
 
 export interface PollReport {
@@ -144,6 +147,11 @@ export interface PersonRuleView {
   readonly workspace: string; readonly workspace_id: string; readonly person: string; readonly person_id: string;
   readonly direction: RelayDirection; readonly actions: readonly RelayAction[]; readonly draft_branch: boolean;
   readonly registered: boolean; readonly created_at: number;
+  /**
+   * Where the permission is: approved on this computer, or on the Align server only. There it was given in the browser,
+   * on another computer (or on this one before it was set up again), or it ended here and the server has yet to hear.
+   */
+  readonly given: "here" | "browser" | "elsewhere" | "ended_here";
 }
 
 export type ApprovalKeyState = { readonly registered: true } |
@@ -176,14 +184,16 @@ export const BROWSER_RULE = "browser";
 /** Open the relay for a runtime. Creates its local tables when missing. Makes no server call. */
 export function openRelay(rt: V3Runtime, wire: RelayWire, options: RelayOptions): Relay {
   ensureRelayTables(rt.db);
-  return { rt, client: new RelayClient(wire), options, live: { busy: new Set(), window: Promise.resolve(), polling: null } };
+  return { rt, client: new RelayClient(wire), options, live: { busy: new Set(), window: Promise.resolve(), polling: null, draft: null, closed: false } };
 }
 
 // ---- Refusals --------------------------------------------------------------------------------------------------
 
 const REFUSALS: Partial<Record<RefusalCode, readonly [string, string]>> = {
   paused: ["Align is paused.", "Run `align resume`, then ask again."],
-  not_enrolled: ["Touch ID approval is not set up on this Mac yet.", "Run `align on`."],
+  v3_off: ["Align is off, so nothing was sent.", "Run `align on`, then ask again."],
+  no_terminal: ["This approval needs a person at a terminal, and there is none here, so nothing was sent.", "Run the command yourself in a terminal, outside a coding app."],
+  not_enrolled: ["No approval key is set up on this computer yet.", "Run `align on`."],
   decision_cancelled: ["You did not approve it, so nothing was sent.", "Ask again when you want to send it."],
   decision_expired: ["The approval window timed out, so nothing was sent.", "Ask again and approve within two minutes."],
   decision_invalid: ["The approval could not be verified, so nothing was sent.", "Run `align on`, then ask again."],
@@ -199,15 +209,28 @@ export function refusal(code: RefusalCode, what?: string, next?: string): V3Refu
   return new V3Refusal(code, what ?? w, next ?? n);
 }
 
+/** One word of a command that Align tells a person to run: as it is when it is plain, and quoted for a shell when not. */
+export const shellWord = (word: string): string => /^[\w@.+/-]+$/.test(word) ? word : shellQuote(word);
+/**
+ * What a person's label calls them in a command: their email address when it has one. They chose the name themselves,
+ * so nothing in it reaches a shell as code, or ends the backticks that the command is shown in.
+ */
+export const personArg = (label: string): string => shellWord((/\(([^()\s]+)\)$/.exec(label)?.[1] ?? label).replace(/[`\p{Cc}]/gu, ""));
+
 export const sentence = (text: string): string => /[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`;
 
 export const isAuthStopped = (code: string): boolean => code === "signed_out" || code === "device_changed";
 
+/** The inbox page on the Align server, where a person turns requests off and removes permissions in a browser. */
+export function inboxPage(relay: Relay, workspaceId?: string): string {
+  const base = `${relay.options.server.replace(/\/+$/, "")}/app/relay`;
+  return workspaceId ? `${base}?workspace_id=${encodeURIComponent(workspaceId)}` : base;
+}
+
 /** A server refusal as the person should read it. The server's own messages are full sentences. */
 export function fromServer(relay: Relay, r: RelayRefused, workspaceId?: string): V3Refusal {
   if (r.code === "paused") return refusal("paused");
-  const base = `${relay.options.server.replace(/\/+$/, "")}/app/relay`;
-  const page = workspaceId ? `${base}?workspace_id=${encodeURIComponent(workspaceId)}` : base;
+  const page = inboxPage(relay, workspaceId);
   if (r.status === 0 || r.status >= 500 || r.code === "bad_answer") {
     if (r.code === "relay_schema_unavailable") {
       return refusal("relay_unavailable", "Requests between people are not available on this Align server yet.", "Ask whoever runs the server to turn them on.");
@@ -216,9 +239,9 @@ export function fromServer(relay: Relay, r: RelayRefused, workspaceId?: string):
   }
   switch (r.code) {
     case "signed_out":
-      return refusal("relay_refused", "This Mac is signed out of Align.", "Run `align login`, then ask again.");
+      return refusal("relay_refused", "This computer is signed out of Align.", "Run `align login`, then ask again.");
     case "device_changed":
-      return refusal("relay_refused", "This Mac's Align pairing changed.", "Run `align status`, then ask again.");
+      return refusal("relay_refused", "This computer's Align pairing changed.", "Run `align status`, then ask again.");
     case "not_found":
       return r.status === 404
         ? refusal("person_unknown", "That person, workspace or request was not found, or requests between people are off on this server.", "Check the name and the workspace, then ask again.")
@@ -227,7 +250,7 @@ export function fromServer(relay: Relay, r: RelayRefused, workspaceId?: string):
     case "relay_unavailable": return refusal("relay_refused", sentence(r.message), "Ask them to turn requests on, then ask again.");
     case "relay_held": return refusal("relay_refused", sentence(r.message), `Resume requests with \`align resume\` or at ${page}, then ask again.`);
     case "approval_key_required":
-      return refusal("relay_refused", "This Mac's approval key is not registered with your Align account yet.", "Run `align on` and confirm the key in the browser, then ask again.");
+      return refusal("relay_refused", "This computer's approval key is not registered with your Align account yet.", "Run `align on` and confirm the key in the browser, then ask again.");
     case "slow_down": return refusal("relay_refused", sentence(r.message), "Wait, then ask again.");
     default: return refusal("relay_refused", sentence(r.message), "Ask again.");
   }
@@ -283,6 +306,8 @@ export const OUT_RANK: Record<OutState, number> = {
 export const IN_RANK: Record<InState, number> = {
   waiting: 1, accepted: 2, ready: 3, received: 4, denied: 4, withdrawn: 4, expired: 4, failed: 4, elsewhere: 4, lost: 4,
 };
+/** A link from `align ask` that nobody has answered. The server knows it by its own id, which is kept as the session. */
+export const isLink = (row: OutRow): boolean => row.recipient.startsWith("invite:") && row.remote_id === null && row.state === "pending_consent";
 export const OPEN_IN: readonly InState[] = ["waiting", "accepted", "ready"];
 export const OPEN_OUT: readonly OutState[] = ["pending_consent", "accepted", "deliverable"];
 
@@ -335,7 +360,7 @@ export function giveBackLease(relay: Relay, lock: string, token: string): void {
 }
 
 /** Notes this computer keeps about single requests, by kind, in v3_meta. */
-export type Mark = "deny" | "claim" | "propose" | "ask";
+export type Mark = "deny" | "claim" | "propose" | "ask" | "draft";
 const markPrefix = (relay: Relay, kind: Mark): string => `relay_${kind}:${relay.options.server}:`;
 export function mark(relay: Relay, kind: Mark, id: string, value: string | null): void {
   try { setRelayMeta(relay.rt.db, markPrefix(relay, kind) + id, value); } catch { /* Best effort: the next pass looks again. */ }
@@ -348,7 +373,7 @@ export function allMarked(relay: Relay, kind: Mark): { id: string; value: string
 }
 
 const OUT_NOTES: Record<OutState, string> = {
-  draft: "Drafted on this Mac. Not sent.",
+  draft: "Drafted on this computer. Not sent.",
   cancelled: "Not sent. You did not approve it.",
   failed: "Not delivered.",
   pending_consent: "Sent. Waiting for them to accept requests from you.",
@@ -362,14 +387,14 @@ const OUT_NOTES: Record<OutState, string> = {
 const IN_NOTES: Record<InState, string> = {
   waiting: "Waiting for your approval. `align approve` with its id shows the approval again, and `align decline` with its id declines it.",
   accepted: "Accepted. Waiting for their computer to deliver it.",
-  ready: "On its way. This Mac takes it as soon as Align is running and not paused.",
+  ready: "On its way. This computer takes it as soon as Align is running and not paused.",
   received: "Received.",
   denied: "You declined it.",
   withdrawn: "They withdrew it.",
   expired: "Expired before it arrived.",
   failed: "It arrived damaged and was discarded.",
   elsewhere: "Received on another of your computers.",
-  lost: "It may have been lost on the way. This Mac asked for it, no answer came back, and the Align server no longer keeps a copy. " +
+  lost: "It may have been lost on the way. This computer asked for it, no answer came back, and the Align server no longer keeps a copy. " +
     "Ask the sender to send it again.",
 };
 const HELD_NOTE = "Held by a pause. It keeps its deadline.";
@@ -400,7 +425,7 @@ export const conversationOf = (id: string): string => `relay:${id}`;
 
 /**
  * One transfer: a single-use grant for exactly these bytes, consumed now, and a row in the record. Returns the row id.
- * Throws a refusal when Align is paused, the rule ended, or the record could not be written. Nothing moves then.
+ * Throws a refusal when Align is paused or off, the rule ended, or the record could not be written. Nothing moves then.
  */
 export function grantAndRecord(relay: Relay, input: {
   ruleId: string; conversation: string; step: number; kind: "relay" | "return"; audience: string;
@@ -409,14 +434,15 @@ export function grantAndRecord(relay: Relay, input: {
   const { rt } = relay;
   const { cfg, db } = rt;
   // Bytes the server already handed over are recorded even if a pause began meanwhile: they are here either way.
-  if (input.direction !== "from_relay" && rt.paused()) throw refusal("paused");
+  const stopped = input.direction === "from_relay" ? null : rt.stopped();
+  if (stopped) throw refusal(stopped);
   if (input.ruleId !== BROWSER_RULE && !ruleStillValid(db, input.ruleId)) throw refusal("authority_ended");
   const claim: GrantClaim = {
     kind: input.kind, audience: input.audience.slice(0, 300), ruleId: input.ruleId, conversationId: input.conversation, turn: 1, step: input.step,
     policyRev: policyRev(db), exact: { sha256: sha256Hex(bytes), byteLength: bytes.byteLength },
   };
   const grant = issueGrant(db, rt.keys, claim, cfg.limits.grantTtlMs, cfg.now());
-  if (!grant || consumeGrant(db, rt.keys.publicKey, grant, claim, bytes, cfg.now()) !== "ok") throw refusal(rt.paused() ? "paused" : "grant_invalid");
+  if (!grant || consumeGrant(db, rt.keys.publicKey, grant, claim, bytes, cfg.now()) !== "ok") throw refusal(rt.stopped() ?? "grant_invalid");
   try {
     return recordTransfer(db, cfg.home, {
       grantId: grant.id, ruleId: input.ruleId, conversationId: input.conversation, turn: 1, step: input.step, direction: input.direction,

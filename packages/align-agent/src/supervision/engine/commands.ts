@@ -5,6 +5,7 @@ import { isPush, shellCommands } from "./shell-actions.ts";
 import { altTexts, arithmeticAt, backtickText, braceExpand, braceExpandInfo, closedBacktick, caseOp, caseWord, commandSubAt, continuesLine, decodeShellEscapes, dollarQuoteEnd, expansionEnd, funsubAt, funsubText, heredocSubstitutions, heredocWord, nestedCommandsInfo, newCaseTrack, sourcedTexts, WORD_BREAK, type CaseTrack } from "./shell-unwrap.ts";
 import { gnuBase, programName } from "./tree-writers.ts";
 import { isCodeFile } from "./codefiles.ts";
+import { checksNothing, kindOf, noTestsRan, RAN_NO_TESTS } from "./check-words.ts";
 // Brace expansion lives in shell-unwrap.ts (its program reader expands a brace word too); the readers import it from here.
 export { braceExpand, BRACE_WORDS_MAX } from "./shell-unwrap.ts";
 
@@ -232,7 +233,7 @@ export function dropRedirects(words: string[]): string[] {
 const SCRIPT_TEST =
   /^python[\d.]* (-\S+ )*(\S*\/)?(tests?\/\S+\.py|test_[\w.-]*\.py|[\w.-]*_test\.py|calibration\.py|clock\.py|eval[\w.-]*\.py|verify[\w.-]*\.py)\b|^((ba|z)?sh (-\S+ )*)?\S*(test|verify|gauntlet)[\w.-]*\.sh\b/;
 const TEST_AT = new RegExp(
-  /^(pytest|py\.test|jest|vitest|mocha|ava|rspec|phpunit|ctest|tox|nox|bats|unittest)\b|^playwright test\b|^cypress run\b|^(npm|pnpm|yarn|bun) (run )?(test|t)\b|^(cargo|go|deno|dotnet|mix|swift|gradle|gradlew|mvn|zig) (test|check)\b|^make (test|check)\b|^node( --[a-z-]+(=\S+)?)* --test\b|^\S*test\.sh\b/.source + "|" + SCRIPT_TEST.source,
+  /^(pytest|py\.test|jest|vitest|mocha|ava|rspec|phpunit|ctest|tox|nox|bats|unittest)\b|^playwright test\b|^cypress run\b|^(npm|pnpm|yarn|bun) (run )?(test|t)\b|^(cargo|go|deno|dotnet|mix|swift|zig) (test|check)\b|^(gradle|gradlew|mvn) (\S+ )*(test|check)\b|^make (-\S+ )*(test|check)\b|^node( --[a-z-]+(=\S+)?)* --test\b|^\S*test\.sh\b/.source + "|" + SCRIPT_TEST.source,
 );
 
 const RUNNERS: string[][] = [["npx"], ["bunx"], ["pnpx"], ["uvx"], ["pnpm", "exec"], ["pnpm", "dlx"], ["yarn", "dlx"], ["uv", "run"], ["poetry", "run"], ["pipenv", "run"], ["bundle", "exec"], ["hatch", "run"], ["pdm", "run"]];
@@ -266,7 +267,7 @@ function segmentMatches(seg: string, re: RegExp, depth = 0): boolean {
     const remote = words[words.length - 1];
     return words.length > 2 && segments(stripHeredocs(remote)).some((r) => segmentMatches(r, re, depth + 1));
   }
-  return re.test(words.join(" "));
+  return re.test(words.join(" ")) && !checksNothing(words);
 }
 
 /** Judged per segment with heredoc bodies removed: words inside a script body are not commands that ran. */
@@ -1365,7 +1366,7 @@ export function isGitPush(cmd: string | null | undefined): boolean {
 const VERIFY_AT =
   /^(shasum|sha\d+sum|md5sum|b2sum) (\S+ )*(-c|--check)\b|^(npm|pnpm|yarn|bun) (run )?(build|lint|typecheck|type-check|check|verify|tsc)\b|^(tsc|eslint|biome|ruff|mypy|pyright|flake8|pylint|golangci-lint|shellcheck|clippy)\b|^(prettier|black) .*--check\b|^(cargo|go) (build|check|clippy|vet)\b|^(gradle|gradlew|mvn) (\S+ )*(build|compile|check|verify|package)\b|^(swift|dotnet|zig) build\b|^xcodebuild\b|^make( (all|build|check|lint))?$/;
 
-/** Test, build, lint or typecheck runs: the commands whose exit status can verify a change. */
+/** Test, build, lint or typecheck runs: the commands whose exit status says something about a change. */
 export function isVerifyCommand(cmd: string | null | undefined): boolean {
   return !!verifySegment(cmd);
 }
@@ -1374,6 +1375,51 @@ export function isVerifyCommand(cmd: string | null | undefined): boolean {
 export function verifySegment(cmd: string | null | undefined): string | null {
   if (!cmd) return null;
   return segments(stripHeredocs(cmd)).find((s) => segmentMatches(s, TEST_AT) || segmentMatches(s, VERIFY_AT)) ?? null;
+}
+
+/** One check of a command line: its words, the folder it ran in, and the host it ran on over ssh. */
+export interface CheckPart {
+  words: string[];
+  /** Below the checkout; null at its top, or where nothing names a folder. */
+  dir: string | null;
+  host: string | null;
+}
+
+/**
+ * Every test, build, lint and type-check command of a line, in order, with the folder its `cd`s name. `root` is the
+ * checkout the line ran in. engine/places.ts says which checkout each one really ran in.
+ */
+export function checkParts(cmd: string | null | undefined, root: string | null = null, depth = 0): CheckPart[] {
+  const out: CheckPart[] = [];
+  let dir: string | null = null;
+  for (const seg of cmd ? segments(stripHeredocs(cmd)) : []) {
+    const words = commandWords(seg);
+    if (words[0] === "cd") {
+      const to = words[1] ?? "";
+      // A folder only the shell knows says nothing here.
+      if (!to || /^[~-]|[$`*]/.test(to)) continue;
+      const at: string = root ? path.relative(root, path.resolve(root, dir ?? "", to)) : path.normalize(path.isAbsolute(to) ? to : path.join(dir ?? "", to));
+      dir = at === "" || at === "." ? null : at;
+    } else if (words[0] === "ssh" && depth < 2) {
+      const h = sshHost(words);
+      if (h && h.next < words.length) out.push(...checkParts(words.slice(h.next).join(" "), null, depth + 1).map((p) => ({ ...p, host: h.host })));
+    } else if (segmentMatches(seg, TEST_AT) || segmentMatches(seg, VERIFY_AT)) out.push({ words, dir, host: null });
+  }
+  return out;
+}
+
+/** The line only checks how files look (a formatter, checksums): its pass says nothing about whether an edit worked. */
+export function looksOnly(cmd: string | null | undefined): boolean {
+  const kinds = checkParts(cmd).map((p) => kindOf(p.words));
+  return kinds.length > 0 && kinds.every((k) => k === "format" || k === "checksum");
+}
+
+/** The line names a checker only to have it describe itself (`pytest --version`): nothing was checked. */
+export function describesOnly(cmd: string | null | undefined): boolean {
+  return !!cmd && segments(stripHeredocs(cmd)).some((s) => {
+    const words = commandWords(s);
+    return checksNothing(words) && (TEST_AT.test(words.join(" ")) || VERIFY_AT.test(words.join(" ")));
+  });
 }
 
 /**
@@ -1427,8 +1473,13 @@ export function maskedVerify(cmd: string | null | undefined, depth = 0, extra?: 
   return parts.some((p, i) => checkSegment(p.seg, extra) && masked(i));
 }
 
+/** How many known checks a line runs. */
+function checksIn(cmd: string | null | undefined): number {
+  return cmd ? splitOps(stripHeredocs(cmd)).filter((p) => checkSegment(p.seg, undefined)).length : 0;
+}
+
 // Runner output that reports a failure no matter how the command exited: unittest and pytest summaries, node:test,
-// mocha-style counts, tsc's "Found N errors.", Python tracebacks and assertion errors.
+// mocha-style counts, tsc's errors, Python tracebacks and assertion errors.
 const FAILURE_MARKERS = [
   /^(FAIL|ERROR):/m,
   /\bFAILED \(/,
@@ -1438,6 +1489,7 @@ const FAILURE_MARKERS = [
   /\bFound [1-9]\d* errors?\./,
   /\bAssertionError\b/,
   /Traceback \(most recent call last\)/,
+  /\berror TS\d+:/,
 ];
 // Runner output that reports success outright.
 const PASS_MARKERS = [/ℹ fail 0\b/, /^OK\b/m, /\b\d+ (passed|passing)\b/, /\btests? passed\b/i, /\b0 (failed|failures|errors)\b/, /\bFound 0 errors\b/, /\bbuild succeeded\b/i, /\bcompiled successfully\b/i, /\bbuilt in \d/i, /\bno (issues|errors|problems) found\b/i, /^All checks passed/m];
@@ -1451,7 +1503,8 @@ export function checkOutputVerdict(output: string): "failed" | "passed" | "unkno
 /**
  * The status a test/build/lint run should carry given its output. An exit status that belongs to a filter (masked)
  * proves nothing: failure markers make the run an error, a clean pass summary keeps it ok, anything else is
- * unconfirmed. An unmasked exit 0 whose output still reports failures is unconfirmed (never verified). An error whose
+ * unconfirmed. A test run that ran no test is unconfirmed. An unmasked exit 0 whose output still reports failures is unconfirmed (never verified),
+ * and an error when the app gives no exit status (`exitUnknown`). An error whose
  * status came from a trailing match filter, with no failure in the output, is unconfirmed too (`npm test | grep FAIL`
  * finding none); any other error stays an error.
  */
@@ -1484,18 +1537,23 @@ export function endsInMatchFilter(cmd: string | null | undefined, depth = 0, ext
  * verifyCheckWords), passed to maskedVerify and endsInMatchFilter so a segment of that command is judged like a known
  * check. Callers that leave it out get exactly the answer they got before.
  */
-export function judgeCheck(cmd: string | null | undefined, status: string, output: string | null | undefined, extra?: readonly (readonly string[])[]): { status: string; reason: string | null } {
-  if (status !== "ok" && status !== "error") return { status, reason: null };
+export function judgeCheck(cmd: string | null | undefined, status: string, output: string | null | undefined, extra?: readonly (readonly string[])[], exitUnknown = false): { status: string; reason: string | null } {
+  if (status !== "ok" && status !== "error" && !(status === "unconfirmed" && exitUnknown)) return { status, reason: null };
   const masked = maskedVerify(cmd, 0, extra);
-  const verdict = output == null ? "unknown" : checkOutputVerdict(output.slice(-16_384));
-  if (status === "ok") {
+  const text = (output ?? "").replace(/\u001b\[[\d;]*m/g, ""); // without its colours
+  const verdict = checkOutputVerdict(text.slice(-16_384));
+  if (status !== "error") {
+    if (noTestsRan(text) && isTestCommand(cmd)) return { status: "unconfirmed", reason: RAN_NO_TESTS };
+    if (verdict === "failed" && exitUnknown) return { status: "error", reason: "check output reports failures (its exit status is not known)" };
+    if (status === "unconfirmed") return { status, reason: null };
     if (verdict === "failed") return masked ? { status: "error", reason: "check output reports failures (exit status was the pipeline's)" } : { status: "unconfirmed", reason: "exit 0, but the output reports failures" };
-    if (masked && verdict !== "passed") return { status: "unconfirmed", reason: null };
+    // One summary says nothing about the other checks of the line (`tsc | tail; npm test | tail`).
+    if (masked && (verdict !== "passed" || checksIn(cmd) > 1)) return { status: "unconfirmed", reason: null };
     return { status, reason: null };
   }
   // An error is the filter's only when the pipeline ends in a match filter that may simply have found nothing, and
   // nothing in the output says the command itself failed (ssh exit 255, a timeout, command not found).
-  if (masked && verdict !== "failed" && endsInMatchFilter(cmd, 0, extra) && !FATAL.test(output ?? "")) return { status: "unconfirmed", reason: null };
+  if (masked && verdict !== "failed" && endsInMatchFilter(cmd, 0, extra) && !FATAL.test(text)) return { status: "unconfirmed", reason: null };
   return { status, reason: null };
 }
 

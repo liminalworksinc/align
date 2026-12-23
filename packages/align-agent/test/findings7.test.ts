@@ -184,6 +184,19 @@ describe("C6-2: a stopped session whose share ended says the same thing everywhe
     assert.equal(deny(t, A), PLAIN, "shared again: the web can resume it");
   });
 
+  test("stopped, and its workspace lost before the next prompt: that prompt says how its sharing ended, never that it waits to be resumed there", async () => {
+    const { fake, t } = await world();
+    const A = await shared(t);
+    fake.pushDirective({ ws: "ws_acme", kind: "stop", session_keys: [A.key], goal: null, binding: null });
+    await sync(t);
+    fake.workspaces = [];
+    await sync(t);
+    const told = prompt(t, A.sid, "go on", A.cwd);
+    const words = `${told?.systemMessage ?? ""} ${told?.hookSpecificOutput?.additionalContext ?? ""}`;
+    assert.match(words, /no longer (has|have) access|no longer reach/);
+    assert.doesNotMatch(words, /until it is resumed there/);
+  });
+
   test("stopped from the web, then this machine signed out and in again: the deny offers `::align share`, never `align stop-sharing`", async () => {
     const { fake, t } = await world();
     const A = await shared(t);
@@ -288,7 +301,7 @@ describe("cycle 6, section 5: works, but would confuse a developer", () => {
     for (const tool of ["Bash", "Read"]) {
       const d = use(tool);
       assert.equal(d?.hookSpecificOutput?.permissionDecision, "deny", `${tool} before any sync`);
-      assert.equal(d.hookSpecificOutput.permissionDecisionReason, 'Align: all agents on goal "Ship the v2 onboarding flow" were paused from its Align workspace. Work resumes when the hold is released. Your work so far is saved. Tell the user and wait for instructions.');
+      assert.equal(d.hookSpecificOutput.permissionDecisionReason, 'Align: all agents on goal "Ship the v2 onboarding flow" were paused from its Align workspace. Work resumes when the hold is released. Your changes so far stay in place. Tell the user and wait for instructions.');
     }
     // The status views show the hold PreToolUse enforces.
     assert.match(json(runHook(t, "claude", "UserPromptSubmit", { session_id: sid, prompt_id: "st", prompt: "::align status", cwd: dir }).stdout).reason, /Goal hold: on goal "Ship the v2 onboarding flow" \(held in Align's cached goals; it reaches this session at the next sync\) \(all tools blocked\)/);
@@ -334,12 +347,13 @@ describe("cycle 6, section 5: works, but would confuse a developer", () => {
     const { fake, t } = await world();
     // The slow login reads this machine's pairing first; the fast one pairs, commits and finishes before the slow one's
     // device is made (so it is "Test Mac (2)" next to the fast one's live "Test Mac"), then the slow one replaces it.
-    const from = fake.log.length;
-    const slow = runCli(t, ["login", "--name", "Test Mac"], { ALIGN_DEVICE_POLL_SCALE_MS: "300" });
-    await waitFor(() => fake.log.slice(from).some((l) => l.path === "/api/v2/device/authorize"), 10_000, "the slow login's authorize");
+    fake.holdNextPairing = true;
+    const slow = runCli(t, ["login", "--name", "Test Mac"]);
+    await waitFor(() => fake.heldPairing, 30_000, "the slow login's authorize");
     const fast = await runCli(t, ["login", "--name", "Test Mac"]);
     assert.equal(fast.code, 0, fast.stderr);
     const fastDevice = loadCredentials(t.home)!.device_id;
+    fake.heldPairing = null;
     const r = await slow;
     assert.equal(r.code, 0, r.stderr);
     const now = loadCredentials(t.home)!.device_id;
@@ -363,7 +377,7 @@ describe("cycle 6, section 5: works, but would confuse a developer", () => {
     assert.equal(s.stderr.trim(), want);
     const u = await runCli(t, ["goals", "--workspace", "Nope Co"]);
     assert.equal(u.code, 2);
-    assert.equal(u.stderr.trim(), 'align: unknown workspace "Nope Co"');
+    assert.equal(u.stderr.trim(), 'align: unknown workspace "Nope Co". This computer can use:\n  "Acme"\nFor example: --workspace "Acme"');
   });
 
   test("a sync cut short by `align logout` says this machine is signed out now, never that the next sync goes on as a device signed in", async () => {
@@ -418,7 +432,7 @@ describe("cycle 6, section 5: works, but would confuse a developer", () => {
     local.setUTCMilliseconds(0);
     saveCredentials(t.home, { ...c, access_expires_at: local.toISOString(), clock_offset_ms: -600_000 });
     const r = await runCli(t, ["doctor"]);
-    assert.match(r.stdout, new RegExp(`sign-in +access token expires ${new Date(local.getTime() - 600_000).toISOString().replace(/[.]/g, "\\.")} \\(on the server's clock\\)`), r.stdout);
+    assert.match(r.stdout, new RegExp(`sign-in +access token expires ${new Date(local.getTime() - 600_000).toISOString().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(on the server's clock\\)`), r.stdout);
   });
 
   test("`align uninstall` removes the skills folder Align's install created when it is empty again; never one that was there before, or one the user put a skill in", async () => {

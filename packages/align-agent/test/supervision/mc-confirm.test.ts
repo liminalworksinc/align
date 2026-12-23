@@ -15,11 +15,11 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   APPROVE_ONLY_TEXT, HELPER_OUTDATED_TEXT, KEY_WITHOUT_PASSPHRASE_TEXT, RELAX_FRESH_MS, VERIFIER_DEVICE_TTL_MS, WINDOWS_RELAX_TEXT, anyVerifier,
-  approvalKeyWithoutPassphrase, approvalsHome, bindConfirmation, confirmCli, confirmationCovers, needsKeyText, notEnrolledHint, nullProofVerifier,
+  approvalKeyWithoutPassphrase, approvalsHome, bindConfirmation, confirmCli, confirmationCovers, keyAccepted, needsKeyText, notEnrolledHint, nullProofVerifier,
   NEWEST_DECISION_ORDER, recordConfirmation, relaxStatement, relaxWhat, v3ApprovalPort, v3ProofVerifier, windowsOverrideText, windowsRelaxText, type ConfirmRefusal, type ConfirmedRelax,
   type ProofVerifier, type RelaxRequest,
 } from "../../src/supervision/engine/confirm.ts";
-import { keySetUpText, pinFile, readPinFile, startLockWatch } from "../../src/supervision/engine/lock-watch.ts";
+import { KEY_REFUSED_TEXT, keySetUpText, pinFile, readPinFile, startLockWatch } from "../../src/supervision/engine/lock-watch.ts";
 import { gateArmed } from "../../src/supervision/v3/armed.ts";
 import { Stop } from "../../src/supervision/v3/cli.ts";
 import { swiftHelper } from "../../src/supervision/v3/helper.ts";
@@ -569,7 +569,7 @@ test("swiftHelper.decide reports bad_kind as an unsupported kind only for a deci
   const challengeOf = (kind: Challenge["kind"], statement: string): Challenge => {
     const issuedAt = Date.now();
     return {
-      v: 1, id: "ch_" + "c".repeat(64), nonce: "d".repeat(32), kind, issuedAt, expiresAt: issuedAt + 120_000, policyRev: 1,
+      v: 1, id: "ch_" + "c".repeat(64), nonce: "d".repeat(32), salt: "00", kind, issuedAt, expiresAt: issuedAt + 120_000, policyRev: 1,
       statement, statementSha256: sha256(statement), choices: kind === "enroll" ? ["always"] : ["always", "once"],
     };
   };
@@ -663,7 +663,7 @@ test("a software key set up without a passphrase prints the warning once; with a
   assert.equal(helper.opened(), 3, "one setup window and two relax windows");
   assert.ok(helper.written.some((t) => t.includes(APPROVE_ONLY_TEXT)), "the terminal window shows the last line");
   assert.equal(approvalKeyWithoutPassphrase(plain.home), true);
-  const verifier = v3ProofVerifier(plain.home, { now: clock.now });
+  const verifier = v3ProofVerifier(plain.home, { now: clock.now, accepts: (k) => keyAccepted(k, "linux") });
   assert.equal(verifier.covers(passRequest().what, first), true);
   verifier.close();
 
@@ -679,6 +679,48 @@ test("a software key set up without a passphrase prints the warning once; with a
   assert.deepEqual(fs.readdirSync(empty), []);
   plain.db.close();
   locked.db.close();
+});
+
+test("on a Mac a software key counts as no key: what it signed does not verify, the person is told once, and their next approval replaces it", async () => {
+  const { db, home, env } = supervisionHome();
+  const clock = fakeClock();
+  // What a program can do that acts as Linux: set up a software key with a passphrase of its own, and sign with it.
+  const other = terminalKeyHelper(home, { passphrase: "synthetic-passphrase-2", now: clock.now });
+  const req = passRequest();
+  const forged = approved(await v3ApprovalPort(env, { helper: other, now: clock.now, platform: "linux", allowSoftwareKey: true }).confirm(req));
+  const key = (platform: NodeJS.Platform, e: NodeJS.ProcessEnv = {}) => {
+    const v = v3ProofVerifier(home, { now: clock.now, accepts: (k) => keyAccepted(k, platform, e) });
+    const seen = { covers: v.covers(req.what, forged), device: v.deviceId() !== null };
+    v.close();
+    return seen;
+  };
+  assert.deepEqual(key("linux"), { covers: true, device: true });
+  assert.deepEqual(key("darwin"), { covers: false, device: false });
+  // The person's own setting counts, except in a shell that carries an agent's marker.
+  assert.deepEqual(key("darwin", { ALIGN_ALLOW_SOFTWARE_KEY: "1" }), { covers: true, device: true });
+  assert.deepEqual(key("darwin", { ALIGN_ALLOW_SOFTWARE_KEY: "1", CLAUDECODE: "1" }), { covers: false, device: false });
+
+  const accepts = (k: Parameters<typeof keyAccepted>[0]) => keyAccepted(k, "darwin", {});
+  const base = v3ProofVerifier(home, { now: clock.now, accepts });
+  const watch = startLockWatch({ db, home, base, accepts, intervalMs: null, now: clock.now, log: () => {} });
+  try {
+    watch.reconcile();
+    watch.reconcile();
+    assert.equal(watch.pin.pinned(), null);
+    const notes = () => db.prepare("SELECT severity, title, body FROM notifications WHERE channel = 'terminal'").all().map((r) => ({ ...r }));
+    assert.deepEqual(notes(), [{ severity: "high", title: "Align refused an approval key", body: KEY_REFUSED_TEXT }]);
+    // The person's next command sets up a Touch ID key in its place, and the running align-d accepts that one.
+    const mine = softwareHelper(clock.now);
+    const answer = approved(await v3ApprovalPort(env, { helper: mine, now: clock.now, platform: "darwin" }).confirm(req));
+    assert.equal(answer.method, "touch_id");
+    assert.equal(mine.enrollments.length, 1);
+    assert.deepEqual([watch.verifier.covers(req.what, answer), watch.verifier.covers(req.what, forged)], [true, false]);
+    assert.equal(watch.pin.pinned()?.device_id, mine.deviceId);
+  } finally {
+    watch.stop();
+    base.close();
+    db.close();
+  }
 });
 
 test("v3ProofVerifier: no approvals folder verifies nothing and creates nothing; a key set up later verifies without a restart", async () => {

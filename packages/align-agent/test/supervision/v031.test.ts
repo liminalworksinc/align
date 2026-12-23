@@ -75,7 +75,7 @@ test("judgeCheck: masked exit 0 with failures is an error, ambiguous is unconfir
   assert.equal(judgeCheck("npm test", "error", "").status, "error");
 });
 
-test("a piped failing test run is never 'Verified': the event is an error, the span counts a failure, the brief says Failing", () => {
+test("a piped failing test run is never a pass: the event is an error, the span counts a failure, the brief says Failing", () => {
   const { db } = tmpDb();
   const now = T0 + 10 * MIN;
   put(db, { at: T0, session_id: "w", kind: "file_edit", target: "/synthetic/repo/src/a.ts" });
@@ -92,14 +92,14 @@ test("a piped failing test run is never 'Verified': the event is an error, the s
   const s = statusFields(db, where, win(now), now, 1, 1);
   assert.match(s.narrative, /^Failing:.*1 failed/);
   assert.doesNotMatch(s.narrative, /Shell cwd was reset/);
-  // Masked with nothing to show: unconfirmed, so still not verified.
+  // Masked with nothing to show: unconfirmed, so still not a pass.
   ingestEvent(db, { ts: T0 + 2 * MIN, session_id: "w", harness: "claude-code", repo_root: "/synthetic/repo", git_branch: "main", kind: "shell", target: "npx tsc --noEmit | head", status: "ok", output: "" }, now);
   assert.equal(verificationFor(db, where, win(now), now).state, "failing");
 });
 
 test("outcome tails skip Claude's 'Shell cwd was reset' line; check labels name the remote check over ssh", () => {
   assert.equal(outcomeTail("16\nShell cwd was reset to /synthetic/ardupilot"), "16");
-  assert.equal(checkLabel("ssh -n box 'cd /synthetic/x && sha256sum -c G1.sha256 | grep -vc \": OK$\"'"), "sha256sum on box");
+  assert.equal(checkLabel("ssh -n box 'cd /synthetic/x && sha256sum -c G1.sha256 | grep -vc \": OK$\"'"), "sha256sum -c G1.sha256 on box");
   assert.equal(checkLabel("ssh -p 2222 -o BatchMode=yes dev@box 'pytest -q'"), "pytest on box");
   assert.equal(checkLabel("npm run build"), "npm run build");
 });
@@ -114,7 +114,7 @@ test("the latest check output comes from the deciding check's span, not an older
   // A later, passing check in another session's span with no summary line.
   run(T0 + 60 * MIN, "b", "", "ok");
   const s = statusFields(db, where, win(now), now, 1, 0);
-  assert.match(s.narrative, /^Verified/);
+  assert.match(s.narrative, /^Check passed/);
   assert.doesNotMatch(s.narrative, /latest check output/);
 });
 
@@ -345,7 +345,7 @@ test("blocked Claude Code sessions reach the brief as waiting on a person, with 
 
 test("crowded wide briefs drop repeats (empty lists, zero counts, verification, per-model spend, goal) before latest output or projects", () => {
   const group = (i: number) => ({
-    id: `p${i}`, narrative: "Verified: 1 live session; npm test passed 2m ago, after the last edit.", verification_state: "verified",
+    id: `p${i}`, narrative: "Check passed: 1 live session; npm test passed 2m ago, after the last edit.", verification_state: "check_passed",
     verification: { last_check: { command: "npm test", status: "ok", exit_code: null, at: "2026-11-25T00:00:00.000Z" }, last_edit_at: "2026-11-25T00:00:00.000Z" },
     session_goal: `<untrusted-text source="user_prompt">${"g".repeat(200)}</untrusted-text>`, latest_pivot: `<untrusted-text source="user_prompt">${"p".repeat(120)}</untrusted-text>`,
     actual_work: { file_edits: 3, file_reads: 0, shell: 5, shell_failed: 0, git: 0, mcp: 0, search: 0, subagent_spawn: 0, denied: 0 },

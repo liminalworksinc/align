@@ -11,7 +11,7 @@ import { REDACTED, redactForEgress } from "./redact.ts";
 import { RunnerError } from "./runner.ts";
 import type { Frame } from "./runner.ts";
 import { isBinary, isDenyListed } from "./snapshot.ts";
-import type { Snapshot } from "./types.ts";
+import type { LeftOut, Snapshot } from "./types.ts";
 
 export const GET_FRAME_BYTES = 4 * 1024 * 1024;
 export const MAX_CHANGED_FILE_BYTES = 1024 * 1024;
@@ -89,7 +89,7 @@ export interface Seed {
   readonly files: Map<string, SeededFile>;
   /** Every snapshot file's raw bytes, including the ones kept out of the workspace. */
   readonly raw: Map<string, { readonly bytes: Buffer; readonly exec: boolean; readonly blob: string }>;
-  readonly leftOut: Dropped[];
+  readonly leftOut: readonly LeftOut[];
   readonly redactions: number;
   readonly bytes: number;
 }

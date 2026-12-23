@@ -11,6 +11,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { sha256Hex } from "./grants.ts";
+import { contentNonce } from "./statement.ts";
 import { policyRev } from "./store.ts";
 import type { V3Db } from "./store.ts";
 import type { Challenge, EnrollOutcome, HelperOutcome, SignedDecision } from "./types.ts";
@@ -144,11 +145,11 @@ function openChallenge(db: V3Db, file: string, now: number): Challenge | null {
   const value = readPrivate(file, MAX_REQUEST_BYTES) as { v?: unknown; challenge?: Challenge } | null;
   const c = value?.challenge;
   if (value?.v !== 1 || typeof c !== "object" || c === null || typeof c.id !== "string" || typeof c.statement !== "string") return null;
-  if (c.kind === "enroll" || (c.detail !== undefined && typeof c.detail !== "string") || !Array.isArray(c.choices)) return null;
+  if (c.kind === "enroll" || typeof c.salt !== "string" || (c.detail !== undefined && typeof c.detail !== "string") || !Array.isArray(c.choices)) return null;
   const row = db.prepare("SELECT * FROM v3_challenges WHERE id = ?").get(c.id) as
     { kind: string; nonce: string; statement_sha256: string; policy_rev: number; issued_at: number; expires_at: number; consumed_at: number | null } | undefined;
   if (!row || row.consumed_at !== null || now >= row.expires_at || row.policy_rev !== policyRev(db)) return null;
-  if (row.kind !== c.kind || row.nonce !== c.nonce || row.policy_rev !== c.policyRev || row.issued_at !== c.issuedAt || row.expires_at !== c.expiresAt ||
+  if (row.kind !== c.kind || row.nonce !== c.nonce || row.nonce !== contentNonce(c.salt, c.detail) || row.policy_rev !== c.policyRev || row.issued_at !== c.issuedAt || row.expires_at !== c.expiresAt ||
     row.statement_sha256 !== c.statementSha256 || sha256Hex(Buffer.from(c.statement, "utf8")) !== row.statement_sha256) return null;
   return c;
 }

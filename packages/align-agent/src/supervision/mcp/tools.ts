@@ -8,6 +8,7 @@ import { refreshBlockRecord } from "../engine/block-record.ts";
 import { addGuardrail, checkGuardrails, listGuardrails, removeGuardrail, type AddGuardrailInput, type GuardrailRow } from "../engine/guardrails.ts";
 import { ingestEvent, touchSession, KINDS } from "../engine/ingest.ts";
 import { control, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, steer, type MessageRow, type Mode, type SteerInput } from "../engine/mailbox.ts";
+import { partialFields } from "../engine/status.ts";
 import { diffBlobs, snapshotDrift } from "../engine/steering.ts";
 import { iso, resolveWindow, WINDOW_PATTERN, type WindowSpec } from "../time.ts";
 import { autoClassify, warmCommonRoots, bind, createProject, listProjects, merge, renameProject, setAutoClassify, unclassified } from "../engine/projects.ts";
@@ -232,7 +233,15 @@ const alignExecLog: Tool = {
     const rawFrom = rawCompleteSince(ctx.db);
     const reachesBack = rawFrom != null && (a.window ? resolveWindow(a.window as WindowSpec, ctx.now).from < rawFrom : !more || (page.length > 0 && page[page.length - 1].ts < rawFrom));
     const coverage = reachesBack ? { retention: { raw_complete_since: iso(rawFrom), degraded: true, note: "older raw events expire by kind (align supervise retention status shows the windows); spans and daily rollups keep the history" } } : {};
-    return { ...head, events: rows.map((x) => x.row), ...(messages.length ? { recent_assistant_messages: messages } : {}), ...(omitted ? { omitted_for_budget: omitted } : {}), ...coverage };
+    // A session Align did not record whole says so, or its first row would read as its first step.
+    const ids = [...new Set([...(a.session_id ? [a.session_id as string] : []), ...page.map((r) => r.session_id as string)])];
+    const late = ids.length
+      ? (ctx.db.prepare(`SELECT session_id, recorded_from, missed_calls, missed_from, missed_to FROM sessions WHERE (recorded_from IS NOT NULL OR missed_calls > 0) AND session_id IN (${ids.map(() => "?").join(",")}) ORDER BY COALESCE(recorded_from, missed_to) DESC LIMIT 5`).all(...ids) as { session_id: string; recorded_from: number | null; missed_calls: number; missed_from: number | null; missed_to: number | null }[])
+      : [];
+    const partial = late.length
+      ? { partial_record: { sessions: late.map((s) => ({ session_id: s.session_id, ...partialFields({ sessions: 1, of: 1, from: s.recorded_from, missed: s.missed_calls ? { calls: s.missed_calls, from: s.missed_from!, to: s.missed_to! } : null }) })) } }
+      : {};
+    return { ...head, events: rows.map((x) => x.row), ...(messages.length ? { recent_assistant_messages: messages } : {}), ...(omitted ? { omitted_for_budget: omitted } : {}), ...coverage, ...partial };
   },
 };
 

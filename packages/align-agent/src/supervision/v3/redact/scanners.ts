@@ -1,23 +1,24 @@
 // Linear-time secret scanners: provider tokens, PEM keys, assignments, URL credentials, emails, high-entropy runs.
-import { REDACTED } from "../../../redact.ts";
+import { besideName, detectBeside } from "./beside.ts";
 import {
-  isPercentBase64Sep, isPercentPad, isProse, isSequence, keptValue, quotedSentence, randomPart, readsAsWords,
+  isPercentBase64Sep, isPercentPad, isProse, isSequence, keptValue, quotedValue, randomPart, readsAsWords,
   shannon, startsSentence,
 } from "./normalize.ts";
 import {
-  ALGORITHM_LITERAL, ALNUM, AUTH_SCHEME, AUTHORITY_MAX, AUTHORITY_STOP, BARE_MAX, BARE_STOP, CALL_OR_INDEX,
+  ALGORITHM_LITERAL, ALNUM, AUTH_SCHEME, AUTHORITY_MAX, AUTHORITY_STOP, BARE_MAX, BARE_STOP, CALL_OR_INDEX, CHOSEN,
   CLOSES_OBJECT, CODE_AFTER_QUOTE, CONNECTION_SCHEMES, DECLARED, DIGEST_WORDS, DOMAIN, EMAIL_DOMAIN, EMAIL_LOCAL,
   ENTROPY_MIN, ENTROPY_MIN_LENGTH, ENV_LOOKUP, FIELD_LIST_END, FIELD_NAME_CODE, FILE_SUFFIXES, FLAG_NOUNS,
   HEX_DECODER, HEX_ENCODING_NEXT, HEX_LIST_GAP, HEX_NAME_REACH, HTML_TAGS, HYPHEN_WORD, IDENTIFIER, KEY_BACK_MAX, KEY_CHARS, KEY_HINT, KEY_MAX,
   KEY_WORDS, KNOWN_ROOTS, LETTERS_ONLY, LINE_LEADING, LITERAL_OPEN, LOWER_HEX_ONLY, MEMBER_CHAIN, MEMBER_READ,
   MIN_VALUE, MORE_PAIRS, MULTI_WORD, NEGATION, NEXT_PAIR, NEXT_WORD, OPERATOR_AFTER, PASCAL, PATH_WORDS, PEM_BEGIN,
-  PEM_BODY, PEM_END, PEM_MAX, PLAIN_WORD, QUOTED_MAX, REFERENCE_GROUP_AT_START, REGEX_BODY, REGEX_LITERAL, RUN_CHARS,
+  PEM_BODY, PEM_END, PEM_MAX, PLAIN_WORD, QUOTED_MAX, REDACTED, REFERENCE_GROUP_AT_START, REGEX_BODY, REGEX_LITERAL, RUN_CHARS,
   SCHEME_CHARS, STOP_WORDS, STRING_PREFIX, TERNARY, TOKEN_RULES, TRAILING_COMMENT, TYPE_NAMES, TYPE_SUFFIX, WORD_SPLIT,
   XML_KEY_ATTR, XML_NAME_ATTR, XML_SCAN, XML_VALUE_ATTR, XML_VALUE_ELEMENT, YAML_BLOCK_HEADER, YAML_NESTED_KEY,
-  classifyKey, computedTemplate, inTable, isBlank, isPlaceholder, isQuote, isReference, passIsPassword, skipBlanks, valueKind,
+  classifyKey, inTable, isBlank, isOption, isPlaceholder, isQuote, isReference, passIsPassword, skipBlanks, valueKind,
   type KeyInfo, type RedactionKind, type Span,
 } from "./patterns.ts";
-import { continuedValue, detectCommandPasswords, detectPgpass, detectSplitLiterals } from "./shapes.ts";
+import { detectRows } from "./rows.ts";
+import { continuedValue, detectCallArguments, detectCommandPasswords, detectPgpass, detectSettingLines, detectSplitLiterals } from "./shapes.ts";
 
 // ---- Provider tokens -------------------------------------------------------------------------------------------
 
@@ -112,43 +113,6 @@ function afterField(head: string): boolean {
   return !FIELD_NAME_CODE.test(name);
 }
 
-function quotedValue(text: string, quoteAt: number, escaped: boolean, ctx: AssignContext): Span | null {
-  const quote = text.charCodeAt(quoteAt);
-  const triple = !escaped && text.charCodeAt(quoteAt + 1) === quote && text.charCodeAt(quoteAt + 2) === quote &&
-    text.charCodeAt(quoteAt + 3) !== quote;
-  const start = quoteAt + (triple ? 3 : 1);
-  const cap = Math.min(text.length, start + QUOTED_MAX);
-  let end = start;
-  for (; end < cap; end++) {
-    const c = text.charCodeAt(end);
-    if (c === 92) {
-      if (escaped && text.charCodeAt(end + 1) === quote) break;
-      end++;
-      continue;
-    }
-    if (c === quote && (!triple || (text.charCodeAt(end + 1) === quote && text.charCodeAt(end + 2) === quote))) break;
-    if (c === 10 && !triple) break;
-  }
-  if (end > cap) end = cap;
-  let s = start;
-  let e = end;
-  while (s < e && text.charCodeAt(s) <= 32) s++;
-  while (e > s && text.charCodeAt(e - 1) <= 32) e--;
-  const value = text.slice(s, e);
-  if (keptValue(value, ctx.info)) return null;
-  // A backtick string with `${` is a JavaScript template or a shell substitution: the value is computed, unless a
-  // long literal sits beside the expansions, as in `Sup3rS3cretP4ssw0rd${n}`.
-  if (quote === 96 && value.includes("${") && computedTemplate(value)) return null;
-  if (quotedSentence(value, ctx.info)) return null;
-  const scheme = AUTH_SCHEME.exec(value);
-  if (scheme) {
-    const credential = value.slice(scheme[0].length);
-    if (keptValue(credential, ctx.info) || PLAIN_WORD.test(credential)) return null;
-    return { s: s + scheme[0].length, e, kind: scheme[1].toLowerCase() === "basic" ? "basic_auth" : "bearer_token" };
-  }
-  return { s, e, kind: valueKind(ctx.info, value) };
-}
-
 /**
  * `{prod:"x",dev:"y"}` or `[alpha, beta]`: the bracket at `at` opens with a name or a string and a `:` or `,`, and
  * closes later on the line, so it holds a list or an object rather than starting a password.
@@ -178,7 +142,7 @@ function isType(token: string, tail: string, ctx: AssignContext): boolean {
   const suffix = token.slice(base[0].length);
   const nonNull = suffix === "!" && LETTERS_ONLY.test(base[0]);
   return ctx.optional || ctx.declared || nonNull || TYPE_SUFFIX.test(suffix) ||
-    /^(?:\s{0,2}[;,)|[<>={?]|\s{1,2}&)/.test(tail);
+    (suffix === "" && /^(?:\s{0,2}[;,)|[<>={?]|\s{1,2}&)/.test(tail));
 }
 
 /** `password: str = "..."` and `const token: string = "..."`: the value sits after the annotation. */
@@ -265,7 +229,7 @@ function bareValue(text: string, vs: number, ctx: AssignContext): Span | null {
   const closesList = follow === 59 && FIELD_LIST_END.test(tail);
   const field = ctx.sep === "=" && !ctx.spaced && !info.codeRoot &&
     (pairAfter || closesList || (ctx.field && !MEMBER_READ.test(token)));
-  if (info.workingDirectory && !field) return null;
+  if (info.workingDirectory && !field && !CHOSEN.test(token)) return null;
 
   const literal = envStyle || field || (ctx.leading && !punctuated && (ctx.sep === ":" || (ctx.sep === "=" && !ctx.spaced)));
   if (!envStyle) {
@@ -274,21 +238,25 @@ function bareValue(text: string, vs: number, ctx: AssignContext): Span | null {
     const chain = MEMBER_CHAIN.exec(token);
     if (chain && (!literal || KNOWN_ROOTS.has(chain[1]))) return null;
     if (!literal && NEGATION.test(token)) return null;
-    if (IDENTIFIER.test(token)) {
+    // `{user: app, password: q7Zr2mXv...}`: a variable is made of words.
+    const random = token.length >= 12 && CHOSEN.test(token) && /\d\D+\d/.test(token) && !readsAsWords(token);
+    if (!random && IDENTIFIER.test(token)) {
       if (ctx.declared || info.codeRoot || CLOSES_OBJECT.test(tail) || OPERATOR_AFTER.test(tail)) return null;
       // "one token: drop the quotes" in a sentence. A plain word with more words after it is not a value.
       if (ctx.sep === ":" && !ctx.leading && PLAIN_WORD.test(token) && NEXT_WORD.test(tail)) return null;
     }
     // "auth: sign-in from a foreign origin" in a test name or a comment.
     if (ctx.sep === ":" && !ctx.leading && HYPHEN_WORD.test(token) && NEXT_WORD.test(tail) && isProse(rest)) return null;
-    if (IDENTIFIER.test(token)) {
+    if (!random && IDENTIFIER.test(token)) {
       if (follow === 59 && !field && !pairAfter) return null; // A statement ends here.
       if (!literal && MULTI_WORD.test(token) && readsAsWords(token)) return null;
       // `{ access_token: access, ... }`: one plain word after a colon, outside a config line, is a variable.
       if (!literal && ctx.sep === ":" && LETTERS_ONLY.test(token) && (token.length <= 12 || readsAsWords(token))) return null;
       if (ctx.sep === ":" && startsSentence(token, rest)) return null;
-      if (ctx.sep === " " && (STOP_WORDS.has(token.toLowerCase()) || FLAG_NOUNS.has(token.toLowerCase()))) return null;
     }
+    // "the --password option." in a sentence.
+    const plain = ctx.sep === " " ? token.toLowerCase().replace(/[.,;:]$/, "") : "";
+    if (STOP_WORDS.has(plain) || FLAG_NOUNS.has(plain)) return null;
   }
   let end = te;
   // A field value ends at its `;` or quote; only a whole-line value runs on to the end of the line.
@@ -304,6 +272,13 @@ function bareValue(text: string, vs: number, ctx: AssignContext): Span | null {
   return { s: vs, e: end, kind: valueKind(info, token) };
 }
 
+/** Past the backslashes at `at`: one before a quote in a string, three when that string is in another one. */
+function pastEscapes(text: string, at: number): number {
+  let i = at;
+  while (i < at + 3 && text.charCodeAt(i) === 92) i++;
+  return i;
+}
+
 function parseValue(text: string, vs: number, ctx: AssignContext): Span | null {
   if (vs >= ctx.lineEnd) return null;
   let at = vs;
@@ -311,8 +286,8 @@ function parseValue(text: string, vs: number, ctx: AssignContext): Span | null {
   if (prefix) at += prefix[0].length;
   let c = text.charCodeAt(at);
   let escaped = false;
-  if (c === 92 && isQuote(text.charCodeAt(at + 1))) { escaped = true; at++; c = text.charCodeAt(at); }
-  if (isQuote(c)) return quotedValue(text, at, escaped, ctx);
+  if (c === 92 && isQuote(text.charCodeAt(pastEscapes(text, at)))) { escaped = true; at = pastEscapes(text, at); c = text.charCodeAt(at); }
+  if (isQuote(c)) return quotedValue(text, at, escaped, ctx.info);
   return bareValue(text, vs, ctx);
 }
 
@@ -330,6 +305,21 @@ function closesString(text: string, lineStart: number, at: number): boolean {
     else if (c === quote) odd = !odd;
   }
   return odd;
+}
+
+const YAML_ANCHOR = /^&[\w-]{1,64}[ \t]{1,4}(?=\S)/;
+const EQUALS_FIRST = /^=(?=[^\s"'`$]*\d)[^\s"'`$]{7}/;
+
+/** `--password -R7x...`: the word after a flag starts with `-` and is still its value, because it reads as no option. */
+function dashFirst(text: string, at: number): boolean {
+  const word = /^--?[^\s"'`-][^\s"'`]{6,79}/.exec(text.slice(at, at + 82))?.[0];
+  return word !== undefined && !isOption(word);
+}
+
+/** Whether only an indent, `export` or the mark of a diff stands before `at` on its line. */
+function opensLine(text: string, at: number): boolean {
+  const head = text.slice(Math.max(0, at - 40), at);
+  return LINE_LEADING.test(head.slice(head.lastIndexOf("\n") + 1));
 }
 
 function lineIndent(text: string, lineStart: number, lineEnd: number): { diff: number; indent: number } {
@@ -564,17 +554,14 @@ function xmlValue(text: string, ks: number, ke: number, info: KeyInfo): Span | n
     if (c === 60 || c === 10) return null;
   }
   if (gt >= cap) return null;
-  const ctx: AssignContext = {
-    info, sep: "=", spaced: false, leading: false, declared: false, optional: false, field: false, lineEnd: gt,
-  };
   if (!element) {
     const attr = XML_VALUE_ATTR.exec(text.slice(lt, gt));
-    if (attr) return quotedValue(text, lt + attr.index + attr[0].length, false, ctx);
+    if (attr) return quotedValue(text, lt + attr.index + attr[0].length, false, info);
   }
   if (text.charCodeAt(gt - 1) === 47) return null; // `<add ... />` has no text.
   const own = elementText(text, gt, tag);
-  if (own !== null || element) return xmlTextSpan(text, own, info, pascal);
-  // `<setting name="password"><value>...</value></setting>`.
+  if (own !== null) return xmlTextSpan(text, own, info, pascal);
+  // `<setting name="password"><value>...</value></setting>` and `<AdministratorPassword><Value>...</Value>`.
   return xmlTextSpan(text, nextValueElement(text, gt + 1), info, pascal);
 }
 
@@ -604,15 +591,20 @@ export function detectAssignments(text: string, out: Span[]): void {
     while (nameStart < ke && (text.charCodeAt(nameStart) === 45 || text.charCodeAt(nameStart) === 46)) nameStart++;
     let nameEnd = ke;
     while (nameEnd > nameStart && (text.charCodeAt(nameEnd - 1) === 45 || text.charCodeAt(nameEnd - 1) === 46)) nameEnd--;
-    if (nameEnd !== ke || nameEnd - nameStart < 3) continue;
+    if (nameEnd !== ke || nameEnd - nameStart < 2) continue;
     const info = classifyKey(text.slice(nameStart, nameEnd));
     if (!info) continue;
+    const beside = besideName(text, ks, ke, info, out);
+    if (beside > 0) {
+      covered = Math.max(covered, beside);
+      continue;
+    }
 
     // Closing quote of a quoted key, a subscript bracket, TypeScript's optional mark, then the separator.
     let i = ke;
     let c = text.charCodeAt(i);
     let quotedKey = false;
-    if (c === 92 && isQuote(text.charCodeAt(i + 1))) { quotedKey = true; i += 2; }
+    if (c === 92 && isQuote(text.charCodeAt(pastEscapes(text, i)))) { quotedKey = true; i = pastEscapes(text, i) + 1; }
     else if (isQuote(c)) { quotedKey = true; i++; }
     if (text.charCodeAt(i) === 93) i++;
     let optional = false;
@@ -627,13 +619,17 @@ export function detectAssignments(text: string, out: Span[]): void {
       if (next === 61) { sep = "="; i += 2; } else { sep = ":"; i++; }
       // `a:b` with no blank and no quote is a URN, a time or a scheme far more often than a key and its value.
       if (sep === ":" && !quotedKey && !isBlank(next) && !isQuote(next) && next !== 10 && next !== 13) continue;
-    } else if (c === 61) {
+    } else if (c === 61 || (c === 63 && info.upper && text.charCodeAt(i + 1) === 61)) {
+      if (c === 63) i++; // `DB_PASSWORD ?= ...` in a Makefile.
       const next = text.charCodeAt(i + 1);
-      if (next === 61 || next === 126) continue;
+      // `DB_PASSWORD==x9...` in an env file: the value starts with `=`. Elsewhere `==` compares.
+      if (next === 126 || (next === 61 && !(info.upper && i === ke && opensLine(text, ks) && EQUALS_FIRST.test(text.slice(i + 1, i + 80))))) continue;
       sep = "=";
       i += next === 62 ? 2 : 1;
-    } else if (nameStart - ks >= 2 && text.charCodeAt(ks) === 45 && i > beforeSep && info.keywordLast && c !== 45) {
-      sep = " "; // `--password value` on a command line.
+    } else if (text.charCodeAt(ks) === 45 && i > beforeSep && info.keywordLast &&
+      (c !== 45 || dashFirst(text, i)) &&
+      (nameStart - ks >= 2 || (info.passwordish && ks > 0 && isBlank(text.charCodeAt(ks - 1))))) {
+      sep = " "; // `--password value` on a command line, and `-storepass value`. A single dash that opens a line is the mark of a diff.
     } else {
       const span = xmlValue(text, ks, ke, info);
       if (span && span.e > span.s) {
@@ -643,7 +639,9 @@ export function detectAssignments(text: string, out: Span[]): void {
       continue;
     }
     const afterSep = i;
-    const vs = sep === " " ? i : skipBlanks(text, i, 12);
+    let vs = sep === " " ? i : skipBlanks(text, i, 12);
+    // `password: &db_password ...`: a name for the value, and then the value.
+    if (sep === ":" && text.charCodeAt(vs) === 38) vs += YAML_ANCHOR.exec(text.slice(vs, vs + 72))?.[0].length ?? 0;
     if (vs >= n) continue;
     if (hit > lineEnd || vs > lineEnd) {
       lineStart = text.lastIndexOf("\n", hit - 1) + 1;
@@ -675,7 +673,8 @@ export function detectAssignments(text: string, out: Span[]): void {
       if (!quotedKey && vs - lineStart <= 512 && closesString(text, lineStart, vs)) continue;
       span = parseValue(text, vs, assignCtx);
     }
-    if (span && info.bare && !passIsPassword(text.slice(Math.max(0, ks - 160), ks), text.slice(span.s, span.e))) span = null;
+    if (span && info.bare && !passIsPassword(text.slice(Math.max(0, ks - 160), ks), text.slice(span.s, span.e),
+      info.flat === "pw" || (info.upper && leading && sep === "=" && !assignCtx.spaced))) span = null;
     if (span && span.e > span.s) {
       out.push(span);
       covered = Math.max(covered, span.e);
@@ -869,7 +868,11 @@ export function scanAll(text: string): Span[] {
   detectTokens(text, spans);
   detectUrlCredentials(text, spans, userinfoAts);
   detectAssignments(text, spans);
+  detectBeside(text, spans);
+  detectRows(text, spans);
   detectCommandPasswords(text, spans);
+  detectCallArguments(text, spans);
+  detectSettingLines(text, spans);
   detectPgpass(text, spans);
   detectEmails(text, spans, userinfoAts);
   detectHighEntropy(text, spans);

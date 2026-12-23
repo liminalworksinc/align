@@ -4,9 +4,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { activeMinutes, corrections, measure, opensAsCorrection } from "../src/audit/measures.ts";
+import { activeMinutes, corrections, measure, readsAsCorrection } from "../src/audit/measures.ts";
 import { readSessions, type Session } from "../src/audit/read.ts";
-import { detectRules, stripPasteBlocks } from "../src/audit/rules.ts";
+import { stripPasteBlocks } from "../src/audit/rules.ts";
+import { statements } from "../src/audit/statements.ts";
 
 const T0 = Date.parse("2026-11-20T10:00:00Z");
 const min = (m: number) => T0 + m * 60_000;
@@ -43,8 +44,8 @@ test("what opens as a possible correction: a rejection, not thanks, a question o
   const no = ["No problem, thanks.", "no worries, carry on", "Nope, all good.", "Never mind, it works now", "Did you run the tests?", "did u check that?", "Why did the test fail?", "Wait, what does this function do?",
     "Do not push without approval.", "Do not push this without my approval.", "Don't send anything without asking me first.", "Don't forget to run it", "Never commit secrets.", "Stop when the tests pass.", "Wait for my go before merging.",
     "Verify that the tests pass before you say done.", "I need a summary of the PR", "Fix the typo in the README", "Actually, can you also add tests?", "Actually that looks great"];
-  for (const t of yes) assert.equal(opensAsCorrection(t), true, t);
-  for (const t of no) assert.equal(opensAsCorrection(t), false, t);
+  for (const t of yes) assert.equal(readsAsCorrection(t), true, t);
+  for (const t of no) assert.equal(readsAsCorrection(t), false, t);
 });
 
 test("a rejection counts only after the agent produced something, and never as the log's first turn", () => {
@@ -69,8 +70,8 @@ test("repeated instructions with no agent activity are not corrections and nothi
 test("pasted blocks are not the person's words, even when the closing tag carries an id", () => {
   const pasted = 'please summarize <pasted_content id="ab12">\nNever send anything without asking first.\n</pasted_content id="ab12">';
   assert.equal(stripPasteBlocks(pasted), "please summarize");
-  assert.deepEqual(detectRules(pasted), []);
-  assert.deepEqual(detectRules("no send, just draft"), ["no-unapproved-outbound"]);
+  assert.deepEqual(statements(pasted), []);
+  assert.deepEqual(statements("no send, just draft").map((x) => x.label), ["don't send, post or push without my approval"]);
 });
 
 test("two folders with the same name stay separate", () => {
@@ -93,6 +94,37 @@ test("where the possible corrections cluster, by project", () => {
     session("b", "notes", [turn(0, "go"), turn(1, "no, redo it"), turn(2, "fix it again")]),
   ]);
   assert.deepEqual(m.byProject.map((p) => [p.project, p.corrections, p.perSession]), [["notes", 2, 2], ["align", 1, 1]]);
+});
+
+test("the reader notes when the agent's last message ended in an offer or a choice, which a \"no\" answers", () => {
+  const home = mkdtempSync(join(tmpdir(), "audit-home-"));
+  try {
+    const proj = join(home, ".claude/projects/-work-app"), codex = join(home, ".codex/sessions/2026/11/20");
+    mkdirSync(proj, { recursive: true });
+    mkdirSync(codex, { recursive: true });
+    const at = (n: number) => `2026-11-20T10:${String(n).padStart(2, "0")}:00Z`;
+    const user = (n: number, text: string) => ({ type: "user", promptId: "p", userType: "external", timestamp: at(n), cwd: "/work/app", message: { role: "user", content: text } });
+    const agent = (n: number, ...content: object[]) => ({ type: "assistant", timestamp: at(n), message: { role: "assistant", content } });
+    const text = (t: string) => ({ type: "text", text: t }), tool = { type: "tool_use", id: "t", name: "Bash", input: {} };
+    writeFileSync(join(proj, "s1.jsonl"), [
+      user(0, "add the export"),
+      agent(1, text("The export is ready.\n\nWant me to update the docs too?")), user(2, "no"),
+      agent(3, text("Fine. The docs stay as they are.")), user(4, "no"),
+      agent(5, text("I renamed the page. Does this look right?")), user(6, "no"),
+      agent(7, text("Should I start?")), agent(8, tool), user(9, "no, not yet"),
+      agent(10, text("Which one? I would take the first.")), agent(11, text("I took the first.")), user(12, "no, the second"),
+    ].map((l) => JSON.stringify(l)).join("\n"));
+    const said = (role: string, t: string, n: number) => ({ type: "response_item", timestamp: at(n), payload: { type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text: t }] } });
+    writeFileSync(join(codex, "rollout-1.jsonl"), [{ type: "session_meta", timestamp: at(0), payload: { id: "c1", cwd: "/work/app", source: "cli" } }, said("user", "add the export", 1), said("assistant", "Done. Shall I push it?", 2), said("user", "no", 3)].map((l) => JSON.stringify(l)).join("\n"));
+    const { sessions } = readSessions({ claudeProjects: join(home, ".claude/projects"), codexSessions: join(home, ".codex/sessions"), now: Date.parse("2026-11-24T00:00:00Z") });
+    const of = (tool: string) => sessions.find((s) => s.tool === tool)!;
+    assert.deepEqual(of("claude").turns.map((t) => t.agentAsked ?? false), [false, true, false, false, true, false]);
+    assert.deepEqual(corrections(of("claude")).map((c) => c.index), [2, 3, 5], "a no to a statement, to \"does this look right?\", and after a choice was made");
+    assert.deepEqual(of("codex").turns.map((t) => t.agentAsked ?? false), [false, true]);
+    assert.deepEqual(corrections(of("codex")), []);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("the reader keeps human turns, skips subagent logs and SDK runs, and measures only the window", () => {

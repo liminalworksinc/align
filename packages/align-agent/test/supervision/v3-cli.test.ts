@@ -1,7 +1,8 @@
 // `align v3`: the one switch and the commands beside it, on a temporary Align home with a software approval key, an
 // in-process provider and a stand-in container command. Every repository and every key here is synthetic.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -9,19 +10,22 @@ import { fileURLToPath } from "node:url";
 import { review } from "../../src/supervision/v3/ask.ts";
 import { change } from "../../src/supervision/v3/change.ts";
 import { v3Command } from "../../src/supervision/v3/cli.ts";
-import { MODEL_PREFERENCE, readOpenAIKey, v3EnabledAt } from "../../src/supervision/v3/config.ts";
+import { MODEL_PREFERENCE, enabledMarker, readOpenAIKey, v3EnabledAt } from "../../src/supervision/v3/config.ts";
 import { currentEnrollment, listRules } from "../../src/supervision/v3/rules.ts";
 import { createRuntime, helperBinaryPath, pause as pauseNow } from "../../src/supervision/v3/runtime.ts";
 import { resumeStatement, turnOnStatement } from "../../src/supervision/v3/statement.ts";
 import { mockTransport } from "../../src/supervision/v3/transport.ts";
 import type { MockReply } from "../../src/supervision/v3/transport.ts";
 import { V3Refusal } from "../../src/supervision/v3/types.ts";
-import type { Transport } from "../../src/supervision/v3/types.ts";
-import { readRelayLink } from "../../src/supervision/v3/relay-host.ts";
+import type { HelperPort, Transport } from "../../src/supervision/v3/types.ts";
+import { openRelay, outbox, pollOnce, send } from "../../src/supervision/v3/relay.ts";
+import type { RelayWire } from "../../src/supervision/v3/relay-client.ts";
+import { openPairedRelay, readRelayLink } from "../../src/supervision/v3/relay-host.ts";
+import { ttySoftwareHelper } from "../../src/supervision/v3/tty-helper.ts";
 import { lastWindow, sinceRequest } from "../../src/supervision/v3/window-time.ts";
 import { FakeRelayServer } from "./v3-support/relay-server.ts";
 import { softwareHelper } from "./v3-support/software-helper.ts";
-import { makeStack, scratchDir, stopStacks, syntheticRepo, textReply, toolReply } from "./v3-support/stack.ts";
+import { lateReply, makeStack, scratchDir, stopStacks, syntheticRepo, textReply, toolReply } from "./v3-support/stack.ts";
 
 const scratch = scratchDir("align-v3-cli-");
 after(() => { stopStacks(); fs.rmSync(scratch, { recursive: true, force: true }); });
@@ -543,6 +547,42 @@ test("receipt lists what left this machine and prints the exact bytes of one tra
   assert.equal(await s.run("receipt", "--since", "soon"), 2);
 });
 
+test("`align receipt --show` and `align sent --show` write the exact bytes, so a saved copy has the SHA-256 of the receipt", async () => {
+  const s = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
+  await s.run("on");
+  assert.equal(await s.run("receipt", "--json"), 0);
+  const { sha256 } = (JSON.parse(s.out.at(-1)!).items as { sha256: string }[])[0];
+  const user = path.join(scratch, "user");
+  const env = { ...s.env, HOME: user, ALIGN_HOME: path.join(user, ".align"), ALIGN_SUPERVISION_HOME: s.home };
+  for (const verb of ["receipt", "sent"]) {
+    const shown = spawnSync(process.execPath, [path.join(PACKAGE, "src", "cli.ts"), verb, "--show", sha256], { env, timeout: 60_000 });
+    assert.equal(shown.status, 0, shown.stderr.toString());
+    assert.equal(createHash("sha256").update(shown.stdout).digest("hex"), sha256, verb);
+  }
+});
+
+test("a saved permission can be removed by the folder the list shows, also when that folder is gone or holds another repository", async () => {
+  const s = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
+  await s.run("on");
+  const rt = daemon(s);
+  const [gone, replaced, kept] = [1, 2, 3].map(n => syntheticRepo(scratch, { "src/app.ts": `export const n = ${n};\n` }));
+  for (const repo of [gone, replaced, kept]) await review(rt, { harness: "antigravity", session: "s1", cwd: repo.root, prompt: "Review." });
+  fs.rmSync(gone.root, { recursive: true });
+  fs.rmSync(replaced.root, { recursive: true });
+  fs.renameSync(syntheticRepo(scratch, { "src/new.ts": "export {};\n" }).root, replaced.root);
+  const listed = async (): Promise<string[]> => {
+    assert.equal(await s.run("permissions", "--json"), 0);
+    return (JSON.parse(s.out.at(-1)!).repositories as { folder: string }[]).map(r => r.folder).sort();
+  };
+  assert.deepEqual(await listed(), [gone.root, replaced.root, kept.root].sort());
+
+  assert.equal(await s.run("permissions", "remove", gone.root), 0, s.err.join("\n"));
+  assert.match(s.out.at(-1)!, /^Ended 1 saved permission\./);
+  assert.equal(await s.run("permissions", "remove", replaced.root), 0, s.err.join("\n"));
+  assert.match(s.out.at(-1)!, /^Ended 1 saved permission\./);
+  assert.deepEqual(await listed(), [kept.root]);
+});
+
 test("revoke ends one repository's rule, and the next request shows the window again", async () => {
   const s = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
   await s.run("on");
@@ -727,7 +767,7 @@ test("`align v3 on` sets up requests between people when this Mac is signed in, 
   const s = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
   const { server, workspaceHome } = signedIn();
   const run = (...argv: string[]) => v3Command(argv, s.env, {
-    helper: s.helper, transport: s.transport, out: text => { s.out.push(text); }, err: text => { s.err.push(text); }, health: async () => null,
+    helper: s.helper, transport: s.transport, out: text => { s.out.push(text); }, err: text => { s.err.push(text); }, health: async () => ({}),
     workspaceHome, relayWire: server.wire("d_ann"),
   });
 
@@ -746,12 +786,13 @@ test("`align v3 on` sets up requests between people when this Mac is signed in, 
 
   assert.equal(await run("status"), 0);
   assert.match(s.out.at(-1)!, /Requests between people: 0 unread, 0 waiting for you, 0 on their way, 0 held\./);
-  assert.equal(await run("requests"), 0);
-  assert.match(s.out.at(-1)!, /^Nobody has sent you a request\.\nYou have not sent a request\.\nYou have no saved permission for a person yet\./);
-  assert.equal(await run("inbox"), 0);
-  assert.match(s.out.at(-1)!, /^Nobody has sent you a request\.\nYou have not sent a request\.\nYou have no saved permission for a person yet\./);
+  for (const alias of ["requests", "inbox"]) {
+    assert.equal(await run(alias), 0);
+    assert.match(s.out.at(-1)!, /^Nobody has sent you a request\.\nYou have not sent a request\.\nYou have no saved permission for a person on this computer\./);
+  }
   assert.equal(await run("approve", "rq_missing"), 1);
-  assert.equal(await run("drafts", "bo@example.invalid", "on"), 1, "there is no rule for that person yet");
+  assert.equal(await run("drafts", "nobody@example.invalid", "on"), 1);
+  assert.match(s.err.at(-1)!, /Nobody in this workspace matches that name or address\./);
   assert.equal(await run("revoke", "--person", "bo@example.invalid"), 1);
 
   // Pause and resume reach the server at once.
@@ -765,13 +806,399 @@ test("`align v3 on` sets up requests between people when this Mac is signed in, 
   assert.equal(server.accounts.get("ws_team|u_ann")!.opted_in, false);
   assert.equal(readRelayLink(path.join(s.home, "v3")), null);
   assert.equal(await run("requests"), 1);
-  assert.match(s.err.at(-1)!, /Requests between people are not set up on this Mac\./);
+  assert.match(s.err.at(-1)!, /Requests between people are not set up on this computer\./);
+});
+
+/** Ann's CLI, signed in and turned on, with her approval key confirmed in the browser. */
+async function annOnline(): Promise<{ s: Setup; server: FakeRelayServer; workspaceHome: string; run(...argv: string[]): Promise<number>; last(): string }> {
+  const s = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
+  const { server, workspaceHome } = signedIn();
+  const run = (...argv: string[]) => v3Command(argv, s.env, {
+    helper: s.helper, transport: s.transport, out: text => { s.out.push(text); }, err: text => { s.err.push(text); }, health: async () => null,
+    workspaceHome, relayWire: server.wire("d_ann"),
+  });
+  assert.equal(await run("on"), 0, s.err.join("\n"));
+  server.browser("u_ann").confirmKey(/code ([A-Z]{4}-[A-Z]{4})\./.exec(s.out.at(-1)!)![1]);
+  assert.equal(await run("on"), 0, s.err.join("\n"));
+  return { s, server, workspaceHome, run, last: () => s.out.at(-1)! };
+}
+
+test("permissions given in the browser are listed as such, and `remove`, `remove --all` and `off` end them on the server", async () => {
+  const { s, server, run, last } = await annOnline();
+  const give = (): void => {
+    const web = server.browser("u_ann");
+    web.createRule("ws_team", "u_bo", "send", ["message", "review", "change"]);
+    web.createRule("ws_team", "u_bo", "receive", ["message", "change"], true);
+  };
+  give();
+  assert.equal(await run("permissions"), 0);
+  assert.match(last(), /Bo Chen \(bo@example\.invalid\) in Team \[ws_team\]: you may send to them \(change, message, review\), given in the browser/);
+  assert.match(last(), /they may send to you \(change, message\), given in the browser\. Their change requests are not drafted here until you run `align drafts bo@example\.invalid on`/);
+  assert.equal(await run("permissions", "--json"), 0);
+  const listed = JSON.parse(last()) as { people: { given: string; person_id: string }[]; not_read: unknown[] };
+  assert.deepEqual(listed.people.map(p => [p.person_id, p.given]), [["u_bo", "browser"], ["u_bo", "browser"]]);
+  assert.deepEqual(listed.not_read, []);
+
+  assert.equal(await run("permissions", "remove", "bo@example.invalid"), 0, s.err.join("\n"));
+  assert.match(last(), /^Ended 2 saved permissions for Bo Chen \(bo@example\.invalid\)\. The next request to or from them shows the approval window\.$/);
+  assert.deepEqual(server.liveRules("u_ann"), []);
+  assert.equal(await run("permissions"), 0);
+  assert.match(last(), /^No saved permissions yet\./);
+
+  give();
+  assert.equal(await run("pause"), 0);
+  assert.equal(await run("permissions", "remove", "--all"), 0, "also while Align is paused");
+  assert.match(last(), /^Ended 2 saved permissions\./);
+  assert.deepEqual(server.liveRules("u_ann"), []);
+
+  give();
+  assert.equal(await run("off"), 0);
+  assert.match(last(), /Saved permissions ended: 2\n  Requests between people are off, and each person's saved permission was ended on the Align server too\./);
+  assert.deepEqual(server.liveRules("u_ann"), []);
+});
+
+test("`align drafts <person> on` also works for a member you have no saved permission for, and `off` takes it back", async () => {
+  const { s, server, run, last } = await annOnline();
+  const rules = () => server.liveRules("u_ann").map(r => [r.direction, r.actions, r.draft_branch]);
+  assert.equal(await run("drafts", "bo@example.invalid", "on"), 0, s.err.join("\n"));
+  assert.equal(s.helper.calls.length, 1, "one approval on this computer");
+  assert.match(s.helper.calls[0].statement, /Bo Chen \(bo@example\.invalid\)/);
+  assert.match(s.helper.calls[0].statement, /A request for changes may create a draft branch\./);
+  assert.deepEqual(rules(), [["receive", ["change"], true]], "it covers change requests from him and nothing else");
+  assert.match(last(), /^Drafts are on for change requests from Bo Chen \(bo@example\.invalid\) in Team, but none can be made yet: no repository that Align works in is in a folder shared with that workspace\./);
+
+  assert.equal(await run("drafts", "bo@example.invalid", "off", "--repo", "."), 2);
+  assert.equal(await run("drafts", "bo@example.invalid", "off"), 0, s.err.join("\n"));
+  assert.equal(last(), "Change requests from Bo Chen (bo@example.invalid) are no longer drafted.");
+  assert.deepEqual(rules(), [["receive", ["change"], false]]);
+  assert.equal(await run("drafts", "bo@example.invalid", "off"), 0);
+  assert.equal(last(), "Change requests from Bo Chen (bo@example.invalid) are not drafted.");
+  assert.equal(s.helper.calls.length, 2);
+});
+
+test("a permission is said to have ended on the Align server only when the server confirmed it", async () => {
+  const page = /Team: https:\/\/align\.test\/app\/relay\?workspace_id=ws_team/;
+  const { s, server, workspaceHome, run, last } = await annOnline();
+  server.browser("u_ann").createRule("ws_team", "u_bo", "send", ["message"]);
+  server.unreachable = true;
+  assert.equal(await run("permissions"), 0);
+  assert.match(last(), /^No saved permissions on this computer\.\nThe Align server did not answer, so permissions given in the browser are not listed for:/);
+  assert.match(last(), page);
+  assert.equal(await run("permissions", "remove", "bo@example.invalid"), 1);
+  assert.match(s.err.at(-1)!, /and the Align server did not answer\./);
+  assert.equal(await run("permissions", "remove", "--all"), 1);
+  assert.match(last(), /There was no saved permission to end on this computer\.\nThe Align server did not confirm that nothing is left there/);
+  assert.match(last(), page);
+
+  // The list can be read and the removal gets no answer: the person is told what may still stand.
+  server.unreachable = false;
+  server.holdBack = method => method === "DELETE";
+  assert.equal(await run("permissions", "remove", "bo@example.invalid"), 1);
+  assert.match(last(), /^Ended 0 saved permissions for Bo Chen \(bo@example\.invalid\) on this computer\. The Align server did not confirm/);
+  assert.equal(await run("off"), 0, "Align is off on this computer whatever the server says");
+  assert.equal(v3EnabledAt(s.home, s.env), false);
+  assert.doesNotMatch(last(), /ended on the Align server too/);
+  assert.match(last(), /did not confirm all of it, so permissions you gave for a person may still be open there\.\n  Align asks it again while its service runs, and each time you run `align off`\. You can also end them in your browser/);
+  assert.match(last(), page);
+  assert.equal(server.liveRules("u_ann").length, 1);
+
+  // Signed out, nothing on the server can be read or ended, and that is said too.
+  server.holdBack = null;
+  assert.equal(await run("on"), 0, s.err.join("\n"));
+  const file = path.join(workspaceHome, "credentials.json");
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), signed_out: true }), { mode: 0o600 });
+  assert.equal(await run("permissions"), 0);
+  assert.match(last(), /This computer is signed out of Align, so permissions given in the browser were not looked at\./);
+  assert.equal(await run("off"), 0);
+  assert.match(last(), /This computer is signed out of Align, so permissions given in the browser were not looked at\./);
+});
+
+test("what `align off` could not end on the Align server is remembered, named and ended once the server answers", async () => {
+  const page = /Team: https:\/\/align\.test\/app\/relay\?workspace_id=ws_team/;
+  const { s, server, run, last } = await annOnline();
+  const home = path.join(s.home, "v3");
+  const give = (): void => { server.browser("u_ann").createRule("ws_team", "u_bo", "send", ["message"]); };
+  const offWhileAway = async (): Promise<void> => {
+    server.unreachable = true;
+    assert.equal(await run("off"), 0);
+    assert.match(last(), /did not confirm all of it, so requests to you and permissions you gave for a person may still be open there\./);
+    assert.match(last(), page);
+    assert.equal(readRelayLink(home), null, "on this computer requests are off");
+  };
+  const allEnded = (): void => {
+    assert.deepEqual(server.liveRules("u_ann"), []);
+    assert.equal(server.accounts.get("ws_team|u_ann")!.opted_in, false);
+  };
+
+  give();
+  await offWhileAway();
+  await offWhileAway();
+  assert.equal(await run("permissions"), 0);
+  assert.match(last(), /^No saved permissions on this computer\.\nThe Align server did not confirm that nothing is left there/);
+  assert.match(last(), page);
+  assert.equal(await run("permissions", "--json"), 0);
+  assert.deepEqual((JSON.parse(last()) as { not_read: { workspace_id: string }[] }).not_read.map(w => w.workspace_id), ["ws_team"]);
+  assert.equal(await run("permissions", "remove", "--all"), 1);
+  assert.match(last(), /^There was no saved permission to end on this computer\.\nThe Align server did not confirm/);
+  assert.equal(await run("permissions", "remove", "bo@example.invalid"), 1);
+  assert.match(last(), /^The Align server did not confirm/);
+  assert.equal(await run("status"), 0);
+  assert.match(last(), /Requests between people: off on this computer\. The Align server has not confirmed yet that they ended there\./);
+  assert.equal(server.liveRules("u_ann").length, 1);
+
+  // Turned on again now, the old permission would be in force again. So requests stay off, and it says why.
+  assert.equal(await run("on"), 0, s.err.join("\n"));
+  assert.match(last(), /Requests between people: still off\. The Align server has not confirmed what `align off` ended/);
+  assert.match(last(), page);
+  assert.equal(readRelayLink(home), null);
+  assert.equal(await run("on", "--no-requests"), 0, s.err.join("\n"));
+
+  // The server answers again. Whichever command comes next ends it there.
+  server.unreachable = false;
+  assert.equal(await run("off"), 0);
+  assert.match(last(), /Saved permissions ended: 1\n  Requests between people are off, and each person's saved permission was ended on the Align server too\./);
+  allEnded();
+  for (const [argv, said] of [
+    [["permissions"], /^No saved permissions yet\./],
+    [["permissions", "remove", "--all"], /^Ended 1 saved permission\./],
+    [["permissions", "remove", "bo@example.invalid"], /^`align off` ended every saved permission, and the Align server has confirmed it now\.$/],
+    [["on"], /Requests between people: on for ann@example\.invalid/],
+  ] as const) {
+    assert.equal(await run("on"), 0, s.err.join("\n"));
+    give();
+    await offWhileAway();
+    server.unreachable = false;
+    assert.equal(await run(...argv), 0, s.err.join("\n"));
+    assert.match(last(), said);
+    if (argv[0] === "on") assert.deepEqual(server.liveRules("u_ann"), []); else allEnded();
+  }
+});
+
+test("`align off` says that Align is off before it asks the server, and waits for a server that is away once", async () => {
+  const { s, server, workspaceHome, run, last } = await annOnline();
+  server.addWorkspace("ws_two", "Two", ["u_ann", "u_bo"]);
+  server.addDevice("d_ann", "u_ann", ["ws_team", "ws_two"]);
+  const file = path.join(workspaceHome, "me.json");
+  const me = JSON.parse(fs.readFileSync(file, "utf8")) as { workspaces: unknown[] };
+  fs.writeFileSync(file, JSON.stringify({ ...me, workspaces: [...me.workspaces, { id: "ws_two", name: "Two", role: "member" }] }));
+  const said: string[] = [];
+  const hangs: RelayWire = { call: async () => { said.push(s.out.at(-1)!); throw new Error("no answer in time"); } };
+  assert.equal(await v3Command(["off"], s.env, { helper: s.helper, transport: s.transport, out: text => { s.out.push(text); }, health: async () => null, workspaceHome, relayWire: hangs }), 0);
+  assert.deepEqual(said, ["Align is off on this computer. The Align server is told now."], "one call, and Align is off by then");
+  assert.match(last(), /Team: https:.*\n.*Two: https:/);
+  assert.equal(await run("off"), 0);
+  assert.deepEqual(["ws_team", "ws_two"].map(ws => server.accounts.get(`${ws}|u_ann`)!.opted_in), [false, false]);
+});
+
+test("`align off` on a signed-out computer is finished after the next sign-in, and never ends what someone else gave", async () => {
+  const { s, server, workspaceHome, run, last } = await annOnline();
+  server.browser("u_ann").createRule("ws_team", "u_bo", "send", ["message"]);
+  const credentials = path.join(workspaceHome, "credentials.json"), me = path.join(workspaceHome, "me.json");
+  const read = (file: string): Record<string, unknown> => JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+  const signIn = (more: object, as: unknown): void => {
+    fs.writeFileSync(credentials, JSON.stringify({ ...read(credentials), signed_out: undefined, ...more }), { mode: 0o600 });
+    fs.writeFileSync(me, JSON.stringify({ ...read(me), user: as }));
+  };
+  const ann = read(me).user;
+  signIn({ signed_out: true }, ann);
+  assert.equal(await run("off"), 0);
+  assert.match(last(), /This computer is signed out of Align, .* or run `align login` and this command again\./);
+  signIn({}, ann);
+  assert.equal(await run("off"), 0);
+  assert.match(last(), /Saved permissions ended: 1\n/);
+  assert.deepEqual(server.liveRules("u_ann"), []);
+
+  // The same, and then Bo signs in on this computer. What he gave in his browser is his.
+  assert.equal(await run("on"), 0, s.err.join("\n"));
+  signIn({ signed_out: true }, ann);
+  assert.equal(await run("off"), 0);
+  server.addDevice("d_ann", "u_bo", ["ws_team"]);
+  server.browser("u_bo").setAccount("ws_team", { opted_in: true });
+  server.browser("u_bo").createRule("ws_team", "u_ann", "send", ["message"]);
+  signIn({}, { id: "u_bo", name: "Bo Chen", email: "bo@example.invalid" });
+  assert.equal(await run("permissions"), 0);
+  assert.equal(last(), "No saved permissions yet. The first request in a repository or with a person shows the approval window.");
+  assert.equal(server.liveRules("u_bo").length, 1);
+  assert.equal(server.accounts.get("ws_team|u_bo")!.opted_in, true);
+});
+
+test("`align off` says how many open requests ended with it, as the server tells it", async () => {
+  const w = await waitingForAnn();
+  w.server.browser("u_ann").createRule("ws_team", "u_bo", "send", ["message"]);
+  w.server.browser("u_bo").createRule("ws_team", "u_ann", "receive", ["message"]);
+  const relay = openPairedRelay(createRuntime({ env: w.s.env, helper: w.s.helper, transport: w.s.transport, notify: () => {} }),
+    readRelayLink(path.join(w.s.home, "v3"))!, {}, w.server.wire("d_ann"))!;
+  const send1 = (body: string) => send(relay, { harness: "antigravity", session: "s1", to: "bo@example.invalid", action: "message", body });
+  const arrived = await send1("Taken before Align went off."), open = await send1("Still on its way.");
+  assert.equal((await w.server.wire("d_bo").call("POST", `/api/v2/v3/relay/requests/${w.server.handoff(arrived.request_id)!.id}/claim`, { workspace_id: "ws_team" })).status, 200);
+
+  assert.equal(await w.run(["off"]), 0);
+  assert.match(w.s.out.at(-1)!, /\n  Requests that were still open ended with it: 1 sent to you was declined, and 1 you sent was withdrawn\.\n/);
+  assert.deepEqual([w.id, arrived.request_id, open.request_id].map(id => w.server.handoff(id)!.state), ["denied", "claimed", "withdrawn"]);
+  assert.deepEqual(outbox(relay).map(e => [e.request_id, e.state]).sort(), [[arrived.request_id, "claimed"], [open.request_id, "withdrawn"]].sort());
+});
+
+/** An approval window that stays open while something else happens, and is then approved. */
+const whileOpen = (helper: HelperPort, meanwhile: () => Promise<unknown>): HelperPort => ({
+  ...helper, decide: async challenge => { await meanwhile(); return await helper.decide(challenge); },
+});
+
+test("after `align off` nothing is sent, also under an approval that was open with no saved permission to end", async () => {
+  const { s, server, run } = await annOnline();
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  const ask = { harness: "antigravity" as const, session: "s1", cwd: repo.root };
+  const service = (helper: HelperPort) => createRuntime({ env: s.env, helper, transport: s.transport, notify: () => {} });
+  const off = async (): Promise<void> => {
+    assert.equal(await run("off"), 0, s.err.join("\n"));
+    assert.match(s.out.at(-1)!, /Saved permissions ended: 0/);
+  };
+  const refused = async (work: Promise<unknown>, code = "v3_off"): Promise<void> => {
+    await assert.rejects(work, (err: unknown) => { assert.ok(err instanceof V3Refusal, String(err)); assert.equal(err.code, code, err.message); return true; });
+  };
+
+  // A review waits for an answer. Align is turned off, and then the approval is given.
+  const reviews = (): number => s.transport.sent.filter(body => body.includes("Review add.")).length;
+  await refused(review(service(whileOpen(s.helper, off)), { ...ask, prompt: "Review add." }));
+  assert.equal(reviews(), 0, "nothing went to the model");
+  assert.equal(await run("approve", "ap_0123456789ab"), 1);
+  assert.match(s.err.at(-1)!, /^align: Align is off, and turning it off ended every open approval\./, "the true reason, where the person answers");
+  // Turned off and on again meanwhile, the approval from before counts for nothing either.
+  assert.equal(await run("on"), 0, s.err.join("\n"));
+  const offAndOn = async (): Promise<void> => { await off(); assert.equal(await run("on"), 0, s.err.join("\n")); };
+  await refused(review(service(whileOpen(s.helper, offAndOn)), { ...ask, prompt: "Review add." }), "decision_invalid");
+  assert.equal(reviews(), 0);
+
+  // The same for a request to a teammate: the server is told nothing about it.
+  const link = readRelayLink(path.join(s.home, "v3"))!;
+  const relay = openPairedRelay(service(whileOpen(s.helper, off)), link, {}, server.wire("d_ann"))!;
+  await refused(send(relay, { harness: "antigravity", session: "s1", to: "bo@example.invalid", action: "message", body: "Synthetic request." }));
+  assert.equal(server.handoffs.length, 0);
+
+  // Work that is under way stops before its next request, whatever happened to the permission it runs under.
+  assert.equal(await run("on", "--no-docker"), 0, s.err.join("\n"));
+  const rt = service(s.helper);
+  const sent = s.transport.sent.length;
+  s.replies.push(lateReply(toolReply("read_file", { path: "src/app.ts" }), () => { fs.rmSync(enabledMarker(s.home)); }), textReply("Done."));
+  await refused(change(rt, { ...ask, instruction: "Fix add.", land: "branch" }));
+  assert.equal(s.transport.sent.length, sent + 1, "the step after `align off` was not sent");
+  await refused(review(rt, { ...ask, prompt: "Review add." }));
+  assert.equal(s.transport.sent.length, sent + 1);
+});
+
+/** Ann's CLI with a software key at a terminal (Linux, SSH), and a request from Bo that waits for her answer. */
+async function waitingForAnn(): Promise<{ id: string; server: FakeRelayServer; terminal: (string | null | (() => Promise<string>))[]; shown: string[]; s: Setup;
+  run(argv: string[], wire?: RelayWire): Promise<number> }> {
+  const s = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
+  const { server, workspaceHome } = signedIn();
+  // A line typed at the terminal, or something that happens while the approval is on the screen and then the line.
+  const terminal: (string | null | (() => Promise<string>))[] = [], shown: string[] = [];
+  const typed = async (): Promise<string | null> => { const next = terminal.shift() ?? null; return typeof next === "function" ? next() : next; };
+  const helper = ttySoftwareHelper({
+    keyPath: path.join(s.home, "v3", "confirm", "software.key"), env: {}, generateCode: () => "K7M-4QP",
+    openTty: () => ({ isTTY: true, write: text => { shown.push(text); }, readLine: typed, close: () => {} }),
+  });
+  const run = (argv: string[], wire: RelayWire = server.wire("d_ann")) => v3Command(argv, s.env, {
+    helper, transport: s.transport, out: text => { s.out.push(text); }, err: text => { s.err.push(text); }, health: async () => null, workspaceHome, relayWire: wire,
+  });
+  terminal.push("always K7M-4QP", "synthetic passphrase");
+  assert.equal(await run(["on"]), 0, s.err.join("\n"));
+  server.browser("u_ann").confirmKey(/code ([A-Z]{4}-[A-Z]{4})\./.exec(s.out.at(-1)!)![1]);
+  assert.equal(await run(["on"]), 0, s.err.join("\n"));
+
+  server.addDevice("d_bo", "u_bo", ["ws_team"]);
+  server.browser("u_bo").setAccount("ws_team", { opted_in: true });
+  server.browser("u_bo").createRule("ws_team", "u_ann", "send", ["message"]);
+  const words = "Can you look at the retry loop?";
+  const sent = await server.wire("d_bo").call("POST", "/api/v2/v3/relay/requests", {
+    workspace_id: "ws_team", correlation_id: "rq_bo_1", recipient_id: "u_ann", action: "message", expires_at: Date.now() + 3_600_000,
+    digest: createHash("sha256").update(words).digest("hex"), bytes: Buffer.byteLength(words), summary: "About the retry loop",
+  });
+  const id = (sent.json as { id: string }).id;
+  // The background service takes the request in. It has no terminal, so nobody answers there.
+  const rt = createRuntime({ env: s.env, helper: softwareHelper(Date.now), transport: s.transport, notify: () => {} });
+  const relay = openRelay({ ...rt, helper: { ...rt.helper, decide: async () => ({ status: "unavailable" }) } } as typeof rt, server.wire("d_ann"),
+    { server: "https://align.test", workspaces: () => [{ id: "ws_team", name: "Team" }] });
+  await pollOnce(relay);
+  assert.equal(server.handoff(id)!.state, "pending_consent");
+  return { id, server, terminal, shown, s, run };
+}
+
+test("`align approve` signs a received request with a software key, and the server's own check takes what was signed", async () => {
+  const w = await waitingForAnn();
+  w.terminal.push("once K7M-4QP", "synthetic passphrase");
+  assert.equal(await w.run(["approve", w.id]), 0, w.s.err.join("\n"));
+  assert.equal(w.server.handoff(w.id)!.state, "accepted");
+  assert.match(w.s.out.at(-1)!, /Accepted\. Waiting for their computer to deliver it\./);
+});
+
+test("`align approve` prints why the server refused an approval and ends with an error", async () => {
+  const w = await waitingForAnn();
+  const base = w.server.wire("d_ann");
+  const refuse = (status: number, code: string, message: string): RelayWire => ({
+    call: async (method, at, body) => method === "POST" && at.includes("/requests/") ? { status, json: { error: code, message } } : base.call(method, at, body),
+  });
+  w.terminal.push("once K7M-4QP", "synthetic passphrase");
+  assert.equal(await w.run(["approve", w.id], refuse(403, "decision_invalid", "That approval could not be verified.")), 1);
+  assert.match(w.s.err.at(-1)!, /^align: That approval could not be verified\. The request is still waiting: run `align approve ho_/);
+  w.terminal.push("once K7M-4QP", "synthetic passphrase");
+  assert.equal(await w.run(["approve", w.id], refuse(503, "unavailable", "Down.")), 1);
+  assert.match(w.s.err.at(-1)!, /^align: The Align server could not be reached/);
+  // Nobody answering is an error too. Closing the window is an answer: it leaves the request waiting.
+  w.terminal.push("once 000-000", "once 000-000", "cancel");
+  assert.equal(await w.run(["approve", w.id]), 0);
+  assert.match(w.s.out.at(-1)!, /Waiting for your approval/);
+  assert.equal(w.server.handoff(w.id)!.state, "pending_consent");
+});
+
+test("an answer to a request that ended while the approval was open says how it ended, and does not send the person back to it", async () => {
+  /** Ann answers with `line` after `meanwhile` happened. Returns what the command said. */
+  const late = async (line: string, meanwhile: (w: Awaited<ReturnType<typeof waitingForAnn>>) => Promise<unknown>) => {
+    const w = await waitingForAnn();
+    w.terminal.push(async () => { await meanwhile(w); return line; }, "synthetic passphrase");
+    const code = await w.run(["approve", w.id]);
+    return { w, code, said: code === 0 ? w.s.out.at(-1)! : w.s.err.at(-1)! };
+  };
+  const over = (how: string): string => `align: The request no longer waits for an answer. ${how}`;
+  const takenBack = async (w: Awaited<ReturnType<typeof waitingForAnn>>): Promise<void> => {
+    const done = await w.server.wire("d_bo").call("POST", `/api/v2/v3/relay/requests/${w.id}`, { workspace_id: "ws_team", decision: "withdraw" });
+    assert.equal(done.status, 200, JSON.stringify(done.json));
+  };
+
+  const once = await late("once K7M-4QP", takenBack);
+  assert.deepEqual([once.code, once.said], [1, over("They withdrew it.")]);
+  assert.equal(once.w.server.handoff(once.w.id)!.state, "withdrawn");
+  const always = await late("always K7M-4QP", takenBack);
+  assert.deepEqual([always.code, always.said], [1, over("They withdrew it. Your permission is saved for later requests.")]);
+  assert.equal(always.w.server.liveRules("u_ann").length, 1);
+  const closed = await late("cancel", takenBack);
+  assert.deepEqual([closed.code, closed.said], [0, `${closed.w.id}: They withdrew it.`]);
+
+  // Answered in another terminal: the request goes on its way, and the second answer is told so.
+  const twice = await late("once K7M-4QP", w => {
+    w.terminal.unshift("once K7M-4QP", "synthetic passphrase");
+    return w.run(["approve", w.id]);
+  });
+  assert.equal(twice.code, 1);
+  assert.equal(twice.said, over("Accepted. Waiting for their computer to deliver it."));
+  assert.equal(twice.w.server.handoff(twice.w.id)!.state, "accepted");
+
+  // `align off` in another terminal declined it.
+  const off = await late("once K7M-4QP", w => w.run(["off"]));
+  assert.deepEqual([off.code, off.said], [1, over("Declined when Align was turned off on your computer.")]);
+  // Paused, nothing can be asked, and nothing is claimed about the request.
+  const paused = await late("once K7M-4QP", w => w.run(["pause"]));
+  assert.deepEqual([paused.code, paused.said], [1, `align: Requests are paused for one of the two people. Run \`align resume\`, then \`align approve ${paused.w.id}\` if the request is still waiting.`]);
+  assert.equal(paused.w.server.handoff(paused.w.id)!.state, "pending_consent");
+  // The server went away with the answer.
+  const away = await late("once K7M-4QP", async w => { w.server.unreachable = true; });
+  assert.equal(away.code, 1);
+  assert.match(away.said, /could not be reached, so nothing was sent\. Align could not check whether the request is still waiting\. Run `align approve ho_[a-f0-9]+` again later\.$/);
 });
 
 test("`align on` without a sign-in, with --no-requests, or with a server that does not offer requests still turns Align on", async () => {
   const plain = setup({ ALIGN_OPENAI_API_KEY: SYNTHETIC_KEY });
   assert.equal(await plain.run("on"), 0);
-  assert.match(plain.out.at(-1)!, /Requests between people: off\. `align on` turns them on once this Mac is signed in with `align login`\./);
+  assert.match(plain.out.at(-1)!, /Requests between people: off\. `align on` turns them on once this computer is signed in with `align login`\./);
   assert.equal(readRelayLink(path.join(plain.home, "v3")), null);
 
   const { server, workspaceHome } = signedIn();
@@ -815,6 +1242,7 @@ test("authority-widening and destructive v3 commands require a person at an inte
     ["approve", "rq_synthetic"],
     ["drafts", "bo@example.invalid", "on"],
     ["off", "--forget-keys"],
+    ["inbox", "ho_synthetic"],
   ];
   for (const argv of blocked) {
     assert.equal(await runAs(false, ...argv), 1, argv.join(" "));

@@ -508,13 +508,40 @@ function unnamedShapeCases(rng: Rng): PlantedCase[] {
   return cases;
 }
 
+/** A secret beside its name, with no `:` or `=` between them. */
+function besideShapeCases(rng: Rng): PlantedCase[] {
+  const cases: PlantedCase[] = [];
+  const add = (id: string, wrap: (value: string) => string): void => {
+    for (const [k, p] of [mixed(rng, 18), j(pick(rng, UPPER, 1), pick(rng, LOWER, 6), pick(rng, DIGITS, 4))].entries()) {
+      cases.push({ id: `beside-${id}-${k}`, group: "assignment", kinds: ["assignment"], fragment: wrap(p), secrets: [p] });
+    }
+  };
+  add("define", (p) => `define('DB_PASSWORD', '${p}');`);
+  add("getenv", (p) => `os.getenv("DB_PASSWORD", "${p}")`);
+  add("nullish", (p) => `process.env.DB_PASSWORD ?? "${p}"`);
+  add("shell-default", (p) => j("$", `{DB_PASSWORD:-${p}}`));
+  add("name-value", (p) => `{"name":"DB_PASSWORD","value":"${p}"}`);
+  add("setter", (p) => `ds.setPassword("${p}");`);
+  add("builder", (p) => `.password("${p}")`);
+  add("pair", (p) => `auth=("admin", "${p}")`);
+  add("sql-user", (p) => `CREATE USER app WITH PASSWORD '${p}';`);
+  add("identified", (p) => `CREATE USER app IDENTIFIED BY '${p}';`);
+  add("oracle", (p) => `jdbc:oracle:thin:scott/${p}@//db:1521/x`);
+  add("mongosh", (p) => `mongosh -u admin -p ${p} db`);
+  add("sqlcmd", (p) => `sqlcmd -S db -U sa -P ${p}`);
+  add("passin", (p) => `openssl rsa -passin pass:${p} -in key.pem`);
+  add("securestring", (p) => `ConvertTo-SecureString "${p}" -AsPlainText -Force`);
+  add("typed", (p) => `cy.get("#password").type("${p}")`);
+  return cases;
+}
+
 /** The whole corpus, in a fixed order. The same seed always gives the same cases. */
 export function plantedCorpus(seed = 0x5eed_c0de): PlantedCase[] {
   const rng = seeded(seed);
   return [
     ...providerCases(rng), ...privateKeyCases(rng), ...jwtCases(rng), ...assignmentCases(rng), ...urlCases(rng),
     ...connectionCases(rng), ...authorizationCases(rng), ...emailCases(rng), ...entropyCases(rng), ...configShapeCases(rng),
-    ...unnamedShapeCases(rng),
+    ...unnamedShapeCases(rng), ...besideShapeCases(rng),
   ];
 }
 

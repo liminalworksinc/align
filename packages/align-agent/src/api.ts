@@ -90,7 +90,7 @@ export function signedOutWords(reason: string | undefined): string {
   if (reason === "signed_out_everywhere") return "you signed out everywhere on the web and chose to unpair your devices too";
   if (reason === "refresh_reuse") return "the server revoked this device because one of its old sign-in tokens was used again (a copied or restored Align folder, say)";
   if (reason === "invalid_grant" || reason === "access rejected" || reason === "revoked") {
-    return "this device was unpaired on the web (Devices page, or signing out everywhere), its account was deleted, or its sign-in expired";
+    return "this device was unpaired on the web (Devices page, or signing out everywhere), its account was deleted, its sign-in expired, or the server was restored from a backup";
   }
   if (reason === "device key missing") return "this machine's device key is missing";
   return reason;
@@ -112,8 +112,9 @@ export interface Resp {
 
 const TIMEOUT_MS = 15_000;
 
-/** The first time, in this process since the last reset, the server could not be reached or answered 5xx. The sync
- *  pass reports it (`align sync`, `align status`, `logs/align.log`), so an unreachable server is never silent. */
+/** The first time, in this process since the last reset, the server could not be reached, answered 5xx, or its answer
+ *  could not be read. The sync pass reports it (`align sync`, `align status`, `logs/align.log`), so an unreachable server
+ *  is never silent. */
 let trouble: string | null = null;
 
 export function resetServerTrouble(): void {
@@ -182,7 +183,7 @@ export async function rawRequest(base: string, method: string, path: string, opt
   // The Date header has whole seconds: the server's time lies within the second it names, read at mid-request.
   const date = Date.parse(res.headers.get("date") || "");
   const clockOffsetMs = Number.isNaN(date) ? null : date + 500 - Math.round((t0 + Date.now()) / 2);
-  const text = await res.text().catch(() => "");
+  const text = await res.text().catch(() => null);
   let json: any = null, jsonParsed = false;
   if (text) {
     try {
@@ -191,6 +192,8 @@ export async function rawRequest(base: string, method: string, path: string, opt
       json = null;
     }
   }
+  // Cut off, or another page in its place (a hotel's, a gateway's).
+  if (res.ok && text !== "" && !jsonParsed) trouble ??= `the answer of the Align server at ${server} could not be read`;
   return { status: res.status, json, jsonParsed, headers: res.headers, clockOffsetMs };
 }
 
@@ -445,9 +448,16 @@ export async function refreshIfNeeded(ctx: Ctx, force = false, pairedOrigin?: st
       markSignedOut(ctx.home, "device key missing", c.device_id);
       throw new SignedOut("device key missing");
     }
+    // The tokens another process saved while this one was paused past the lock's stale mark (a laptop asleep in the
+    // middle of a refresh): they are the live ones, so this refresh neither sends its old token again (the server would
+    // take that for a copy) nor writes over them.
+    const taken = () => {
+      const now = loadCredentials(ctx.home);
+      return now && now.device_id === c.device_id && !now.signed_out && now.refresh_token && now.refresh_token !== c.refresh_token ? now : null;
+    };
     // Each attempt is signed anew. A retry of one that got no answer is signed later than it (`after`): the server lets
-    // a retry of a rotation whose answer was lost through only then (LIM-2441 H7a). A clock_skew retry is not one: it
-    // signs with the server's time, earlier than a clock that runs ahead.
+    // a retry of a rotation whose answer was lost through only then (LIM-2441 H7a), now or at a later pass. A clock_skew
+    // retry is not one: it signs with the server's time, earlier than a clock that runs ahead.
     let sentTs = 0;
     const attempt = (offset: number, after = 0) => {
       sentTs = Math.max(Date.now() + offset, after + 1);
@@ -457,14 +467,15 @@ export async function refreshIfNeeded(ctx: Ctx, force = false, pairedOrigin?: st
     };
     let offset = Number(c.clock_offset_ms) || 0;
     // An answer lost in transit (no answer, or a 200 whose body did not arrive) may have rotated the token on the server:
-    // retried once at once, inside the server's grace, so the device is not signed out for it.
-    const once = async (o: number) => {
+    // retried once at once. When that gets no answer either, the old token stays here and a later pass tries it again.
+    const once = async (o: number): Promise<Resp | null> => {
       let res: Resp;
       const prior = trouble;
       try {
         res = await attempt(o);
       } catch (e) {
         if (!(e instanceof NetworkError)) throw e;
+        if (taken()) return null;
         ctx.log("refresh: no answer from the server; trying once more, signed again");
         const again = await attempt(o, sentTs);
         // Answered the second time: the lost first answer is not the server's trouble for this pass.
@@ -472,12 +483,16 @@ export async function refreshIfNeeded(ctx: Ctx, force = false, pairedOrigin?: st
         return again;
       }
       if (res.status === 200 && !(res.json?.access_token && res.json?.refresh_token)) {
+        if (taken()) return null;
         ctx.log("refresh: the server's answer did not arrive whole; trying once more, signed again");
         return attempt(o, sentTs);
       }
       return res;
     };
     let r = await once(offset);
+    let other = taken();
+    if (other) return other;
+    if (!r) throw new NetworkError("refresh interrupted");
     if (r.status === 400 && r.json?.error === "clock_skew") {
       // This computer's clock is off by more than the server allows. That is not a revocation: keep the tokens, say so,
       // and sign again with the server's time (the server still checks the timestamp against its own clock).
@@ -496,6 +511,9 @@ export async function refreshIfNeeded(ctx: Ctx, force = false, pairedOrigin?: st
         saveCredentials(ctx.home, withClockOffset(c, offset));
       }
       r = await once(offset);
+      other = taken();
+      if (other) return other;
+      if (!r) throw new NetworkError("refresh interrupted");
       if (r.status === 400 && r.json?.error === "clock_skew") throw new ClockSkew(`this computer's clock is ${words} the Align server's; fix the system clock (you are still signed in)`);
     }
     if (r.status === 200 && r.json?.access_token && r.json?.refresh_token) {
@@ -771,8 +789,9 @@ async function revokeOne(ctx: Ctx, p: PendingRevoke): Promise<"revoked" | "alrea
       let r = await refresh(clockOffset(ctx.home));
       if (r.status === 400 && r.json?.error === "clock_skew" && !Number.isNaN(Date.parse(String(r.json?.server_time)))) r = await refresh(Date.parse(String(r.json.server_time)) - Date.now());
       seen.push(`refresh ${r.status}`);
-      if (r.status >= 500) return "pending";
-      if (r.status === 200 && r.json?.access_token) {
+      // An answer cut off on its way is no refusal: the device is still paired, and the next contact asks again.
+      if (r.status >= 500 || (r.status === 200 && !r.json?.access_token)) return "pending";
+      if (r.status === 200) {
         const d = await del(r.json.access_token);
         seen.push(`DELETE ${d.status}`);
         if (d.status >= 500) return "pending";

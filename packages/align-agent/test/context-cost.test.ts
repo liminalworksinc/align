@@ -71,8 +71,8 @@ for (const harness of ["claude-code", "codex"] as const) {
       if (delivery !== "startup") checked(() => start("startup"), "SessionStart", 1);
       budget(80);
       const out = delivery === "prompt" ? checked(prompt, "UserPromptSubmit", 1) : checked(() => start(delivery), "SessionStart", 1);
-      assert.match(out.hookSpecificOutput.additionalContext, /80% of its team budget/);
-      assert.match(out.systemMessage, /80% of its team budget/);
+      assert.match(out.hookSpecificOutput.additionalContext, /\(80%\) of its team budget/);
+      assert.match(out.systemMessage, /\(80%\) of its team budget/);
       assert.equal(checked(prompt, "UserPromptSubmit", 1), null);
       budget(100);
       assert.equal(checked(() => tool("child"), "PreToolUse", 0), null);
@@ -83,13 +83,13 @@ for (const harness of ["claude-code", "codex"] as const) {
       const message = checked(() => tool(), "PreToolUse", 0);
       assert.equal(fs.readFileSync(file, "utf8"), beforeTool, "a message-only tool return preserves complete hook state byte for byte");
       if (harness === "claude-code") {
-        assert.match(message.systemMessage, /100% of its team budget/);
+        assert.match(message.systemMessage, /\(100%\) of its team budget/);
         assert.equal(message.hookSpecificOutput, undefined);
       } else assert.equal(message, null);
       const next = checked(prompt, "UserPromptSubmit", 1);
-      assert.match(next.hookSpecificOutput.additionalContext, /100% of its team budget/);
+      assert.match(next.hookSpecificOutput.additionalContext, /\(100%\) of its team budget/);
       if (harness === "claude-code") assert.equal(next.systemMessage, undefined);
-      else assert.match(next.systemMessage, /100% of its team budget/);
+      else assert.match(next.systemMessage, /\(100%\) of its team budget/);
       assert.equal(checked(() => tool(), "PreToolUse", 0), null);
       for (let i = 0; i < 3; i++) assert.equal(checked(prompt, "UserPromptSubmit", 1), null);
     });
@@ -242,7 +242,7 @@ test("a tool return counts the joined goal delta and sibling note once with a se
   const text = out.hookSpecificOutput.additionalContext as string;
   assert.match(text, /v4/);
   assert.match(text, /after this session last read it/);
-  assert.match(out.systemMessage, /80% of its team budget/);
+  assert.match(out.systemMessage, /\(80%\) of its team budget/);
   assert.equal(state().context_added?.characters, before.characters + text.length);
   assert.equal(state().context_added?.additions, before.additions + 1);
   assert.equal(state().notices_added?.characters, out.systemMessage.length);

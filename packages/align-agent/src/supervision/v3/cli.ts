@@ -11,6 +11,7 @@ import { answerApproval, waitingApprovals } from "./approval-handoff.ts";
 import { requestOptions } from "../endpoint.ts";
 import { ipcEndpoint } from "../platform/ipc.ts";
 import { ensurePrivateDir, writeFileAtomic, writeJsonAtomic } from "../../shared/fsx.ts";
+import { realDir } from "../../shared/rules.ts";
 import { recordSupervisionHome } from "./armed.ts";
 import { dollars, repoFolder, usd } from "./ask.ts";
 import {
@@ -40,10 +41,16 @@ import {
 } from "./provider.ts";
 import type { ReviewProvider } from "./provider.ts";
 import { listTransfers, recordTransfer, summarizeTransfers, transferBytes, updateTransferOutcome } from "./receipts.ts";
-import { openPairedRelay, pairing, readRelayLink, removeRelayLink, writeRelayLink } from "./relay-host.ts";
+import { beginOff, draftTargetFor, finishOff, openPairedRelay, pairing, readRelayEnding, readRelayLink, removeRelayLink, writeRelayLink } from "./relay-host.ts";
+import type { OffOutcome } from "./relay-host.ts";
+import { ALL_ACTIONS } from "./relay-client.ts";
 import type { RelayWire } from "./relay-client.ts";
-import { approve, decline, inbox, outbox, personRules, relayStatus, revokePerson, setDraftBranch, syncPause, turnOff, turnOn, withdraw } from "./relay.ts";
-import type { Relay } from "./relay.ts";
+import {
+  approve, decline, directory, draftAgain, endRulesEverywhere, endServerRules, forgetPersonHere, inbox, inboxPage, outbox, personArg, personRules,
+  relayStatus, requestHere, resolvePerson, revokePerson, serverRules, setDraftBranch, setDraftRepo, settleDenials, settleRules, syncPause, turnOn, withdraw,
+} from "./relay.ts";
+import type { Named, PersonRuleView, Relay } from "./relay.ts";
+import { sanitizeDetail } from "./tty-helper.ts";
 import { directTransport } from "./transport.ts";
 import { currentEnrollment, enroll, listRules, requestDecision, revokeRules } from "./rules.ts";
 import { Runner, hostIsLocal, loadRunnerConfig } from "./runner.ts";
@@ -52,9 +59,10 @@ import type { V3Runtime } from "./runtime.ts";
 import { buildShareCardFromDb } from "./share-card.ts";
 import { repoIdentity } from "./snapshot.ts";
 import { actualUsageMicros, dailyLimitMicros, dayKey, setDailyLimit, spentMicros, standingLimitMicros } from "./spend.ts";
+import { bumpPolicyRev } from "./store.ts";
 import { lastWindow } from "./window-time.ts";
 import type { LastWindow } from "./window-time.ts";
-import { executionTierLabel, limitScope, resumeScope, resumeStatement, standingLimitStatement, turnOnScope, turnOnStatement } from "./statement.ts";
+import { executionTierLabel, limitScope, resumeScope, resumeStatement, standingLimitStatement, turnOnScope, turnOnStatement, unseenNote } from "./statement.ts";
 import { V3Refusal } from "./types.ts";
 import type { Destination, ExecutionTier, HelperPort, ProviderKind, RefusalCode, RepoRuleBinding, RuleRecord, SignedDecision, Transport, V3Config } from "./types.ts";
 
@@ -65,36 +73,42 @@ export const V3_USAGE = `usage: align <command>   (legacy alias: align v3 <comma
      [--no-docker] [--docker] [--skip-image] [--no-requests]
                      turn Align on in <10s (Tier 1 instant mode works without Docker):
                      approval key, provider key, model, and teammate requests when signed in.
-                     Asks you once, in a window on this Mac
+                     Asks you once, in a window or in your terminal
   sandbox setup      pull the digest-pinned sealed container image to enable Tier 2
                      test_command execution (requires Docker, Colima, OrbStack or Rancher)
   sandbox status     show active sandbox tier (patch_worktree vs sealed_container)
   off [--forget-keys]
-                     turn Align off: end every saved permission and stop every container
+                     turn Align off: end every saved permission, also the ones you gave people in
+                     the browser, cancel every open approval and stop every container
   v3 status [--json] provider, model, sandbox tier, limits, spending today, permissions and hook
   pause              stop new requests, running work and containers at once
-  resume             allow new requests again. Asks you in a window on this Mac
+  resume             allow new requests again. Asks you in a window or in your terminal
   sent [--since <hours>h|<days>d] [--conversation <id>] [--json]
                      what was sent off this machine (alias: receipt)
   sent --show <sha256>
                      print the exact bytes of one transfer
   sent --share-card [sha256] [--branch [name]]
                      print a copy-ready, zero-code Markdown PR safety receipt
-  undo [--cwd <dir>] reverse the most recent change Align applied in a repository
+  undo [--cwd <dir>] reverse the newest change Align applied in a repository. Run it again for the
+                     one before it
   permissions [--json]
-                     list saved permissions for repositories and people
+                     list saved permissions for repositories and people, also the ones you gave
+                     people in the browser
   permissions remove <repository folder|name or email> | --person <name or email> | --all
                      end a saved permission for one repository or person, or all of them (alias: revoke)
-  inbox [--json]     requests people sent you, the ones you sent, and who you said yes to
+  inbox [<id>] [--json]
+                     requests people sent you, the ones you sent, and who you said yes to. With
+                     an id, print the text of that request, in your own terminal
   approve [<id>]     answer one approval that is waiting for you. A request a person sent you
-                     (rq_...) shows its approval here. One a coding app is waiting for on Linux
+                     (ho_...) shows its approval here. One a coding app is waiting for on Linux
                      or over SSH (ap_...) is shown and signed in this terminal. Without an id,
                      list the ones waiting for this terminal
   decline <request id> | withdraw <request id>
-                     say no to a request you received, or take back one you sent
-  drafts <name or email> on|off
+                     say no to a request you received, or take back a request or a link you sent
+  drafts <name or email> on [--repo <folder>] | off
                      let change requests from one person be drafted on a new branch without
-                     touching your working files, in a folder shared with their workspace
+                     touching your working files, in a folder shared with their workspace.
+                     --repo says which one, when you share more than one
   limit <dollars>    set the daily spending limit
 `;
 
@@ -243,15 +257,43 @@ function existing(env: NodeJS.ProcessEnv, deps: V3CliDeps): V3Runtime {
   return openRuntime(env, deps);
 }
 
-/** End every person's rule here and on the Align server. */
-async function endPeopleRules(relay: Relay): Promise<void> {
-  const seen = new Set<string>();
-  for (const rule of personRules(relay)) {
-    const key = `${rule.workspace_id}\0${rule.person_id}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    await revokePerson(relay, { workspace: rule.workspace_id, person: rule.person_id });
-  }
+type OnePerson = { readonly workspace: string; readonly person: string };
+/** Everyone this computer has a permission for. Read before its rules end, so the server can still be told about each. */
+function peopleHere(relay: Relay): OnePerson[] {
+  return [...new Map(personRules(relay).map(r => [`${r.workspace_id}\0${r.person_id}`, { workspace: r.workspace_id, person: r.person_id }])).values()];
+}
+
+/**
+ * End every permission for a person on the Align server too, wherever it was given: here, in the browser or on another
+ * computer. Returns how many this computer did not have, and the workspaces where the server did not confirm it.
+ */
+async function endPeopleOnServer(relay: Relay, people: readonly OnePerson[]): Promise<{ ended: number; open: Named[] }> {
+  // On this computer everything ends for everyone first. A server that is slow to answer delays none of it.
+  for (const one of people) forgetPersonHere(relay, one);
+  await settleRules(relay);
+  await settleDenials(relay);
+  return await endRulesEverywhere(relay);
+}
+
+/** The page of each workspace where a person can end by hand what the server did not confirm. */
+const pagesFor = (relay: Relay, open: readonly Named[]): string[] => open.map(w => `    ${w.label}: ${inboxPage(relay, w.id)}`);
+const SIGNED_OUT_PERMISSIONS = "This computer is signed out of Align, so permissions given in the browser were not looked at. " +
+  "They stand until you remove them there, or run `align login` and this command again.";
+
+/**
+ * An `align off` that the Align server did not confirm is finished before a command says how things stand. `open` names
+ * the workspaces where the server has still not confirmed it, and `lines` says so. Both are empty when nothing is left.
+ */
+async function finishEarlierOff(rt: V3Runtime, deps: V3CliDeps): Promise<{
+  readonly finished: boolean; readonly ended: number; readonly open: readonly { id: string; label: string; page: string | null }[]; readonly lines: string[];
+}> {
+  const done = await finishOff(rt, deps.relayWire);
+  const relay = done?.relay, open = done?.open ?? [];
+  return {
+    finished: done !== null && open.length === 0, ended: done?.ended ?? 0,
+    open: open.map(({ id, label }) => ({ id, label, page: relay ? inboxPage(relay, id) : null })),
+    lines: open.length === 0 ? [] : relay ? [NOT_CONFIRMED, ...pagesFor(relay, open)] : [SIGNED_OUT_PERMISSIONS],
+  };
 }
 
 /** The relay for a command, or null when requests between people are not set up here or this Mac is signed out. */
@@ -261,7 +303,7 @@ function relayOf(rt: V3Runtime, deps: V3CliDeps): Relay | null {
 }
 function needRelay(rt: V3Runtime, deps: V3CliDeps): Relay {
   const relay = relayOf(rt, deps);
-  if (!relay) throw new Stop("Requests between people are not set up on this Mac.", "Sign in with `align login`, then run `align on`.");
+  if (!relay) throw new Stop("Requests between people are not set up on this computer.", "Sign in with `align login`, then run `align on`.");
   return relay;
 }
 
@@ -404,8 +446,9 @@ function keyStoragePath(home: string, provider: ProviderKind): string {
 function notApproved(code: RefusalCode, again: string): Stop {
   if (code === "decision_cancelled") return new Stop("You closed the window, so nothing was changed.", `Run \`${again}\` again when you want it.`);
   if (code === "decision_expired") return new Stop("The window was not answered in time, so nothing was changed.", `Run \`${again}\` again and answer within two minutes.`);
+  if (code === "no_terminal") return new Stop("This approval needs a person at a terminal, and there is none here. Nothing was changed.", `Run \`${again}\` yourself in a terminal, outside a coding app.`);
   return new Stop("The approval window could not be shown, or its answer could not be checked. Nothing was changed.",
-    `Check that you are logged in at this Mac's screen, then run \`${again}\` again. If it keeps failing, \`align off --forget-keys\` followed by \`align on\` creates a new approval key.`);
+    `Check that you are logged in at this computer's screen or in a terminal of your own, then run \`${again}\` again. If it keeps failing, \`align off --forget-keys\` followed by \`align on\` creates a new approval key.`);
 }
 
 async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
@@ -652,19 +695,27 @@ async function on(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: I
 
   // 5. Requests between people, when this Mac is signed in to an Align server. Only the public half of the approval
   // key and this person's choice to take requests go to that server. A failure here never stops the rest.
-  let requests = "Requests between people: off. `align on` turns them on once this Mac is signed in with `align login`.";
+  let requests = "Requests between people: off. `align on` turns them on once this computer is signed in with `align login`.";
   const paired = deps.workspaceHome ? pairing(deps.workspaceHome) : null;
   if (noRequests) {
     removeRelayLink(home);
     requests = "Requests between people: off, as asked.";
   } else if (deps.workspaceHome && paired) {
-    writeRelayLink(home, { workspaceHome: deps.workspaceHome });
     try {
-      const relay = openPairedRelay(rt, { workspaceHome: deps.workspaceHome }, {}, deps.relayWire);
-      const reg = relay ? await turnOn(relay) : null;
-      requests = !reg ? requests
-        : reg.registered ? `Requests between people: on for ${paired.person} at ${paired.server}.`
-        : `Requests between people: one step left. Open ${reg.url} in your browser and confirm the code ${reg.code}. That registers this Mac's approval key with your account.`;
+      // What the last `align off` could not end on the server ends first. Else it would be in force again.
+      const before = await finishEarlierOff(rt, deps);
+      if (before.open.length) {
+        requests = ["Requests between people: still off. The Align server has not confirmed what `align off` ended, so turning them on now could bring it back.",
+          "  Run `align on` again later, or end it in your browser first, with Turn requests off and with Remove under Always allowed:",
+          ...before.open.map(w => `    ${w.label}: ${w.page}`)].join("\n");
+      } else {
+        writeRelayLink(home, { workspaceHome: deps.workspaceHome });
+        const relay = openPairedRelay(rt, { workspaceHome: deps.workspaceHome }, {}, deps.relayWire);
+        const reg = relay ? await turnOn(relay) : null;
+        requests = !reg ? requests
+          : reg.registered ? `Requests between people: on for ${paired.person} at ${paired.server}.`
+          : `Requests between people: one step left. Open ${reg.url} in your browser and confirm the code ${reg.code}. That registers this computer's approval key with your account.`;
+      }
     } catch (err) {
       // Nothing is left behind that would make the daemon keep asking a server that does not offer this.
       removeRelayLink(home);
@@ -807,46 +858,33 @@ async function off(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: 
     return 0;
   }
   const rt = openRuntime(env, deps);
-  // Snapshot people rules before local teardown so remote revocations still know every person to revoke, then
-  // immediately cut local authority before any network call: remove the switch, revoke local rules, stop containers
-  // and remove the relay link first.
-  let relay: Relay | null = null;
-  const peopleToRevoke: { workspace: string; person: string }[] = [];
-  try {
-    relay = relayOf(rt, deps);
-    if (relay) {
-      const seen = new Set<string>();
-      for (const rule of personRules(relay)) {
-        const key = `${rule.workspace_id}\0${rule.person_id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        peopleToRevoke.push({ workspace: rule.workspace_id, person: rule.person_id });
-      }
-    }
-  } catch { /* best-effort snapshot before local teardown */ }
+  // Everything on this computer ends first, and what the server has to end is written down, before any network call:
+  // the switch, the rules, the containers and the relay link.
+  let ended = listRules(rt.db).length;
   fs.rmSync(marker, { force: true });
-  const ended = revokeRules(rt.db, {}, "v3_off", rt.cfg.now());
+  beginOff(home);
+  revokeRules(rt.db, {}, "v3_off", rt.cfg.now());
+  // An approval that is open right now ends too, also when there was no permission to end.
+  bumpPolicyRev(rt.db);
   const runnerConfig = loadRunnerConfig(home, env);
   const stopped = runnerConfig ? new Runner(runnerConfig).stopAll() : { confirmed: true, remaining: [] };
-  removeRelayLink(home);
   if (forget) {
     fs.rmSync(path.join(home, "openai.key"), { force: true });
     fs.rmSync(path.join(home, "keys"), { recursive: true, force: true });
     fs.rmSync(path.join(home, "confirm"), { recursive: true, force: true });
     rt.db.prepare("UPDATE v3_enrollment SET revoked_at = ? WHERE revoked_at IS NULL").run(rt.cfg.now());
   }
-  // Best-effort remote server revocations and opt-out after all local authority is already gone.
-  let people = "";
-  if (relay) {
-    try {
-      for (const { workspace, person } of peopleToRevoke) {
-        await revokePerson(relay, { workspace, person });
-      }
-      await turnOff(relay);
-      people = "  Requests between people are off, and each person's saved permission was ended on the Align server too.";
-    } catch { people = "  Requests between people are off here. The Align server could not be told, so check the Requests page in your browser."; }
+  const lines = ["Align is off."];
+  const people: string[] = [];
+  if (readRelayEnding(home)) {
+    // Said before the server is asked, which can take a while.
+    io.out("Align is off on this computer. The Align server is told now.");
+    lines.length = 0;
+    const done = await finishOff(rt, deps.relayWire).catch(() => null);
+    ended += done?.ended ?? 0;
+    people.push(...offLines(done, readRelayEnding(home) !== null));
   }
-  const lines = ["Align is off.", `  Saved permissions ended: ${ended}`, ...(people ? [people] : [])];
+  lines.push(`  Saved permissions ended: ${ended}`, ...people);
   lines.push(stopped.confirmed ? "  No container is running." : `  A container stop could not be confirmed${stopped.remaining.length ? ` (${stopped.remaining.join(", ")})` : ""}. Run \`align pause\` once your container runtime is running.`);
   if (forget) {
     lines.push("  The stored provider keys and the approval key were deleted.");
@@ -854,6 +892,22 @@ async function off(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: 
   lines.push("  The record of what was sent is kept. `align sent` shows it.");
   io.out(lines.join("\n"));
   return stopped.confirmed ? 0 : 1;
+}
+
+/** What `align off` says about requests between people. */
+function offLines(done: OffOutcome | null, left: boolean): string[] {
+  if (done && !done.relay) return [`  ${SIGNED_OUT_PERMISSIONS}`];
+  const counts = [
+    ...(done?.declined ? [`${done.declined} sent to you ${done.declined === 1 ? "was" : "were"} declined`] : []),
+    ...(done?.withdrawn ? [`${done.withdrawn} you sent ${done.withdrawn === 1 ? "was" : "were"} withdrawn`] : []),
+  ];
+  const closed = counts.length ? [`  Requests that were still open ended with it: ${counts.join(", and ")}.`] : [];
+  if (!left) return ["  Requests between people are off, and each person's saved permission was ended on the Align server too.", ...closed];
+  const open = done?.open ?? [];
+  const what = [...(open.some(w => w.requests) ? ["requests to you"] : []), ...(open.some(w => w.rules) ? ["permissions you gave for a person"] : [])];
+  return [`  Requests between people are off on this computer. The Align server did not confirm all of it, so ${what.join(" and ") || "requests to you and permissions you gave for a person"} may still be open there.`,
+    "  Align asks it again while its service runs, and each time you run `align off`. You can also end them in your browser, with Turn requests off and with Remove under Always allowed:",
+    ...(done?.relay ? pagesFor(done.relay, open) : []), ...closed];
 }
 
 /** Tell the Align server about a pause or a resume now, so held requests do not wait for the daemon's next poll. */
@@ -888,7 +942,7 @@ async function resumeCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3Cli
   // at the Mac, and the approval is signed for this pause only.
   const decided = await requestDecision(rt.db, rt.cfg, rt.helper, { kind: "resume", statement: resumeStatement(), scope: { what: resumeScope({ since }), item: null } });
   if (typeof decided === "string") {
-    if (decided === "not_enrolled") throw new Stop("Touch ID approval is not set up on this Mac yet.", "Run `align on`, then `align resume`.");
+    if (decided === "not_enrolled") throw new Stop("No approval key is set up on this computer yet.", "Run `align on`, then `align resume`.");
     throw notApproved(decided, "align resume");
   }
   if (!resume(rt.cfg, since)) throw new Stop("Align was paused again while the window was open, so it stays paused.", "Run `align resume` again.");
@@ -983,7 +1037,8 @@ async function status(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
     ...hookLines(health, report.on, report.hook_installed).map(line => `  ${line}`),
     report.requests
       ? `  Requests between people: ${report.requests.unread} unread, ${report.requests.waiting_for_you} waiting for you, ${report.requests.in_flight} on their way, ${report.requests.held} held. \`align inbox\` lists them.`
-      : "  Requests between people: not set up on this Mac.",
+      : readRelayEnding(home) ? "  Requests between people: off on this computer. The Align server has not confirmed yet that they ended there. Run `align off` again."
+      : "  Requests between people: not set up on this computer.",
     ...(report.last_window ? [`  ${windowLine(report.last_window)}`] : []),
     rules.length ? "  Saved permissions:" : "  Saved permissions: none. The first request in a repository shows the approval window.",
     ...rules.map(rule => rule.kind === "repository"
@@ -1042,7 +1097,8 @@ function receipt(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io
     if (!/^[a-f0-9]{64}$/.test(show)) throw new Stop("--show takes the 64-character sha256 of one transfer.", "Copy it from `align sent`.", 2);
     const bytes = transferBytes(rt.cfg.home, show);
     if (!bytes) throw new Stop("Those bytes are not stored. They are kept for 30 days.", "Run `align sent` to list what is stored.");
-    io.out(bytes.toString("utf8"));
+    // The stored bytes and nothing after them, so that a saved copy has the SHA-256 of the receipt.
+    if (deps.out) deps.out(bytes.toString("utf8")); else process.stdout.write(bytes);
     return 0;
   }
   let sinceTs = rt.cfg.now() - 24 * 60 * 60_000;
@@ -1095,19 +1151,57 @@ function undoCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io
   return 0;
 }
 
-/** The one person a name, email address or id points to among the people this Mac has a saved permission for. */
-function personNamed(relay: Relay, wanted: string): { workspace: string; person: string; label: string } {
+interface KnownPerson { readonly person: string; readonly label: string; readonly rules: readonly PersonRuleView[]; readonly unread: readonly Named[] }
+/**
+ * The one person a name, email address or id points to among the people you have a saved permission for, on this
+ * computer or on the Align server. `unread` names the workspaces whose list on the server could not be read. With
+ * nobody there the command ends, or with `orNull` the caller looks further.
+ */
+async function personNamed(relay: Relay, wanted: string): Promise<KnownPerson>;
+async function personNamed(relay: Relay, wanted: string, orNull: boolean): Promise<KnownPerson | null>;
+async function personNamed(relay: Relay, wanted: string, orNull = false): Promise<KnownPerson | null> {
   const key = wanted.trim().toLowerCase();
-  const found = new Map<string, { workspace: string; person: string; label: string }>();
-  for (const rule of personRules(relay)) {
+  const there = await serverRules(relay);
+  const rules = [...personRules(relay), ...there.rules].filter((rule) => {
     const label = rule.person.toLowerCase();
-    if (rule.person_id === wanted.trim() || label === key || label.startsWith(`${key} (`) || label.endsWith(`(${key})`)) {
-      found.set(`${rule.workspace_id}\0${rule.person_id}`, { workspace: rule.workspace_id, person: rule.person_id, label: rule.person });
-    }
+    return rule.person_id === wanted.trim() || label === key || label.startsWith(`${key} (`) || label.endsWith(`(${key})`);
+  });
+  if (rules.length > 0 && rules.every(r => r.person_id === rules[0].person_id)) {
+    return { person: rules[0].person_id, label: rules[0].person, rules, unread: there.unread };
   }
-  if (found.size === 1) return [...found.values()][0];
-  throw new Stop(found.size === 0 ? "You have no saved permission for a person with that name or address." : "More than one person matches that name.",
-    "Run `align permissions` to see who you said yes to.");
+  if (rules.length > 0) throw new Stop("More than one person matches that name.", "Use the email address that `align permissions` shows.");
+  if (orNull) return null;
+  throw new Stop(there.unread.length === 0 ? "You have no saved permission for a person with that name or address."
+    : "This computer has no saved permission for a person with that name or address, and the Align server did not answer.",
+  "Run `align permissions` to see who you said yes to.");
+}
+
+/**
+ * The one member of your workspaces that a name, email address or id points to, and where. For someone you have no
+ * saved permission for, such as a person whose request you accepted once.
+ */
+async function memberNamed(relay: Relay, wanted: string): Promise<{ person: string; label: string; workspaces: string[] }> {
+  const found: { one: Named; workspace: string }[] = [];
+  let why: unknown = new Stop("This computer is not paired with a workspace.", "Run `align status`.");
+  for (const { id } of relay.options.workspaces()) {
+    try { found.push({ one: resolvePerson(await directory(relay, id), wanted), workspace: id }); } catch (error) { why = error; }
+  }
+  if (found.length === 0) throw why;
+  if (found.some(f => f.one.id !== found[0].one.id)) throw new Stop("More than one person matches that name.", "Use their email address.");
+  return { person: found[0].one.id, label: found[0].one.label, workspaces: found.map(f => f.workspace) };
+}
+
+/**
+ * The repositories with a saved permission that a folder stands for: the one that is there now, and those that
+ * `align permissions` lists under this folder although it was deleted or now holds another one. Null when there is none.
+ */
+function repositoriesAt(rt: V3Runtime, folder: string): string[] | null {
+  const asked = path.resolve(folder);
+  const named = new Set([asked, realDir(asked), path.join(realDir(path.dirname(asked)), path.basename(asked))]);
+  let now: string | null = null;
+  try { now = repoIdentity(folder).repoId; } catch { /* nothing is there, or no repository */ }
+  const found = listRules(rt.db).filter(r => r.kind === "repo" && (r.subject === now || named.has(repoFolder(rt.db, r.subject) ?? "")));
+  return found.length ? [...new Set(found.map(r => r.subject))] : null;
 }
 
 async function revoke(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
@@ -1119,25 +1213,76 @@ async function revoke(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, i
     throw new Stop("Name one repository folder, or pass --person <name or email>, or pass --all.", "Run `align permissions` to see your saved permissions.", 2);
   }
   const rt = existing(env, deps);
+  const repositories = target === undefined ? null : repositoriesAt(rt, target);
+  // Only a repository on this computer has nothing to do with the server.
+  const before = repositories || (target !== undefined && fs.existsSync(target)) ? null : await finishEarlierOff(rt, deps);
   if (person !== undefined) {
+    if (before?.lines.length) { io.out(before.lines.join("\n")); return 1; }
+    if (before?.finished) { io.out("`align off` ended every saved permission, and the Align server has confirmed it now."); return 0; }
     const relay = needRelay(rt, deps);
-    const who = personNamed(relay, person);
-    const count = await revokePerson(relay, { workspace: who.workspace, person: who.person });
-    io.out(`Ended ${count} saved ${count === 1 ? "permission" : "permissions"} for ${who.label}. The next request to or from them shows the approval window.`);
+    const who = await personNamed(relay, person);
+    const open = new Map(who.unread.map(w => [w.id, w]));
+    let count = 0;
+    for (const [id, label] of new Map(who.rules.map(r => [r.workspace_id, r.workspace]))) {
+      count += await revokePerson(relay, { workspace: id, person: who.person });
+      const there = await endServerRules(relay, id, who.person);
+      count += there.ended;
+      if (!there.confirmed) open.set(id, { id, label });
+    }
+    const ended = `Ended ${count} saved ${count === 1 ? "permission" : "permissions"} for ${who.label}`;
+    if (open.size === 0) { io.out(`${ended}. The next request to or from them shows the approval window.`); return 0; }
+    io.out([`${ended} on this computer. ${NOT_CONFIRMED}`, ...pagesFor(relay, [...open.values()])].join("\n"));
+    return 1;
+  }
+  if (!all) {
+    let ended = 0;
+    for (const subject of repositories ?? [repoIdentity(target!).repoId]) {
+      ended += revokeRules(rt.db, { kind: "repo", subject }, "revoked_by_person", rt.cfg.now());
+    }
+    io.out(ended === 0 ? "There was no saved permission to end." : endedText(ended));
     return 0;
   }
-  let people = 0;
-  if (all) {
-    // People's rules are ended on the Align server too. Unreachable, they still end here, which is what stops a send.
+  // Everything ends on this computer first, which is what stops a send, and then on the Align server.
+  let relay: Relay | null = null;
+  let people: OnePerson[] = [];
+  try {
+    relay = relayOf(rt, deps);
+    if (relay) people = peopleHere(relay);
+  } catch { /* the local rules still end below */ }
+  let ended = listRules(rt.db).length + before!.ended;
+  revokeRules(rt.db, {}, "revoked_by_person", rt.cfg.now());
+  const lines = [...before!.lines];
+  let open: Named[] = [];
+  if (relay) {
+    open = relay.options.workspaces().map(w => ({ id: w.id, label: w.name }));
     try {
-      const relay = relayOf(rt, deps);
-      if (relay) { people = personRules(relay).length; await endPeopleRules(relay); }
-    } catch { people = 0; }
-  }
-  const ended = people + (all ? revokeRules(rt.db, {}, "revoked_by_person", rt.cfg.now())
-    : revokeRules(rt.db, { kind: "repo", subject: repoIdentity(target!).repoId }, "revoked_by_person", rt.cfg.now()));
-  io.out(ended === 0 ? "There was no saved permission to end." : `Ended ${ended} saved ${ended === 1 ? "permission" : "permissions"}. Work in progress under ${ended === 1 ? "it" : "them"} is discarded, and the next request shows the approval window.`);
-  return 0;
+      const there = await endPeopleOnServer(relay, people);
+      ended += there.ended;
+      open = there.open;
+    } catch { /* what the server did not confirm is named below */ }
+    if (open.length) lines.push(NOT_CONFIRMED, ...pagesFor(relay, open));
+  } else if (readRelayLink(rt.cfg.home)) lines.push(SIGNED_OUT_PERMISSIONS);
+  io.out([ended === 0 ? `There was no saved permission to end${lines.length ? " on this computer" : ""}.` : endedText(ended), ...lines].join("\n"));
+  return lines.length ? 1 : 0;
+}
+const NOT_CONFIRMED = "The Align server did not confirm that nothing is left there, so a permission given in the browser may still stand. " +
+  "Run this command again, or use Remove under Always allowed:";
+const endedText = (n: number): string => `Ended ${n} saved ${n === 1 ? "permission" : "permissions"}. ` +
+  `Work in progress under ${n === 1 ? "it" : "them"} is discarded, and the next request shows the approval window.`;
+
+const GIVEN: Record<PersonRuleView["given"], string> = {
+  here: "",
+  browser: ", given in the browser",
+  elsewhere: ", given on another computer or before this one was set up again",
+  ended_here: ", ended on this computer, which the Align server has not confirmed yet",
+};
+/** One permission for a person, on one line. */
+function personLine(p: PersonRuleView): string {
+  const drafts = !p.draft_branch ? "" : p.given === "here"
+    ? ", and their change requests are drafted on a new branch without touching your working files"
+    : `. Their change requests are not drafted here until you run \`align drafts ${personArg(p.person)} on\``;
+  return `  ${p.person} in ${p.workspace}: ${p.direction === "send" ? "you may send to them" : "they may send to you"} (${p.actions.join(", ")})` +
+    `${GIVEN[p.given]}${p.registered ? "" : ", not yet registered with the server"}${drafts}`;
 }
 
 async function permissionsCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
@@ -1145,23 +1290,32 @@ async function permissionsCommand(args: string[], env: NodeJS.ProcessEnv, deps: 
     const rest = args.slice(1);
     if (rest.length === 1 && !rest[0].startsWith("--") && !fs.existsSync(rest[0])) {
       const rt = existing(env, deps);
-      const relay = relayOf(rt, deps);
-      if (relay) return await revoke(["--person", rest[0]], env, deps, io);
+      if (!repositoriesAt(rt, rest[0]) && (relayOf(rt, deps) || readRelayEnding(rt.cfg.home))) return await revoke(["--person", rest[0]], env, deps, io);
     }
     return await revoke(rest, env, deps, io);
   }
   const json = flag(args, "--json");
   noMore(args);
   const rt = existing(env, deps);
+  const before = await finishEarlierOff(rt, deps);
   const repoPermissions = listRules(rt.db).filter(r => r.kind === "repo").map(rule => describeRule(rt, rule));
   const relay = (() => { try { return relayOf(rt, deps); } catch { return null; } })();
-  const people = relay ? personRules(relay) : [];
+  // The server first: reading it also ends here what was removed in the browser.
+  const there = relay ? await serverRules(relay) : { rules: [], unread: [] };
+  const people = relay ? [...personRules(relay), ...there.rules] : [];
   if (json) {
-    io.out(JSON.stringify({ repositories: repoPermissions, people }));
+    io.out(JSON.stringify({ repositories: repoPermissions, people,
+      not_read: [...before.open, ...there.unread.map(w => ({ ...w, page: inboxPage(relay!, w.id) }))]
+        .map(w => ({ workspace_id: w.id, workspace: w.label, page: w.page })) }));
     return 0;
   }
+  const missing = relay && there.unread.length
+    ? ["The Align server did not answer, so permissions given in the browser are not listed for:", ...pagesFor(relay, there.unread)]
+    : !relay && readRelayLink(rt.cfg.home) ? [SIGNED_OUT_PERMISSIONS] : before.lines;
+  if (before.ended) io.out(`${before.ended} saved ${before.ended === 1 ? "permission was" : "permissions were"} left on the Align server when \`align off\` ran. The server has ended ${before.ended === 1 ? "it" : "them"} now.`);
   if (!repoPermissions.length && !people.length) {
-    io.out("No saved permissions yet. The first request in a repository or with a person shows the approval window.");
+    io.out([missing.length ? "No saved permissions on this computer."
+      : "No saved permissions yet. The first request in a repository or with a person shows the approval window.", ...missing].join("\n"));
     return 0;
   }
   const lines: string[] = [];
@@ -1172,34 +1326,60 @@ async function permissionsCommand(args: string[], env: NodeJS.ProcessEnv, deps: 
     }
   }
   if (people.length) {
-    lines.push("People:");
-    for (const p of people) {
-      lines.push(`  ${p.person} in ${p.workspace}: ${p.direction === "send" ? "you may send to them" : "they may send to you"} (${p.actions.join(", ")})` +
-        `${p.draft_branch ? ", and their change requests are drafted on a new branch without touching your working files" : ""}${p.registered ? "" : ", not yet registered with the server"}`);
-    }
+    lines.push("People:", ...people.map(personLine));
   }
-  lines.push("Run `align permissions remove <folder|person>` or `align permissions remove --all` to end a saved permission.");
+  lines.push(...missing, "Run `align permissions remove <folder|person>` or `align permissions remove --all` to end a saved permission.");
   io.out(lines.join("\n"));
   return 0;
 }
 
 // ---- requests between people ---------------------------------------------------------------------------------------
 
-function requestsCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): number {
+/** Why nothing new comes to this computer now, with the command that changes it, or null when the service fetches requests. */
+async function notFetching(rt: V3Runtime, deps: V3CliDeps, so = "nothing new is fetched"): Promise<string | null> {
+  if (rt.paused()) return `Align is paused, so ${so}. Run \`align resume\` to go on.`;
+  const health = await (deps.health ?? (() => daemonHealth(path.dirname(rt.cfg.home))))();
+  return health ? null : `Align is not running on this computer, so ${so}. Start it with \`align supervise up\` and leave it running.`;
+}
+
+/** `align inbox <id>`: the text of one request as it is stored on this computer. */
+function printRequest(relay: Relay, id: string, json: boolean, io: Io, idle: string | null): number {
+  const one = requestHere(relay, id);
+  if (!one) throw new Stop("There is no request with that id on this computer.", idle ?? "Run `align inbox` to list them.");
+  const { entry, title, summary, text } = one;
+  if (text === null) {
+    throw new Stop(`${title}. Its text is not on this computer. ${entry.note}`,
+      `${entry.state === "waiting" ? "Its text comes here after you approve it. " : ""}${idle && ["waiting", "accepted", "ready"].includes(entry.state) ? `${idle} ` : ""}Its summary says: ${sanitizeDetail(summary)}`);
+  }
+  const unseen = unseenNote(text);
+  if (json) io.out(JSON.stringify({ ...entry, summary, text }));
+  else io.out([`${title}, ${entry.bytes} bytes. ${entry.note}${unseen ? ` ${unseen}` : ""}`, `Summary: ${sanitizeDetail(summary)}`, "", sanitizeDetail(text)].join("\n"));
+  return 0;
+}
+
+async function requestsCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
   const json = flag(args, "--json");
+  const id = args.shift();
   noMore(args);
-  const relay = needRelay(existing(env, deps), deps);
+  if (id !== undefined) requirePerson("align inbox <id>", env, deps);
+  const rt = existing(env, deps), relay = needRelay(rt, deps), idle = await notFetching(rt, deps);
+  if (id !== undefined) return printRequest(relay, id, json, io, idle);
   const received = inbox(relay), sent = outbox(relay), people = personRules(relay);
-  if (json) { io.out(JSON.stringify({ ...relayStatus(relay), received, sent, people })); return 0; }
-  const lines = [received.length ? "Sent to you:" : "Nobody has sent you a request."];
-  for (const r of received) lines.push(`  ${r.request_id}  ${when(r.received_at)}  ${r.action} from ${r.from} in ${r.workspace}  ${r.bytes} bytes  ${r.note}`);
+  if (json) { io.out(JSON.stringify({ ...relayStatus(relay), fetching: idle === null, received, sent, people })); return 0; }
+  // Without the service an empty list says nothing about what others sent.
+  const lines = [...(idle ? [idle] : []), received.length ? "Sent to you:" : idle ? "No request has reached this computer." : "Nobody has sent you a request."];
+  // A summary is the sender's own words, so it is shown to a person and never where an agent reads the output.
+  const present = isPersonPresent(env, deps);
+  for (const r of received) {
+    lines.push(`  ${r.request_id}  ${when(r.received_at)}  ${r.action} from ${r.from} in ${r.workspace}  ${r.bytes} bytes  ${r.note}`);
+    const summary = present ? requestHere(relay, r.request_id)?.summary : undefined;
+    if (summary) lines.push(`      ${sanitizeDetail(summary)}`);
+  }
+  if (received.length) lines.push("  `align inbox <id>` prints the text of one, in your own terminal.");
   lines.push(sent.length ? "Sent by you:" : "You have not sent a request.");
   for (const r of sent) lines.push(`  ${r.request_id}  ${when(r.created_at)}  ${r.action} to ${r.to} in ${r.workspace}  ${r.bytes} bytes  ${r.note}`);
-  lines.push(people.length ? "People you said yes to:" : "You have no saved permission for a person yet. The first request to or from someone shows the approval window.");
-  for (const p of people) {
-    lines.push(`  ${p.person} in ${p.workspace}: ${p.direction === "send" ? "you may send to them" : "they may send to you"} (${p.actions.join(", ")})` +
-      `${p.draft_branch ? ", and their change requests are drafted on a new branch without touching your working files" : ""}${p.registered ? "" : ", not yet registered with the server"}`);
-  }
+  lines.push(people.length ? "People you said yes to on this computer:" : "You have no saved permission for a person on this computer.", ...people.map(personLine),
+    "`align permissions` also lists the ones you gave in the browser.");
   io.out(lines.join("\n"));
   return 0;
 }
@@ -1222,6 +1402,7 @@ async function approveInTerminal(id: string | undefined, rt: V3Runtime, io: Io):
   }
   const one = waiting.find(w => w.id === id || w.challenge.id === id);
   if (!one) {
+    if (rt.stopped() === "v3_off") throw new Stop("Align is off, and turning it off ended every open approval.", "Run `align on`, then ask again from your coding app.");
     throw new Stop("No approval with that id is waiting. It was answered, or its two minutes ended.", "Ask again from your coding app, then run the command it gives you.");
   }
   const outcome = await rt.helper.decide(one.challenge);
@@ -1230,12 +1411,14 @@ async function approveInTerminal(id: string | undefined, rt: V3Runtime, io: Io):
   }
   if (outcome.status === "timeout") throw new Stop("The two minutes ended, so nothing was approved.", "Ask again from your coding app.");
   const taken = await answerApproval(cfg.home, one, outcome);
+  if (taken === "gone" || cfg.now() >= one.challenge.expiresAt) {
+    // Another terminal may have answered it, so what came of it is not known here.
+    throw new Stop("The request no longer waited when your answer arrived, so this answer changed nothing.",
+      "`align sent` shows whether something was sent. If not, ask again from your coding app.");
+  }
   if (outcome.status === "cancelled") {
     io.out("Not approved. Nothing was sent.");
     return true;
-  }
-  if (taken === "gone" || cfg.now() >= one.challenge.expiresAt) {
-    throw new Stop("The request stopped waiting before your answer arrived, so nothing was approved.", "Ask again from your coding app.");
   }
   io.out("Your approval was handed to the request that was waiting.");
   return true;
@@ -1256,24 +1439,76 @@ async function decideCommand(command: string, args: string[], env: NodeJS.Proces
   // through the relay, so the id stops here before any relay call.
   if (HELD_SEND_ID.test(id)) throw new Stop("That is a held send.", `Run align ${command === "approve" ? "approve-action" : "deny-action"} ${id}.`, 1);
   if (command === "approve") requirePerson("align approve", env, deps);
-  const relay = needRelay(existing(env, deps), deps);
+  const rt = existing(env, deps), relay = needRelay(rt, deps);
   const entry = command === "approve" ? await approve(relay, id) : command === "decline" ? await decline(relay, id) : await withdraw(relay, id);
-  io.out(`${entry.request_id}: ${entry.note}`);
+  // An accepted request is delivered or fetched by the service, so a person whose service is stopped is told.
+  const idle = command === "approve" && (entry.state === "accepted" || entry.state === "ready") ? await notFetching(rt, deps) : null;
+  io.out([`${entry.request_id}: ${entry.note}`, ...(idle ? [idle] : [])].join("\n"));
   return 0;
 }
 
 async function draftsCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
+  const folder = flagValue(args, "--repo");
   const person = args.shift();
   const state = args.shift();
   noMore(args);
-  if (!person || (state !== "on" && state !== "off")) throw new Stop("Name a person, then on or off.", "For example `align drafts ann@example.com on`.", 2);
+  if (!person || (state !== "on" && state !== "off") || (state === "off" && folder !== undefined)) {
+    throw new Stop("Name a person, then on or off.", "For example `align drafts ann@example.com on`, or `align drafts ann@example.com on --repo <folder>` to say where.", 2);
+  }
   if (state === "on") requirePerson("align drafts ... on", env, deps);
-  const relay = needRelay(existing(env, deps), deps);
-  const who = personNamed(relay, person);
-  await setDraftBranch(relay, { workspace: who.workspace, person: who.person, on: state === "on" });
-  io.out(state === "on"
-    ? `A change request from ${who.label} is now drafted on a new branch without touching your working files, in the repository you last worked in among those in a folder shared with their workspace.`
-    : `Change requests from ${who.label} are no longer drafted.`);
+  const rt = existing(env, deps);
+  const relay = needRelay(rt, deps);
+  const known = await personNamed(relay, person, state === "on");
+  const who = known ?? { ...await memberNamed(relay, person), rules: [] };
+  const received = (workspace: string) => who.rules.filter(r => r.direction === "receive" && r.workspace_id === workspace);
+  const places = [...new Set("workspaces" in who ? who.workspaces : who.rules.map(r => r.workspace_id))];
+
+  if (state === "off") {
+    const drafted = places.filter(workspace => received(workspace).some(r => r.draft_branch));
+    // What they may already send stays as it was given, in the browser or here.
+    for (const workspace of drafted) {
+      const kinds = new Set(received(workspace).flatMap(r => r.actions));
+      await setDraftBranch(relay, { workspace, person: who.person, on: false, actions: ALL_ACTIONS.filter(a => kinds.has(a)) });
+    }
+    for (const workspace of places) setDraftRepo(relay, workspace, who.person, null);
+    io.out(`Change requests from ${who.label} are ${drafted.length ? "no longer" : "not"} drafted.`);
+    return 0;
+  }
+
+  let picked: { readonly id: string; readonly workspace: string } | null = null;
+  if (folder !== undefined) {
+    const repo = repoIdentity(folder);
+    const workspace = relay.options.folderWorkspace?.(repo.top);
+    if (!workspace) {
+      throw new Stop(`${folder} is not in a folder you share with a workspace, and drafts are only made in one that is.`,
+        "Share it with `align share --dir <folder> --workspace <name> --goal <goal or none>`, then run this command again.");
+    }
+    picked = { id: repo.repoId, workspace };
+  }
+  const receiving = places.filter(workspace => received(workspace).length > 0);
+  const lines: string[] = [];
+  let inLine = 0;
+  for (const workspace of picked ? [picked.workspace] : receiving.length ? receiving : places) {
+    if (!received(workspace).some(r => r.given === "here" && r.draft_branch && r.actions.includes("change"))) {
+      // What they may already send stays as it was given. A draft needs change requests too.
+      const kinds = new Set([...received(workspace).flatMap(r => r.actions), "change"]);
+      await setDraftBranch(relay, { workspace, person: who.person, on: true, actions: ALL_ACTIONS.filter(a => kinds.has(a)) });
+    }
+    if (picked) setDraftRepo(relay, workspace, who.person, picked.id);
+    const label = relay.options.workspaces().find(w => w.id === workspace)?.name ?? workspace;
+    const target = draftTargetFor(rt, relay, { workspace_id: workspace, person_id: who.person, person: who.label });
+    if ("why" in target) {
+      lines.push(`Drafts are on for change requests from ${who.label} in ${label}, but none can be made yet: ${target.why}`);
+      draftAgain(relay, workspace, who.person, `No draft was made: ${target.why}`);
+      continue;
+    }
+    lines.push(`A change request from ${who.label} in ${label} is now drafted on a new branch in ${path.basename(target.folder)}, starting from your last commit. Your working files are not touched.`);
+    const again = draftAgain(relay, workspace, who.person);
+    if (again > 0) lines.push(again === 1 ? "The request that was left undrafted is drafted next." : `The ${again} requests that were left undrafted are drafted next, one at a time.`);
+    inLine += again;
+  }
+  const idle = inLine > 0 ? await notFetching(rt, deps, "no draft is made") : null;
+  io.out([...lines, ...(idle ? [idle] : [])].join("\n"));
   return 0;
 }
 
@@ -1299,7 +1534,7 @@ async function limit(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io
       statement: standingLimitStatement({ currentUsd: dollars(current), newUsd: dollars(next) }),
       scope: { what: limitScope({ day: null, micros: next }), item: null },
     });
-    if (typeof decided === "string") throw new Stop("The limit was not raised, because the change was not approved in the window.", "Run the command again and approve it at the Mac.");
+    if (typeof decided === "string") throw new Stop("The limit was not raised, because the change was not approved in the window.", "Run the command again and approve it.");
     signed = decided.signed;
   }
   if (!setDailyLimit(db, cfg, next, signed)) throw new Stop("The limit could not be saved.", "Check free disk space and the permissions of the Align folder.");
@@ -1325,7 +1560,7 @@ export async function v3Command(argv: string[], env: NodeJS.ProcessEnv, deps: V3
       case "status": return await status(args, env, deps, io);
       case "pause": return await pauseCommand(args, env, deps, io);
       case "resume": return await resumeCommand(args, env, deps, io);
-      case "inbox": case "requests": return requestsCommand(args, env, deps, io);
+      case "inbox": case "requests": return await requestsCommand(args, env, deps, io);
       case "approve": case "decline": case "withdraw": return await decideCommand(command, args, env, deps, io);
       case "drafts": return await draftsCommand(args, env, deps, io);
       case "sent": case "receipt": return receipt(args, env, deps, io);

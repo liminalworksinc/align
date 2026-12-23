@@ -5,9 +5,9 @@
 // Fails silently: an older server without the route, or no network, leaves the cached file as it was.
 import type { Ctx } from "./context.ts";
 import { api } from "./api.ts";
-import { loadMe } from "./goals.ts";
+import { loadMe, storeAnswer } from "./goals.ts";
 import { askOrder, myTeams, readAsks } from "./shared/asks.ts";
-import { readJson, writeJsonAtomic } from "./shared/fsx.ts";
+import { readJson } from "./shared/fsx.ts";
 import { layout } from "./shared/layout.ts";
 import type { Ask, AsksFile, FeedFile } from "./shared/types.ts";
 
@@ -50,6 +50,7 @@ function followedTeams(ctx: Ctx, ws: string): Set<string> {
 
 /** Revalidate one workspace's asks. Returns whether the cached list changed. */
 export async function fetchAsks(ctx: Ctx, ws: string): Promise<boolean> {
+  const asked = Date.now();
   const prev = readAsks(ctx.home, ws);
   const followed = followedTeams(ctx, ws);
   const key = [...followed].sort().join(",");
@@ -57,7 +58,7 @@ export async function fetchAsks(ctx: Ctx, ws: string): Promise<boolean> {
   const etag = prev?.etag && (prev.followed || []).slice().sort().join(",") === key ? prev.etag : null;
   const r = await api(ctx, "GET", `/api/v2/workspaces/${encodeURIComponent(ws)}/asks`, { headers: etag ? { "if-none-match": etag } : {} });
   if (r.status === 304 && prev) {
-    writeJsonAtomic(layout.asksFeed(ctx.home, ws), { ...prev, fetched_at: new Date().toISOString() });
+    storeAnswer<AsksFile>(ctx, layout.asksFeed(ctx.home, ws), asked, (cur) => (cur?.etag === prev.etag ? { ...cur, fetched_at: new Date().toISOString() } : null));
     return false;
   }
   if (r.status !== 200 || !Array.isArray(r.json?.asks)) return false;
@@ -75,6 +76,5 @@ export async function fetchAsks(ctx: Ctx, ws: string): Promise<boolean> {
     .map(keep);
   const next: AsksFile = { workspace_id: ws, version: String(r.json.version ?? ""), etag: r.headers.get("etag"), fetched_at: new Date().toISOString(), asks };
   if (followed.size) next.followed = [...followed];
-  writeJsonAtomic(layout.asksFeed(ctx.home, ws), next);
-  return true;
+  return storeAnswer<AsksFile>(ctx, layout.asksFeed(ctx.home, ws), asked, () => next).stored;
 }

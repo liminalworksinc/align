@@ -9,7 +9,8 @@
 //   CALL_DONE_TEXT for each resumed session; the caller wakes them with the returned message ids.
 // - pauseAll / resumeAll: pause every live session (origin "fleet_all"); resume only those pauses, never a person's or
 //   an agent's own pause, a call pause or a breaker pause (Conflicts 26, F10).
-// - pauseMission: pause every live session of one mission (an ordinary "manual" pause).
+// - pauseMission: pause every live session of one mission (an ordinary "manual" pause). resumeMission ends the ordinary
+//   pauses of its sessions; a call, a pause-all or a budget pause stays.
 // - setQuietHours (PR 5): the only writer of fleet_state.quiet_hours_json; quietHoursActive is its reader, which the
 //   notification bus (engine/notify.ts planDelivery) asks before showing a desktop notice.
 //
@@ -39,7 +40,7 @@ export { CALL_PAUSE_TEXT };
 export { isBrowserMcp, isNetworkHeavyCall, isNetworkHeavyCommand } from "./network-heavy.ts";
 /** Queued (next_turn) for every session the call's end resumes (B7). */
 export const CALL_DONE_TEXT = "Call finished; resume cleanly from your last step.";
-/** Queued (next_turn) for every session resume-all resumes. */
+/** Queued (next_turn) for every session resume-all or a mission's Resume resumes, unless it had finished before the pause. */
 export const FLEET_RESUMED_TEXT = "Align resumed this session. Continue from your last step.";
 /** How far back callOn looks for network-heavy work. */
 export const NETWORK_WINDOW_MS = 5 * 60_000;
@@ -51,6 +52,11 @@ export const PAUSE_IDLE_WINDOW_MS = 24 * 3_600_000;
 const CALL_REASON = "on a call";
 const PAUSE_ALL_REASON = "paused with every session (align fleet pause-all)";
 const PAUSE_MISSION_REASON = "paused with its mission";
+/** The latch reason of a pause pressed in Mission Control, by where it was pressed: it is what every view says of it. */
+export const UI_PAUSE_REASON: Readonly<Record<"web" | "socket", string>> = Object.freeze({
+  web: "paused on the Mission Control page",
+  socket: "paused in align top",
+});
 
 export interface FleetState {
   on_a_call: boolean;
@@ -270,15 +276,17 @@ export function callOff(db: Db, home: string | null, now: number): { resumed: st
   });
 }
 
+/** A session a pause is for. `capture_tier`: where its record comes from (a hook, or the app's log). */
+export interface LiveSession { session_id: string; harness: string; capture_tier: string }
+
 /** Live sessions that are not paused: active or waiting, and idle ones active in the last PAUSE_IDLE_WINDOW_MS. */
-function liveUnpaused(db: Db, now: number, mission_id: string | null): string[] {
-  const rows = stmt(db,
-    `SELECT session_id FROM sessions
+function liveUnpaused(db: Db, now: number, mission_id: string | null): LiveSession[] {
+  return stmt(db,
+    `SELECT session_id, harness, capture_tier FROM sessions
      WHERE (status IN ('active','waiting_for_input') OR (status = 'idle' AND last_active_at >= ?))
        AND (? IS NULL OR mission_id = ?)
      ORDER BY last_active_at DESC`,
-  ).all(now - PAUSE_IDLE_WINDOW_MS, mission_id, mission_id) as { session_id: string }[];
-  return rows.map((r) => r.session_id);
+  ).all(now - PAUSE_IDLE_WINDOW_MS, mission_id, mission_id) as unknown as LiveSession[];
 }
 
 /**
@@ -288,7 +296,7 @@ function liveUnpaused(db: Db, now: number, mission_id: string | null): string[] 
 export function pauseAll(db: Db, home: string | null, now: number, by: Actor, platform: NodeJS.Platform = process.platform): string[] {
   if (platform === "win32") throw new Error(FLEET_WIN32_TEXT);
   return tx(db, () => {
-    const ids = liveUnpaused(db, now, null);
+    const ids = liveUnpaused(db, now, null).map((s) => s.session_id);
     checkLatchPaths(home, ids);
     for (const id of ids) pause(db, home, id, PAUSE_ALL_REASON, "fleet_all", by, now);
     return ids;
@@ -314,6 +322,7 @@ export function pausedSetSha256(ids: readonly string[]): string {
 export function resumeAll(db: Db, home: string | null, now: number): { resumed: string[]; messages: WakeMessage[] } {
   return tx(db, () => {
     const ids = (stmt(db, "SELECT session_id FROM sessions WHERE status = 'paused' AND pause_origin = 'fleet_all' ORDER BY last_active_at DESC").all() as { session_id: string }[]).map((r) => r.session_id);
+    const done = new Set(ids.filter((id) => turnEnd(db, id) === "before the pause"));
     const resumed: string[] = [];
     for (const id of ids) {
       // control() refuses a session a running call holds; that one stays paused until the call ends.
@@ -324,26 +333,74 @@ export function resumeAll(db: Db, home: string | null, now: number): { resumed: 
         if ((err as { code?: string }).code !== "call_pause") throw err;
       }
     }
-    const messages: WakeMessage[] = [];
-    for (const id of resumed) {
-      const m = steer(db, { target: { session_id: id }, mode: "next_turn", message: FLEET_RESUMED_TEXT, force: true }, now).messages[0];
-      if (m) messages.push({ session_id: id, message_id: m.message_id });
-    }
-    return { resumed, messages };
+    return { resumed, messages: tellResumed(db, resumed.filter((id) => !done.has(id)), now) };
   });
 }
 
-/** Pause every live session of one mission that is not paused (an ordinary "manual" pause by `by`). Returns the ids. */
-export function pauseMission(db: Db, home: string | null, mission_id: string, now: number, by: Actor): string[] {
+/**
+ * When the last turn of a paused session ended, or null while it was under way (a call still open is running). An agent
+ * that is refused a tool call often ends its turn, so a session at work when it was paused may wait at its prompt later.
+ */
+function turnEnd(db: Db, session_id: string): "before the pause" | "during the pause" | null {
+  const r = stmt(db,
+    `SELECT s.idle_since, s.last_active_at, l.updated_at AS paused_at FROM sessions s LEFT JOIN latches l ON l.session_id = s.session_id
+      WHERE s.session_id = ? AND NOT EXISTS (SELECT 1 FROM open_calls o WHERE o.session_id = s.session_id)`,
+  ).get(session_id) as { idle_since: number | null; last_active_at: number; paused_at: number | null } | undefined;
+  if (r?.idle_since == null || r.idle_since < r.last_active_at) return null;
+  return r.paused_at !== null && r.idle_since <= r.paused_at ? "before the pause" : "during the pause";
+}
+
+/**
+ * Pause every live session of one mission that is not paused (an ordinary "manual" pause by `by`) and that a pause
+ * `stops` (ui/workspace.ts pauseStops). Returns the ids.
+ */
+export function pauseMission(
+  db: Db, home: string | null, mission_id: string, now: number, by: Actor, reason = PAUSE_MISSION_REASON, stops: (s: LiveSession) => boolean = () => true,
+): string[] {
   if (typeof mission_id !== "string" || !mission_id) return [];
   return tx(db, () => {
-    const ids = liveUnpaused(db, now, mission_id);
+    const ids = liveUnpaused(db, now, mission_id).filter(stops).map((s) => s.session_id);
     checkLatchPaths(home, ids);
-    for (const id of ids) pause(db, home, id, PAUSE_MISSION_REASON, "manual", by, now);
+    for (const id of ids) pause(db, home, id, reason, "manual", by, now);
     return ids;
   });
 }
 
+/**
+ * Resume the sessions of one mission whose pause is an ordinary one, whoever made it, and queue FLEET_RESUMED_TEXT for
+ * each that had not finished before it: the resume align supervise control gives one session. A session a call,
+ * pause-all or the task budget holds stays paused (`kept` counts them): each of those pauses has its own way out.
+ * `waiting`: the resumed sessions whose turn had ended, so they wait at their prompt.
+ */
+export function resumeMission(db: Db, home: string | null, mission_id: string, now: number): { resumed: string[]; waiting: string[]; kept: number; messages: WakeMessage[] } {
+  return tx(db, () => {
+    const ids = (stmt(db, "SELECT session_id FROM sessions WHERE status = 'paused' AND mission_id = ? ORDER BY last_active_at DESC").all(mission_id) as { session_id: string }[]).map((r) => r.session_id);
+    const ended = new Map(ids.map((id) => [id, turnEnd(db, id)]));
+    const resumed: string[] = [];
+    for (const id of ids) {
+      try {
+        control(db, home, { session_id: id, action: "resume", reason: "resumed with its mission" }, now);
+        resumed.push(id);
+      } catch (err) {
+        if (!["call_pause", "fleet_pause", "budget_pause"].includes(String((err as { code?: string }).code))) throw err;
+      }
+    }
+    return {
+      resumed, waiting: resumed.filter((id) => ended.get(id)), kept: ids.length - resumed.length,
+      messages: tellResumed(db, resumed.filter((id) => ended.get(id) !== "before the pause"), now),
+    };
+  });
+}
+
+/** Queue FLEET_RESUMED_TEXT for each session; the message ids to wake. */
+function tellResumed(db: Db, ids: readonly string[], now: number): WakeMessage[] {
+  const messages: WakeMessage[] = [];
+  for (const id of ids) {
+    const m = steer(db, { target: { session_id: id }, mode: "next_turn", message: FLEET_RESUMED_TEXT, force: true }, now).messages[0];
+    if (m) messages.push({ session_id: id, message_id: m.message_id });
+  }
+  return messages;
+}
 
 // ---- Putting a call back (D33) --------------------------------------------------------------------------------------
 

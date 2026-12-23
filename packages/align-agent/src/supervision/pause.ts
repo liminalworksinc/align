@@ -52,7 +52,8 @@ export function verifyPausePath(file: string, platform: NodeJS.Platform = proces
 /**
  * A terminal pause is active offline. Managed installs also adopt the previous supervisor's pauses. A latch whose
  * origin is "on_a_call" (written by engine/fleet.ts) reads CALL_PAUSE_TEXT; every other origin ("manual", "breaker",
- * "fleet_all", or none in a file written before origins existed) reads the default pause text.
+ * "fleet_all", or none in a file written before origins existed) reads the default pause text: Mission Control has the
+ * Resume button, or, for a pause it does not end, the command that does.
  */
 export function localPauseReason(home: string, sessionId: string | null | undefined, platform: NodeJS.Platform = process.platform): string | null {
   if (!sessionId) return null;
@@ -70,7 +71,7 @@ export function localPauseReason(home: string, sessionId: string | null | undefi
     } catch {
       if (!installed) return null;
     }
-    return "Align: this session is paused locally" + (reason ? " (" + reason + ")" : "") + ". Resume it from the terminal.";
+    return "Align: this session is paused locally" + (reason ? " (" + reason + ")" : "") + ". The person can resume it from Mission Control (`align open`).";
   } catch {
     return null;
   }

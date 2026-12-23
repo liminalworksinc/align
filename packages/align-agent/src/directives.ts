@@ -9,7 +9,9 @@ import { addNotice, getShare, renderEndedShares, renderHot, snapshot } from "./h
 import { ENDED_UNREAD, endSharesEndedOnServer, enqueue, type EndedOnServer } from "./share.ts";
 import { RESUMED_NOTICE } from "./shared/notices.ts";
 import { clean } from "./shared/envelope.ts";
-import type { Goal, WireAnswer, WireHold, WireRequest } from "./shared/types.ts";
+import { readJson } from "./shared/fsx.ts";
+import { layout } from "./shared/layout.ts";
+import type { Goal, InjectedState, WireAnswer, WireHold, WireRequest } from "./shared/types.ts";
 import { loadFeed } from "./goals.ts";
 import { applyAnswer } from "./questions.ts";
 import { applyHold, applyRequest, validRequest } from "./requests.ts";
@@ -65,6 +67,11 @@ function advanceCursor(ctx: Ctx, seq: number): void {
   if (Number.isSafeInteger(seq) && seq > cursor(ctx)) kvSet(ctx.db, "directive_cursor", String(seq));
 }
 
+/** For a sign-in to another server: it numbers its directives by itself, so the cursor of the one before says nothing about them. */
+export function forgetCursor(ctx: Ctx): void {
+  kvSet(ctx.db, "directive_cursor", "0");
+}
+
 export interface HandleResult {
   /** New and stored (not a replay, out of order or malformed). */
   stored: boolean;
@@ -91,13 +98,14 @@ export function handleDirective(ctx: Ctx, d: Directive): HandleResult {
     bumpGap(ctx.db, "directive_out_of_order");
     return res;
   }
-  const owned: { local_id: string; workspace_id: string; session_key: string }[] = [];
+  const owned: { local_id: string; workspace_id: string; session_key: string; last_active: string | null }[] = [];
+  const find = ctx.db.prepare("SELECT h.local_id, h.workspace_id, h.session_key, s.last_active FROM shares h LEFT JOIN sessions s ON s.local_id=h.local_id WHERE h.session_key=? AND h.state!='error'");
   for (const key of d.session_keys) {
-    const s = ctx.db.prepare("SELECT local_id, workspace_id, session_key FROM shares WHERE session_key=? AND state!='error'").get(key) as
-      | { local_id: string; workspace_id: string; session_key: string }
-      | undefined;
+    const s = find.get(key) as (typeof owned)[number] | undefined;
     if (s && (!d.ws || s.workspace_id === d.ws)) owned.push(s);
   }
+  // A goal gathers sessions over months, and each has files to write: the ones at work now hear it first.
+  owned.sort((a, b) => (b.last_active ?? "").localeCompare(a.last_active ?? ""));
   if (d.kind === "request" && !validRequest(d.request)) bumpGap(ctx.db, "request_malformed");
   const at = nowIso();
   tx(ctx.db, () => {
@@ -145,7 +153,10 @@ function applyOne(ctx: Ctx, d: Directive, lid: string, seq: number, at: string):
         const cur = pending.goal_json ? JSON.parse(pending.goal_json) : null;
         if (!cur || d.goal.version >= cur.version) ctx.db.prepare("UPDATE pending_bindings SET goal_json=? WHERE local_id=?").run(JSON.stringify(snap), lid);
       }
-      return touched ? "received" : "stale";
+      if (!touched) return "stale";
+      // The agent may have it already: from the goals feed, or from the start of a session whose share went up meanwhile.
+      const told = readJson<Partial<InjectedState>>(layout.injected(ctx.home, lid));
+      return told?.goal_id === d.goal.id && told.goal_version === d.goal.version && told.goal_status === d.goal.status ? "applied" : "received";
     }
     case "binding_changed": {
       if (!d.binding || !share) return "stale";

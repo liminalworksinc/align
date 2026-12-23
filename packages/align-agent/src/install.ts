@@ -13,6 +13,7 @@ import {
   resolveHarnessPaths,
 } from "./adapters/registry.ts";
 import {
+  binaryOnPath,
   ConfigEditor,
   sha256File,
   stripMatcherGroupHooks,
@@ -54,7 +55,6 @@ export interface InstallOptions {
   cursor?: boolean;
   gemini?: boolean;
   opencode?: boolean;
-  all?: boolean;
   noMcp?: boolean;
   remoteMcpUrl?: string | null;
   dryRun: boolean;
@@ -120,6 +120,48 @@ function copyDir(src: string, dest: string): void {
   }
 }
 
+/** Every file of `src` is in `dest`, byte for byte. */
+function holdsCopy(src: string, dest: string): boolean {
+  try {
+    return fs.readdirSync(src, { withFileTypes: true }).every((e) => {
+      const [s, d] = [path.join(src, e.name), path.join(dest, e.name)];
+      return e.isDirectory() ? holdsCopy(s, d) : !e.isFile() || fs.readFileSync(s).equals(fs.readFileSync(d));
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Copies the package beside the copies already there and points `current` at it with one rename, so a hook that starts
+ * during an install finds a whole copy, the old or the new one: a missing file would let a stopped session's tools run.
+ * The same build is left as it is. The copy just left stays for the hooks still running from it; older ones of this
+ * version go.
+ */
+function putInPlace(distDir: string, bin: string, version: string): string {
+  const current = path.join(bin, "current");
+  let left: string | null = null;
+  try {
+    const real = fs.realpathSync(current);
+    if (holdsCopy(distDir, real) && readJson<{ version?: string }>(path.join(real, "package.json"))?.version === version) return real;
+    left = path.basename(real);
+  } catch {
+    /* the first install */
+  }
+  const name = `${version}-${Date.now().toString(36)}-${process.pid.toString(36)}`;
+  const dest = path.join(bin, name);
+  copyDir(distDir, dest);
+  fs.writeFileSync(path.join(dest, "package.json"), JSON.stringify({ type: "module", name: "align-agent-runtime", version }) + "\n");
+  const tmp = `${current}.tmp-${process.pid}`;
+  fs.rmSync(tmp, { force: true });
+  fs.symlinkSync(dest, tmp);
+  fs.renameSync(tmp, current);
+  for (const old of fs.readdirSync(bin)) {
+    if ((old === version || old.startsWith(`${version}-`)) && old !== name && old !== left) fs.rmSync(path.join(bin, old), { recursive: true, force: true });
+  }
+  return dest;
+}
+
 function selectTargetHarnesses(o: InstallOptions, hPaths: ReturnType<typeof resolveHarnessPaths>, env: NodeJS.ProcessEnv): BuiltinHarnessId[] {
   const explicit: BuiltinHarnessId[] = [];
   if (o.claude) explicit.push("claude-code");
@@ -131,10 +173,7 @@ function selectTargetHarnesses(o: InstallOptions, hPaths: ReturnType<typeof reso
   if (explicit.length) return explicit;
 
   const detected = detectAllHarnesses(hPaths, env);
-  const candidates = o.all
-    ? ALL_ADAPTERS
-    : ALL_ADAPTERS.filter((a) => a.id !== "opencode" || detected[a.id].installed);
-  const found = candidates.filter((a) => detected[a.id].installed).map((a) => a.id);
+  const found = ALL_ADAPTERS.filter((a) => detected[a.id].installed).map((a) => a.id);
   return found.length ? found : ["claude-code", "codex"];
 }
 
@@ -152,6 +191,23 @@ function mergeEdit(prior: FileEditRecord | undefined, edit: FileEditRecord): Fil
     ...(keys.length ? { keys } : {}),
     ...(parents.length ? { created_parents: parents } : {}),
   };
+}
+
+/** Which of `installed` (hooks written for them) are Claude Code or Codex and not on this computer: no command on the
+ *  PATH, and nothing in the app's folder but what Align puts there. A computer with no coding app gets the hooks of both,
+ *  for when one is installed later. */
+export function appsNotFound(installed: readonly BuiltinHarnessId[], paths: Paths, env: NodeJS.ProcessEnv): string[] {
+  const h = resolveHarnessPaths(paths, env);
+  const holdsMore = (dir: string, ours: string) => {
+    try {
+      return fs.readdirSync(dir).some((name) => name !== ours && !name.startsWith(`${ours}.`));
+    } catch {
+      return false;
+    }
+  };
+  const claude = !!binaryOnPath("claude", env) || fs.existsSync(h.claudeJson) || holdsMore(h.claudeDir, "skills") || holdsMore(path.join(h.claudeDir, "skills"), "align");
+  const codex = !!binaryOnPath("codex", env) || holdsMore(h.codexHome, "hooks.json");
+  return [...(!claude && installed.includes("claude-code") ? ["Claude Code"] : []), ...(!codex && installed.includes("codex") ? ["Codex"] : [])];
 }
 
 export function install(paths: Paths, o: InstallOptions): { lines: string[]; record: InstallRecord } {
@@ -179,18 +235,10 @@ export function install(paths: Paths, o: InstallOptions): { lines: string[]; rec
     ...(prev?.codex ? { codex: prev.codex } : {}),
   };
 
-  const binDir = path.join(home, "bin", o.version);
-  const current = path.join(home, "bin", "current");
-  say(`${o.dryRun ? "Would copy" : "Copying"} ${o.distDir} to ${binDir} and point ${current} at it.`);
-  if (!o.dryRun) {
-    fs.rmSync(binDir, { recursive: true, force: true });
-    copyDir(o.distDir, binDir);
-    fs.writeFileSync(path.join(binDir, "package.json"), JSON.stringify({ type: "module", name: "align-agent-runtime", version: o.version }) + "\n");
-    const tmp = `${current}.tmp-${process.pid}`;
-    fs.rmSync(tmp, { force: true });
-    fs.symlinkSync(binDir, tmp);
-    fs.renameSync(tmp, current);
-  }
+  const bin = path.join(home, "bin");
+  const current = path.join(bin, "current");
+  if (o.dryRun) say(`Would copy ${o.distDir} to a folder of its own in ${bin} and point ${current} at it.`);
+  else say(`${current} points at ${putInPlace(o.distDir, bin, o.version)}, a copy of ${o.distDir}.`);
 
   const editor = new ConfigEditor(home);
   const hookJs = path.join(home, "bin", "current", "hook.js");
@@ -233,6 +281,8 @@ export function install(paths: Paths, o: InstallOptions): { lines: string[]; rec
     }
     lines.push(...res.lines);
     warnings.push(...res.warnings);
+    const off = ADAPTERS[id].hooksOff?.(hPaths, env);
+    if (off && !off.trust) warnings.push(`${ADAPTERS[id].displayName}: installed, but ${off.why}. ${off.fix}`);
     actions.push(...res.actionsNeeded);
     for (const edit of res.edits) {
       editsByPath.set(edit.path, mergeEdit(editsByPath.get(edit.path), edit));

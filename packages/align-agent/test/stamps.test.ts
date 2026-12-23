@@ -149,7 +149,7 @@ describe("which goal version a commit was made under", () => {
     assert.deepEqual(fake.stamps.map((x) => [x.commit, x.goal_version]), [[before, start], [after, next]]);
   });
 
-  test("a private session's commits, a commit that failed and one made by hand leave no stamp", async () => {
+  test("a private session's commits, a commit that failed and those made by hand, one after refusing the session's, leave no stamp", async () => {
     const { fake, t } = await world();
     const a = repoIn(t, "private");
     const b = repoIn(t, "shared");
@@ -160,8 +160,12 @@ describe("which goal version a commit was made under", () => {
     hook(t, s, "PreToolUse", call);
     hook(t, s, "PostToolUseFailure", { ...call, error: "Exit code 1" });
     git(b, "commit", "-q", "--allow-empty", "-m", "By hand");
+    hook(t, s, "PreToolUse", { tool_name: "Bash", tool_input: { command: "git commit -m 'Same words'" }, tool_use_id: "toolu_refused" });
+    git(b, "commit", "-q", "--allow-empty", "-m", "Same words");
+    prompt(t, s);
     await sync(t);
     assert.deepEqual(rows(t), []);
+    assert.deepEqual(fake.activity.filter((a) => a.kind === "commit"), []);
     assert.equal(fake.raw.filter((r) => r.path.endsWith("/stamps")).length, 0);
     const r = await runCli(t, ["stamp", git(b, "rev-parse", "HEAD")]);
     assert.match(r.stdout, /no record/);
@@ -589,6 +593,19 @@ describe("the notice about commits", () => {
     assert.match(typed(t, s2, "::align commits yes"), /Commits made from now on are recorded/, "the question it showed can be answered");
     typed(t, s2, "::align share --dir");
     assert.doesNotMatch(typed(t, s2, "::align share --dir confirm"), /Also record commits/, "not asked once answered");
+  });
+
+  test("a server that can't keep the records yet is named before the person answers", async () => {
+    const { fake, t } = await world();
+    const line = `The Align server at ${fake.url} can't keep these records yet, so nobody else sees them. They stay on this computer (\`align stamp <commit>\` shows one) and are sent once that server is updated.`;
+    fake.schemaVersion = 40;
+    const question = "Record this for what this computer shares with Acme?";
+    const on = (await runCliAsPerson(t, ["data-sharing", "commits", "on"], {}, { to: question, type: "n" })).stdout;
+    assert.ok(on.includes(line), on);
+    assert.ok(on.indexOf(line) < on.indexOf(question), on);
+    assert.ok((await runCli(t, ["data-sharing", "commits"])).stdout.includes(line));
+    fake.schemaVersion = 41;
+    assert.doesNotMatch((await runCli(t, ["data-sharing", "commits"])).stdout, /can't keep these records/);
   });
 
   test("an agent can't accept: not with the command, not by sharing a session or folder itself", async () => {
