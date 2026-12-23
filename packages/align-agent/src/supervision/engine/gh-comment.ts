@@ -31,7 +31,8 @@ import { isGithubRepo } from "./watches.ts";
 export const COMMENT_BODY_MAX = 65_536;
 /** Characters of each comment's body the listing reads; a marker must fit in them. */
 export const COMMENT_HEAD_CHARS = 200;
-const MARKER = /^<!--[ -~]{1,190}-->$/;
+/** One line of plain characters inside an HTML comment, at most 190 of them. */
+const isMarker = (s: string): boolean => s.startsWith("<!--") && s.endsWith("-->") && s.length >= 8 && s.length <= 197 && /^[ -~]+$/.test(s);
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
 const URL_MAX = 400;
 
@@ -162,7 +163,7 @@ export async function upsertStickyComment(exec: ExecPort, o: StickyCommentInput)
   if (!o || typeof o !== "object") return { ok: false, error: "Nothing to post." };
   const { cwd, pr, marker, body } = o;
   if (typeof pr !== "number" || !Number.isSafeInteger(pr) || pr < 1 || pr > GH_PR_MAX) return { ok: false, error: "That is not a pull request number." };
-  if (typeof marker !== "string" || marker.length > COMMENT_HEAD_CHARS || !MARKER.test(marker)) return { ok: false, error: "The receipt marker is not valid." };
+  if (typeof marker !== "string" || marker.length > COMMENT_HEAD_CHARS || !isMarker(marker)) return { ok: false, error: "The receipt marker is not valid." };
   if (typeof body !== "string" || !body.startsWith(marker)) return { ok: false, error: "The comment must start with its receipt marker." };
   if (body.length > COMMENT_BODY_MAX) return { ok: false, error: "The receipt is too long for a GitHub comment." };
   if (typeof cwd !== "string" || !cwd || cwd.includes("\0")) return { ok: false, error: "No repository folder was given." };

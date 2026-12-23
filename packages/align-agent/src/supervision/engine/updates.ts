@@ -798,8 +798,11 @@ const REF = String.raw`[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+#[0-9]+`;
 const URL_REF = String.raw`(?:https?:\/\/|(?<![A-Za-z0-9.@\/-]))(?:www\.)?github\.com\/[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+\/(?:issues|pulls?|discussions|commits?)\/\S*`;
 const LIVE_RUN = new RegExp(String.raw`(?:${URL_REF}|(?<![A-Za-z0-9])${NAME}|(?<![A-Za-z0-9./-])${REF})(?:${NAME}|${REF}|#[0-9]+)*`, "gi");
 export const noMention = (s: string): string => s.replace(/`/g, "'").replace(/\\/g, "\\\\").replace(LIVE_RUN, "`$&`");
+/** noMention for a table cell: a pipe cannot end the cell. Backslashes are escaped first, so none can undo that. */
+export const noMentionCell = (s: string): string =>
+  s.replace(/`/g, "'").replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(LIVE_RUN, "`$&`");
 const prText = (s: string): string => noMention(md(s));
-const cell = (s: string): string => prText(s).replace(/\|/g, "\\|");
+const cell = (s: string): string => noMentionCell(md(s));
 
 /**
  * The sticky PR receipt: `marker` first (default PR_RECEIPT_MARKER; `align audit --pr-receipt` passes its own), a
