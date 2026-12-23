@@ -435,6 +435,7 @@ test("every command the audit can suggest is one the align program runs: each ac
   /** What each verb prints when it ran (limit needs a dollar amount, so its own usage line is the proof it routed). */
   const ran: Record<(typeof AUDIT_ACTION_VERBS)[number], { code: number; out: RegExp }> = {
     audit: { code: 0, out: new RegExp(`^${RegExp.escape(FIRST_LINE)}`) },
+    "clean --preview": { code: 0, out: /^align clean --preview: build cache folders/ },
     "supervise retention status": { code: 0, out: /\S/ },
     "supervise compact": { code: 0, out: /^align supervise compact: \d+\.\d MB -> \d+\.\d MB$/m },
     limit: { code: 2, out: /Give the daily limit in dollars/ },
@@ -450,7 +451,7 @@ test("every command the audit can suggest is one the align program runs: each ac
   assertNoShimRun();
 });
 
-test("help: align --help lists audit, mission and handoff, align advanced lists focus and the mission subcommands, and each command finds its lines", async (t) => {
+test("help: align --help lists audit, mission and handoff, align advanced lists clean, focus and the mission subcommands, and each command finds its lines", async (t) => {
   const h = makeHome();
   t.after(() => fs.rmSync(h.root, { recursive: true, force: true }));
   const help = await run(h.env, "--help");
@@ -474,6 +475,7 @@ test("help: align --help lists audit, mission and handoff, align advanced lists 
   }
   assert.match(help.stdout, /^  align sent --show <sha256>   print the exact bytes of one transfer\n  align sent --share-card/m, "the share card lines still follow --show");
   const adv = await run(h.env, "advanced");
+  assert.match(adv.stdout, /^  align clean --preview {8}build cache folders/m);
   // The same placeholder name align focus --help and its errors use.
   assert.match(adv.stdout, /^  align focus list \| set <focus key> <percent> \| clear <focus key>$/m);
   for (const sub of ["list [--all] [--json]", "show <mission id> [--json]", "archive <mission id>"]) {
@@ -482,7 +484,7 @@ test("help: align --help lists audit, mission and handoff, align advanced lists 
   for (const text of [help.stdout, adv.stdout, HELP, ADVANCED_HELP]) {
     assert.doesNotMatch(text, /[\u2013\u2014]/, "no en or em dashes");
   }
-  for (const [cmd, line] of [["audit", "  align audit --spend [--window 7d]"], ["mission", "  align mission enable|disable|status"], ["handoff", "  align handoff [<mission id>|<folder>]"], ["focus", "  align focus list | set"]] as const) {
+  for (const [cmd, line] of [["audit", "  align audit --spend [--window 7d]"], ["mission", "  align mission enable|disable|status"], ["handoff", "  align handoff [<mission id>|<folder>]"], ["clean", "  align clean --preview"], ["focus", "  align focus list | set"]] as const) {
     assert.ok(commandHelp(cmd).startsWith(line), cmd);
     assert.notEqual(commandHelp(cmd), HELP, `${cmd} has its own lines`);
     const r = await run(h.env, cmd, ...(cmd === "audit" ? ["--spend"] : []), "--help");

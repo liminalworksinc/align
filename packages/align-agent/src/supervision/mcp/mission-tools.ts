@@ -2,8 +2,8 @@
 // bridge path /<token>/mcp?profile=mission). server.ts imports this module only for role "mission", so the default
 // endpoint loads nothing from here. align_audit (PR 1); align_handoff, align_delegate and the mission variant of
 // align_steer (PR 2), which takes the place of the default align_steer on this profile only; align_mode (PR 3);
-// align_sent_log (PR 4), the read-only view of the External Action Ledger. align_watch (PR 5) is defined here and not
-// listed: nothing in the background service checks a watch yet.
+// align_sent_log (PR 4), the read-only view of the External Action Ledger; align_watch (PR 5), watches that Align's
+// background service checks with no model call.
 //
 // align_audit runs inside align-d, next to the hooks it answers, so it stays cheap: it reads the ledger only (hot mode),
 // never reads or lists transcript files, never scans caches (it uses the newest resources snapshot, which align-d's
@@ -1087,5 +1087,5 @@ export const alignWatch: Tool = {
   },
 };
 
-export const MISSION_TOOLS: Tool[] = [alignAudit, alignHandoff, alignDelegate, alignSteerMission, alignMode, alignSentLog];
+export const MISSION_TOOLS: Tool[] = [alignAudit, alignHandoff, alignDelegate, alignSteerMission, alignMode, alignSentLog, alignWatch];
 export const MISSION_TOOL_MAP = new Map(MISSION_TOOLS.map((t) => [t.name, t]));

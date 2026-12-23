@@ -36,7 +36,8 @@ import { focusKey, foldDashes, readFocusTargets, safeLabel, targetMatches, type 
 import { inlineRunner, scanRowSettler, type ScanFile, type ScanResult, type ScanRunner, type SettledRow } from "./audit-scan.ts";
 import { BASIS, merge, windowRows } from "./brief.ts";
 import { isPollingCommand } from "./commands.ts";
-import { harnessLabel } from "./human-voice.ts";
+import { harnessLabel, plainAgentText } from "./human-voice.ts";
+import { noMention } from "./updates.ts";
 import {
   BLOAT_TOKENS, BLOAT_TRANSCRIPT_BYTES, EXPLORATION_FRONTIER_USD, POLL_ALERT, TEMP_BURN_USD_PER_DAY, THRASH_ALERT,
 } from "./mc-thresholds.ts";
@@ -62,7 +63,7 @@ export const BLOAT_HIGH_USD = 50;
 /** Free space inside the ledger at which align supervise compact is suggested. */
 export const LEDGER_FREE_SUGGEST_BYTES = 256 * 1024 * 1024;
 /** The commands (after "align ") an audit action may name: each exists in this build. */
-export const AUDIT_ACTION_VERBS = ["audit", "supervise retention status", "supervise compact", "limit"] as const;
+export const AUDIT_ACTION_VERBS = ["audit", "clean --preview", "supervise retention status", "supervise compact", "limit"] as const;
 /** The words that mark every savings estimate. */
 export const SAVINGS_BASIS = "at list prices, same token counts";
 
@@ -1371,6 +1372,9 @@ export async function runAudit(input: AuditInput, deps: AuditDeps): Promise<Audi
   if (leaks.length) {
     actions.push({ command: `align audit${missionFlag} --window 24h`, why: "Run it a day after you change a model or an automation, to see whether the spend moved." });
   }
+  if (disk?.low) {
+    actions.push({ command: "align clean --preview", why: "Free disk space is low. It lists build caches that can be regenerated, with their sizes, and deletes nothing." });
+  }
   if (db && rawFrom != null && rawFrom > win.from) {
     actions.push({ command: "align supervise retention status", why: `Detailed command history starts ${isoDay(rawFrom)}. It shows how long each kind of record is kept.` });
   }
@@ -1516,6 +1520,146 @@ export function renderAuditText(r: AuditReport): string {
   out.push("", "ACTIONS");
   if (!r.actions.length) out.push("  Nothing to run.");
   for (const a of r.actions) out.push(`  ${a.command}`, `      ${plain(a.why)}`);
+  return `${out.join("\n")}\n`;
+}
+
+// ---- receipts for a pull request or a review (align audit --pr-receipt, --rubric) ---------------------------------
+
+/** First line of an audit receipt on a pull request (B7). Distinct from align update's and the v3 share card's. */
+export const AUDIT_RECEIPT_MARKER = "<!-- align-audit:v1 -->";
+/** The last line of every audit receipt. */
+export const AUDIT_RECEIPT_FOOTER = "Generated locally by Align from recorded agent sessions and spend. No source code or prompts are included.";
+/** Rows of each list a receipt shows before "and N more". */
+export const AUDIT_RECEIPT_ROWS_MAX = 10;
+
+/** What a receipt is about, as a person names it: the repository's folder name, or the mission's title. */
+export interface AuditReceiptOptions {
+  readonly title: string;
+  /** The first line (default AUDIT_RECEIPT_MARKER). */
+  readonly marker?: string;
+}
+
+/**
+ * A folder, model or leak text for a receipt read by other people: made inert (plainAgentText: controls, Markdown
+ * links and images, HTML, emoji), dashes folded, clipped, and no `@name` or `owner/repo#n` GitHub would act on
+ * (updates.ts noMention: a folder or model name such as "@acme-synthetic" would notify that account from the posted
+ * comment). The caller still runs humanVoice and finalCheck over the whole receipt before it is printed or posted.
+ */
+const inert = (s: string, max: number): string => noMention(plainAgentText(plain(s), max));
+/** A table cell: inert, and a pipe cannot end the cell. */
+const cell = (s: string, max: number): string => inert(s, max).replace(/\|/g, "\\|");
+/**
+ * A place as a receipt names it: its last folder name only ("code/relay" is "relay", "temp/relay-ci" is "relay-ci"), so
+ * the folders above the repository on this machine never reach a pull request.
+ */
+const placeName = (label: string): string => label.split(/[\\/]/).filter(Boolean).pop() ?? label;
+/**
+ * A finding's text with every place label shortened by placeName, longest label first: the leak's own place
+ * (evidence.label; a session with no priced spend has no focus row, yet its leak names its folder), the focus rows'
+ * and the shipped rows'.
+ */
+function receiptLeakText(r: AuditReport, l: Leak): string {
+  const labels = new Set<string>();
+  if (typeof l.evidence?.label === "string") labels.add(l.evidence.label);
+  for (const f of r.focus) labels.add(f.label);
+  for (const s of r.shipped ?? []) labels.add(s.label);
+  let t = l.text;
+  for (const label of [...labels].filter((x) => /[\\/]/.test(x)).sort((a, b) => b.length - a.length || cmpStr(a, b))) {
+    t = t.split(label).join(placeName(label));
+  }
+  return t;
+}
+const utcText = (s: string): string => `${s.slice(0, 10)} ${s.slice(11, 16)} UTC`;
+
+/** The spend sentence both receipts open with. */
+function receiptSpend(r: AuditReport): string {
+  const t = r.totals;
+  const parts = [`${money(t.priced_usd)} priced across ${plural(t.sessions, "session")}`];
+  if (t.unpriced_requests) parts.push(`${plural(t.unpriced_requests, "request")} Align could not price`);
+  if (t.usage_not_reported_steps) parts.push(`${plural(t.usage_not_reported_steps, "Antigravity step")} with no usage reported`);
+  return `${parts.join("; ")}.`;
+}
+
+/**
+ * The sentence that says how many transcript requests a limited audit left out because the ledger does not know their
+ * sessions, or null when none were. Both receipts carry it, so a receipt never reads as complete when it is not.
+ */
+export function receiptUnplaced(r: AuditReport): string | null {
+  const n = r.coverage.unplaced_requests ?? 0;
+  if (!n) return null;
+  return `${plural(n, "request")} read from transcripts could not be matched to this ${r.mission ? "mission" : "repository"}'s sessions (the Align ledger has not recorded them), so the figures here leave ${n === 1 ? "it" : "them"} out.`;
+}
+
+/** One shipped row as a sentence. */
+function shippedLine(s: RepoOutcome): string {
+  const tests = s.tests_passed + s.tests_failed ? `tests ${s.tests_passed} passed, ${s.tests_failed} failed` : "no test runs";
+  return `${inert(placeName(s.label), 80)}: ${plural(s.commits, "commit")}, ${plural(s.files_edited, "file")} edited, ${tests}; ${s.verified ? "verified" : "not verified"}`;
+}
+
+/**
+ * The audit as a sticky pull request comment (Markdown): the marker first, spend, where it went, models, shipped and
+ * verified, savings and waste folded in a details block, and the footer last. Machine-wide figures (disk, build caches,
+ * temp folder burn, actions) are never in it: the caller limits the audit to one repository's or one mission's
+ * sessions (AuditInput.sessions or .mission), and only those sessions' figures are shown. Deterministic for a report.
+ */
+export function renderAuditReceipt(r: AuditReport, o: AuditReceiptOptions): string {
+  const out: string[] = [o.marker ?? AUDIT_RECEIPT_MARKER, `## Align audit: ${inert(o.title, 80) || "this repository"}`];
+  out.push(`Window: ${r.window.key} (${utcText(r.window.from)} to ${utcText(r.window.to)}). Counts only the agent sessions of this ${r.mission ? "mission" : "repository"}.`);
+  out.push("", `**Agent spend:** ${receiptSpend(r)}`);
+  const unplaced = receiptUnplaced(r);
+  if (unplaced) out.push("", `**Not counted:** ${unplaced}`);
+  const focus = r.focus.filter((f) => f.usd > 0 || f.sessions > 0);
+  if (focus.length) {
+    out.push("", "| Where | Spend | Share | Sessions |", "| --- | --- | --- | --- |");
+    for (const f of focus.slice(0, AUDIT_RECEIPT_ROWS_MAX)) {
+      out.push(`| ${cell(placeName(f.label), 60)}${f.temp ? " (temp folder)" : ""} | ${money(f.usd)} | ${f.share_pct.toFixed(1)}% | ${f.sessions} |`);
+    }
+    if (focus.length > AUDIT_RECEIPT_ROWS_MAX) out.push(`| and ${plural(focus.length - AUDIT_RECEIPT_ROWS_MAX, "more place")} | | | |`);
+  }
+  if (r.models.length) {
+    out.push("", "**Models**");
+    for (const m of r.models.slice(0, AUDIT_RECEIPT_ROWS_MAX)) {
+      const price = m.priced_usd != null ? money(m.priced_usd) : "not priced";
+      out.push(`- ${inert(m.display, 80)} on ${harnessLabel(m.harness)}: ${plural(m.requests, "request")}, ${price}`);
+    }
+    if (r.models.length > AUDIT_RECEIPT_ROWS_MAX) out.push(`- and ${plural(r.models.length - AUDIT_RECEIPT_ROWS_MAX, "more model")}`);
+  }
+  out.push("", "**Shipped and verified**");
+  if (!r.shipped.length) out.push("- No edits, commits or test runs recorded in this window.");
+  for (const s of r.shipped.slice(0, AUDIT_RECEIPT_ROWS_MAX)) out.push(`- ${shippedLine(s)}`);
+  if (r.shipped.length > AUDIT_RECEIPT_ROWS_MAX) out.push(`- and ${plural(r.shipped.length - AUDIT_RECEIPT_ROWS_MAX, "more place")}`);
+  out.push("", `<details><summary>Savings and waste (${r.leaks.length})</summary>`, "");
+  if (!r.leaks.length) out.push("- Nothing found in this window.");
+  for (const l of r.leaks.slice(0, AUDIT_RECEIPT_ROWS_MAX)) out.push(`- ${l.severity.toUpperCase()}: ${inert(receiptLeakText(r, l), 400)}`);
+  if (r.leaks.length > AUDIT_RECEIPT_ROWS_MAX) out.push(`- and ${plural(r.leaks.length - AUDIT_RECEIPT_ROWS_MAX, "more finding")}`);
+  if (r.recoverable_usd != null) out.push(`- Recoverable: about ${money(r.recoverable_usd)} (${SAVINGS_BASIS}).`);
+  out.push("", "</details>", "", AUDIT_RECEIPT_FOOTER);
+  return `${out.join("\n")}\n`;
+}
+
+/**
+ * The audit as a review with the three sections of align update --for jira (Source-Verified, Agent-Reported (not
+ * checked by Align), Unresolved), in Markdown. An audit reads tool results and spend only, never what an agent said,
+ * so the agent section says so. Limited to the caller's sessions, like renderAuditReceipt.
+ */
+export function renderAuditRubric(r: AuditReport, o: { readonly title: string }): string {
+  const out: string[] = [`## Security and Ops Review: ${inert(o.title, 80) || "this repository"}`];
+  out.push(`Window: ${r.window.key} (${utcText(r.window.from)} to ${utcText(r.window.to)}). Counts only the agent sessions of this ${r.mission ? "mission" : "repository"}.`);
+  out.push("", "### Source-Verified", `- Agent spend: ${receiptSpend(r)}`);
+  for (const s of r.shipped.slice(0, AUDIT_RECEIPT_ROWS_MAX)) out.push(`- ${shippedLine(s)}`);
+  for (const m of r.models.slice(0, 5)) out.push(`- ${inert(m.display, 80)} on ${harnessLabel(m.harness)}: ${plural(m.requests, "request")}`);
+  out.push("", "### Agent-Reported (not checked by Align)", "- None. This audit reads recorded tool results and spend, not what agents said.");
+  out.push("", "### Unresolved");
+  const open: string[] = [];
+  for (const l of r.leaks.slice(0, AUDIT_RECEIPT_ROWS_MAX)) open.push(`- ${l.severity.toUpperCase()}: ${inert(receiptLeakText(r, l), 400)}`);
+  for (const s of r.shipped) {
+    if (open.length >= 2 * AUDIT_RECEIPT_ROWS_MAX) break;
+    if (!s.verified && s.files_edited > 0) open.push(`- ${inert(placeName(s.label), 80)}: files were edited and no passing test checked the latest of them.`);
+  }
+  if (r.totals.unpriced_requests) open.push(`- ${plural(r.totals.unpriced_requests, "request")} could not be priced, so the spend above is incomplete.`);
+  const unplaced = receiptUnplaced(r);
+  if (unplaced) open.push(`- ${unplaced}`);
+  out.push(...(open.length ? open : ["- Nothing found in this window."]));
   return `${out.join("\n")}\n`;
 }
 

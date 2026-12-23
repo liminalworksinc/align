@@ -8,8 +8,10 @@ import type { Db } from "../db/open.ts";
 import { DAY, HOUR, MIN } from "../time.ts";
 import { expireActions } from "./actions.ts";
 import { isPollingCommand } from "./commands.ts";
+import { pruneFailovers } from "./failover.ts";
 import { DEFERRED_DISPATCH_TTL_MS, SCOPE_MODE_RETENTION_MS, THRASH_NUDGE } from "./mc-thresholds.ts";
 import { expireNotifications } from "./notify.ts";
+import { pruneTokens } from "../remote/tokens.ts";
 
 /**
  * Newest first for confirmations, as confirm.ts NEWEST_DECISION_ORDER orders them (kept equal there by a test; copied
@@ -519,10 +521,17 @@ export const RESOURCES_SNAPSHOTS_KEPT = 96;
  *   'expired' (`external_actions_expired`, rows changed, not removed). It runs before the human_confirmations rule, so
  *   a proof named only by a ledger row deleted here can go in the same sweep. blocked, denied and settled rows are
  *   never changed, only deleted at 180 days.
+ * - remote_tokens (PR 5): remote/tokens.ts pruneTokens, the only writer of that table (D13): rows whose token expired
+ *   more than 1 day ago. A token lives 5 minutes (REMOTE_TOKEN_TTL_MS), so a used or retired one has expired by then
+ *   too, and no row of a token that could still be accepted is ever deleted. One day covers the life of anything a
+ *   card asks about (a held send waits 24 hours). A button pressed on a card older than that finds no row and is
+ *   answered as a button that is no longer valid; nothing is decided.
+ * - failovers (PR 5): engine/failover.ts pruneFailovers, the only writer of that table (D13): rows whose last change
+ *   (created or decided) is more than 90 days old.
  */
 export function pruneMissionControl(db: Db, now = Date.now()): {
   audit_snapshots: number; scope_modes: number; notifications: number; watches: number; human_confirmations: number; dispatches: number;
-  external_actions: number; external_actions_expired: number; notifications_expired: number;
+  external_actions: number; external_actions_expired: number; notifications_expired: number; remote_tokens: number; failovers: number;
 } {
   const changes = (sql: string, ...args: (number | string)[]): number => Number(stmt(db, sql).run(...args).changes);
   // 'day:' <= key < 'day;' is the index-friendly form of LIKE 'day:%' (';' sorts right after ':').
@@ -578,8 +587,10 @@ export function pruneMissionControl(db: Db, now = Date.now()): {
          SELECT 1 FROM mailbox_messages m WHERE m.message_id = dispatches.message_id AND m.status = 'pending'))))`,
     dispatchCut, now - DEFERRED_DISPATCH_TTL_MS,
   );
+  const remote_tokens = pruneTokens(db, now - DAY);
+  const failovers = pruneFailovers(db, now - 90 * DAY);
   return {
     audit_snapshots, scope_modes, notifications, watches, human_confirmations, dispatches,
-    external_actions: actions.pruned, external_actions_expired: actions.expired, notifications_expired,
+    external_actions: actions.pruned, external_actions_expired: actions.expired, notifications_expired, remote_tokens, failovers,
   };
 }

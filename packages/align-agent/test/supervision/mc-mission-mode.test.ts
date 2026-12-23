@@ -73,7 +73,7 @@ interface Fixture {
 }
 
 /** A synthetic machine: every coding app Align registers MCP with, plus one stdio and one HTTP custom adapter. */
-async function installed(before?: (sup: string) => void, o: { wake?: boolean } = {}): Promise<Fixture & { lines: string[] }> {
+async function installed(before?: (sup: string) => void, o: { wake?: boolean; missionControl?: boolean } = {}): Promise<Fixture & { lines: string[] }> {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "align-mc-mission-")));
   const home = path.join(root, "home");
   const sup = path.join(home, ".align-local");
@@ -118,6 +118,7 @@ async function installed(before?: (sup: string) => void, o: { wake?: boolean } =
   before?.(sup);
   const lines = await installUnified(sup, env, dist, {
     mcp: true, start: false, guardrails: false, steering: false, wake: o.wake === true, workspaceHome: path.join(home, ".align"), ingress: { proxy: false, otlp: false },
+    ...(o.missionControl === undefined ? {} : { missionControl: o.missionControl }),
   });
   return { root, env, sup, files, lines };
 }
@@ -831,11 +832,15 @@ test("routed: node src/cli.ts mission status reads the supervision home and neve
   assertNoShimRun();
 });
 
-test("mcCommand: the registry names the nine commands and an unknown name exits 2 without loading any", async () => {
+test("mcCommand: the registry names the thirteen commands and an unknown name exits 2 without loading any", async () => {
   const { MC_COMMANDS } = await import("../../src/supervision/mc-cli.ts");
+  // PR 5 adds remote and watch.
   assert.deepEqual([...MC_COMMANDS].sort(), [
-    "approve-action", "audit", "boundary", "deny-action", "fleet", "focus", "handoff", "mission", "mode",
+    "approve-action", "audit", "boundary", "clean", "deny-action", "fleet", "focus", "handoff", "lane", "mission", "mode", "remote", "watch",
   ]);
+  // `sent` is routed by mcCommand (the ledger view, PR 4) but is not in the registry: src/cli.ts sends it there only
+  // with a ledger flag (sentLedgerFlags), and plain `align sent` stays the v3 receipt.
+  assert.equal(MC_COMMANDS.has("sent"), false);
   const r = io();
   assert.equal(await mcCommand("receipt", [], {}, r.io), 2);
   assert.equal(r.o.err, 'align: unknown command "receipt"\n');
@@ -864,5 +869,66 @@ test("mission enable --allow-spawn and status read the installed align-d's comma
   assert.ok(!out.join("").includes("active push"), out.join(""));
   // No install record: not known.
   assert.equal(installedServiceWake(path.join(off.root, "no-such-home")), null);
+  assertNoShimRun();
+});
+
+test("install with Mission Control off writes --no-mission-control into the managed service's arguments, where the service's fixed environment cannot carry the switch", async (t) => {
+  const serviceText = (fx: Fixture): string => {
+    const record = JSON.parse(fs.readFileSync(fx.files.record, "utf8")) as { service: { file: string } | null };
+    assert.ok(record.service, "this platform has a managed service");
+    return fs.readFileSync(record.service.file, "utf8");
+  };
+  if (process.platform !== "darwin" && process.platform !== "linux") return t.skip("no managed service file on this platform");
+  const off = await installed(undefined, { missionControl: false });
+  t.after(() => fs.rmSync(off.root, { recursive: true, force: true }));
+  const text = serviceText(off);
+  // The arguments of the service: supervise up --no-mission-control --home <home>.
+  assert.match(text, /supervise(?:<\/string>\s*<string>|\s+"?)up(?:<\/string>\s*<string>|"?\s+"?)--no-mission-control/);
+  assert.doesNotMatch(text, /ALIGN_MISSION_CONTROL/, "Align writes the service's environment, and the switch is not in it");
+  assert.ok(off.lines.includes("Watches, alerts and the Slack remote stay off for this service, even while mission mode is on (--no-mission-control). To allow them, uninstall and install again without it."), off.lines.join("\n"));
+  assert.ok(off.lines.includes("Start with align supervise up --no-mission-control."), off.lines.join("\n"));
+
+  // The default install carries no such argument: Mission Control is on.
+  const on = await installed();
+  t.after(() => fs.rmSync(on.root, { recursive: true, force: true }));
+  assert.doesNotMatch(serviceText(on), /no-mission-control/);
+  assert.ok(on.lines.includes("Start with align supervise up."), on.lines.join("\n"));
+  assert.ok(!on.lines.some((l) => l.includes("no-mission-control")));
+});
+
+test("align supervise install --no-mission-control, or ALIGN_MISSION_CONTROL=0 in the installing shell, turns Mission Control off for the managed service", async (t) => {
+  if (process.platform !== "darwin" && process.platform !== "linux") return t.skip("no managed service file on this platform");
+  // The built CLI (npm test builds it first): install refuses to run from source.
+  const cli = path.join(PKG, "dist", "cli.js");
+  const install = (args: string[], extraEnv: Record<string, string> = {}): { out: string; service: string } => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "align-mc-install-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const home = path.join(root, "home");
+    const sup = path.join(home, ".align-local");
+    fs.mkdirSync(home);
+    const env = mcChildEnv({
+      PATH: process.env.PATH, HOME: home, ALIGN_HOME: path.join(home, ".align"), ALIGN_SUPERVISION_HOME: sup, CLAUDE_CONFIG_DIR: path.join(home, "claude"), CODEX_HOME: path.join(home, "codex"),
+      XDG_CONFIG_HOME: path.join(home, "config"), ALIGN_ALLOW_UNSUPPORTED_NODE: "1", ...extraEnv,
+    });
+    // No --start: the service file is written and nothing is loaded.
+    const r = spawnSync(process.execPath, [cli, "supervise", "install", "--no-mcp", ...args], { env, encoding: "utf8", timeout: 60_000 });
+    assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+    const record = JSON.parse(fs.readFileSync(path.join(sup, "supervise-install.json"), "utf8")) as { service: { file: string } };
+    return { out: r.stdout, service: fs.readFileSync(record.service.file, "utf8") };
+  };
+  const flag = install(["--no-mission-control"]);
+  assert.match(flag.out, /Start with align supervise up --no-mission-control\.\n/);
+  assert.match(flag.out, /Watches, alerts and the Slack remote stay off for this service, even while mission mode is on \(--no-mission-control\)\./);
+  assert.match(flag.service, /--no-mission-control/);
+  // What the README told a person to do before: the variable in the shell that installs. It is not ignored.
+  const byEnv = install([], { ALIGN_MISSION_CONTROL: "0" });
+  assert.match(byEnv.out, /Start with align supervise up --no-mission-control\.\n/);
+  assert.match(byEnv.service, /--no-mission-control/);
+  assert.doesNotMatch(byEnv.service, /ALIGN_MISSION_CONTROL/);
+  // The default, and any other value of the variable: on.
+  for (const on of [install([]), install([], { ALIGN_MISSION_CONTROL: "1" })]) {
+    assert.match(on.out, /Start with align supervise up\.\n/);
+    assert.doesNotMatch(on.service, /no-mission-control/);
+  }
   assertNoShimRun();
 });

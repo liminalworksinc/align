@@ -126,8 +126,16 @@ export const MISSION_LISTED: Record<string, { description: string; inputSchema: 
       properties: { mission_id: S, window: { enum: ["24h", "7d", "30d"] }, status: { enum: ["pending", "sent", "drafted", "failed", "blocked"] }, limit: { type: "integer" } },
     },
   },
+  // An agent's watch is confined by engine/watches.ts (no shell command, its own session and mission, paths it may
+  // read) and an agent cannot cancel a watch a person set, so the tool loosens nothing (PLAN PR 5 task 11) and is also
+  // listed in observation mode. 496 bytes as listed with its joining comma (plans/pr5.md section 5.2), under the
+  // 500-byte share.
+  align_watch: {
+    description: "Zero-token watch: add|list|cancel. kind: pid, file_mtime, file_regex, github_pr, github_ci, session_done, session_idle; target {pid|path,contains|pr,repo|run_id|session_id}. auto_heal wakes a session on CI failure. No shell commands.",
+    inputSchema: { type: "object", properties: { action: { enum: ["add", "list", "cancel"] }, kind: S, target: O, auto_heal: { type: "boolean" }, watch_id: S }, required: ["action"] },
+  },
 };
-export const MISSION_TOOL_NAMES = ["align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log"];
+export const MISSION_TOOL_NAMES = ["align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log", "align_watch"];
 
 // D50 applies to every MCP profile. The default endpoint accepts legacy inputs but advertises
 // only the controls a peer can use. Keep the original LISTED catalog for compatibility checks.

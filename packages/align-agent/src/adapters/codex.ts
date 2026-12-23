@@ -7,7 +7,7 @@ import path from "node:path";
 import { initCodexState, parseCodexLine, type CodexFileState } from "../spend/codex.ts";
 import { CODEX_HOT } from "./hot.ts";
 import { binaryOnPath, stripMatcherGroupHooks, walkFiles } from "./shared/config-editor.ts";
-import { shellQuote } from "./shared/hook-wire.ts";
+import { hookCommand } from "./shared/command-hooks.ts";
 import { probeToDoctorCheck, runSyntheticHookProbe } from "./shared/probe.ts";
 import type {
   AdapterDoctorContext,
@@ -26,7 +26,7 @@ import type {
 const CODEX_TOOL_EVENTS = new Set(["PreToolUse"]);
 
 export function codexHookCommand(nodePath: string, hookJs: string, event: string): string {
-  return `${shellQuote(nodePath)} ${shellQuote(hookJs)} codex ${event}`;
+  return hookCommand(nodePath, hookJs, "codex", event);
 }
 
 export const codexAdapter: HarnessAdapter = {

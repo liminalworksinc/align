@@ -1004,6 +1004,8 @@ test("align mode --help prints the mode lines; every lock command has its own he
     assert.match(line, /^ {2}align fleet (call off|resume-all) \[--allow-software-key\]$/, line);
   }
   assert.match(commandHelp("fleet"), /On Windows call on and pause-all are refused/);
+  // PR 5: quiet hours, a person's setting with no approval key, after the resume-all block.
+  assert.match(commandHelp("fleet"), /\n {2}align fleet quiet-hours <HH:MM>-<HH:MM>\|off\n {31}local hours \(a range may cross midnight\) when Align shows no desktop notice of medium or\n {31}low importance; high ones always show; only a person can set them or turn them off$/);
   assert.match(commandHelp("mode"), /On Windows a lock needs --ttl \(1h to 30d\) and ends then; loosening one is refused there/);
   assert.match(commandHelp("boundary"), /On Windows a boundary needs --ttl \(1h to 30d\) and ends then; removing one is refused there/);
   // PR 6: align-d runs on Windows, so a send a lock or boundary holds waits for an approval Windows cannot give yet

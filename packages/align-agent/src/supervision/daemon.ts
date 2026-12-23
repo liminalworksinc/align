@@ -1,6 +1,6 @@
 // Owns the supervision ledger, transcript tailer, watcher and retention workers.
 // The unified CLI starts the private socket and exposes its local observation routes.
-import { timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,13 +14,14 @@ import { SteeringDelivery } from "./hooks/steering-delivery.ts";
 import { removeBlockRecord, writeBlockRecord } from "./engine/block-record.ts";
 import { HandoffDelivery } from "./hooks/handoff-delivery.ts";
 import type { SteeringOffer } from "./workspace-hook.ts";
-import { missionEnabled, setMissionModeCheck } from "./mission-mode.ts";
+import { MISSION_MODE_CACHE_MS, MISSION_OFF_TEXT, missionEnabled, readMissionMode, setMissionModeCheck } from "./mission-mode.ts";
 import { setLeaseGate } from "./engine/leases.ts";
+import { dropNoticesBefore } from "./engine/notify.ts";
 import { packetHome, refreshPackets } from "./engine/handoff.ts";
 import { dispatchTick, peerWakeHold, reapSpawned, type PushChecks } from "./engine/dispatch.ts";
 import { backfillMissionSlice, BACKFILL_WINDOW_MS } from "./engine/missions.ts";
 import { CALL_PAUSE_TEXT, localPauseReason } from "./pause.ts";
-import { v3ProofVerifier, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
+import { anyVerifier, v3ProofVerifier, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
 import { guardVerifier, setGuardVerifier } from "./engine/mission-guard.ts";
 import { writeLockMirror } from "./engine/lock-mirror.ts";
 import { syncProofGateFlag } from "./engine/verify-gate.ts";
@@ -33,9 +34,11 @@ import { handleProxy } from "./proxy.ts";
 import { listenIngress, type IngressOptions } from "./ingress.ts";
 import { readBody, sendJson } from "./http-io.ts";
 import { readSendEnv, SEND_ENV_HEADER } from "./engine/send-env.ts";
+import { newTokenKey, remoteVerifier } from "./remote/tokens.ts";
 import { questionRoute } from "./questions.ts";
 import { Tailer, type TailerOptions } from "./workers/tailer.ts";
 import { ingestNote } from "./workers/tailer-health.ts";
+import type { MissionControl, MissionControlPorts } from "./workers/watchdog.ts";
 import { defaultRoots } from "./workers/transcripts.ts";
 import { loadPriceOverrides, type OverrideState } from "./spend/overrides.ts";
 import { loadTierOverrides, plainConfigText } from "./spend/tiers.ts";
@@ -84,11 +87,17 @@ export interface DaemonContext {
   handoff: HandoffDelivery;
   /**
    * The person-proof verifier align-d reads every lock and approval with (B4.2, B13): v3ProofVerifier of this home
-   * pinned to the key align-d saw first (D33, lockWatch.verifier), set as the mission guard's verifier at start.
+   * pinned to the key align-d saw first (D33, lockWatch.verifier), set as the mission guard's verifier at start. With
+   * Mission Control on it also accepts this process's remote proofs (remote/tokens.ts remoteVerifier), which stand
+   * only for an approved send or a Mission Pass and stop verifying when align-d restarts.
    */
   verifier: ProofVerifier;
   /** The lock watch (D33): the key pin and the lock snapshot, reconciled every second and before the mission guard. */
   lockWatch: LockWatch;
+  /** The Mission Control worker (watches, the notification drain, the remote transports), or null when it is off (B13). */
+  missionControl: MissionControl | null;
+  /** How this align-d runs, as the /ui state shows it: guardrail rules enforced, --steering, active push (wake). */
+  service: { guardrails: boolean; steering: boolean; wake: boolean };
   /** The OS align-d runs as (DaemonOptions.platform.platform, default process.platform). */
   platform: NodeJS.Platform;
   /** Adds async work to the set close() waits for before it closes the ledger. */
@@ -152,7 +161,7 @@ export interface DaemonOptions {
   resourcesMs?: number;
   /**
    * OS facts. `platform.platform` is the OS align-d runs as (default process.platform): the Windows start order (the
-   * home check, ipc-salt, the named pipe) and the Windows rules. The rest (statfs, temp
+   * home check, ipc-salt, the named pipe), the /ui confirmation mode and the Windows rules. The rest (statfs, temp
    * folders, home folder) is for the resources guard. Default: this machine. Tests pass fakes.
    */
   platform?: PlatformDeps;
@@ -172,9 +181,24 @@ export interface DaemonOptions {
   missionMs?: number;
   /** How often a mission backfill slice runs until a whole round fills nothing (default 5 s). Workers only. */
   backfillMs?: number;
-  /** Tests only: stands in for the signed mission mode switch where the resource checks ask for it. */
+  /**
+   * The ports the Mission Control worker (workers/watchdog.ts) runs with: the watchdog pass, the notification drain and
+   * the remote transports. Having them starts nothing: the worker runs only while mission mode is on (`align mission
+   * enable`, a person's signed switch), and starts and stops with it without a restart. `align supervise up` passes a
+   * function, so the worker's module loads only once it is needed; with --no-mission-control or ALIGN_MISSION_CONTROL=0
+   * it passes none, and the worker stays off whatever the switch says. Tests pass fakes.
+   */
+  missionControl?: MissionControlPorts | (() => Promise<MissionControlPorts>) | false;
+  /** Tests only: stands in for the signed mission mode switch where the worker, leases and resource checks ask for it. */
   missionControlOn?: (now: number) => boolean;
+  /** How often the switch is looked at (default 2 s). */
+  missionControlMs?: number;
 }
+
+/** At most one test card per this long (POST /remote/test). */
+export const REMOTE_TEST_SPACING_MS = 60_000;
+export const REMOTE_TEST_TOO_SOON_TEXT = "A test card was posted less than a minute ago. Try again in a minute.";
+export const REMOTE_TEST_BUSY_TEXT = "A test card is being posted right now. Try again in a moment.";
 
 export interface Daemon {
   ctx: DaemonContext;
@@ -469,16 +493,23 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   // included, uses the pinned verifier from the first hook on.
   const baseVerifier: ClosableProofVerifier = v3ProofVerifier(lay.home);
   const lockWatch = startLockWatch({ db, home: lay.home, base: baseVerifier });
-  const verifier: ProofVerifier = lockWatch.verifier;
+  // Mission Control: a button press on a phone is proved with a key that lives only in this process (remote/tokens.ts).
+  // align-d's verifier accepts those proofs next to the pinned approval key, so the one path that loosens a lock
+  // (engine/relax.ts) and every reader of an approval see the same verifier. The lock watch keeps the pinned one for
+  // its compare, and lists Mission Passes in the lock mirror with this one, as every other mirror write here does.
+  const mcPorts = opts.missionControl || null;
+  const tokenKey = mcPorts ? newTokenKey((typeof mcPorts === "function" ? undefined : mcPorts.randomBytes) ?? randomBytes) : null;
+  const verifier: ProofVerifier = tokenKey ? anyVerifier(lockWatch.verifier, remoteVerifier(tokenKey)) : lockWatch.verifier;
   lockWatch.useMirrorVerifier(verifier);
   // Mission mode holds only while its proof verifies against the pinned key; every reader of missionEnabled in this
   // process (missionOn, the MCP listing) goes through this check.
   setMissionModeCheck(lay.home, missionModeCheck(db, lay.home, verifier, (line) => process.stderr.write(`${line}\n`)));
   const missionOn = (now: number = Date.now()): boolean => missionEnabled(lay.home, now);
-  // Mission Control is opt-in: its resource checks run only while the person's signed switch is on.
+  // Mission Control is opt-in: its worker, the leases it keeps on cloud machines and its resource checks run only while
+  // the person's signed switch is on.
   const switchedOn = (now: number = Date.now()): boolean => (opts.missionControlOn ?? missionOn)(now);
-  // Nothing here checks a lease on a cloud machine, so none is kept.
-  setLeaseGate(db, () => false);
+  const mcOn = (now: number = Date.now()): boolean => mcPorts !== null && switchedOn(now);
+  setLeaseGate(db, mcOn);
   // Background async work in flight; close() waits for it so nothing touches the database after it is closed. Set up
   // before the server exists, so a request that comes in while start-up still awaits finds both.
   let stopped = false;
@@ -497,6 +528,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     handoff: new HandoffDelivery({ enabled: () => missionOn(Date.now()) }),
     verifier,
     lockWatch,
+    missionControl: null,
+    service: { guardrails, steering, wake: wake !== null },
     platform,
     track,
   };
@@ -518,6 +551,32 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     routes.delete("/proxy");
     routes.delete("/v1/traces");
   }
+  // POST /remote/test: post a test card on the remote transport. Private socket only (the person's own programs), one
+  // posted card a minute and one call at a time. Only a card that was posted counts toward the minute: a call that
+  // posted nothing (Slack not connected yet, settings not read yet) can be made again at once. Nothing else under
+  // /remote is served: a decision never comes in over HTTP.
+  if (opts.privateSocket && mcPorts) {
+    let lastTest: number | null = null;
+    let testing = false;
+    const remoteTest: Handler = async (req, res, url) => {
+      if (url.pathname !== "/remote/test") return sendJson(res, 404, { error: "not found" });
+      if (req.method !== "POST") return sendJson(res, 405, { error: "POST only" });
+      await readBody(req);
+      const mc = ctx.missionControl;
+      if (!mc) return sendJson(res, 503, { error: mcOn() ? "Mission Control is not running." : MISSION_OFF_TEXT });
+      const now = Date.now();
+      if (testing || (lastTest !== null && now >= lastTest && now - lastTest < REMOTE_TEST_SPACING_MS)) return sendJson(res, 429, { error: testing ? REMOTE_TEST_BUSY_TEXT : REMOTE_TEST_TOO_SOON_TEXT });
+      testing = true;
+      try {
+        const answer = await track(mc.remoteTest(now));
+        if (answer.ok) lastTest = now;
+        return sendJson(res, 200, answer);
+      } finally {
+        testing = false;
+      }
+    };
+    routes.set("/remote/test", remoteTest);
+  }
 
   let ingress: Awaited<ReturnType<typeof listenIngress>> | null = null;
   const server = http.createServer(async (req, res) => {
@@ -537,6 +596,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
           // Which wake CLIs align-d itself can run, from its own PATH (null when active push is off).
           wake: ctx.wake ? { claude: findOnPath("claude", ctx.wake.env.PATH), codex: findOnPath("codex", ctx.wake.env.PATH) } : null,
           maintenance: ctx.maintenance,
+          // Counts and states of the Mission Control worker, never a token, an id or a path; null when it is off.
+          mission_control: ctx.missionControl ? ctx.missionControl.health() : null,
         });
       }
       for (const [prefix, handler] of routes) {
@@ -846,6 +907,46 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       for (const [k, v] of r.manifests) ctx.manifests.set(k, v);
       ctx.manifestErrors = r.errors;
     });
+  }
+  // Mission Control (B13): the watchdog pass, the notification drain and the remote transports, on this daemon's
+  // timers and in-flight list. The closer disconnects the transports; close() waits for that before it closes the ledger.
+  // It follows the person's switch: looked at now and every 2 seconds, started when on and stopped when off.
+  if (mcPorts && tokenKey) {
+    let own: NodeJS.Timeout[] = [];
+    const mcEvery: typeof every = (ms, fn, name) => {
+      every(ms, fn, name);
+      own.push(timers.at(-1)!);
+    };
+    const stopWorker = (): void => {
+      const mc = ctx.missionControl;
+      ctx.missionControl = null;
+      for (const t of own) clearInterval(t);
+      own = [];
+      if (mc) void track(mc.close()).catch(() => {});
+    };
+    let busy = false;
+    const follow = async (): Promise<void> => {
+      if (busy || stopped || mcOn() === (ctx.missionControl !== null)) return;
+      if (ctx.missionControl) return stopWorker();
+      busy = true;
+      try {
+        const [{ startMissionControl }, ports] = await Promise.all([import("./workers/watchdog.ts"), typeof mcPorts === "function" ? mcPorts() : mcPorts]);
+        // The switch may have gone off, or align-d may have stopped, while the module loaded.
+        if (stopped || !mcOn()) return;
+        dropNoticesBefore(db, readMissionMode(lay.home)?.changed_at ?? 0);
+        ctx.missionControl = startMissionControl({
+          db, home: lay.home, wake: ctx.wake, steering: !opts.privateSocket || steering, verifier: { current: verifier }, key: tokenKey,
+          every: mcEvery, track, isStopped: () => stopped, push: { gate, delivery },
+        }, ports);
+      } finally {
+        busy = false;
+      }
+    };
+    await follow();
+    every(opts.missionControlMs ?? MISSION_MODE_CACHE_MS, () => {
+      void track(follow()).catch((err) => process.stderr.write(`align-d: Mission Control did not start: ${(err as Error).message}\n`));
+    }, "mission switch");
+    closers.push(stopWorker);
   }
 
   return {

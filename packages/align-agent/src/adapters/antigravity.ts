@@ -13,7 +13,8 @@ import {
   isAlignMcpEntry,
   stripMatcherGroupHooks,
 } from "./shared/config-editor.ts";
-import { shellQuote } from "./shared/hook-wire.ts";
+import { stableNodePath } from "../shared/node-path.ts";
+import { commandHooks, hasCommandHooks, hookCommand } from "./shared/command-hooks.ts";
 import { probeToDoctorCheck, runSyntheticHookProbe } from "./shared/probe.ts";
 import type {
   AdapterDoctorContext,
@@ -29,10 +30,8 @@ import type {
   TranscriptSource,
 } from "./types.ts";
 
-const ANTIGRAVITY_TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse"]);
-
 export function antigravityHookCommand(nodePath: string, hookJs: string, event: string): string {
-  return `${shellQuote(nodePath)} ${shellQuote(hookJs)} antigravity ${event}`;
+  return hookCommand(nodePath, hookJs, "antigravity", event);
 }
 
 function mapProvider(model: string): "anthropic" | "openai" | "google" | "unknown" {
@@ -168,6 +167,7 @@ export const antigravityAdapter: HarnessAdapter = {
     const warnings: string[] = [];
     const edits: FileEditRecord[] = [];
     const hooksFile = path.join(ctx.paths.geminiConfigDir, "hooks.json");
+    const node = stableNodePath(ctx.env, ctx.nodePath);
 
     // Note: strictly writes ~/.gemini/config/hooks.json; never touches ~/.gemini/settings.json.
     const res = ctx.editor.editJson({
@@ -181,15 +181,10 @@ export const antigravityAdapter: HarnessAdapter = {
           ? doc.hooks
           : {}) as Record<string, unknown>;
         stripMatcherGroupHooks(hooks, ctx.editor.marker);
-        for (const event of ANTIGRAVITY_HOT.hookEvents) {
-          const groups = Array.isArray(hooks[event]) ? (hooks[event] as unknown[]) : [];
-          const handler = {
-            type: "command",
-            command: antigravityHookCommand(ctx.nodePath, ctx.hookJs, event),
-            timeout: 5,
-          };
-          groups.push(ANTIGRAVITY_TOOL_EVENTS.has(event) ? { matcher: "*", hooks: [handler] } : { hooks: [handler] });
-          hooks[event] = groups;
+        const expected = commandHooks(ANTIGRAVITY_HOT.hookEvents, node, ctx.hookJs, "antigravity");
+        for (const [event, entries] of Object.entries(expected)) {
+          const previous = hooks[event];
+          hooks[event] = [...(Array.isArray(previous) ? previous : []), ...entries];
         }
         doc.hooks = hooks;
       },
@@ -226,7 +221,7 @@ export const antigravityAdapter: HarnessAdapter = {
           }
           servers.align = ctx.remoteMcpUrl
             ? { serverUrl: ctx.remoteMcpUrl }
-            : { command: ctx.nodePath, args: [ctx.mcpStdioJs] };
+            : { command: node, args: [ctx.mcpStdioJs] };
           doc.mcpServers = servers;
         },
       });
@@ -294,7 +289,9 @@ export const antigravityAdapter: HarnessAdapter = {
     }
     try {
       const doc = JSON.parse(fs.readFileSync(hooksFile, "utf8")) as { hooks?: Record<string, unknown[]> };
-      const hasAll = ANTIGRAVITY_HOT.hookEvents.every((ev) => Array.isArray(doc.hooks?.[ev]) && doc.hooks![ev].length > 0);
+      const node = stableNodePath(ctx.env, ctx.nodePath);
+      const expected = commandHooks(ANTIGRAVITY_HOT.hookEvents, node, ctx.hookJs, "antigravity");
+      const hasAll = hasCommandHooks(doc.hooks, expected);
       checks.push({
         level: hasAll ? "ok" : "warn",
         name: "antigravity hooks",

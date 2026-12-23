@@ -36,10 +36,11 @@ const CLI_TS = path.join(PKG, "src", "cli.ts");
 const V3_TOOLS = ["align_review", "align_change", "align_undo", "align_wait", "align_receipt"];
 /**
  * The observation-mode mission listing with mission mode off, and with it on (B5). align_mode (PR 3) is in both: it
- * can only read or tighten a mode. align_sent_log (PR 4) is in both too: it only reads the ledger.
+ * can only read or tighten a mode. align_sent_log (PR 4) is in both too: it only reads the ledger. So is align_watch
+ * (PR 5): an agent's watch is confined by engine/watches.ts and loosens nothing.
  */
 const OBSERVE_MISSION_OFF = [...OBSERVE_TOOL_NAMES];
-const OBSERVE_MISSION_ON = [...OBSERVE_TOOL_NAMES, "align_steer", "align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log"];
+const OBSERVE_MISSION_ON = [...OBSERVE_TOOL_NAMES, "align_steer", "align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log", "align_watch"];
 /** sha256 of JSON.stringify(LISTED) before PR 2: the default listing must never change. */
 const LISTED_SHA256 = "b92be4c0f80c43b615be387fb0998d0405daec2afee8dadb45e44b1d96cfe21a";
 const UNTRUSTED = /^<untrusted-text source="audit">/;
@@ -168,7 +169,7 @@ test("ALIGN_V3=0: the mission listing is the supervisor tools plus the mission t
   });
   assert.doesNotMatch(MISSION_LISTED.align_steer.description, /guardrail|escalation/);
   assert.match(MISSION_LISTED.align_steer.description, /from another agent session/);
-  assert.deepEqual(MISSION_TOOL_NAMES, ["align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log"]);
+  assert.deepEqual(MISSION_TOOL_NAMES, ["align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log", "align_watch"]);
   // align_mode is listed exactly as plans/pr3.md:443 gives it (463 bytes), with no way to loosen a mode.
   assert.equal(
     JSON.stringify({ name: "align_mode", ...MISSION_LISTED.align_mode }),
@@ -182,6 +183,13 @@ test("ALIGN_V3=0: the mission listing is the supervisor tools plus the mission t
     '{"name":"align_sent_log","description":"External actions (email, chat, PR, push, Drive, VM) with status and receipt. Check before sending so nothing goes out twice. Default: this mission, last 7d.","inputSchema":{"type":"object","properties":{"mission_id":{"type":"string"},"window":{"enum":["24h","7d","30d"]},"status":{"enum":["pending","sent","drafted","failed","blocked"]},"limit":{"type":"integer"}}}}',
   );
   assert.equal(entryBytes("align_sent_log", MISSION_LISTED.align_sent_log), 407, "406 bytes plus its comma");
+  // align_watch is listed exactly as plans/pr5.md section 5.2 gives it (495 bytes); the full schema (the seven kinds
+  // an agent may add, the target's fields and limits, no extra properties) is in the Tool and checks every call.
+  assert.equal(
+    JSON.stringify({ name: "align_watch", ...MISSION_LISTED.align_watch }),
+    '{"name":"align_watch","description":"Zero-token watch: add|list|cancel. kind: pid, file_mtime, file_regex, github_pr, github_ci, session_done, session_idle; target {pid|path,contains|pr,repo|run_id|session_id}. auto_heal wakes a session on CI failure. No shell commands.","inputSchema":{"type":"object","properties":{"action":{"enum":["add","list","cancel"]},"kind":{"type":"string"},"target":{"type":"object"},"auto_heal":{"type":"boolean"},"watch_id":{"type":"string"}},"required":["action"]}}',
+  );
+  assert.equal(entryBytes("align_watch", MISSION_LISTED.align_watch), 496, "495 bytes plus its comma, under the 500-byte share");
   assert.equal(Object.keys(LISTED).length, 11, "LISTED itself is untouched");
   assert.equal(crypto.createHash("sha256").update(JSON.stringify(LISTED)).digest("hex"), LISTED_SHA256, "LISTED is byte-identical");
   for (const name of MISSION_TOOL_NAMES) assert.equal(LISTED[name], undefined, name);
@@ -240,7 +248,7 @@ test("ALIGN_V3=0: the mission listing is the supervisor tools plus the mission t
 });
 
 test("toolsFor: exact names per role, mode and mission switch", () => {
-  assert.deepEqual(toolsFor("mission"), [...SUPERVISOR_TOOL_NAMES, "align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log"]);
+  assert.deepEqual(toolsFor("mission"), [...SUPERVISOR_TOOL_NAMES, "align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log", "align_watch"]);
   assert.deepEqual(toolsFor("mission", false, true), toolsFor("mission"));
   assert.deepEqual(toolsFor("mission", true), OBSERVE_MISSION_OFF);
   assert.deepEqual(toolsFor("mission", true, false), OBSERVE_MISSION_OFF);

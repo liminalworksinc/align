@@ -4,6 +4,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { copyDir, jsonText, readJsonObject, writeAtomic } from "./fsx.ts";
 import { detectHarnesses, harnessPaths, hooksObject, stripHooks } from "./install.ts";
+import { hasCommandHooks } from "../../adapters/shared/command-hooks.ts";
 import { layout } from "../paths.ts";
 import { isListening } from "../socket.ts";
 import { removeBlockRecord } from "../engine/block-record.ts";
@@ -198,7 +199,8 @@ function observationHooks(record: ManagedInstall) {
 }
 
 function ownedHookCommands(record: ManagedInstall): Set<string> {
-  return new Set(Object.values(observationHooks(record)).flatMap((groups) => groups.flatMap((group) => group.hooks.map((hook) => hook.command))));
+  const entries = Object.values(observationHooks(record)).flat();
+  return new Set(entries.flatMap(entry => "hooks" in entry ? entry.hooks.map(hook => hook.command) : [entry.command]));
 }
 
 function readManagedInstall(home: string): ManagedInstall | null {
@@ -233,9 +235,7 @@ export function inspectUnified(home: string, env: NodeJS.ProcessEnv) {
   if (record.antigravity) {
     const file = path.join(paths.geminiConfig, "hooks.json");
     const doc = regular(file) ? readJsonObject(file) : {};
-    const commands = ownedHookCommands(record);
-    const count = stripHooks(doc.hooks, commands);
-    checks.push({ name: "antigravity", file, present: count === commands.size });
+    checks.push({ name: "antigravity", file, present: hasCommandHooks(doc.hooks, observationHooks(record)) });
   }
   if (record.antigravityMcp) {
     const file = path.join(paths.geminiConfig, "mcp_config.json");
@@ -471,6 +471,8 @@ export function installedServiceWake(home: string): boolean | null {
 /** Install the local service and namespaced MCP entry from the primary agent build. */
 export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist: string, opts: {
   mcp: boolean; start: boolean; guardrails: boolean; steering: boolean; wake: boolean; workspaceHome: string; ingress: IngressOptions;
+  /** false: the service runs without Mission Control (watches, alerts, the Slack remote). Default on. */
+  missionControl?: boolean;
   /**
    * The OS to install for (default process.platform) and, on win32, the D41 home check (stage "place" before the home
    * is made, "secure" after it: default platform/perms.ts checkSupervisionHomePlace and checkSupervisionHome) and the
@@ -576,6 +578,8 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
   const flags = [
     ...(opts.guardrails ? ["--guardrails"] : []), ...(opts.steering ? ["--steering"] : []), ...(opts.wake ? ["--wake"] : []),
     ...(opts.ingress.proxy ? ["--proxy"] : []), ...(opts.ingress.otlp ? ["--otlp"] : []),
+    // The service's environment is written here and holds no ALIGN_MISSION_CONTROL: the switch is this argument.
+    ...(opts.missionControl === false ? ["--no-mission-control"] : []),
   ];
   const spec = {
     node: next.node, daemon: next.cli, commandArgs: ["supervise", "up", ...flags, "--home", home],
@@ -727,6 +731,9 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
   const registered = next.claude || next.codex || next.antigravityMcp || next.cursorMcp || next.geminiCliMcp || !!next.adapters?.length;
   if (registered && readMissionMode(home)?.enabled) {
     lines.push("Mission mode is on, but this install registered the default tools. Run align mission enable in your own terminal to switch the registrations to the mission tools.");
+  }
+  if (opts.missionControl === false) {
+    lines.push("Watches, alerts and the Slack remote stay off for this service, even while mission mode is on (--no-mission-control). To allow them, uninstall and install again without it.");
   }
   if (opts.start && service.file) {
     if (sha(regular(service.file)!) !== next.service!.sha256) throw new Error("Service definition changed before activation.");

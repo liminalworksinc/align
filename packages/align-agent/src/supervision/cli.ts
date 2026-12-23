@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolvePaths } from "../paths.ts";
 import { briefCommand, projectCommand } from "./brief-cli.ts";
-import { startDaemon } from "./daemon.ts";
+import { startDaemon, type DaemonOptions } from "./daemon.ts";
 import type { ApprovalPort } from "./engine/confirm.ts";
 import { doctor, formatChecks } from "./install/doctor.ts";
 import { layout } from "./paths.ts";
@@ -14,13 +14,14 @@ import { VERSION } from "./version.ts";
 
 export const SUPERVISE_USAGE = `usage: align supervise <command>
 
-  up [--guardrails] [--steering] [--wake] [--proxy] [--otlp]
-                             run the local supervisor in the foreground. Mission Control (the mission tools) is off
-                             until a person runs align mission enable
+  up [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--no-mission-control]
+                             run the local supervisor in the foreground. Mission Control (watches, alerts, the Slack
+                             remote, the mission tools) is off until a person runs align mission enable;
+                             --no-mission-control keeps its worker off even then
   stop                       stop it, in the foreground or as a background service; keeps the ledger and your rules
   install --dry-run          inspect the existing supervision install and ledger
   install --retire-legacy    save a recovery journal and retire a previous standalone installation
-  install [--no-mcp] [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--start] [--allow-software-key]
+  install [--no-mcp] [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--no-mission-control] [--start] [--allow-software-key]
                              install local service and MCP; start only with --start
   uninstall [--allow-software-key]
                              remove stopped supervision; retain its ledger
@@ -52,7 +53,12 @@ An agent can run this command too.
 
 Supervision state lives in ALIGN_SUPERVISION_HOME (default ~/.align-local), separate from ALIGN_HOME (~/.align).
 `;
-const ACTIVE_FLAGS = ["--guardrails", "--steering", "--wake", "--proxy", "--otlp"];
+/**
+ * Keeps the Mission Control worker (watches, alerts, the Slack remote) off for a service, even while mission mode is on:
+ * on `up`, and on `install` for the managed service. Without mission mode it is off anyway, and the flag changes nothing.
+ */
+export const NO_MISSION_CONTROL_FLAG = "--no-mission-control";
+const ACTIVE_FLAGS = ["--guardrails", "--steering", "--wake", "--proxy", "--otlp", NO_MISSION_CONTROL_FLAG];
 
 type SuperviseOverride = "supervise_uninstall" | "supervise_rollback_legacy" | "supervise_install_change";
 
@@ -283,7 +289,7 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
         process.stdout.write("Retired " + count + " recorded legacy files. The supervision ledger stays in " + lay.home + "\n");
       } else {
         if (rest.some((flag) => !["--start", "--no-mcp", ...ACTIVE_FLAGS].includes(flag))) {
-          throw new Error("Usage: align supervise install [--no-mcp] [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--start] [--allow-software-key] or --dry-run or --retire-legacy");
+          throw new Error("Usage: align supervise install [--no-mcp] [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--no-mission-control] [--start] [--allow-software-key] or --dry-run or --retire-legacy");
         }
         // The install record (supervise-install.json) keeps the MCP registrations and the service file's path and
         // sha256, not these flags (they live only inside the service definition), and an install over a record is
@@ -295,6 +301,9 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
         const lines = await installUnified(lay.home, env, dist, {
           mcp: !rest.includes("--no-mcp"), start: rest.includes("--start"),
           guardrails: rest.includes("--guardrails"), steering: rest.includes("--steering"), wake: rest.includes("--wake"), workspaceHome, ingress,
+          // The managed service's environment is written by Align and carries no ALIGN_MISSION_CONTROL, so the switch
+          // is a flag in the service's arguments. The variable set in the installing shell means the same.
+          missionControl: !rest.includes(NO_MISSION_CONTROL_FLAG) && env.ALIGN_MISSION_CONTROL !== "0",
         });
         process.stdout.write(lines.join("\n") + "\n");
       }
@@ -335,10 +344,21 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
       return 0;
     }
     case "up": {
-      if (rest.some((flag) => !ACTIVE_FLAGS.includes(flag))) throw new Error("Usage: align supervise up [--guardrails] [--steering] [--wake] [--proxy] [--otlp]");
+      if (rest.some((flag) => !ACTIVE_FLAGS.includes(flag))) throw new Error("Usage: align supervise up [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--no-mission-control]");
+      const enableWake = rest.includes("--wake");
+      // Mission Control (watches, notifications, the Slack remote) runs inside align-d only while the person's signed
+      // mission mode switch is on (daemon.ts). --no-mission-control (which the managed service can carry in its
+      // arguments) or ALIGN_MISSION_CONTROL=0 keeps it off even then. No flag and no variable turns it on.
+      // Its failover hand-over uses the same push transports as align-d, built the way align-d builds its own.
+      let missionControl: DaemonOptions["missionControl"] = false;
+      let wake: NonNullable<DaemonOptions["wake"]> | undefined;
+      if (env.ALIGN_MISSION_CONTROL !== "0" && !rest.includes(NO_MISSION_CONTROL_FLAG)) {
+        if (enableWake) wake = (await import("./engine/wake.ts")).realWakeDeps({ ...env, ALIGN_HOME: workspaceHome, ALIGN_SUPERVISION_HOME: lay.home });
+        missionControl = async () => (await import("./workers/watchdog.ts")).realMissionControlPorts(env, lay.home, wake ?? null);
+      }
       const d = await startDaemon({
         home: lay.home, env, privateSocket: true, workspaceHome, ingress,
-        guardrails: rest.includes("--guardrails"), steering: rest.includes("--steering"), enableWake: rest.includes("--wake"),
+        guardrails: rest.includes("--guardrails"), steering: rest.includes("--steering"), enableWake, ...(wake ? { wake } : {}), missionControl,
       });
       // The endpoint startDaemon listened on: on Windows the pipe name it worked out after ipc-salt existed, which a
       // layout() taken before the first start would give as the "unset" name.
