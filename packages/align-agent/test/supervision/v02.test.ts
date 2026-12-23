@@ -445,7 +445,8 @@ test("Stop flips a session to idle, a new prompt to active; align_steer returns 
     await hook(d.port, "claude", "SessionStart", { session_id: "life", cwd: "/synthetic/repo" });
     await hook(d.port, "claude", "Stop", { session_id: "life", stop_hook_active: false });
     assert.equal((d.ctx.db.prepare("SELECT status FROM sessions WHERE session_id = 'life'").get() as any).status, "idle");
-    const ctx = { db: d.ctx.db, home: d.home, mcp_session_id: null, now: Date.now(), wake: w.deps };
+    // The person's own steer (align supervise steer at a terminal that passed the person check, D50) is pushed live.
+    const ctx = { db: d.ctx.db, home: d.home, mcp_session_id: null, now: Date.now(), wake: w.deps, actor: "human_cli" as const };
     const r = JSON.parse((await callTool(ctx, "align_steer", { target: { session_id: "life" }, mode: "next_turn", message: "Run the full test suite." })).content[0].text);
     assert.deepEqual([r.messages[0].delivery_state, r.messages[0].delivery_channel], ["pushed_live", "claude:send_message"]);
     await hook(d.port, "claude", "UserPromptSubmit", { session_id: "life", prompt: "continue" });

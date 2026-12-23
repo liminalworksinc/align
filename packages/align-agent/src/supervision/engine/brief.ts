@@ -10,7 +10,7 @@ import { filterSql, GROUP_COL, resolveCwd, type Filter, type GroupBy } from "./f
 import { splitWindow } from "./rollup.ts";
 import { unclassified } from "./projects.ts";
 import { tx } from "../db/open.ts";
-import { statusFields, type Where } from "./status.ts";
+import { checkOutcomeTail, statusFields, verificationFor, type Where } from "./status.ts";
 import { rawCompleteSince } from "./retention.ts";
 
 type Q = [string, unknown[]];
@@ -19,7 +19,7 @@ type Q = [string, unknown[]];
  * Run a windowed aggregate as raw queries over the partial-day edges plus one rollup query over whole days. Callers
  * merge the returned rows. A session filter forces raw rows (rollups are not per session).
  */
-function windowRows(db: Db, win: ResolvedWindow, f: Filter | undefined, raw: (from: number, to: number) => Q, rollup: (d0: number, d1: number) => Q, expiring = true): any[] {
+export function windowRows(db: Db, win: ResolvedWindow, f: Filter | undefined, raw: (from: number, to: number) => Q, rollup: (d0: number, d1: number) => Q, expiring = true): any[] {
   // Spend rows never expire, so only execution-event reads round an old edge out to the whole day.
   const parts = splitWindow(win, !!f?.session_id, expiring ? rawCompleteSince(db) : null);
   const rows: any[] = [];
@@ -35,7 +35,7 @@ function windowRows(db: Db, win: ResolvedWindow, f: Filter | undefined, raw: (fr
 }
 
 /** Sum numeric fields of rows that share the same key fields. */
-function merge(rows: any[], keys: string[], sums: string[]): any[] {
+export function merge(rows: any[], keys: string[], sums: string[]): any[] {
   const m = new Map<string, any>();
   for (const r of rows) {
     const k = keys.map((x) => String(r[x])).join("\u0000");
@@ -78,7 +78,7 @@ interface SpendAgg {
 }
 
 /** Antigravity checkpoint rows get their own bucket in the spend summary. */
-const BASIS = "CASE WHEN model = 'antigravity-checkpoint' THEN 'checkpoint' ELSE pricing_basis END";
+export const BASIS = "CASE WHEN model = 'antigravity-checkpoint' THEN 'checkpoint' ELSE pricing_basis END";
 
 function summarySection(db: Db, win: ResolvedWindow, f: Filter | undefined, now: number) {
   const w = filterSql(f);
@@ -403,7 +403,7 @@ function pendingDeliveries(db: Db, f: Filter | undefined) {
     where.push(`(to_session_id IN (SELECT session_id FROM sessions WHERE 1 = 1${w.sql}) OR to_workstream_id IN (SELECT workstream_id FROM sessions WHERE 1 = 1${w.sql}))`);
     args.push(...w.args, ...w.args);
   }
-  const rows = stmt(db, `SELECT message_id, to_session_id, to_workstream_id, mode, priority, round_num, created_at, expires_at, body FROM mailbox_messages WHERE ${where.join(" AND ")} ORDER BY created_at DESC LIMIT ${LIMITS.deliveries}`)
+  const rows = stmt(db, `SELECT message_id, to_session_id, to_workstream_id, mode, priority, round_num, created_at, expires_at, body, origin FROM mailbox_messages WHERE ${where.join(" AND ")} ORDER BY created_at DESC LIMIT ${LIMITS.deliveries}`)
     .all(...args) as any[];
   return rows.map((r) => ({
     message_id: r.message_id,
@@ -414,7 +414,10 @@ function pendingDeliveries(db: Db, f: Filter | undefined) {
     round: r.round_num,
     created_at: iso(r.created_at),
     expires_at: iso(r.expires_at),
-    body_preview: String(r.body).slice(0, 120),
+    // A message one agent session wrote for another (D36) is agent text: it reaches the model only inside an envelope.
+    ...(r.origin === "agent_peer"
+      ? { from_agent_session: true, body_preview: untrusted("agent session", String(r.body).slice(0, 120)) }
+      : { body_preview: String(r.body).slice(0, 120) }),
   }));
 }
 
@@ -592,8 +595,24 @@ export function sinceLastBrief(db: Db, viewer: string, now: number, f?: Filter) 
         if (m.at > since && commits.length < 5) commits.push({ workstream_id: r.workstream_id, sha: String(m.sha).slice(0, 12), subject: untrusted("exec_log", m.subject) });
       }
     }
-    const passing = (stmt(db, `SELECT workstream_id, span_id, outcome_tail FROM exec_spans WHERE ended_at > ? AND ended_at <= ? AND close_reason = 'tests_passed_after_failures'${w.sql} ORDER BY ended_at DESC LIMIT 5`).all(since, now, ...w.args) as any[])
-      .map((r) => ({ workstream_id: r.workstream_id, span_id: r.span_id, ...(r.outcome_tail ? { outcome_tail: untrusted("exec_log", r.outcome_tail) } : {}) }));
+    // A recovery is historical evidence. Only call it passing while the
+    // scoped workstream still has a successful check after its latest edit.
+    const recoveries = stmt(db, `SELECT workstream_id, MAX(ended_at) AS recovered_at FROM exec_spans
+      WHERE ended_at > ? AND ended_at <= ? AND close_reason = 'tests_passed_after_failures'${w.sql}
+      GROUP BY workstream_id ORDER BY recovered_at DESC, workstream_id LIMIT 5`).all(since, now, ...w.args) as {
+        workstream_id: string; recovered_at: number;
+      }[];
+    const passing = recoveries.flatMap(({ workstream_id, recovered_at }) => {
+      const where = { sql: `workstream_id = ?${w.sql}`, args: [workstream_id, ...w.args] };
+      // The viewer window includes now. Verification uses an exclusive end.
+      const window = { from: recovered_at, to: now + 1, label: "since recovery" };
+      const { state, last_check } = verificationFor(db, where, window, now);
+      if (!last_check?.span_id || last_check.status !== "ok") return [];
+      // With no code edits since recovery the window is idle even after a pass.
+      if (state !== "idle" && state !== "verified") return [];
+      const tail = checkOutcomeTail(db, last_check.span_id);
+      return [{ workstream_id, span_id: last_check.span_id, ...(tail ? { outcome_tail: untrusted("exec_log", tail) } : {}) }];
+    });
     const failing = (stmt(db, `SELECT workstream_id, span_id, failure_onset_event_id, outcome_tail FROM exec_spans WHERE ended_at > ? AND ended_at <= ? AND status = 'failing'${w.sql} ORDER BY ended_at DESC LIMIT 5`).all(since, now, ...w.args) as any[])
       .map((r) => ({ workstream_id: r.workstream_id, span_id: r.span_id, failure_onset_event_id: r.failure_onset_event_id, ...(r.outcome_tail ? { outcome_tail: untrusted("exec_log", r.outcome_tail) } : {}) }));
     const idle = (stmt(db, `SELECT session_id, workstream_id FROM sessions WHERE idle_since > ? AND idle_since <= ?${w.sql} ORDER BY idle_since DESC LIMIT 5`).all(since, now, ...w.args) as any[]).map((r) => ({ ...r }));

@@ -15,6 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, inputFolders } from "./block-rules.ts";
 import { localPauseReason } from "./pause.ts";
+import { ipcEndpoint } from "./platform/ipc.ts";
 import { gateArmed } from "./v3/armed.ts";
 
 const [harness = "", event = "", mode, observationHome] = process.argv.slice(2);
@@ -129,7 +130,8 @@ const body = await readStdin();
 if (mode === "--observe" && harness === "antigravity" && observationHome) {
   let output: Record<string, unknown> = {};
   let confirm: (() => Promise<void>) | undefined;
-  const socketPath = path.join(observationHome, "supervise.sock");
+  // The socket on macOS and Linux, the salted pipe on Windows (the D40 proof runs when observeHook connects).
+  const socketPath = ipcEndpoint(observationHome);
   const sessionId = sessionOf(body);
   let paused = localPauseReason(observationHome, sessionId);
   // Decided before the collector is asked anything, so it holds when the collector is down or slow.
@@ -147,8 +149,8 @@ if (mode === "--observe" && harness === "antigravity" && observationHome) {
     /* The agent keeps working if its collector is down, unless a block rule was left unchecked. */
   }
   paused ||= localPauseReason(observationHome, sessionId);
-  const offer = !paused && !gate && reply?.offer && reply.offer.text.length <= 9000 ? reply.offer : null;
   const unchecked = mustCheck && !reply?.checked ? UNCHECKED_BLOCK_RULE : null;
+  const offer = !paused && !gate && !unchecked && reply?.offer && reply.offer.text.length <= 9000 ? reply.offer : null;
   const reason = paused || gate || reply?.denial || unchecked || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
   if (preTool && reason) output = { decision: "deny", reason };
   const context = paused || (offer?.mode !== "stop_gate" ? offer?.text : null);

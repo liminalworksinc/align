@@ -5,13 +5,13 @@ import { brief } from "../engine/brief.ts";
 import { fileCollisions, detectorConfig } from "../engine/detectors.ts";
 import { filterSql, projectSql, resolveCwd, type Filter } from "../engine/filter.ts";
 import { refreshBlockRecord } from "../engine/block-record.ts";
-import { addGuardrail, checkGuardrails, listGuardrails, removeGuardrail, type AddGuardrailInput } from "../engine/guardrails.ts";
+import { addGuardrail, checkGuardrails, listGuardrails, removeGuardrail, type AddGuardrailInput, type GuardrailRow } from "../engine/guardrails.ts";
 import { ingestEvent, touchSession, KINDS } from "../engine/ingest.ts";
-import { control, drain, formatMessages, guardrailContext, latchFor, openEscalation, steer, type Mode, type SteerInput } from "../engine/mailbox.ts";
+import { control, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, steer, type Actor, type MessageRow, type Mode, type SteerInput } from "../engine/mailbox.ts";
 import { diffBlobs, snapshotDrift } from "../engine/steering.ts";
 import { iso, resolveWindow, WINDOW_PATTERN, type WindowSpec } from "../time.ts";
 import { autoClassify, warmCommonRoots, bind, createProject, listProjects, merge, renameProject, setAutoClassify, unclassified } from "../engine/projects.ts";
-import { pushWithin, type WakeDeps } from "../engine/wake.ts";
+import { pushWithin, type Receipt, type WakeDeps } from "../engine/wake.ts";
 import { rawCompleteSince } from "../engine/retention.ts";
 import { envelopeResult, untrusted } from "../untrusted.ts";
 import { NO_PRICE_HELP } from "../spend/overrides.ts";
@@ -36,6 +36,11 @@ export interface ToolCtx {
    * does). Null for a client that speaks to the daemon directly.
    */
   session_cwd?: string | null;
+  /**
+   * Who is calling, for the columns that record it (sessions.paused_by, B3). Only in-process callers that know set it
+   * (align supervise control passes human_cli or agent_cli); a request over MCP cannot, and unset reads as agent_mcp.
+   */
+  actor?: Actor;
 }
 
 export interface Tool {
@@ -45,14 +50,14 @@ export interface Tool {
   handler: (ctx: ToolCtx, args: any) => unknown | Promise<unknown>;
 }
 
-const WINDOW: Schema = {
+export const WINDOW: Schema = {
   anyOf: [
     { type: "string", pattern: WINDOW_PATTERN, maxLength: 8 },
     { type: "object", properties: { from: { type: "string", minLength: 1 }, to: { type: "string", minLength: 1 } }, required: ["from", "to"], additionalProperties: false },
   ],
 };
-const ID: Schema = { type: "string", minLength: 1, maxLength: 512 };
-const FILTER: Schema = {
+export const ID: Schema = { type: "string", minLength: 1, maxLength: 512 };
+export const FILTER: Schema = {
   type: "object",
   properties: { project_id: ID, session_id: ID, workstream_id: ID, harness: ID, repo_root: ID, cwd: { type: "string", minLength: 1, maxLength: 4096 } },
   additionalProperties: false,
@@ -114,7 +119,8 @@ function spanRow(r: any) {
   };
 }
 
-function workerSession(ctx: ToolCtx): string | null {
+/** The session this MCP client checked in as (align_checkin), or null. */
+export function workerSession(ctx: ToolCtx): string | null {
   if (!ctx.mcp_session_id) return null;
   return (ctx.db.prepare("SELECT worker_session_id FROM mcp_clients WHERE mcp_session_id = ?").get(ctx.mcp_session_id) as any)?.worker_session_id ?? null;
 }
@@ -380,28 +386,7 @@ const alignSteer: Tool = {
       const known = ctx.db.prepare("SELECT 1 FROM sessions WHERE session_id = ?").get(a.target);
       a = { ...a, target: !known && a.target.includes("@") ? { workstream_id: a.target } : { session_id: a.target } };
     }
-    const r = steer(ctx.db, { ...(a as SteerInput), from_session_id: workerSession(ctx) ?? undefined }, ctx.now);
-    if (r.guardrails.length && ctx.home) refreshBlockRecord(ctx.db, ctx.home);
-    // Delivery ladder: busy targets get it at their next hook; idle ones are woken through their harness's transport.
-    const receipts = await Promise.all(
-      r.messages.map((m) => {
-        if (ctx.wake) return pushWithin(ctx.db, m, ctx.wake, ctx.now);
-        const st = m.to_session_id ? (ctx.db.prepare("SELECT status FROM sessions WHERE session_id = ?").get(m.to_session_id) as { status: string } | undefined)?.status : null;
-        const state = st && st !== "idle" ? "queued_for_busy_turn" : "queued_target_idle";
-        ctx.db.prepare("UPDATE mailbox_messages SET delivery_state = ? WHERE message_id = ?").run(state, m.message_id);
-        return { message_id: m.message_id, to_session_id: m.to_session_id, delivery_state: state, delivery_channel: null,
-          note: ctx.localTerminal ? "waiting for a compatible local hook" : "active push is off (ALIGN_WAKE=1 enables it)" };
-      }),
-    );
-    return {
-      messages: r.messages.map((m, i) => ({
-        message_id: m.message_id, to_session_id: m.to_session_id, to_workstream_id: m.to_workstream_id, mode: m.mode, round: m.round_num, expires_at: iso(m.expires_at),
-        delivery_state: receipts[i].delivery_state, delivery_channel: receipts[i].delivery_channel, ...(receipts[i].note ? { delivery_note: receipts[i].note } : {}),
-      })),
-      guardrails: r.guardrails.map((g) => ({ guardrail_id: g.guardrail_id, scope: g.scope, target_id: g.target_id, rule_type: g.rule_type, enforcement: g.enforcement })),
-      ...enforcement(ctx, r.guardrails),
-      escalation_resolved: r.escalation_resolved,
-    };
+    return steerReceipts(ctx, steer(ctx.db, { ...(a as SteerInput), from_session_id: workerSession(ctx) ?? undefined }, ctx.now));
   },
 };
 
@@ -412,6 +397,43 @@ const alignSteer: Tool = {
 function enforcement(ctx: ToolCtx, rules: { rule_type: string; enforcement: string; active: number }[]): { enforced?: false; enforcement_note?: string } {
   if (!rules.some((g) => g.active && (g.enforcement === "block" || g.rule_type === "intent_note")) || !ctx.localTerminal || !guardrailsOff(ctx.home)) return {};
   return { enforced: false, enforcement_note: GUARDRAILS_OFF };
+}
+
+/** What a steer stored: its messages, any guardrails it attached, the escalation it answered, and receipts if made. */
+export interface SteerOutcome {
+  messages: MessageRow[];
+  guardrails: GuardrailRow[];
+  escalation_resolved: string | null;
+  /** Delivery receipts already made, one per message in order; else made here. */
+  receipts?: Receipt[];
+}
+
+/**
+ * The align_steer reply for stored messages. Without receipts, each message
+ * takes the delivery ladder here: busy targets get it at their next hook; idle ones are woken through their harness's
+ * transport when active push is on.
+ */
+export async function steerReceipts(ctx: ToolCtx, r: SteerOutcome) {
+  if (r.guardrails.length && ctx.home) refreshBlockRecord(ctx.db, ctx.home);
+  const receipts = r.receipts ?? await Promise.all(
+    r.messages.map((m) => {
+      if (ctx.wake) return pushWithin(ctx.db, m, ctx.wake, ctx.now);
+      const st = m.to_session_id ? (ctx.db.prepare("SELECT status FROM sessions WHERE session_id = ?").get(m.to_session_id) as { status: string } | undefined)?.status : null;
+      const state = st && st !== "idle" ? "queued_for_busy_turn" : "queued_target_idle";
+      ctx.db.prepare("UPDATE mailbox_messages SET delivery_state = ? WHERE message_id = ?").run(state, m.message_id);
+      return { message_id: m.message_id, to_session_id: m.to_session_id, delivery_state: state, delivery_channel: null,
+        note: ctx.localTerminal ? "waiting for a compatible local hook" : "active push is off (ALIGN_WAKE=1 enables it)" };
+    }),
+  );
+  return {
+    messages: r.messages.map((m, i) => ({
+      message_id: m.message_id, to_session_id: m.to_session_id, to_workstream_id: m.to_workstream_id, mode: m.mode, round: m.round_num, expires_at: iso(m.expires_at),
+      delivery_state: receipts[i].delivery_state, delivery_channel: receipts[i].delivery_channel, ...(receipts[i].note ? { delivery_note: receipts[i].note } : {}),
+    })),
+    guardrails: r.guardrails.map((g) => ({ guardrail_id: g.guardrail_id, scope: g.scope, target_id: g.target_id, rule_type: g.rule_type, enforcement: g.enforcement })),
+    ...enforcement(ctx, r.guardrails),
+    escalation_resolved: r.escalation_resolved,
+  };
 }
 
 const alignGuardrail: Tool = {
@@ -480,7 +502,7 @@ const alignControl: Tool = {
     required: ["session_id", "action", "reason"],
     additionalProperties: false,
   },
-  handler: (ctx, a) => control(ctx.db, ctx.home, a, ctx.now, ctx.localTerminal),
+  handler: (ctx, a) => control(ctx.db, ctx.home, a, ctx.now, ctx.localTerminal, { by: ctx.actor ?? "agent_mcp" }),
 };
 
 const CHECKIN_STATUS: Record<string, string> = { working: "active", waiting_for_input: "waiting_for_input", blocked: "waiting_for_input", done: "idle" };
@@ -518,12 +540,15 @@ const alignCheckin: Tool = {
     const msgs = drain(ctx.db, w.session_id, ["mid_turn_interrupt", "mid_turn_advisory", "next_turn", "stop_gate"] as Mode[], "mcp:align_checkin", ctx.now);
     const latch = latchFor(ctx.db, w.session_id);
     const g = guardrailContext(ctx.db, w.session_id);
+    // A message another agent session sent comes with its peer header and envelope, never as a bare instruction.
+    const label = peerLabels(ctx.db);
+    const text = (m: MessageRow): string => (m.origin === "agent_peer" ? formatMessages([m], label) : m.body);
     return {
       session_id: w.session_id,
       workstream_id: w.workstream_id,
       paused: latch.paused,
       ...(latch.paused ? { pause_reason: latch.reason, instruction: "The supervisor paused you. Stop working and call align_checkin again later." } : {}),
-      pending_steering: msgs.map((m) => ({ message_id: m.message_id, mode: m.mode, priority: m.priority, ...(m.origin ? { origin: m.origin } : {}), reply_to_escalation_id: m.reply_to_escalation_id, message: m.body })),
+      pending_steering: msgs.map((m) => ({ message_id: m.message_id, mode: m.mode, priority: m.priority, ...(m.origin ? { origin: m.origin } : {}), reply_to_escalation_id: m.reply_to_escalation_id, message: text(m) })),
       guardrails: g.rules.map((r) => ({ guardrail_id: r.guardrail_id, rule_type: r.rule_type, enforcement: r.enforcement, label: r.label, rule_spec: JSON.parse(r.rule_spec_json) })),
     };
   },
@@ -652,5 +677,5 @@ export function pendingFooter(ctx: ToolCtx): { message_id: string; mode: string;
   const ws = workerSession(ctx);
   if (!ws) return null;
   const msgs = drain(ctx.db, ws, ["mid_turn_interrupt", "mid_turn_advisory", "next_turn", "stop_gate"], "mcp:_pending_steer", ctx.now);
-  return msgs.length ? msgs.map((m) => ({ message_id: m.message_id, mode: m.mode, text: formatMessages([m]) })) : null;
+  return msgs.length ? msgs.map((m) => ({ message_id: m.message_id, mode: m.mode, text: formatMessages([m], peerLabels(ctx.db)) })) : null;
 }

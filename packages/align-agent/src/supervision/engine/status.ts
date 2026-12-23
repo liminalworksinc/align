@@ -39,14 +39,16 @@ export const STUCK_WINDOW_MS = 15 * MIN;
  */
 export function verificationFor(db: Db, where: Where, win: ResolvedWindow, now: number): Verification {
   // Newest first, stopping at the first counted edit (an index range scan, not a MAX over every edit).
+  // A set filter (Where.set) sorts the set's own rows (+ts keeps SQLite from walking a global ts index instead).
+  const ts = where.set ? "+ts" : "ts";
   const lastEdit =
     (
-      stmt(db, `SELECT ts FROM exec_events WHERE ${where.sql} AND kind = 'file_edit' AND ts >= ? AND ts < ? AND status IN ('ok','unconfirmed') AND ${codeFileSql()} ORDER BY ts DESC LIMIT 1`)
+      stmt(db, `SELECT ts FROM exec_events WHERE ${where.sql} AND kind = 'file_edit' AND ts >= ? AND ts < ? AND status IN ('ok','unconfirmed') AND ${codeFileSql()} ORDER BY ${ts} DESC LIMIT 1`)
         .get(...where.args, win.from, win.to) as { ts: number } | undefined
     )?.ts ?? null;
   const check = stmt(db,
       `SELECT ts, status, exit_code, cmd_prefix, target, span_id FROM exec_events WHERE ${where.sql} AND is_verify = 1 AND status IN ('ok','error') AND ts >= ? AND ts < ?
-       ORDER BY ts DESC, event_id DESC LIMIT 1`,
+       ORDER BY ${ts} DESC, event_id DESC LIMIT 1`,
     )
     .get(...where.args, win.from, win.to) as { ts: number; status: "ok" | "error"; exit_code: number | null; cmd_prefix: string | null; target: string | null; span_id: string | null } | undefined;
   const loop = stmt(db, `SELECT waste_reason FROM exec_spans WHERE ${where.sql} AND is_waste = 1 AND is_open = 1 AND ended_at >= ? ORDER BY ended_at DESC LIMIT 1`)
@@ -89,6 +91,12 @@ export interface Intent {
 export interface Where {
   sql: string;
   args: (string | number | null)[];
+  /**
+   * The filter names a set of groups through IN lists (a mission's sessions and workstreams). verificationFor then
+   * finds the newest matching row by sorting the set's rows, read through an index on the set, instead of walking an
+   * index on ts until a row of the set turns up, which reads every row in the window when the set has none.
+   */
+  set?: boolean;
 }
 
 /** The latest user prompt among the group's sessions active in the window. */
@@ -186,6 +194,11 @@ export function narrative(v: Verification, f: NarrativeFacts, now: number): stri
   return `${LABEL[v.state]}: ${head}${check}${tail.length ? "; " + tail.join("; ") : ""}.`;
 }
 
+export function checkOutcomeTail(db: Db, spanId: string): string | null {
+  const row = stmt(db, "SELECT outcome_tail FROM exec_spans WHERE span_id = ?").get(spanId) as { outcome_tail: string | null } | undefined;
+  return row?.outcome_tail ?? null;
+}
+
 /**
  * Latest outcome evidence in the group: the newest commit, or else the output of the check that decided the
  * verification state (from that check's own span, so a passing check never shows an older failure's output).
@@ -197,7 +210,7 @@ export function latestOutcome(db: Db, where: Where, win: ResolvedWindow, check?:
        AND git_milestones_json IS NOT NULL ORDER BY ended_at DESC LIMIT 1`,
   ).get(...where.args, win.from, win.to) as { git_milestones_json: string | null; milestone_at: number | null } | undefined;
   const ms = r?.git_milestones_json ? (JSON.parse(r.git_milestones_json) as { sha: string; subject: string }[]) : [];
-  const tail = check?.span_id ? ((stmt(db, "SELECT outcome_tail FROM exec_spans WHERE span_id = ?").get(check.span_id) as { outcome_tail: string | null } | undefined)?.outcome_tail ?? null) : null;
+  const tail = check?.span_id ? checkOutcomeTail(db, check.span_id) : null;
   // Whichever came last: a check after the newest commit speaks for the current state.
   const commit = ms.length && !(tail && check && check.at > (r?.milestone_at ?? 0)) ? ms[ms.length - 1] : null;
   return { tail, commit };
@@ -263,4 +276,12 @@ export function statusFields(db: Db, where: Where, win: ResolvedWindow, now: num
       last_edit_at: iso(v.last_edit_at),
     },
   };
+}
+
+/** One stall in a few words, the same in the brief, `align lane list` and `align mission show`. */
+export function stallText(d: Record<string, unknown>): string {
+  const tool = typeof d.oldest_tool === "string" && d.oldest_tool ? d.oldest_tool.slice(0, 60) : "tool";
+  if (d.reason === "tool_call_open") return `tool call open ${d.minutes}m (${tool})`;
+  if (d.reason === "busy_without_events") return `busy but silent ${d.minutes}m`;
+  return `interrupt undelivered ${d.minutes}m`;
 }

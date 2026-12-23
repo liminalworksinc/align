@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { tx, type Db } from "../db/open.ts";
-import { acknowledgeHookMessage, formatMessages, pendingForHook, type MessageRow, type Mode } from "../engine/mailbox.ts";
+import { acknowledgeHookMessage, formatMessages, peerLabels, pendingForHook, type MessageRow, type Mode } from "../engine/mailbox.ts";
 import { recordSteeringDelivery, recordSteeringInterrupt, type HookInput } from "./handler.ts";
 
 const OFFER_TTL_MS = 2000;
@@ -49,7 +49,12 @@ export class SteeringDelivery {
     this.waking.delete(messageId);
   }
 
-  offer(db: Db, input: HookInput, now: number) {
+  /**
+   * Offer the session's next pending message for this hook. `peerOnly` offers only messages from other agent sessions
+   * (origin 'agent_peer'): align-d asks for that when mission mode alone turned offers on, so the supervisor's own
+   * channel (origin NULL rows, for example from `align supervise steer`) still reaches a session only under --steering.
+   */
+  offer(db: Db, input: HookInput, now: number, opts: { peerOnly?: boolean } = {}) {
     if (!input.session_id || input.agent_id || input.continuation_active) return;
     const modes = modesByHarness[input.flavor]?.[input.event];
     if (!modes) return;
@@ -58,7 +63,8 @@ export class SteeringDelivery {
       if (value.expiresAt <= now) this.reservations.delete(key);
       else reserved.add(value.message.message_id);
     }
-    const pending = pendingForHook(db, input.session_id, modes, now).filter((row) => !reserved.has(row.message_id) && !this.waking.has(row.message_id));
+    const pending = pendingForHook(db, input.session_id, modes, now)
+      .filter((row) => !reserved.has(row.message_id) && !this.waking.has(row.message_id) && (!opts.peerOnly || row.origin === "agent_peer"));
     const message = pending.find((row) => row.mode === "mid_turn_interrupt") ?? pending[0];
     if (!message) return;
     const token = randomUUID();
@@ -69,7 +75,7 @@ export class SteeringDelivery {
       message, expiresAt: now + OFFER_TTL_MS,
     });
     setTimeout(() => this.reservations.delete(token), OFFER_TTL_MS).unref();
-    return { token, mode: message.mode, text: formatMessages([message]) };
+    return { token, mode: message.mode, text: formatMessages([message], peerLabels(db)) };
   }
 
   acknowledge(db: Db, token: string, now: number): boolean {

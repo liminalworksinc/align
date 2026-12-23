@@ -32,8 +32,8 @@ import {
 import { MIN_NODE, unsupportedNode } from "./node-version.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, inputFolders, uncheckedOnOldNode } from "./supervision/block-rules.ts";
 import { localPauseReason } from "./supervision/pause.ts";
+import { ipcEndpoint, isAlignPipe } from "./supervision/platform/ipc.ts";
 import { gateArmed, recordedSupervisionHome } from "./supervision/v3/armed.ts";
-import { gateCall } from "./supervision/v3/gate-local.ts";
 import type { HookDenial, SteeringOffer } from "./supervision/workspace-hook.ts";
 
 const DEADLINE_MS = Number(process.env.ALIGN_HOOK_DEADLINE_MS || 300);
@@ -65,9 +65,14 @@ let callFolders: string[] | (() => string[]) = [];
 let guardrailsChecked = false;
 const startedAt = performance.now();
 
+/**
+ * align-d's endpoint for this supervision home, or undefined when align-d cannot be there: on macOS and Linux the
+ * socket file is missing; on Windows the home has no usable ipc-salt, so ipcEndpoint gave the "unset" name, which is
+ * never listened on (a pipe is not a file, so there is nothing to look for; the D40 proof settles who answers).
+ */
 function supervisionSocket(): string | undefined {
-  const socketPath = path.join(supervisionHome, "supervise.sock");
-  if (fs.existsSync(socketPath)) return socketPath;
+  const p = ipcEndpoint(supervisionHome, process.platform);
+  if (process.platform === "win32" ? isAlignPipe(p) : fs.existsSync(p)) return p;
 }
 
 function deniedByWorkspace(out: HookOutput): boolean {
@@ -370,12 +375,19 @@ async function main(): Promise<void> {
   const input = canonicalToHookInput(canonical);
 
   if (canonical.kind === "pre_tool" && gateArmed(supervisionHome)) {
-    // Before everything else, and on any Node: the gate needs nothing but this normalized tool call.
-    const gate = gateCall(supervisionHome, {
-      tool_name: canonical.tool?.name ?? null,
-      tool_input: canonical.tool?.input ?? null,
-      cwd: canonical.cwd,
-    });
+    // Before everything else, and on any Node: the gate needs nothing but this normalized tool call. Its modules (the
+    // shell reader among them) load only once v3 has a directory in this Align home, as supervision/hook.ts does.
+    let gate: string | null = null;
+    try {
+      const { gateCall } = await import("./supervision/v3/gate-local.ts");
+      gate = gateCall(supervisionHome, {
+        tool_name: canonical.tool?.name ?? null,
+        tool_input: canonical.tool?.input ?? null,
+        cwd: canonical.cwd,
+      });
+    } catch {
+      gate = null; // a gate whose modules cannot be loaded stops nothing (before, that failure kept the whole hook from loading)
+    }
     if (gate) {
       supervisionInput = raw || "{}";
       decided = denyOutput(gate);

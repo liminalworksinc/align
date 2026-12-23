@@ -667,11 +667,17 @@ export async function cmdSync(ctx: Ctx, argv: string[] = []): Promise<void> {
   }
 }
 
-/** Apply only safe, non-destructive repairs to existing local state stores. Never creates missing stores or deletes data. */
-function applySafeDoctorFixes(topology: LocalTopology): string[] {
+/**
+ * Apply only safe, non-destructive repairs to existing local state stores. Never creates missing stores or deletes data.
+ * On Windows no chmod repair is made or reported: there are no mode bits (Node reports 0o666 or 0o777 for any folder or
+ * file, and chmod only toggles the read-only attribute), so a "chmod 700" line would claim a repair that changed nothing.
+ * The supervision home's access list is what keeps it private there; `align supervise doctor` reads it back.
+ */
+export function applySafeDoctorFixes(topology: LocalTopology, platform: NodeJS.Platform = process.platform): string[] {
   const fixed: string[] = [];
+  const modeBits = platform !== "win32";
   const tightenDir = (dir: string, exists: boolean, isSymlink: boolean, mode: number | null) => {
-    if (!exists || isSymlink || mode === null || (mode & 0o077) === 0) return;
+    if (!modeBits || !exists || isSymlink || mode === null || (mode & 0o077) === 0) return;
     try {
       fs.chmodSync(dir, 0o700);
       fixed.push(`chmod 700 ${dir}`);
@@ -680,6 +686,7 @@ function applySafeDoctorFixes(topology: LocalTopology): string[] {
     }
   };
   const tightenFile = (file: string) => {
+    if (!modeBits) return;
     try {
       const st = fs.lstatSync(file);
       if (st.isSymbolicLink() || !st.isFile()) return;

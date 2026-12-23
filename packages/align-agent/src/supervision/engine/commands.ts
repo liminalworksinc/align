@@ -173,6 +173,56 @@ export function isTestCommand(cmd: string | null | undefined): boolean {
   return !!cmd && segments(stripHeredocs(cmd)).some((s) => segmentMatches(s, TEST_AT));
 }
 
+/** Shell words that open a loop, a loop body, a branch or a group; the command after them is the one that runs. */
+const LOOP_WORDS = new Set(["while", "until", "do", "if", "then", "elif", "else", "{", "!"]);
+/** Programs that only wait: `sleep`, the shell's `wait`, and PowerShell's `Start-Sleep` (its alias `sleep` is covered). */
+const POLL_PROGRAMS = new Set(["sleep", "wait", "start-sleep"]);
+
+/**
+ * True when some simple command in the line is a pure wait: its program is `sleep` or `wait` (any case, any path, after
+ * env assignments and wrappers). Loop bodies count, so `while true; do sleep 5; done` and `until curl -s x; do sleep 1;
+ * done` are polling, and so is `npm start & wait`. `echo sleep`, `sleepy` and words inside heredoc bodies are not.
+ */
+export function isPollingCommand(cmd: string | null | undefined): boolean {
+  if (!cmd) return false;
+  for (const seg of segments(stripHeredocs(cmd))) {
+    for (const part of splitBackground(seg)) {
+      let words = commandWords(part);
+      while (words.length && LOOP_WORDS.has(words[0])) words = stripWrappers(words.slice(1));
+      if (words.length && POLL_PROGRAMS.has(base(words[0]).toLowerCase())) return true;
+    }
+  }
+  return false;
+}
+
+/** Split a segment on a background `&` outside quotes (`a & b`); `&>`, `>&2` and `<&3` are redirections, not splits. */
+export function splitBackground(seg: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: string | null = null;
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i];
+    if (c === "\\" && quote !== "'" && i + 1 < seg.length) {
+      cur += c + seg[++i];
+      continue;
+    }
+    if (quote) {
+      if (c === quote) quote = null;
+      cur += c;
+      continue;
+    }
+    if (c === "'" || c === '"') quote = c;
+    else if (c === "&" && seg[i - 1] !== ">" && seg[i - 1] !== "<" && seg[i + 1] !== ">") {
+      out.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += c;
+  }
+  out.push(cur);
+  return out.filter((s) => s.trim());
+}
+
 const GIT_OPTS_WITH_ARG = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"]);
 
 /** Every git subcommand invoked anywhere in the command line, e.g. ["fetch", "push"]. */

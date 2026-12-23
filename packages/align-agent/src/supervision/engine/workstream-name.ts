@@ -113,5 +113,11 @@ export function ledgerWorkstreamId(db: Db, repoRoot: string | null, branch: stri
   return repoRoot ? `${repoName(db, repoRoot)}@${branch ?? "detached"}` : workstreamId(null, branch, cwd);
 }
 
-/** The id a hook works out from the folder alone, without the ledger. */
-export const plainWorkstreamId = (id: string): string => id.replace(/~[0-9a-f]{8}(?=@)/, "");
+/** ledgerWorkstreamId for a reader that must not write (a ledger opened read-only): the stored name, else the plain id. */
+export function knownWorkstreamId(db: Db, repoRoot: string | null, branch: string | null, cwd?: string | null): string {
+  const id = repoRoot ? repoIdentity(repoRoot) : null;
+  const name = repoRoot && id ? nameOf(readNames(db, path.basename(repoRoot)), id) : undefined;
+  return name === undefined ? workstreamId(repoRoot, branch, cwd) : `${name}@${branch ?? "detached"}`;
+}
+
+export { plainWorkstreamId } from "../workstream.ts";

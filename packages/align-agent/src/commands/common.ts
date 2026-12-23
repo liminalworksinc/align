@@ -71,6 +71,8 @@ export const HELP = `align ${VERSION}: Align local agent
   align permissions [--json]   list saved permissions for repositories and people
   align permissions remove <folder|person> | --person <name or email> | --all
                                end a saved permission (alias: align revoke)
+  align audit --spend [--window 7d] [--cold] [--json]
+                               what your agents spent, where, on which models, and what to change; reads local files only
   align audit [--last <n> | --days <n>] [--show-text] [--json]
                                read your own recent coding sessions on this machine and print what you keep
                                repeating and where you may have corrected the agent, with one change to try
@@ -136,6 +138,8 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
   align budget [--team <name>] [--workspace <name|id>]   this folder's monthly team budget and estimates
   align budget request --amount <USD> --reason <text> [--team <name>] [--goal <ref>] [--session <ref> ...] [--workspace <name|id>]
   align supervise --help       local session briefs, spend and execution logs
+  align focus list | set <focus key> <percent> | clear <focus key>
+                               the share of agent spend you aim for per focus key; align audit --spend shows the drift
 
 <session> is a local id, a native session id prefix, or "latest".`;
 

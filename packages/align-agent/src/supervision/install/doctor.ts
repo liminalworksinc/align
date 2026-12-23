@@ -1,5 +1,10 @@
 // `align supervise doctor`: checks Node, ~/.align permissions, align-d health and WAL mode, the MCP endpoint, every installed
 // hook and MCP registration, and lists one-time harness steps (Codex /hooks trust).
+//
+// Permissions by platform: on macOS and Linux the home must be 0700 and align.db (with -wal and -shm) 0600. Windows has
+// no mode bits (Node reports 0o666 or 0o777 there whatever the access list says), so on win32 doctor reports the D41
+// and D42 verdict instead: platform/perms.ts inspectSupervisionHome, the place check and the access list read back
+// (`icacls <home> /T /L`, which also covers every file in the home), changing nothing.
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -11,6 +16,7 @@ import { sha256File } from "./fsx.ts";
 import { toolsFor } from "../mcp/server.ts";
 import { ingestNote, readerFault } from "../workers/tailer-health.ts";
 import { DAY } from "../time.ts";
+import { inspectSupervisionHome, permsFor, type HomeCheck } from "../platform/perms.ts";
 
 export type Level = "ok" | "warn" | "fail" | "action";
 export interface Check {
@@ -42,11 +48,22 @@ function req(port: Endpoint, method: string, p: string, body?: unknown, headers:
   });
 }
 
-export async function doctor(o: { env?: NodeJS.ProcessEnv; port?: number; socketPath?: string } = {}): Promise<Check[]> {
+export interface DoctorOptions {
+  env?: NodeJS.ProcessEnv;
+  port?: number;
+  socketPath?: string;
+  /** Which platform's rules apply. Default process.platform. */
+  platform?: NodeJS.Platform;
+  /** The win32 home verdict. Default platform/perms.ts inspectSupervisionHome with permsFor (reads only). */
+  checkHome?: (home: string) => HomeCheck;
+}
+
+export async function doctor(o: DoctorOptions = {}): Promise<Check[]> {
   const env = o.env ?? process.env;
+  const platform = o.platform ?? process.platform;
   const p = harnessPaths(env);
   const alignHome = alignHomeFor(env);
-  const lay = layout(alignHome);
+  const lay = layout(alignHome, platform);
   const rec = readRecord(alignHome);
   const port = o.socketPath ?? o.port ?? rec?.port ?? (Number(env.ALIGN_PORT) || DEFAULT_PORT);
   const checks: Check[] = [];
@@ -56,16 +73,25 @@ export async function doctor(o: { env?: NodeJS.ProcessEnv; port?: number; socket
   add(major >= 24 ? "ok" : "fail", "node", `Node ${process.versions.node}${major >= 24 ? "" : " (Align needs Node 24 or newer)"}`);
   if (rec && !fs.existsSync(rec.node)) add("fail", "node path", `hooks run ${rec.node}, which no longer exists; run align supervise install again`);
 
+  let homeExists = true;
   try {
+    fs.statSync(alignHome);
+  } catch {
+    homeExists = false;
+  }
+  if (!homeExists) add("fail", "align home", `${alignHome} does not exist; run align supervise install`);
+  else if (platform === "win32") {
+    // Mode bits mean nothing on Windows: report what align-d checks at start (D41, D42), reading only.
+    const verdict = (o.checkHome ?? ((home: string) => inspectSupervisionHome(home, platform, permsFor(platform, undefined, env), env)))(alignHome);
+    add(verdict.ok ? "ok" : "fail", "align home", verdict.ok ? `${alignHome} access list: only you, SYSTEM and Administrators` : verdict.message);
+  } else {
     const mode = fs.statSync(alignHome).mode & 0o777;
     add(mode === 0o700 ? "ok" : "fail", "align home", `${alignHome} mode ${mode.toString(8)}${mode === 0o700 ? "" : " (expected 700)"}`);
-  } catch {
-    add("fail", "align home", `${alignHome} does not exist; run align supervise install`);
-  }
-  for (const f of [lay.db, `${lay.db}-wal`, `${lay.db}-shm`]) {
-    if (!fs.existsSync(f)) continue;
-    const mode = fs.statSync(f).mode & 0o777;
-    if (mode !== 0o600) add("fail", "db permissions", `${f} mode ${mode.toString(8)} (expected 600)`);
+    for (const f of [lay.db, `${lay.db}-wal`, `${lay.db}-shm`]) {
+      if (!fs.existsSync(f)) continue;
+      const mode = fs.statSync(f).mode & 0o777;
+      if (mode !== 0o600) add("fail", "db permissions", `${f} mode ${mode.toString(8)} (expected 600)`);
+    }
   }
 
   try {

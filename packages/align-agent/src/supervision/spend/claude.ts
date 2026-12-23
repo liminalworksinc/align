@@ -7,7 +7,7 @@
 // - Cache writes keep their 5m/1h tier; an untyped cache-write total is kept as cache_write_unsplit (priced as unpriced).
 import path from "node:path";
 import type { Counts } from "./prices.ts";
-import { count, isoOrNull, MIN_ASSISTANT_CHARS, type ParsedEvent } from "./events.ts";
+import { count, isConnectionCode, isoOrNull, MIN_ASSISTANT_CHARS, providerCode, providerRef, type ParsedEvent, type ProviderErrorEvent } from "./events.ts";
 
 export interface ClaudeFileState {
   session_id: string | null;
@@ -63,7 +63,7 @@ function str(v: unknown): string | null {
 export function parseClaudeLine(line: string, st: ClaudeFileState): ParsedEvent[] {
   if (!line.trim()) return [];
   // Only usage rows and prompt rows matter once the session's cwd is known.
-  if ((st.cwd || st.subagent) && !line.includes('"usage"') && !line.includes('"promptId"') && !line.includes('"tool_use') && !line.includes('"tool_result"') && !line.includes('"type":"user"')) return [];
+  if ((st.cwd || st.subagent) && !line.includes('"usage"') && !line.includes('"promptId"') && !line.includes('"tool_use') && !line.includes('"tool_result"') && !line.includes('"type":"user"') && !line.includes('"isApiErrorMessage"')) return [];
   let row: Record<string, unknown>;
   try {
     const v = JSON.parse(line);
@@ -88,6 +88,13 @@ export function parseClaudeLine(line: string, st: ClaudeFileState): ParsedEvent[
   const session = st.session_id;
   if (!session) return out;
   const type = row.type;
+  // A model call the provider refused or failed (a usage limit, an overload, a sign-in problem): one provider_error and
+  // nothing else from the line. Its message is text Claude Code wrote itself (model "<synthetic>"), not a reply.
+  if (type === "assistant" && row.isApiErrorMessage === true) {
+    const err = claudeProviderError(row, session);
+    if (err) out.push(err);
+    return out;
+  }
   // Only real conversation lines carry tool calls. Other line types (e.g. "api-request-blob") replay earlier messages
   // with no timestamp of their own and must not be read as new activity.
   if (type === "assistant" || type === "user") out.push(...claudeTools(row, session, st));
@@ -141,6 +148,43 @@ export function parseClaudeLine(line: string, st: ClaudeFileState): ParsedEvent[
     source: "transcript",
   });
   return out;
+}
+
+/** A reset time in ms since the epoch from a log value in seconds (or already in ms); null when it is neither. */
+export function resetMs(v: unknown): number | null {
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0) return null;
+  if (v < 100_000_000_000) return v * 1000;
+  return v < 100_000_000_000_000 ? v : null;
+}
+
+/**
+ * The provider_error of an API error line (`"isApiErrorMessage": true`). Only these fields are read: `error` (the
+ * short name), `apiError` (a second short name, kept only when it says the call never reached the provider),
+ * `apiErrorStatus`, `quotaLimits.status` and `quotaLimits.resetsAt` (seconds), and `uuid` or `requestId` as the ref.
+ * A line with no id and no timestamp cannot be told from a second reading of itself, so it gives nothing.
+ *
+ * A call that failed because the connection failed (the machine was offline) is written with error "server_error",
+ * apiError "connection_failed" and no status. Its code is stored as "connection_failed": the provider did not refuse
+ * anything, and engine/detectors.ts never counts that code as an overload.
+ */
+function claudeProviderError(row: Record<string, unknown>, session: string): ProviderErrorEvent | null {
+  const ts = isoOrNull(row.timestamp);
+  const ref = providerRef(row.uuid) ?? providerRef(row.requestId) ?? providerRef(row.request_id) ?? (ts ? `t:${Date.parse(ts)}` : null);
+  if (!ref) return null;
+  const status = row.apiErrorStatus;
+  const limits = row.quotaLimits && typeof row.quotaLimits === "object" ? (row.quotaLimits as Record<string, unknown>) : null;
+  const detail = providerCode(row.apiError);
+  return {
+    kind: "provider_error",
+    harness: "claude-code",
+    native_session_id: session,
+    ts,
+    code: isConnectionCode(detail) ? detail : providerCode(row.error),
+    http_status: typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+    quota: limits?.status === "rejected",
+    resets_at: resetMs(limits?.resetsAt) ?? resetMs(row.resetsAt),
+    ref,
+  };
 }
 
 /** tool_use blocks (assistant) and tool_result blocks (user) as exec events keyed by the tool_use id. */

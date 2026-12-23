@@ -6,7 +6,12 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
 
-export type SourceKind = "wire_system" | "repo_rule" | "align_injection";
+/**
+ * Where a steering source came from. "align_injection" is text Align itself put in front of the session (a supervisor
+ * message, a handoff); "agent_peer_message" is a message another agent session sent (origin 'agent_peer'), stored as
+ * the session saw it, under the header that says it is not from the person.
+ */
+export type SourceKind = "wire_system" | "repo_rule" | "align_injection" | "agent_peer_message";
 
 export interface SourceInput {
   kind: SourceKind;
@@ -159,8 +164,8 @@ export function updateSessionSteering(
   }
   if ("append" in replace) current.push(replace.append);
   else current = [...current.filter((c) => c.kind !== replace.kind), ...replace.sources];
-  // Stable order: wire system first, then repo rules, then Align injections.
-  const rank: Record<SourceKind, number> = { wire_system: 0, repo_rule: 1, align_injection: 2 };
+  // Stable order: wire system first, then repo rules, then Align injections and peer messages in delivery order.
+  const rank: Record<SourceKind, number> = { wire_system: 0, repo_rule: 1, align_injection: 2, agent_peer_message: 2 };
   current.sort((a, b) => rank[a.kind] - rank[b.kind]);
   if (!current.length) return { snapshot_id: s.current_steering_id, changed: false };
   const id = recordSnapshot(db, s.harness, s.repo_root, current, now);

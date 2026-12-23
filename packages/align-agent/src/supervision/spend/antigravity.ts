@@ -91,14 +91,22 @@ export function decodeJsonStringPrefix(s: string): string | null {
   return out;
 }
 
-/** A working folder from the first absolute path a tool call names (lines carry no cwd of their own). */
-function folderFromArgs(args: unknown): string | null {
+/** A Windows drive path: "C:\\work" or "C:/work". */
+const WIN_DRIVE = /^[A-Za-z]:[\\/]/;
+
+/**
+ * A working folder from the first absolute path a tool call names (lines carry no cwd of their own). POSIX absolute
+ * paths and Windows drive paths count; a drive path's parent folder is taken with Windows rules.
+ */
+export function folderFromArgs(args: unknown): string | null {
   if (!args || typeof args !== "object") return null;
   const a = args as Record<string, unknown>;
-  // Antigravity's own state (brain/<id>/scratch, plans, artifacts) lives under ~/.gemini: never a project folder.
-  const project = (p: unknown): p is string => typeof p === "string" && p.startsWith("/") && !p.includes("/.gemini/");
+  // Antigravity's own state (brain/<id>/scratch, plans, artifacts) lives under ~/.gemini (%USERPROFILE%\.gemini on
+  // Windows): never a project folder.
+  const project = (p: unknown): p is string => typeof p === "string" && (p.startsWith("/") || WIN_DRIVE.test(p)) && !/[\\/]\.gemini[\\/]/.test(p);
+  const dirname = (p: string): string => (WIN_DRIVE.test(p) ? path.win32.dirname(p) : path.posix.dirname(p));
   for (const k of ["Cwd", "cwd", "WorkingDirectory", "Directory"]) if (project(a[k])) return a[k] as string;
-  for (const k of ["Path", "path", "AbsolutePath", "TargetFile", "file_path"]) if (project(a[k])) return path.dirname(a[k] as string);
+  for (const k of ["Path", "path", "AbsolutePath", "TargetFile", "file_path"]) if (project(a[k])) return dirname(a[k] as string);
   return null;
 }
 

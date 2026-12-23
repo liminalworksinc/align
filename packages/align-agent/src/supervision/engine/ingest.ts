@@ -10,10 +10,10 @@ import { ledgerWorkstreamId } from "./workstream-name.ts";
 import { commandPrefix, gitSubcommands, isTestCommand, isVerifyCommand, judgeCheck } from "./commands.ts";
 import { recordOutcome } from "./outcomes.ts";
 import { isCodeFile } from "./codefiles.ts";
-import { compactEvent, markWaste } from "./compactor.ts";
+import { compactEvent, hasLaterSpan, markWaste } from "./compactor.ts";
 import { checkGuardrails, recordHits, type CheckResult } from "./guardrails.ts";
 import { bumpEvent, detectCollision } from "./rollup.ts";
-import { foldStartedFor } from "./maintenance.ts";
+import { copyStartFields, openCall, pendingCompletion, terminalForLateStart } from "./maintenance.ts";
 
 export type EventKind = "file_edit" | "file_read" | "shell" | "mcp" | "git" | "search" | "subagent_spawn" | "model_step" | "steer_delivered" | "control";
 export type EventStatus = "started" | "ok" | "error" | "denied" | "unconfirmed";
@@ -48,6 +48,12 @@ export interface ExecEventInput {
   transcript_path?: string | null;
   /** The tool's output text, when known: feeds outcome tails and commit milestones (never stored whole). */
   output?: string | null;
+  /**
+   * True for a row that reports something about the session and is not something the session did: a transcript line
+   * that says the provider refused its last call, read after the turn ended. The row is stored as any other, and the
+   * session's liveness is left as it is: an idle or ended session stays so, and its last activity time does not move.
+   */
+  report?: boolean;
 }
 
 export interface IngestResult {
@@ -67,6 +73,7 @@ const TARGET_MAX_BYTES = 1024;
 const NO_GUARDRAIL_KINDS = new Set(["model_step", "steer_delivered", "control"]);
 
 interface SessionRow {
+  last_active_at: number;
   session_id: string;
   repo_root: string | null;
   git_branch: string | null;
@@ -75,6 +82,8 @@ interface SessionRow {
   model: string | null;
   current_steering_id: string | null;
   status: string;
+  mission_id: string | null;
+  session_goal?: string | null;
 }
 
 function validate(ev: ExecEventInput): void {
@@ -91,7 +100,7 @@ export function isRecent(ts: number, now = Date.now()): boolean {
 }
 
 /** Create or refresh the session row and return the effective repo context for this event. */
-export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.now()): SessionRow {
+export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.now()): SessionRow & { historical?: boolean } {
   const existing = stmt(db, "SELECT * FROM sessions WHERE session_id = ?").get(ev.session_id) as SessionRow | undefined;
   let repo_root = ev.repo_root ?? null;
   let git_branch = ev.git_branch ?? null;
@@ -107,13 +116,30 @@ export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.
     repo_root = existing.repo_root;
     git_branch ??= existing.git_branch;
   }
+  const moved = !existing || existing.repo_root !== repo_root || existing.git_branch !== git_branch;
   const workstream_id = ledgerWorkstreamId(db, repo_root, git_branch, cwd);
+  // Keep late activity and provider reports under their own workspace without
+  // moving the live session or waking an idle session.
+  if (existing && (ev.report || ts < existing.last_active_at)) {
+    return {
+      ...existing, repo_root, git_branch, workstream_id,
+      // A prompt or proxy update can advance last_active_at ahead of an
+      // otherwise chronological stream of tool events in this workspace.
+      historical: ev.report || moved || existing.status !== "active" || hasLaterSpan(db, ev.session_id, ts),
+      cwd: moved ? ev.cwd ?? repo_root : cwd,
+      model: ev.model ?? existing.model,
+      mission_id: moved ? null : existing.mission_id,
+      current_steering_id: moved ? null : existing.current_steering_id,
+    };
+  }
+  const live = !ev.report && isRecent(ts, now);
   if (!existing) {
+    const status = live ? "active" : "idle";
     stmt(db,
       `INSERT INTO sessions (session_id, harness, capture_tier, repo_root, git_branch, workstream_id, cwd, model, transcript_path, current_steering_id, status, started_at, last_active_at)
        VALUES (?,?,?,?,?,?,?,?,?,?,?, ?, ?)`,
-    ).run(ev.session_id, ev.harness, ev.capture_tier ?? "native", repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ev.steering_snapshot_id ?? null, isRecent(ts, now) ? "active" : "idle", ts, ts);
-    return { session_id: ev.session_id, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? null, current_steering_id: ev.steering_snapshot_id ?? null, status: "active" };
+    ).run(ev.session_id, ev.harness, ev.capture_tier ?? "native", repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ev.steering_snapshot_id ?? null, status, ts, ts);
+    return { session_id: ev.session_id, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? null, current_steering_id: ev.steering_snapshot_id ?? null, status, last_active_at: ts, mission_id: null, historical: ev.report };
   }
   stmt(db,
     `UPDATE sessions SET repo_root = ?, git_branch = ?, workstream_id = ?, cwd = ?, model = COALESCE(?, model),
@@ -121,8 +147,12 @@ export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.
        idle_since = CASE WHEN status IN ('idle','ended') AND ? THEN NULL ELSE idle_since END,
        status = CASE WHEN status IN ('idle','ended') AND ? THEN 'active' ELSE status END
      WHERE session_id = ?`,
-  ).run(repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ts, isRecent(ts, now) ? 1 : 0, isRecent(ts, now) ? 1 : 0, ev.session_id);
-  return { ...existing, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? existing.model };
+  ).run(repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ts, live ? 1 : 0, live ? 1 : 0, ev.session_id);
+  return {
+    ...existing, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? existing.model,
+    last_active_at: ts,
+    status: live && (existing.status === "idle" || existing.status === "ended") ? "active" : existing.status,
+  };
 }
 
 /** Scrub and bound the event target: commands can carry tokens, and paths can be absurdly long. */
@@ -131,10 +161,23 @@ export function cleanTarget(target: string | null | undefined): string | null {
   return truncateBytes(scrubPrefix(String(target), 8192), TARGET_MAX_BYTES);
 }
 
+/**
+ * Successful edits (status ok or unconfirmed) of one file by one session with a time in [since, ts]: the count
+ * detectSpin judges.
+ */
+export function recentEditCount(db: Db, session_id: string, target: string, since: number, ts: number): number {
+  return (
+    stmt(db, "SELECT COUNT(*) AS n FROM exec_events WHERE session_id = ? AND target = ? AND ts >= ? AND ts <= ? AND kind = 'file_edit' AND status IN ('ok','unconfirmed')")
+      .get(session_id, target, since, ts) as { n: number }
+  ).n;
+}
+
 function detectSpin(db: Db, session_id: string, kind: string, status: string, target: string | null, ts: number): string | null {
   if ((kind === "shell" || kind === "git") && status === "error") {
-    const rows = stmt(db, "SELECT status, cmd_prefix FROM exec_events WHERE session_id = ? AND kind IN ('shell','git') AND status IN ('ok','error') ORDER BY event_id DESC LIMIT 20")
-      .all(session_id) as { status: string; cmd_prefix: string | null }[];
+    const rows = stmt(db,
+      `SELECT status, cmd_prefix FROM exec_events WHERE session_id = ? AND ts <= ?
+       AND kind IN ('shell','git') AND status IN ('ok','error') ORDER BY ts DESC, event_id DESC LIMIT 20`,
+    ).all(session_id, ts) as { status: string; cmd_prefix: string | null }[];
     const prefix = rows[0]?.cmd_prefix;
     if (!prefix) return null;
     let n = 0;
@@ -146,10 +189,7 @@ function detectSpin(db: Db, session_id: string, kind: string, status: string, ta
   }
   if (kind === "file_edit" && (status === "ok" || status === "unconfirmed") && target && isCodeFile(target)) {
     const since = ts - SPIN_EDIT_WINDOW_MS;
-    const edits = (
-      stmt(db, "SELECT COUNT(*) AS n FROM exec_events WHERE session_id = ? AND target = ? AND ts >= ? AND ts <= ? AND kind = 'file_edit' AND status IN ('ok','unconfirmed')")
-        .get(session_id, target, since, ts) as { n: number }
-    ).n;
+    const edits = recentEditCount(db, session_id, target, since, ts);
     if (edits < SPIN_EDITS) return null;
     const passed = stmt(db, "SELECT 1 FROM exec_events WHERE session_id = ? AND is_test = 1 AND ts >= ? AND ts <= ? AND status = 'ok' LIMIT 1").get(session_id, since, ts);
     return passed ? null : `${edits} edits to ${target} within 15m with no passing test`;
@@ -159,9 +199,25 @@ function detectSpin(db: Db, session_id: string, kind: string, status: string, ta
 
 export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): IngestResult {
   validate(ev);
+  return ingestValidated(db, ev, now, redactArgs(ev.args));
+}
+
+/** A shell call can produce hundreds of file events. Scrub its common arguments once per
+ * call, keeping the original arguments for the ledger. Never reuse them across calls. */
+export function toolEventRecorder(db: Db, args: unknown, now: number) {
+  const storedArgs = redactArgs(args);
+  return (item: Omit<ExecEventInput, "args">): IngestResult => {
+    const event = { ...item, args };
+    validate(event);
+    return ingestValidated(db, event, now, storedArgs);
+  };
+}
+
+function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: string | null): IngestResult {
   return tx(db, () => {
     const ts = toMs(ev.ts, now);
     const session = touchSession(db, ev, ts, now);
+    const historical = session.historical === true;
     const target = cleanTarget(ev.target);
     const isCommand = ev.kind === "shell" || ev.kind === "git";
     // Classify from the full command: the stored target is cut at 1 KB, which can sever a heredoc from its terminator.
@@ -175,28 +231,36 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
     const error = status === "error" && ev.status !== "error" ? judged?.reason : ev.error;
     const steering = ev.steering_snapshot_id ?? session.current_steering_id ?? null;
 
-    // A terminal event for a call we saw start is a completion: it closes the open call and is not re-checked
-    // against guardrails (the started event already was).
-    let completion = false;
-    if (ev.call_id) {
-      if (ev.status === "started") {
-        // event_id is patched below once known.
-        stmt(db, "INSERT OR REPLACE INTO open_calls (session_id, call_id, event_id, ts) VALUES (?,?,0,?)").run(ev.session_id, ev.call_id, ts);
-      } else {
-        completion = Number(stmt(db, "DELETE FROM open_calls WHERE session_id = ? AND call_id = ?").run(ev.session_id, ev.call_id).changes) > 0;
-      }
-    }
-
     const checkInput = {
       session_id: ev.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, harness: ev.harness,
       model: ev.model ?? session.model, kind: ev.kind, tool_name: ev.tool_name ?? null, target,
     };
+    const call = ev.call_id ? { ...checkInput, ts, call_id: ev.call_id, subagent_id: ev.subagent_id ?? null } : null;
+    const pending = call && ev.status !== "started" ? pendingCompletion(db, call) : null;
+    const completion = pending?.active ?? false;
     const guardrail = !completion && !NO_GUARDRAIL_KINDS.has(ev.kind) ? checkGuardrails(db, checkInput) : null;
+
+    // A delayed start can fill gaps in an existing completion. Its guardrail
+    // decision still runs above. The original call already owns the span,
+    // guardrail observations and rollup.
+    if (historical && call && ev.status === "started") {
+      const terminal = terminalForLateStart(db, call);
+      if (terminal) {
+        copyStartFields(db, {
+          ts, args_redacted: storedArgs, file_hash_before: ev.file_hash_before ?? null,
+          subagent_id: ev.subagent_id ?? null, tool_name: ev.tool_name ?? null,
+        }, terminal);
+        return {
+          event_id: terminal.event_id, span_id: terminal.span_id, session_id: ev.session_id,
+          workstream_id: session.workstream_id, repo_root: session.repo_root, guardrail, spin: null,
+        };
+      }
+    }
 
     const span_id = compactEvent(db, {
       ts, session_id: ev.session_id, harness: ev.harness, workstream_id: session.workstream_id, repo_root: session.repo_root,
       git_branch: session.git_branch, steering_snapshot_id: steering, kind: ev.kind, target, status, cmd_prefix, is_test,
-    });
+    }, historical);
 
     const res = stmt(db,
         `INSERT INTO exec_events (ts, session_id, subagent_id, harness, workstream_id, repo_root, git_branch, steering_snapshot_id, span_id, call_id,
@@ -205,17 +269,16 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
       )
       .run(
         ts, ev.session_id, ev.subagent_id ?? null, ev.harness, session.workstream_id, session.repo_root, session.git_branch, steering, span_id,
-        ev.call_id ?? null, ev.kind, ev.tool_name ?? null, target, redactArgs(ev.args), status,
+        ev.call_id ?? null, ev.kind, ev.tool_name ?? null, target, storedArgs, status,
         Number.isInteger(ev.exit_code) ? (ev.exit_code as number) : null, redactError(error),
         Number.isFinite(ev.duration_ms) ? Math.round(ev.duration_ms as number) : null, ev.file_hash_before ?? null, ev.file_hash_after ?? null,
         cmd_prefix, is_test ? 1 : 0, is_verify ? 1 : 0,
       );
     const event_id = Number(res.lastInsertRowid);
-    if (ev.call_id && ev.status === "started") {
-      stmt(db, "UPDATE open_calls SET event_id = ? WHERE session_id = ? AND call_id = ?").run(event_id, ev.session_id, ev.call_id);
-    } else if (ev.call_id) {
-      // One row per call: the started row of this call is folded into this terminal row.
-      foldStartedFor(db, ev.session_id, ev.call_id, { event_id, ts });
+    if (call && ev.status === "started") {
+      openCall(db, ev.session_id, event_id, ts);
+    } else {
+      pending?.finish(event_id);
     }
     if (guardrail) recordHits(db, guardrail, checkInput, event_id, ts, ev.status === "denied");
     const is_commit = isCommand && gitSubcommands(full).includes("commit");
@@ -227,15 +290,14 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
     detectCollision(db, rollupRow);
 
     const spin = detectSpin(db, ev.session_id, ev.kind, status, target, ts);
-    if (spin) markWaste(db, ev.session_id, spin);
-
+    if (spin && !historical) markWaste(db, ev.session_id, spin);
     return { event_id, span_id, session_id: ev.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, guardrail, spin };
   });
 }
 
 export const PROMPT_MAX_CHARS = 300;
 /** Harness-injected wrappers that arrive as "user" text but are not something the user typed. */
-const WRAPPER_PREFIXES = ["Goal check-in:", "[Align supervisor", "[Align workspace", "<cross-session-message", "<agent-message", "Another Claude session sent a message", "Stop hook feedback:", "This session is being continued from a previous conversation", "<bash-", "<task-notification", "<local-command", "<system-reminder", "<command-name", "<command-message", "<command-args", "<environment_context", "<user_instructions", "<turn_aborted", "[Request interrupted", "Caveat: The messages below were generated"];
+const WRAPPER_PREFIXES = ["Goal check-in:", "[Align supervisor", "[Align workspace", "[Message from another agent session", "<cross-session-message", "<agent-message", "Another Claude session sent a message", "Stop hook feedback:", "This session is being continued from a previous conversation", "<bash-", "<task-notification", "<local-command", "<system-reminder", "<command-name", "<command-message", "<command-args", "<environment_context", "<user_instructions", "<turn_aborted", "[Request interrupted", "Caveat: The messages below were generated"];
 
 /** The user's own words, scrubbed and bounded, or null for empty text and harness wrappers. */
 export function cleanPrompt(text: unknown): string | null {
@@ -317,6 +379,10 @@ export function recordContextTokens(db: Db, session_id: string, tokens: number, 
 /** A finished turn: the session waits at its prompt (an idle target for active wake-up). Paused and waiting stay. */
 export function markIdle(db: Db, session_id: string, now: number): void {
   stmt(db, "UPDATE sessions SET status = 'idle', idle_since = ? WHERE session_id = ? AND status = 'active'").run(now, session_id);
-  // The turn ended, so no tool call of this session is still running.
+  endOpenCalls(db, session_id);
+}
+
+/** The turn ended, so no tool call of this session is still running: its open calls are cleared. */
+export function endOpenCalls(db: Db, session_id: string): void {
   stmt(db, "DELETE FROM open_calls WHERE session_id = ?").run(session_id);
 }

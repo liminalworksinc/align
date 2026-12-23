@@ -11,18 +11,24 @@ import { addGuardrail, guardrailsInScope, type AddGuardrailInput, type Guardrail
 import { sha256 } from "./steering.ts";
 import { pauseFile, verifyPausePath } from "../pause.ts";
 import { writeAtomic } from "../install/fsx.ts";
+import { untrusted } from "../untrusted.ts";
+
+/** Who did something, as the ledger records it. */
+export type Actor = "human_cli" | "human_ui" | "human_remote" | "agent_mcp" | "agent_cli" | "auto_policy";
 
 export type Mode = "mid_turn_advisory" | "mid_turn_interrupt" | "stop_gate" | "next_turn";
 export const MODES: ReadonlySet<string> = new Set(["mid_turn_advisory", "mid_turn_interrupt", "stop_gate", "next_turn"]);
 export const MAX_ROUNDS = 2;
 export const ROUND_WINDOW_MS = 10 * MIN;
 export const DEFAULT_TTL_MIN = 60;
-const MAX_BODY_CHARS = 8000;
+/** The longest message body steer() stores (D36: the whole body of an agent peer message stays within it too). */
+export const MAX_BODY_CHARS = 8000;
 
-/** Where a message came from: null is Align's own supervisor channel. */
-export type MessageOrigin = "workspace";
+/** Where a message came from: null is Align's own supervisor channel; "agent_peer" is text one agent session sent another (D36). */
+export type MessageOrigin = "agent_peer" | "workspace";
 
 export interface SteerInput {
+  /** A session, or every live session of a workstream. */
   target: { session_id: string } | { workstream_id: string };
   mode: Mode;
   message: string;
@@ -32,6 +38,11 @@ export interface SteerInput {
   guardrails?: Omit<AddGuardrailInput, "scope" | "target_id">[] | (AddGuardrailInput)[];
   force?: boolean;
   from_session_id?: string;
+  /** Only engine/dispatch.ts peerMessage sets this (B3); every other writer leaves it unset (stored NULL). */
+  origin?: MessageOrigin;
+  /** An agent peer sender's harness and folder (peerMessage only), which its rate limit counts by when its session is unknown. */
+  from_harness?: string | null;
+  from_cwd?: string | null;
 }
 
 export interface MessageRow {
@@ -50,8 +61,11 @@ export interface MessageRow {
   delivered_at: number | null;
   delivery_channel: string | null;
   expires_at: number | null;
-  /** NULL for Align's own messages; "workspace" for a goal owner's answer, handed over by `align sync`. Absent on rows built by hand. */
+  /** NULL for Align's own messages; "agent_peer" for text from another agent session; "workspace" for a goal owner's answer, handed over by `align sync`. Absent on rows built by hand. */
   origin?: MessageOrigin | null;
+  /** An agent peer sender's harness and folder; NULL for Align's own messages. Absent on rows built by hand. */
+  from_harness?: string | null;
+  from_cwd?: string | null;
   /** The workspace directive an owner's answer came in; NULL for everything else. */
   directive_id?: string | null;
 }
@@ -66,8 +80,8 @@ export class SteerError extends Error {
 
 const LIVE = "('active','waiting_for_input','paused','idle')";
 
-/** Messages a local supervisor sent the session in the window. A goal owner's answer does not count toward the limit. */
-function roundsFor(db: Db, session_id: string, now: number): number {
+/** Messages a session received within ROUND_WINDOW_MS (cancelled ones left out): steer() refuses more than MAX_ROUNDS. A goal owner's answer does not count. */
+export function roundsFor(db: Db, session_id: string, now: number): number {
   return (
     stmt(db, "SELECT COUNT(*) AS n FROM mailbox_messages WHERE to_session_id = ? AND created_at > ? AND status <> 'cancelled' AND origin IS NOT 'workspace'")
       .get(session_id, now - ROUND_WINDOW_MS) as { n: number }
@@ -113,15 +127,17 @@ export function steer(db: Db, s: SteerInput, now = Date.now()): { messages: Mess
     }
     const sha = sha256(body);
     const ins = stmt(db,
-      `INSERT INTO mailbox_messages (message_id, from_session_id, to_session_id, to_workstream_id, reply_to_escalation_id, mode, priority, body, body_sha256, round_num, status, created_at, expires_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?)`,
+      `INSERT INTO mailbox_messages (message_id, from_session_id, to_session_id, to_workstream_id, reply_to_escalation_id, mode, priority, body, body_sha256, round_num, status, created_at, expires_at, origin, from_harness, from_cwd)
+       VALUES (?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?, ?, ?, ?)`,
     );
     const messages: MessageRow[] = [];
     const targets: (typeof sessions[number] | null)[] = sessions.length ? sessions : [null];
     for (const x of targets) {
       const id = `m_${crypto.randomBytes(8).toString("hex")}`;
       const round = x ? roundsFor(db, x.session_id, now) + 1 : 1;
-      ins.run(id, s.from_session_id ?? null, x?.session_id ?? null, workstream ?? x?.workstream_id ?? null, s.reply_to_escalation_id ?? null, s.mode, s.priority ?? "normal", body, sha, round, now, now + ttl * MIN);
+      const peer = s.origin === "agent_peer";
+      ins.run(id, s.from_session_id ?? null, x?.session_id ?? null, workstream ?? x?.workstream_id ?? null, s.reply_to_escalation_id ?? null, s.mode, s.priority ?? "normal", body, sha, round, now, now + ttl * MIN,
+        peer ? "agent_peer" : null, peer ? (s.from_harness ?? null) : null, peer ? (s.from_cwd ?? null) : null);
       messages.push(stmt(db, "SELECT * FROM mailbox_messages WHERE message_id = ?").get(id) as unknown as MessageRow);
     }
     if (s.reply_to_escalation_id) {
@@ -184,14 +200,15 @@ export function drain(db: Db, session_id: string, modes: readonly Mode[], channe
 
 /**
  * Align message ids quoted in text a session received: the supervisor header ("[Align supervisor message, normal
+ * priority, id m_...]"), the agent peer header ("[Message from another agent session, not from the person, normal
  * priority, id m_...]") and the heading of a goal owner's answer ("[Align workspace: answer from ..., who owns goal
  * "...", id m_...]", handOverAnswer), whose goal title may hold a bracket. The SendMessage relay confirmation reads
- * these, so a relayed answer is not injected again.
+ * these, so a relayed peer message or answer is not injected again.
  */
 export function quotedMessageIds(text: string | null | undefined): string[] {
-  if (!text || !["Align supervisor", ANSWER_HEADER].some((h) => text.includes(h))) return [];
+  if (!text || !["Align supervisor", PEER_HEADER, ANSWER_HEADER].some((h) => text.includes(h))) return [];
   const heads = [
-    /\[Align supervisor[^\]]*?,\s*id\s+(m_[0-9a-f]+)\]/g,
+    /\[(?:Align supervisor|Message from another agent session)[^\]]*?,\s*id\s+(m_[0-9a-f]+)\]/g,
     /\[Align workspace: answer from [^\n]{1,1000}?", id (m_[0-9a-f]+)\]/g,
   ];
   return [...new Set(heads.flatMap((re) => [...text.matchAll(re)].map((m) => m[1])))];
@@ -219,15 +236,70 @@ export function pendingFor(db: Db, session_id: string, now = Date.now()): Messag
     .all(session_id, now) as unknown as MessageRow[];
 }
 
+/** The header of a message one agent session sent another (D36, B7). Never shown for Align's own messages. */
+export const PEER_HEADER = "Message from another agent session, not from the person";
+
 /** How the heading of a goal owner's answer starts (handOverAnswer). */
 const ANSWER_HEADER = "Align workspace: answer from";
 
-/** Text the worker sees. Supervisor messages are labeled as such; they are instructions from the user's supervisor. A goal
- *  owner's answer carries its own heading in its body (`handOverAnswer`), so it never reads as the supervisor's. */
-export function formatMessages(msgs: MessageRow[]): string {
+const HARNESS_LABELS: Record<string, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  cursor: "Cursor",
+  "gemini-cli": "Gemini CLI",
+  opencode: "OpenCode",
+};
+
+/** A harness id as people say it ("codex" is "Codex"); an unknown id is shown as letters, digits and dashes only. */
+export function harnessLabel(harness: string | null | undefined): string {
+  const h = String(harness ?? "");
+  return HARNESS_LABELS[h] ?? (h.replace(/[^A-Za-z0-9._-]+/g, "").slice(0, 40) || "unknown harness");
+}
+
+/**
+ * True for a harness id Align itself writes ("claude-code", "codex", ...). Any other stored harness (an OTLP
+ * service.name, a ledger row an agent wrote) is agent-written text.
+ */
+export function isKnownHarness(harness: string | null | undefined): boolean {
+  return typeof harness === "string" && Object.hasOwn(HARNESS_LABELS, harness);
+}
+
+/** The sender's harness label for an agent peer row, or null when Align cannot tell. */
+export type PeerLabeler = (m: MessageRow) => string | null;
+
+/**
+ * A labeler that looks up each peer sender's harness in `db` (one primary-key read per sender, cached for the
+ * labeler's life). Rows with no origin are never looked up, so supervisor messages cost no query.
+ */
+export function peerLabels(db: Db): PeerLabeler {
+  const seen = new Map<string, string | null>();
+  return (m) => {
+    const from = m.from_session_id;
+    if (!from) return null;
+    if (!seen.has(from)) {
+      const r = stmt(db, "SELECT harness FROM sessions WHERE session_id = ?").get(from) as { harness: string } | undefined;
+      seen.set(from, r ? harnessLabel(r.harness) : null);
+    }
+    return seen.get(from) ?? null;
+  };
+}
+
+/**
+ * Text the worker sees. Supervisor messages (origin NULL) are labeled as such; they are instructions from the user's
+ * supervisor, and render exactly as before origin existed. Agent peer messages get their own header and the
+ * agent-written body inside an untrusted() envelope naming the sending harness (`label`, when the caller has a
+ * database; without one the envelope names no harness). A goal owner's answer carries its own heading in its body
+ * (`handOverAnswer`), so it never reads as the supervisor's.
+ */
+export function formatMessages(msgs: MessageRow[], label?: PeerLabeler): string {
   return msgs
     .map((m) => {
       if (m.origin === "workspace") return m.body;
+      if (m.origin === "agent_peer") {
+        const who = label?.(m) ?? null;
+        return `[${PEER_HEADER}, ${m.priority} priority, id ${m.message_id}]\n${untrusted(who ? `agent session ${who}` : "agent session", m.body)}`;
+      }
       const head = m.mode === "mid_turn_interrupt" ? "Align supervisor interrupt" : m.mode === "stop_gate" ? "Align supervisor: before you stop" : "Align supervisor message";
       const reply = m.reply_to_escalation_id ? ` (answer to your question ${m.reply_to_escalation_id})` : "";
       return `[${head}${reply}, ${m.priority} priority, id ${m.message_id}]\n${m.body}`;
@@ -240,30 +312,122 @@ export function formatMessages(msgs: MessageRow[]): string {
 /** File mirror of a pause latch, so hook.js can fail closed even while align-d is unreachable. */
 export const latchFile = pauseFile;
 
-export function control(db: Db, home: string | null, c: { session_id: string; action: "pause" | "resume" | "cancel_pending_steer"; reason?: string }, now = Date.now(), localTerminal = false) {
+/**
+ * Why a session is paused (sessions.pause_origin, written only by control(), B3): "manual" by a person or an agent
+ * (align supervise control, align_control, a mission pause), "on_a_call" by On a Call (engine/fleet.ts), "breaker" by
+ * a circuit breaker or budget, "fleet_all" by align fleet pause-all. The latch file carries the same word.
+ */
+export type PauseOrigin = "manual" | "on_a_call" | "breaker" | "fleet_all";
+export const PAUSE_ORIGINS: ReadonlySet<string> = new Set<PauseOrigin>(["manual", "on_a_call", "breaker", "fleet_all"]);
+/** Who paused, as sessions.paused_by records it (the Actor of B2; its CHECK list is the same six words). */
+const PAUSE_ACTORS: ReadonlySet<string> = new Set<Actor>(["human_cli", "human_ui", "human_remote", "agent_mcp", "agent_cli", "auto_policy"]);
+
+/** The refusal for resuming a session On a Call paused, from anywhere but align fleet call off (D3 amendment 4). */
+export const CALL_PAUSE_RESUME_TEXT = "This session was paused for a call. The person ends the call with align fleet call off.";
+/** The refusal for resuming one session pause-all paused, from anywhere but align fleet resume-all (D34). */
+export const FLEET_PAUSE_RESUME_TEXT = "This session was paused by pause-all. The person resumes every session with align fleet resume-all.";
+/**
+ * The refusal for resuming a session the budget breaker paused (D27), from anywhere but the person's confirmed resume
+ * (supervision/cli.ts `align supervise control`, opts.endBudget): letting it go on starts paid work again (D34).
+ */
+export const BUDGET_PAUSE_RESUME_TEXT =
+  "This session was paused when it reached its task budget. Only the person can let it go on: they run align supervise control with action resume in their own terminal and approve it with their key.";
+
+export interface ControlOptions {
+  /** Pause: why (default "manual"). Ignored for resume and cancel. */
+  origin?: PauseOrigin;
+  /** Resume: this resume ends a call (engine/fleet.ts callOff only), so an "on_a_call" pause may be lifted. */
+  endCall?: boolean;
+  /** Resume: this resume is align fleet resume-all (engine/fleet.ts resumeAll only), so a "fleet_all" pause may be lifted. */
+  endFleet?: boolean;
+  /**
+   * Resume: the person confirmed letting a session the budget breaker paused go on (supervision/cli.ts only, after
+   * requirePersonFor and a signed cli_override budget_resume confirmation), so a "breaker" pause may be lifted.
+   */
+  endBudget?: boolean;
+  /** Pause: the actor of the surface that paused (sessions.paused_by). Absent: not recorded (NULL). */
+  by?: Actor;
+}
+
+/**
+ * Pause or resume a session, or cancel its queued steering. A pause writes the latch row, the session status, its
+ * pause_origin and paused_by, and (with a home) the latch file the hook clients read offline. A resume clears all of
+ * them, except that a session paused for a call is resumed only by the call ending (opts.endCall): any other resume
+ * throws SteerError "call_pause" and changes nothing; and a session pause-all paused is resumed only by resume-all
+ * (opts.endFleet), which needs the person's approval key: any other resume (align_control, align supervise control, a
+ * person's own resume of that one session) throws SteerError "fleet_pause" and changes nothing; and a session the
+ * budget breaker paused (origin "breaker") is resumed only by the person's confirmed resume (opts.endBudget): any other
+ * resume (align_control, an agent's align supervise control, resume-all) throws SteerError "budget_pause" and changes
+ * nothing. A pause of a held session keeps the stricter hold: a breaker pause wins over pause-all (both need the
+ * person's key, and resume-all leaves a breaker pause), and any other pause of a session pause-all or the breaker holds
+ * keeps that origin (and, for the breaker, its reason and paused_by), so pausing and resuming it cannot lift it either.
+ * Callers that pass no opts behave as before origins existed (a pause is "manual").
+ */
+export function control(
+  db: Db, home: string | null, c: { session_id: string; action: "pause" | "resume" | "cancel_pending_steer"; reason?: string }, now = Date.now(), localTerminal = false,
+  opts: ControlOptions = {},
+) {
   const exists = stmt(db, "SELECT 1 FROM sessions WHERE session_id = ?").get(c.session_id);
   if (!exists) throw new SteerError("unknown_session", `no session "${c.session_id}"`);
+  const origin: PauseOrigin = opts.origin ?? "manual";
+  if (!PAUSE_ORIGINS.has(origin)) throw new SteerError("invalid_origin", `invalid pause origin "${String(origin)}"`);
+  const by = opts.by ?? null;
+  if (by !== null && !PAUSE_ACTORS.has(by)) throw new SteerError("invalid_actor", `invalid actor "${String(by)}"`);
   return tx(db, () => {
     if (c.action === "cancel_pending_steer") {
       const n = Number(stmt(db, "UPDATE mailbox_messages SET status = 'cancelled' WHERE status = 'pending' AND origin IS NOT 'workspace' AND to_session_id = ?").run(c.session_id).changes);
       return { session_id: c.session_id, action: c.action, cancelled: n };
     }
     const paused = c.action === "pause" ? 1 : 0;
+    if (!paused && !opts.endCall && heldForCall(db, c.session_id)) throw new SteerError("call_pause", CALL_PAUSE_RESUME_TEXT);
+    const held = stmt(db, "SELECT status, pause_origin, paused_by FROM sessions WHERE session_id = ?").get(c.session_id) as
+      | { status: string; pause_origin: string | null; paused_by: string | null }
+      | undefined;
+    const fleetHeld = held?.status === "paused" && held.pause_origin === "fleet_all";
+    const budgetHeld = held?.status === "paused" && held.pause_origin === "breaker";
+    if (!paused && !opts.endFleet && fleetHeld) throw new SteerError("fleet_pause", FLEET_PAUSE_RESUME_TEXT);
+    if (!paused && !opts.endBudget && budgetHeld) throw new SteerError("budget_pause", BUDGET_PAUSE_RESUME_TEXT);
+    // Pausing a held session keeps the stricter hold, so a pause then a resume cannot lift it: the breaker's over
+    // anything, pause-all's over any pause but the breaker's.
+    const keepBudget = !!paused && budgetHeld && origin !== "breaker";
+    const pauseOrigin: PauseOrigin = !paused ? origin : budgetHeld || origin === "breaker" ? "breaker" : fleetHeld ? "fleet_all" : origin;
+    const pausedBy = keepBudget && held?.paused_by && PAUSE_ACTORS.has(held.paused_by) ? held.paused_by : by;
+    const priorReason = keepBudget ? ((stmt(db, "SELECT reason FROM latches WHERE session_id = ?").get(c.session_id) as { reason: string | null } | undefined)?.reason ?? null) : null;
+    const reason = keepBudget && priorReason ? priorReason : (c.reason ?? null);
     stmt(db, "INSERT INTO latches (session_id, paused, reason, updated_at) VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET paused = excluded.paused, reason = excluded.reason, updated_at = excluded.updated_at").run(
-      c.session_id, paused, c.reason ?? null, now,
+      c.session_id, paused, reason, now,
     );
-    stmt(db, "UPDATE sessions SET status = ? WHERE session_id = ?").run(paused ? "paused" : "active", c.session_id);
+    if (paused) stmt(db, "UPDATE sessions SET status = 'paused', pause_origin = ?, paused_by = ? WHERE session_id = ?").run(pauseOrigin, pausedBy, c.session_id);
+    else stmt(db, "UPDATE sessions SET status = 'active', pause_origin = NULL, paused_by = NULL WHERE session_id = ?").run(c.session_id);
     if (home) {
       const f = latchFile(home, c.session_id);
       if (localTerminal) verifyPausePath(f);
       if (paused) {
         fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
-        writeAtomic(f, JSON.stringify({ session_id: c.session_id, reason: c.reason ?? null, at: now, ...(localTerminal ? { local_supervision: true } : {}) }));
+        writeAtomic(f, JSON.stringify({ session_id: c.session_id, reason, at: now, origin: pauseOrigin, ...(localTerminal ? { local_supervision: true } : {}) }));
       } else fs.rmSync(f, { force: true });
     }
     if (!paused) refreshWaiting(db, c.session_id);
-    return { session_id: c.session_id, action: c.action, paused: !!paused, reason: c.reason ?? null };
+    return { session_id: c.session_id, action: c.action, paused: !!paused, reason };
   });
+}
+
+/**
+ * True while a call holds this session: its pause origin is "on_a_call", or a call is on and the session is in the
+ * call's list (paused for the call, then paused again by hand). The second case stops a pause-then-resume from lifting
+ * a call pause before the call ends; once the call ends, a hand pause made during it is an ordinary pause.
+ */
+function heldForCall(db: Db, session_id: string): boolean {
+  const s = stmt(db, "SELECT pause_origin FROM sessions WHERE session_id = ?").get(session_id) as { pause_origin: string | null } | undefined;
+  if (s?.pause_origin === "on_a_call") return true;
+  const f = stmt(db, "SELECT on_a_call, paused_by_call_json FROM fleet_state WHERE id = 1").get() as { on_a_call: number; paused_by_call_json: string } | undefined;
+  if (!f || Number(f.on_a_call) !== 1) return false;
+  try {
+    const ids: unknown = JSON.parse(f.paused_by_call_json);
+    return Array.isArray(ids) && ids.includes(session_id);
+  } catch {
+    return false;
+  }
 }
 
 export function latchFor(db: Db, session_id: string): { paused: boolean; reason: string | null } {

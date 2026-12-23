@@ -63,6 +63,7 @@ Months are calendar months in UTC. When the month counted back to has no such da
 | Server logs | When hosted, Align logs no request body, path, address, email or code; a server error logs its name and code, the route's shape and the built file and line, never its message; the retention job logs counts only | Fly.io keeps a machine's log output on its platform for a limited time; Align keeps no copy |
 | Email provider message logs | The provider's own retention (set it to the shortest it offers) | The provider deletes them |
 | Local mode (Mode L) | Align keeps its records in `data/v2/align.sqlite` on the person's own machine. Separately enabled goal suggestions and limit checks go directly to the chosen service | The same job runs there, on that machine |
+| Local supervision (`align supervise`): the supervision home on the person's machine (`~/.align-local` by default), never sent to Align | Raw execution log rows: 7 days for reads, searches and controls, 14 days for shell, git and MCP calls that ran normally, 30 days for edits, failures, tests and checks; git commits, pushes, merges, rebases and tags, delivered steering messages and the daily totals are kept (`packages/align-agent/src/supervision/engine/retention.ts`, configurable in `retention.json`, never under 7 days) | The background service deletes these on its housekeeping runs while it runs. Deleting the supervision home removes all of it |
 
 ## Erasing excerpt and handoff text from live storage
 

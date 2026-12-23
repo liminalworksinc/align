@@ -4,6 +4,7 @@
 // Claude Code requests repeat per content block and only the row with a stop_reason is final, so unfinalized rows are
 // held in the file's state and billed from their last copy once the file has been idle 10 minutes. Tool calls found in
 // transcripts become exec events only for sessions with no native hooks (hooks are the better record when present).
+// A provider error line (a usage limit, an overload) becomes one `control` event for every session, hooked or not.
 import fs from "node:fs";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
@@ -11,58 +12,15 @@ import { tx, stmt } from "../db/open.ts";
 import { ingestEvent, recordAssistantSummary, recordContextTokens, recordPrompt, touchSession } from "../engine/ingest.ts";
 import { rawCompleteSince } from "../engine/retention.ts";
 import { codeModeOutcomes, isCodeModeScript, normalizeTool } from "../engine/normalize.ts";
-import type { Manifest } from "../adapters/manifest.ts";
-import { pick } from "../adapters/manifest.ts";
-import { parseGeminiJsonlLine, type GeminiMeterState } from "../../adapters/gemini-cli.ts";
-import { initAntigravityState, parseAntigravityLine } from "../spend/antigravity.ts";
-import { initClaudeState, parseClaudeLine } from "../spend/claude.ts";
-import { initCodexState, parseCodexLine } from "../spend/codex.ts";
-import type { ParsedEvent, UsageEvent } from "../spend/events.ts";
-import { providerForModel } from "../spend/provider.ts";
+import { PROVIDER_ERROR_TOOL, providerErrorText, type ParsedEvent, type UsageEvent } from "../spend/events.ts";
 import { FAST_SOURCE, proxyGroup, recordSpend, retractSpend } from "../spend/record.ts";
 import { DAY, MIN } from "../time.ts";
 import { captureRepoRules, updateSessionSteering } from "../engine/steering.ts";
 import type { TailerStats } from "./tailer-health.ts";
+import { initParserState, parseLineFor, transcriptPatterns, type ParserId, type ParserState, type TranscriptRoots } from "./transcripts.ts";
 
-export interface TailerRoots {
-  claudeDir: string;
-  codexHome: string;
-  geminiDir: string;
-  cursorDir?: string;
-  manifests: Map<string, Manifest>;
-}
-
-type ParserId = "claude" | "codex" | "antigravity" | "cursor" | "gemini-cli" | `manifest:${string}`;
-
-interface CursorTailState {
-  session_id: string;
-  cwd: string | null;
-  announced: boolean;
-}
-
-function parseCursorTranscriptLine(line: string, st: CursorTailState): ParsedEvent[] {
-  if (!line.trim()) return [];
-  let row: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(line);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
-    row = parsed as Record<string, unknown>;
-  } catch {
-    return [{ kind: "gap", reason: "malformed_line" }];
-  }
-  const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
-  const sid = str(row.conversation_id) ?? str(row.session_id) ?? str(row.sessionId) ?? st.session_id;
-  st.session_id = sid;
-  const cwd = str(row.cwd) ?? str(row.workspace_root);
-  const rawTs = row.timestamp ?? row.ts ?? row.createdAt ?? row.created_at;
-  const ts = typeof rawTs === "string" || typeof rawTs === "number" ? new Date(rawTs).toISOString() : null;
-  if ((cwd && cwd !== st.cwd) || !st.announced) {
-    if (cwd) st.cwd = cwd;
-    st.announced = true;
-    return [{ kind: "session", harness: "cursor", native_session_id: sid, cwd: st.cwd, ts }];
-  }
-  return [];
-}
+export type TailerRoots = TranscriptRoots;
+export { parseManifestLine } from "./transcripts.ts";
 
 interface FileState {
   parser: ParserId;
@@ -94,6 +52,43 @@ export interface TailerOptions {
   glob?: (pattern: string) => AsyncIterable<string>;
   log?: (line: string) => void;
 }
+/** Rollouts discoverRecent found stay "hot" (re-read every tick) this long. */
+export const RECENT_HOT_MS = 10 * MIN;
+/** An unchanged day folder is listed again on every 5th tick anyway (coarse folder mtimes, same-millisecond writes). */
+export const RECENT_RELIST_EVERY = 5;
+/**
+ * One discoverRecent tick reads at most this many rollouts and stops starting reads after this many milliseconds (one
+ * read is at most one 512 KiB chunk). Files left over are read first on the next tick, 2 s later, so a burst of new
+ * Codex threads (align-d starting after a busy hour) never holds the event loop in one synchronous tick.
+ */
+export const RECENT_MAX_READS = 8;
+export const RECENT_BUDGET_MS = 20;
+/** sessions.transcript_bytes is written at most this often per file. */
+export const TRANSCRIPT_BYTES_EVERY_MS = MIN;
+const ROLLOUT = /^rollout-.*\.jsonl$/;
+
+const pad2 = (n: number): string => String(n).padStart(2, "0");
+
+/**
+ * The Codex day folders (`sessions/YYYY/MM/DD`, relative) a new rollout can land in at `now`, without repeats: local
+ * today, local yesterday (a session started before midnight), UTC today, then local tomorrow, UTC tomorrow and UTC
+ * yesterday. Codex names day folders by the local date of its own process, which need not be align-d's: align-d runs
+ * as a service in the system time zone (launchd, systemd, Task Scheduler), and a shell may set another TZ, up to 14
+ * hours ahead of UTC or 12 behind. Each folder costs one stat a tick.
+ */
+export function recentCodexDayFolders(now: number): string[] {
+  const t = new Date(now);
+  const y = t.getFullYear();
+  const m = t.getMonth();
+  const d = t.getDate();
+  // Noon, so a DST change never moves a local day to another one.
+  const local = (offset: number): Date => new Date(y, m, d + offset, 12);
+  const utc = (offset: number): Date => new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate() + offset, 12));
+  const fromLocal = (x: Date): string => path.join(String(x.getFullYear()), pad2(x.getMonth() + 1), pad2(x.getDate()));
+  const fromUtc = (x: Date): string => path.join(String(x.getUTCFullYear()), pad2(x.getUTCMonth() + 1), pad2(x.getUTCDate()));
+  const out = [fromLocal(local(0)), fromLocal(local(-1)), fromUtc(utc(0)), fromLocal(local(1)), fromUtc(utc(1)), fromUtc(utc(-1))];
+  return [...new Set(out)];
+}
 
 export class Tailer {
   private db: Db;
@@ -122,6 +117,14 @@ export class Tailer {
   private seen = new Map<string, { size: number; ino: number; pending: boolean }>();
   /** True between polls while a cycle is unfinished. */
   midCycle = false;
+  /** discoverRecent: per day folder, its mtime when last listed and the ticks since. */
+  private dayFolders = new Map<string, { mtimeMs: number; skipped: number }>();
+  /** discoverRecent: rollouts found in the last 10 minutes and when, re-read every tick. */
+  private hot = new Map<string, number>();
+  /** The session each transcript file belongs to (from its session events), for transcript_bytes. */
+  private fileSession = new Map<string, string>();
+  /** The size last written to transcript_bytes per file, and when. */
+  private bytesWritten = new Map<string, { at: number; size: number }>();
 
   constructor(db: Db, roots: TailerRoots, opts: TailerOptions = {}) {
     this.db = db;
@@ -137,24 +140,7 @@ export class Tailer {
 
   /** Transcript globs and the parser for each. */
   private patterns(): [string, ParserId][] {
-    const { claudeDir, codexHome, geminiDir } = this.roots;
-    const cursorDir = this.roots.cursorDir ?? path.join(path.dirname(geminiDir), ".cursor");
-    const out: [string, ParserId][] = [
-      [path.join(claudeDir, "projects", "*", "*.jsonl"), "claude"],
-      // Subagent logs sit in the session's subagents folder, or deeper: a workflow's are in workflows/wf_<id>/. The
-      // workflow's own journal.jsonl holds no requests.
-      [path.join(claudeDir, "projects", "*", "*", "subagents", "**", "agent-*.jsonl"), "claude"],
-      [path.join(codexHome, "sessions", "**", "rollout-*.jsonl"), "codex"],
-      // Antigravity's app, command line and editor each keep their own conversations. Exact places only: these folders
-      // also hold agents' scratch copies of whole projects, so a "**" search walks 100,000 folders every minute.
-      ...["antigravity", "antigravity-cli", "antigravity-ide"].map((app): [string, ParserId] => [path.join(geminiDir, app, "brain", "*", ".system_generated", "logs", "transcript.jsonl"), "antigravity"]),
-      [path.join(geminiDir, "antigravity", "brain", "*", "transcript.jsonl"), "antigravity"],
-      [path.join(geminiDir, "antigravity", "*", "transcript.jsonl"), "antigravity"],
-      [path.join(geminiDir, "tmp", "*", "chats", "*.jsonl"), "gemini-cli"],
-      [path.join(cursorDir, "projects", "*", "agent-transcripts", "*.jsonl"), "cursor"],
-    ];
-    for (const m of this.roots.manifests.values()) for (const g of m.transcript?.globs ?? []) out.push([g, `manifest:${m.id}`]);
-    return out;
+    return transcriptPatterns(this.roots);
   }
 
   private remember(f: string, parser: ParserId, mtimeMs: number, now: number): void {
@@ -182,6 +168,108 @@ export class Tailer {
     }
     this.lastDiscover = now;
     this.stats.files = this.known.size;
+  }
+
+  /**
+   * Fast Codex discovery (align-d calls it every 2 s): finds new rollouts in the recent day folders and reads each
+   * once at once, so a fresh Codex thread has its session row before its first tool call instead of waiting for the
+   * once-a-minute rediscovery and the next cycle. Cheap when nothing changed: one stat per day folder (3 or 4), a
+   * listing only when a folder's mtime moved or on every 5th tick, and one stat per hot file. Reads are bounded per tick
+   * (RECENT_MAX_READS, RECENT_BUDGET_MS; at least one read always runs): a new file past the bound is kept hot and read
+   * first on a later tick, and the hot files take turns. `deferred` counts the files left for later.
+   */
+  discoverRecent(now = Date.now(), opts: { maxReads?: number; budgetMs?: number } = {}): { found: number; read: number; deferred: number; ms: number } {
+    const started = performance.now();
+    const maxReads = opts.maxReads ?? RECENT_MAX_READS;
+    const budgetMs = opts.budgetMs ?? RECENT_BUDGET_MS;
+    let found = 0;
+    let read = 0;
+    let deferred = 0;
+    const canRead = (): boolean => read === 0 || (read < maxReads && performance.now() - started < budgetMs);
+    const base = path.join(this.roots.codexHome, "sessions");
+    const fresh = new Set<string>();
+    /** New files past this tick's read bound. */
+    const held = new Set<string>();
+    const wanted = new Set<string>();
+    for (const rel of recentCodexDayFolders(now)) {
+      const dir = path.join(base, rel);
+      wanted.add(dir);
+      let mtimeMs: number;
+      try {
+        mtimeMs = fs.statSync(dir).mtimeMs;
+      } catch {
+        this.dayFolders.delete(dir);
+        continue;
+      }
+      const prev = this.dayFolders.get(dir);
+      if (prev && prev.mtimeMs === mtimeMs && prev.skipped < RECENT_RELIST_EVERY - 1) {
+        prev.skipped++;
+        continue;
+      }
+      this.dayFolders.set(dir, { mtimeMs, skipped: 0 });
+      let names: string[];
+      try {
+        names = fs.readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (!ROLLOUT.test(name)) continue;
+        const f = path.join(dir, name);
+        if (this.known.has(f)) continue;
+        try {
+          this.remember(f, "codex", fs.statSync(f).mtimeMs, now);
+        } catch {
+          continue; // vanished
+        }
+        if (!this.known.has(f)) continue; // too old to tail
+        found++;
+        if (!canRead()) {
+          held.add(f);
+          continue;
+        }
+        fresh.add(f);
+        this.hot.set(f, now);
+        try {
+          this.readFile(f, "codex", now);
+          read++;
+        } catch {
+          /* unreadable now: poll() retries it */
+        }
+      }
+    }
+    for (const dir of this.dayFolders.keys()) if (!wanted.has(dir)) this.dayFolders.delete(dir);
+    if (held.size) {
+      // Hot and first in line, so a later tick reads them before the files already read.
+      this.hot = new Map([...[...held].map((f): [string, number] => [f, now]), ...[...this.hot].filter(([f]) => !held.has(f))]);
+      deferred += held.size;
+    }
+    const turn: [string, number][] = [];
+    for (const [f, at] of this.hot) {
+      if (now - at > RECENT_HOT_MS || !this.known.has(f)) {
+        this.hot.delete(f);
+        continue;
+      }
+      if (fresh.has(f) || held.has(f)) continue;
+      if (!canRead()) {
+        deferred++;
+        continue;
+      }
+      try {
+        this.readFile(f, "codex", now); // one stat when nothing was appended
+        read++;
+        turn.push([f, at]);
+      } catch {
+        this.hot.delete(f); // vanished
+      }
+    }
+    // The files read this tick go to the back of the line, so with more hot files than one tick reads they take turns.
+    for (const [f, at] of turn) {
+      this.hot.delete(f);
+      this.hot.set(f, at);
+    }
+    this.stats.files = this.known.size;
+    return { found, read, deferred, ms: performance.now() - started };
   }
 
   /**
@@ -338,29 +426,8 @@ export class Tailer {
     return { parser, mtime: 0, ino, size: 0, offset: 0, state: this.initState(file, parser) };
   }
 
-  private initState(file: string, parser: ParserId): any {
-    if (parser === "claude") return { p: initClaudeState(file), pending: {} };
-    if (parser === "codex") return { p: initCodexState(`codex:${file}`), pending: {} };
-    if (parser === "antigravity") return { p: initAntigravityState(file), pending: {} };
-    if (parser === "gemini-cli") {
-      const p: GeminiMeterState = {
-        session_id: path.basename(file).replace(/\.jsonl$/i, "") || "gemini-session",
-        cwd: null,
-        model: null,
-        announced: false,
-        seen_ids: [],
-      };
-      return { p, pending: {} };
-    }
-    if (parser === "cursor") {
-      const p: CursorTailState = {
-        session_id: path.basename(file).replace(/\.jsonl$/i, "") || "cursor-session",
-        cwd: null,
-        announced: false,
-      };
-      return { p, pending: {} };
-    }
-    return { p: {}, pending: {} };
+  private initState(file: string, parser: ParserId): ParserState {
+    return initParserState(file, parser);
   }
 
   /** Returns true when the file still has unread bytes after this call. */
@@ -369,7 +436,10 @@ export class Tailer {
     this.mtimes.set(file, st.mtimeMs);
     const known = this.seen.get(file);
     // Fast path: nothing appended since our last read and no held rows waiting for the idle flush.
-    if (known && known.ino === st.ino && known.size === st.size && !(known.pending && now - st.mtimeMs > IDLE_FLUSH_MS)) return false;
+    if (known && known.ino === st.ino && known.size === st.size && !(known.pending && now - st.mtimeMs > IDLE_FLUSH_MS)) {
+      this.noteBytes(file, st.size, now); // a size held back by the once-a-minute limit is written when due
+      return false;
+    }
     let fsState = this.load(file, parser, st.ino);
     if (st.size < fsState.offset) fsState = { parser, mtime: 0, ino: st.ino, size: 0, offset: 0, state: this.initState(file, parser) };
     fsState.mtime = st.mtimeMs;
@@ -379,6 +449,7 @@ export class Tailer {
     const idle = now - st.mtimeMs > IDLE_FLUSH_MS;
     if (!grew && !(idle && Object.keys(fsState.state.pending ?? {}).length)) {
       this.seen.set(file, { size: st.size, ino: st.ino, pending: Object.keys(fsState.state.pending ?? {}).length > 0 });
+      this.noteBytes(file, st.size, now, fsState);
       return false;
     }
     tx(this.db, () => {
@@ -408,7 +479,7 @@ export class Tailer {
           for (const line of text.split("\n")) {
             if (!line) continue;
             this.stats.lines++;
-            for (const ev of this.parse(parser, line, fsState.state.p)) this.apply(ev, fsState, now);
+            for (const ev of this.parse(parser, line, fsState.state.p)) this.apply(ev, fsState, now, file);
           }
           fsState.offset += lastNl + 1;
         }
@@ -420,12 +491,32 @@ export class Tailer {
            ON CONFLICT DO UPDATE SET parser = excluded.parser, ino = excluded.ino, size = excluded.size, offset = excluded.offset, state_json = excluded.state_json, updated_at = excluded.updated_at`,
         )
         .run(file, parser, st.ino, st.size, fsState.offset, JSON.stringify(fsState.state), now);
+      this.noteBytes(file, st.size, now, fsState);
     });
     // Only a fully examined file is cached as unchanged; anything left unread keeps the file on the slow path.
     const more = examined < st.size;
     if (more) this.seen.delete(file);
     else this.seen.set(file, { size: st.size, ino: st.ino, pending: Object.keys(fsState.state.pending ?? {}).length > 0 });
     return more;
+  }
+
+  /**
+   * Store the transcript's size on its session (sessions.transcript_bytes; this tailer is the column's only writer),
+   * at most once a minute per file. The session comes from the file's session events, or after a restart from the
+   * parser state saved with the file (Codex main threads and Claude main transcripts). Subagent files have none.
+   */
+  private noteBytes(file: string, size: number, now: number, fsState?: FileState): void {
+    let session_id = this.fileSession.get(file);
+    if (!session_id && fsState) {
+      session_id = sessionOfState(fsState.parser, fsState.state?.p) ?? undefined;
+      if (session_id) this.fileSession.set(file, session_id);
+    }
+    if (!session_id) return;
+    const last = this.bytesWritten.get(file);
+    if (last && (last.size === size || now - last.at < TRANSCRIPT_BYTES_EVERY_MS)) return;
+    const changed = Number(stmt(this.db, "UPDATE sessions SET transcript_bytes = ? WHERE session_id = ?").run(size, session_id).changes) > 0;
+    // With no session row yet, size -1 makes the next try (at most a minute later) write the real size.
+    this.bytesWritten.set(file, { at: now, size: changed ? size : -1 });
   }
 
   private findNewline(file: string, from: number, size: number): number {
@@ -445,13 +536,7 @@ export class Tailer {
   }
 
   private parse(parser: ParserId, line: string, p: any): ParsedEvent[] {
-    if (parser === "claude") return parseClaudeLine(line, p);
-    if (parser === "codex") return parseCodexLine(line, p);
-    if (parser === "antigravity") return parseAntigravityLine(line, p);
-    if (parser === "gemini-cli") return parseGeminiJsonlLine(line, p);
-    if (parser === "cursor") return parseCursorTranscriptLine(line, p);
-    const m = this.roots.manifests.get(parser.slice("manifest:".length));
-    return m ? parseManifestLine(m, line) : [];
+    return parseLineFor(parser, line, p, this.roots.manifests);
   }
 
   /**
@@ -467,13 +552,17 @@ export class Tailer {
     return fsState.state.last_ts ?? fsState.mtime;
   }
 
-  private apply(ev: ParsedEvent, fsState: FileState, now: number): void {
+  private apply(ev: ParsedEvent, fsState: FileState, now: number, file: string): void {
     if (ev.kind !== "gap" && ev.kind !== "retract") (ev as any).at = this.when(ev as any, fsState);
     switch (ev.kind) {
       case "session": {
         // A subagent with no folder of its own works in its parent's.
         const cwd = ev.cwd ?? (ev.parent_session_id ? ((this.db.prepare("SELECT cwd FROM sessions WHERE session_id = ?").get(ev.parent_session_id) as { cwd: string | null } | undefined)?.cwd ?? null) : null);
-        touchSession(this.db, { session_id: ev.native_session_id, harness: ev.harness, capture_tier: ev.harness.startsWith("manifest") ? "manifest" : "watcher", cwd, kind: "control", status: "ok" }, (ev as any).at, now);
+        touchSession(this.db, {
+          session_id: ev.native_session_id, harness: ev.harness, capture_tier: ev.harness.startsWith("manifest") ? "manifest" : "watcher", cwd,
+          kind: "control", status: "ok", transcript_path: file, model: ev.model ?? null,
+        }, (ev as any).at, now);
+        this.fileSession.set(file, ev.native_session_id);
         this.captureRules(ev.native_session_id, (ev as any).at, now);
         return;
       }
@@ -513,7 +602,34 @@ export class Tailer {
         recordAssistantSummary(this.db, ev.native_session_id, ev.text, ts, ev.final);
         return;
       }
+      case "provider_error":
+        this.providerError(ev, (ev as any).at, now);
+        return;
     }
+  }
+
+  /**
+   * A model call the provider refused or failed (spec 5.2.3), stored as one `control` event: tool_name
+   * "ProviderError", target "turn", status "error", error "<code> <http status or -> <quota or transient>", call id
+   * "perr:<ref>", and the reset time (when the log gave one) in args. engine/detectors.ts quotaOrOverload reads these
+   * rows. Reading the same line again stores nothing (the call id is already there). Unlike exec(), a session
+   * captured through hooks gets the row too: no hook reports a Codex usage limit, and Claude Code's StopFailure hook
+   * carries no reset time. The detector counts a hook row and a transcript row of one failure once.
+   *
+   * The row is a report, not activity (ExecEventInput.report): the line is usually read seconds after the Stop hook
+   * marked the session idle, and the session that just stopped on its limit must not read as working again.
+   */
+  private providerError(ev: Extract<ParsedEvent, { kind: "provider_error" }>, ts: number, now: number): void {
+    const call_id = `perr:${ev.ref}`;
+    if (stmt(this.db, "SELECT 1 FROM exec_events WHERE session_id = ? AND call_id = ? LIMIT 1").get(ev.native_session_id, call_id)) return;
+    // As in exec(): a row older than the raw history kept may have expired, so it cannot be told from a new one.
+    const rawFrom = rawCompleteSince(this.db);
+    if (rawFrom != null && ts < rawFrom) return;
+    ingestEvent(this.db, {
+      ts, session_id: ev.native_session_id, harness: ev.harness, capture_tier: "watcher", call_id,
+      kind: "control", tool_name: PROVIDER_ERROR_TOOL, target: "turn", status: "error",
+      error: providerErrorText(ev), args: ev.resets_at == null ? null : { resets_at: ev.resets_at }, report: true,
+    }, now);
   }
 
   private flushPending(fsState: FileState, now: number): void {
@@ -606,37 +722,10 @@ export class Tailer {
   }
 }
 
-/** Tier B transcript lines: dotted field paths from the manifest, optional equality match on other fields. */
-export function parseManifestLine(m: Manifest, line: string): ParsedEvent[] {
-  const t = m.transcript;
-  if (!t || !line.trim()) return [];
-  let row: unknown;
-  try {
-    row = JSON.parse(line);
-  } catch {
-    return [{ kind: "gap", reason: "malformed_line" }];
-  }
-  for (const [k, v] of Object.entries(t.match ?? {})) if (pick(row, k) !== v) return [];
-  const f = t.fields;
-  const session = pick(row, f.session_id);
-  const model = pick(row, f.model);
-  if (typeof session !== "string" || typeof model !== "string") return [];
-  const n = (k: string): number | null => {
-    if (!f[k]) return 0;
-    const v = pick(row, f[k]);
-    return v == null ? 0 : Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : null;
-  };
-  const counts = { input: n("input_tokens"), output: n("output_tokens"), cache_read: n("cache_read_tokens"), cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: n("cache_write_tokens") };
-  const valid = Object.values(counts).every((x) => x !== null);
-  const reqId = f.request_id ? pick(row, f.request_id) : null;
-  const ts = f.ts ? pick(row, f.ts) : null;
-  const tsIso = typeof ts === "string" || typeof ts === "number" ? new Date(ts).toISOString() : null;
-  return [
-    { kind: "session", harness: m.id, native_session_id: session, cwd: f.cwd ? ((pick(row, f.cwd) as string) ?? null) : null, ts: tsIso },
-    {
-      kind: "request", harness: m.id, provider: f.provider ? String(pick(row, f.provider) ?? providerForModel(model)) : providerForModel(model),
-      provider_id: typeof reqId === "string" || typeof reqId === "number" ? String(reqId) : `${session}:${tsIso}:${counts.input}:${counts.output}`,
-      native_session_id: session, ts: tsIso, model, query_source: "main", counts: valid ? (counts as any) : null, finalized: true, root_turn: null, source: "manifest",
-    },
-  ];
+/** The session a transcript file belongs to, from its saved parser state: main threads only, never a subagent's file. */
+function sessionOfState(parser: ParserId, p: any): string | null {
+  if (!p || typeof p !== "object") return null;
+  if (parser === "codex") return p.query_source === "main" && typeof p.native === "string" && p.native ? p.native : null;
+  if (parser === "claude") return !p.subagent && typeof p.session_id === "string" && p.session_id ? p.session_id : null;
+  return null;
 }
