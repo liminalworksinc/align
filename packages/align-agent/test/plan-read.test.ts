@@ -85,8 +85,10 @@ async function shared() {
   const confirmed = (state: string) => fake.receipts.some((r) => r.id === launched && r.session_key === key && r.state === state);
   /** As after a pause in the conversation: no read of the plan is recent. */
   const pause = () => {
-    const old = new Date(Date.now() - 60_000);
-    for (const f of [layout.planRead(t.home), layout.planLock(t.home), layout.lastSync(t.home), layout.spawnLock(t.home)]) if (fs.existsSync(f)) fs.utimesSync(f, old, old);
+    const old = Date.now() / 1000 - 60;
+    for (const f of [layout.planRead(t.home), layout.lastSync(t.home)]) if (fs.existsSync(f)) fs.utimesSync(f, old, old);
+    // Each began a little before it ended.
+    for (const f of [layout.planLock(t.home), layout.spawnLock(t.home)]) if (fs.existsSync(f)) fs.utimesSync(f, old - 0.1, old - 0.1);
   };
   const lastRead = () => readJson<PlanRead>(layout.planRead(t.home));
   /** The read that began last has ended. */
@@ -324,9 +326,9 @@ describe("nothing waits that has nothing to wait for", () => {
     await s.tool();
     await waitFor(() => s.lastRead(), 10_000, "the first read");
     const server = hang(s.fake);
+    /** The last read ended this long ago, and began 100 ms before that: with one time for both it could pass for one still running. */
     const age = (ms: number) => {
-      const at = new Date(Date.now() - ms);
-      for (const f of [layout.planRead(s.t.home), layout.planLock(s.t.home)]) fs.utimesSync(f, at, at);
+      for (const [f, ago] of [[layout.planRead(s.t.home), ms], [layout.planLock(s.t.home), ms + 100]] as const) fs.utimesSync(f, new Date(Date.now() - ago), new Date(Date.now() - ago));
     };
     age(9_000);
     const before = fs.statSync(layout.planLock(s.t.home)).mtimeMs;
