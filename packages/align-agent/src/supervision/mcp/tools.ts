@@ -7,7 +7,7 @@ import { filterSql, projectSql, resolveCwd, type Filter } from "../engine/filter
 import { refreshBlockRecord } from "../engine/block-record.ts";
 import { addGuardrail, checkGuardrails, listGuardrails, removeGuardrail, type AddGuardrailInput, type GuardrailRow } from "../engine/guardrails.ts";
 import { ingestEvent, touchSession, KINDS } from "../engine/ingest.ts";
-import { control, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, steer, SteerError, type MessageRow, type Mode, type SteerInput } from "../engine/mailbox.ts";
+import { control, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, steer, type MessageRow, type Mode, type SteerInput } from "../engine/mailbox.ts";
 import { diffBlobs, snapshotDrift } from "../engine/steering.ts";
 import { iso, resolveWindow, WINDOW_PATTERN, type WindowSpec } from "../time.ts";
 import { autoClassify, warmCommonRoots, bind, createProject, listProjects, merge, renameProject, setAutoClassify, unclassified } from "../engine/projects.ts";
@@ -17,10 +17,11 @@ import { envelopeResult, untrusted } from "../untrusted.ts";
 import { NO_PRICE_HELP } from "../spend/overrides.ts";
 import { guardrailsOff, GUARDRAILS_OFF } from "../engine/block-record.ts";
 import type { Schema } from "./validate.ts";
+import { steerSessions, type PushChecks } from "../engine/dispatch.ts";
 import type { Actor } from "../engine/confirm.ts";
+import { packetHome } from "../engine/handoff.ts";
 import { configuredGuardVerifier } from "../engine/mission-guard.ts";
-import { MODE_WORDS, strictHandoffText } from "../engine/mode-rules.ts";
-import { dbProofVerifier, homeProofVerifier, strictLocalMode, strictSenderFolder } from "../engine/modes.ts";
+import { dbProofVerifier, homeProofVerifier } from "../engine/modes.ts";
 
 /** Why local log reading is behind or stopped for a window that starts at `fromMs`, or null when it is current. */
 export type IngestNote = (fromMs: number, now: number) => string | null;
@@ -41,8 +42,13 @@ export interface ToolCtx {
    */
   session_cwd?: string | null;
   /**
-   * Who is calling, for the columns that record it (sessions.paused_by, B3) and for align_steer (an agent
-   * under a strict lock cannot hand work on). Only in-process callers that know set it (align supervise
+   * align-d's checks before it pushes a peer message (its /wake gate and offer reservations), so the mission tools'
+   * pushes stop where the /wake route stops. Absent outside align-d (the CLI and tests queue or pass their own).
+   */
+  pushChecks?: PushChecks | null;
+  /**
+   * Who is calling, for the columns that record it (sessions.paused_by, B3) and for align_steer (D50: only a person's
+   * steer keeps the supervisor label and every option). Only in-process callers that know set it (align supervise
    * control and steer pass human_cli or agent_cli); a request over MCP cannot, and unset reads as agent_mcp.
    */
   actor?: Actor;
@@ -366,13 +372,18 @@ const alignCollisions: Tool = {
   },
 };
 
-/** Callers align_steer treats as the person: only in-process callers set these; a request over MCP never does. */
+/** Callers align_steer treats as the person (D50): only in-process callers set these; a request over MCP never does. */
 const PERSON_ACTORS: ReadonlySet<string> = new Set<Actor>(["human_cli", "human_ui", "human_remote"]);
+
+/** What align_steer replies when it sent an agent's message (D50). */
+export const AGENT_STEER_NOTE = "Sent as a message from another agent session, not from the person, and the receiving session sees it labeled that way. " +
+  "Interrupts, stop gates, guardrails, force and answers to a session's questions stay with the person.";
 
 const alignSteer: Tool = {
   name: "align_steer",
   description:
-    "Send a steering message to a worker session (or every live session in a workstream). Modes: mid_turn_advisory (context at the next tool call), mid_turn_interrupt (the next tool call is refused with your message), stop_gate (delivered when the worker tries to stop; it keeps working), next_turn (at the next prompt). Optionally answers an open escalation and attaches guardrails. At most 2 rounds per session per 10 minutes unless force is true.",
+    "Send a steering message to a worker session (or every live session in a workstream). Modes: mid_turn_advisory (context at the next tool call), mid_turn_interrupt (the next tool call is refused with your message), stop_gate (delivered when the worker tries to stop; it keeps working), next_turn (at the next prompt). Optionally answers an open escalation and attaches guardrails. At most 2 rounds per session per 10 minutes unless force is true. " +
+    "Sent from an agent session (over MCP, or from a shell without a person at it), the message goes as a message from another agent session: an interrupt is sent as mid_turn_advisory, a stop gate as next_turn, and guardrails, force and the escalation answer are left out.",
   inputSchema: {
     type: "object",
     properties: {
@@ -394,8 +405,12 @@ const alignSteer: Tool = {
       const known = ctx.db.prepare("SELECT 1 FROM sessions WHERE session_id = ?").get(a.target);
       a = { ...a, target: !known && a.target.includes("@") ? { workstream_id: a.target } : { session_id: a.target } };
     }
-    if (ctx.actor === undefined || !PERSON_ACTORS.has(ctx.actor)) refuseStrictSender(ctx);
-    return steerReceipts(ctx, steer(ctx.db, { ...(a as SteerInput), from_session_id: workerSession(ctx) ?? undefined }, ctx.now));
+    // The person's own steer (align supervise steer at a terminal that passed the person check) keeps every option and
+    // the supervisor label. Any other caller is an agent (D50).
+    if (ctx.actor !== undefined && PERSON_ACTORS.has(ctx.actor)) {
+      return steerReceipts(ctx, steer(ctx.db, { ...(a as SteerInput), from_session_id: workerSession(ctx) ?? undefined }, ctx.now));
+    }
+    return agentSteer(ctx, a as SteerInput);
   },
 };
 
@@ -409,20 +424,35 @@ function enforcement(ctx: ToolCtx, rules: { rule_type: string; enforcement: stri
 }
 
 /**
- * An agent under a design-only or draft-only lock cannot hand work to other sessions, because the lock does not follow
- * the work there (D35). Throws SteerError `strict_mode` for the session this MCP client checked in as, or, when Align
- * does not know it, for the folder the client works in when a session there may be under such a lock (fail closed).
+ * align_steer from an agent (D50): any MCP caller, and `align supervise steer` from a shell that did not pass the person
+ * check. The message is stored and delivered as a message from another agent session (engine/dispatch.ts
+ * steerSessions: scrubbed, at most PEER_STEER_MAX_CHARS, rate limited per sender, origin 'agent_peer', shown under the
+ * peer header), as the mission steer sends it: mid_turn_interrupt goes as mid_turn_advisory, stop_gate as next_turn,
+ * and guardrails, force and reply_to_escalation_id are left out; the reply lists what was removed. When the MCP session
+ * is bound to a sender (workerSession), a sender under a session- or workstream-scoped strict lock is refused
+ * (refuseStrictSender, `strict_mode`).
  */
-function refuseStrictSender(ctx: ToolCtx): void {
-  const verifier = configuredGuardVerifier() ?? (ctx.home ? homeProofVerifier(ctx.home) : dbProofVerifier(ctx.db));
-  const session = workerSession(ctx);
-  if (session) {
-    const row = strictLocalMode(ctx.db, session, ctx.now, verifier);
-    if (row) throw new SteerError("strict_mode", strictHandoffText(row.mode));
-  } else if (ctx.session_cwd) {
-    const row = strictSenderFolder(ctx.db, ctx.session_cwd, ctx.now, verifier);
-    if (row) throw new SteerError("strict_mode", `Align could not identify the sender in a folder limited to ${MODE_WORDS[row.mode]}. Ask the person to confirm and send this handoff.`);
+async function agentSteer(ctx: ToolCtx, a: SteerInput) {
+  const removed: string[] = [];
+  let mode: Mode = a.mode;
+  if (mode === "mid_turn_interrupt") {
+    mode = "mid_turn_advisory";
+    removed.push("mid_turn_interrupt (sent as mid_turn_advisory)");
+  } else if (mode === "stop_gate") {
+    mode = "next_turn";
+    removed.push("stop_gate (sent as next_turn)");
   }
+  if (Array.isArray(a.guardrails) && a.guardrails.length) removed.push("guardrails");
+  if (a.force) removed.push("force");
+  if (a.reply_to_escalation_id) removed.push("reply_to_escalation_id");
+  const session = workerSession(ctx);
+  const verifier = configuredGuardVerifier() ?? (ctx.home ? homeProofVerifier(ctx.home) : dbProofVerifier(ctx.db));
+  const r = await steerSessions(ctx.db, { target: a.target, mode, message: a.message, priority: a.priority, ttl_minutes: a.ttl_minutes }, {
+    wake: ctx.wake ?? null, gate: ctx.pushChecks?.gate ?? null, delivery: ctx.pushChecks?.delivery ?? null,
+    caller: session || ctx.session_cwd ? { session_id: session, harness: null, cwd: ctx.session_cwd ?? null } : undefined,
+    home: packetHome(), verifier,
+  }, ctx.now);
+  return { ...(await steerReceipts(ctx, r)), sent_as: "agent_message", note: AGENT_STEER_NOTE, ...(removed.length ? { removed } : {}) };
 }
 
 /** What a steer stored: its messages, any guardrails it attached, the escalation it answered, and receipts if made. */

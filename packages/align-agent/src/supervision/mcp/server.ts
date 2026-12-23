@@ -8,10 +8,12 @@ import { SteerError } from "../engine/mailbox.ts";
 import { VERSION } from "../version.ts";
 import { envelopeResult, openIdArguments } from "../untrusted.ts";
 import { pendingFooter, TOOL_MAP, type IngestNote, type ToolCtx } from "./tools.ts";
-import { LISTED, SUPERVISOR_TOOL_NAMES, WORKER_TOOL_NAMES } from "./listed.ts";
+import { LISTED, MISSION_LISTED, SUPERVISOR_LISTED, MISSION_TOOL_NAMES, SUPERVISOR_TOOL_NAMES, WORKER_TOOL_NAMES } from "./listed.ts";
 import { v3EnabledAt } from "../v3/config.ts";
+import { MISSION_OFF_TEXT, missionEnabled } from "../mission-mode.ts";
 import { v3Instructions } from "../v3/gate.ts";
 import type { WakeDeps } from "../engine/wake.ts";
+import type { PushChecks } from "../engine/dispatch.ts";
 import { validate } from "./validate.ts";
 
 export const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -42,11 +44,25 @@ function allowedOrigin(origin: string | undefined): boolean {
   }
 }
 
-export type Role = "supervisor" | "worker";
+// "mission" is the mission profile (/mcp?profile=mission): the supervisor tools plus MISSION_TOOL_NAMES, v3 tools and
+// instructions like the supervisor endpoint. "worker" wins over the profile.
+export type Role = "supervisor" | "worker" | "mission";
 
-export function toolsFor(role: Role, observeOnly = false): string[] {
+/** The tools an observation-mode endpoint (the installed daemon's) serves: nothing that changes a session. */
+export const OBSERVE_TOOL_NAMES = ["align_brief", "align_exec_log", "align_steering", "align_spend", "align_collisions", "align_project"];
+
+/**
+ * The tools a role serves. The mission role in observation mode adds the mission tools to the observe tools; the ones
+ * that reach other sessions (the mission align_steer and align_delegate) only while mission mode is on (`missionOn`,
+ * read from <home>/mission-mode.json). align_guardrail and align_control are never served in observation mode.
+ */
+export function toolsFor(role: Role, observeOnly = false, missionOn = false): string[] {
   if (role === "worker") return observeOnly ? [] : WORKER_TOOL_NAMES;
-  if (observeOnly) return ["align_brief", "align_exec_log", "align_steering", "align_spend", "align_collisions", "align_project"];
+  if (role === "mission") {
+    if (!observeOnly) return [...SUPERVISOR_TOOL_NAMES, ...MISSION_TOOL_NAMES];
+    return missionOn ? [...OBSERVE_TOOL_NAMES, "align_steer", ...MISSION_TOOL_NAMES] : [...OBSERVE_TOOL_NAMES];
+  }
+  if (observeOnly) return [...OBSERVE_TOOL_NAMES];
   return SUPERVISOR_TOOL_NAMES;
 }
 
@@ -60,7 +76,7 @@ export function hasLoadedV3(): boolean {
   return v3Loaded;
 }
 async function v3Catalog(role: Role, home: string | null): Promise<V3Catalog | null> {
-  if (role !== "supervisor" || !v3EnabledAt(home)) return null;
+  if (role === "worker" || !v3EnabledAt(home)) return null;
   v3Loaded = true;
   return import("../v3/tools.ts");
 }
@@ -70,6 +86,19 @@ const PROJECT_LIST_ONLY = {
   description: "Projects: list, with the workstreams no project claims yet. The person changes projects with `align supervise project`.",
   inputSchema: { type: "object", properties: { action: { enum: ["list"] } }, required: ["action"] },
 } as (typeof LISTED)[string];
+
+// The mission profile's own tools load on the first mission-role tool call, so the default and worker endpoints import
+// nothing new (hasLoadedMissionTools() stays false for them). Listing needs only listed.ts.
+type MissionCatalog = typeof import("./mission-tools.ts");
+let missionLoaded = false;
+export function hasLoadedMissionTools(): boolean {
+  return missionLoaded;
+}
+async function missionCatalog(role: Role): Promise<MissionCatalog | null> {
+  if (role !== "mission") return null;
+  missionLoaded = true;
+  return import("./mission-tools.ts");
+}
 
 const ctxHarness = new WeakMap<ToolCtx, string>();
 /** The harness id sent in `x-align-harness` for this tool call, when present. */
@@ -86,21 +115,24 @@ export function sessionHarness(header: string | string[] | undefined): string | 
 
 export async function callTool(ctx: ToolCtx, name: string, args: unknown, role: Role = "supervisor"): Promise<{ content: { type: "text"; text: string }[]; structuredContent?: unknown; isError?: boolean }> {
   const v3 = await v3Catalog(role, ctx.home);
-  const tool = TOOL_MAP.get(name) ?? v3?.V3_TOOL_MAP.get(name);
+  // Role mission looks in its own catalog first (a mission variant of a tool wins), then the shared tools, then v3.
+  const mission = await missionCatalog(role);
+  const tool = mission?.MISSION_TOOL_MAP.get(name) ?? TOOL_MAP.get(name) ?? v3?.V3_TOOL_MAP.get(name);
   if (!tool || !(toolsFor(role).includes(name) || v3?.V3_TOOL_MAP.has(name))) return { content: [{ type: "text", text: `unknown tool "${name}"${tool ? ` on the ${role} endpoint` : ""}` }], isError: true };
-  const ours = TOOL_MAP.has(name);
-  const a = ours ? openIdArguments(args ?? {}) : (args ?? {});
+  // One of the shared tools, not a mission variant of it. The mission tools envelope what they pass on themselves.
+  const ours = tool === TOOL_MAP.get(name);
+  const a = ours || mission?.MISSION_TOOL_MAP.has(name) ? openIdArguments(args ?? {}) : (args ?? {});
   const errs = validate(tool.inputSchema, a, "arguments");
   if (errs.length) return { content: [{ type: "text", text: JSON.stringify({ error: "invalid_arguments", details: errs.slice(0, 10) }) }], isError: true };
   try {
     const answer = (await tool.handler(ctx, a)) as Record<string, unknown>;
     // A supervising model reads this result. A worker's result carries its supervisor's words, which it must follow, and
     // a person's terminal command gets its own rules back. The v3 tools envelope what they pass on themselves.
-    const result = ours && role === "supervisor" && !ctx.localTerminal ? envelopeResult(answer) : answer;
+    const result = ours && role !== "worker" && !ctx.localTerminal ? envelopeResult(answer) : answer;
     // Pending supervisor messages ride along only on the worker surface (supervisors never pay for them).
     const footer = role === "worker" && name !== "align_checkin" ? pendingFooter(ctx) : null;
     const withFooter = footer ? { ...result, _pending_steer: footer } : result;
-    // A request another person sent rides along on this session's next result, once (v3, supervisor endpoint only).
+    // A request another person sent rides along on this session's next result, once (v3; supervisor and mission endpoints).
     const out = v3 ? v3.attachArrivals(ctx, withFooter) : withFooter;
     return { content: [{ type: "text", text: JSON.stringify(out) }], structuredContent: out };
   } catch (err) {
@@ -110,10 +142,14 @@ export async function callTool(ctx: ToolCtx, name: string, args: unknown, role: 
 }
 
 export async function handleRpc(db: Db, home: string | null, mcpSession: string | null, req: RpcRequest, now = Date.now(), role: Role = "supervisor", wake: WakeDeps | null = null, observeOnly = false,
-  sessionCwd: string | null = null, harness: string | null = null, ingestNote: IngestNote | null = null): Promise<{ response: unknown | null; newSession?: string }> {
+  sessionCwd: string | null = null, harness: string | null = null, ingestNote: IngestNote | null = null, pushChecks: PushChecks | null = null): Promise<{ response: unknown | null; newSession?: string }> {
   if (!req || req.jsonrpc !== "2.0" || typeof req.method !== "string") return { response: rpcError((req as any)?.id, -32600, "invalid request") };
   const isNotification = req.id === undefined;
   if (isNotification) return { response: null };
+  // Mission mode widens the observation-mode mission listing (and what it may call); read only where it matters.
+  const missionOn = role === "mission" && observeOnly && !!home && missionEnabled(home, now);
+  // The mission profile while Mission Control is off: the default tools, and one sentence that says why.
+  const missionOff = role === "mission" && observeOnly && !missionOn;
   switch (req.method) {
     case "initialize": {
       const sid = crypto.randomBytes(16).toString("hex");
@@ -130,7 +166,7 @@ export async function handleRpc(db: Db, home: string | null, mcpSession: string 
             protocolVersion: PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSIONS[0],
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: observeOnly ? "align-supervise" : "align", version: VERSION },
-            instructions: role === "worker" ? WORKER_INSTRUCTIONS : SUPERVISOR_INSTRUCTIONS + (v3EnabledAt(home) ? v3Instructions(sessionCwd !== null) : ""),
+            instructions: role === "worker" ? WORKER_INSTRUCTIONS : (missionOff ? `${MISSION_OFF_TEXT} ` : "") + SUPERVISOR_INSTRUCTIONS + (v3EnabledAt(home) ? v3Instructions(sessionCwd !== null) : ""),
           },
         },
       };
@@ -139,21 +175,22 @@ export async function handleRpc(db: Db, home: string | null, mcpSession: string 
       return { response: { jsonrpc: "2.0", id: req.id, result: {} } };
     case "tools/list": {
       const v3 = await v3Catalog(role, home);
-      const tools = toolsFor(role, observeOnly).map((n) => ({ name: n, ...(observeOnly && n === "align_project" ? PROJECT_LIST_ONLY : LISTED[n]) }));
+      const tools = toolsFor(role, observeOnly, missionOn).map((n) => ({ name: n, ...(observeOnly && n === "align_project" ? PROJECT_LIST_ONLY : role === "mission" ? (MISSION_LISTED[n] ?? LISTED[n]) : SUPERVISOR_LISTED[n]) }));
       if (v3) for (const n of v3.v3ToolNames(home)) tools.push({ name: n, ...v3.v3Listed(n, sessionCwd !== null) });
       return { response: { jsonrpc: "2.0", id: req.id, result: { tools } } };
     }
     case "tools/call": {
       const name = req.params?.name;
       if (typeof name !== "string") return { response: rpcError(req.id, -32602, "params.name is required") };
-      const live = observeOnly && !toolsFor(role, true).includes(name) ? await v3Catalog(role, home) : null;
+      const served = observeOnly ? toolsFor(role, true, missionOn) : null;
+      const live = served && !served.includes(name) ? await v3Catalog(role, home) : null;
       const changesProjects = name === "align_project" && req.params?.arguments?.action !== "list";
-      if (observeOnly && !live?.V3_TOOL_MAP.has(name) && (!toolsFor(role, true).includes(name) || changesProjects)) {
-        const text = "This tool action is unavailable in observation mode." + (changesProjects ? " The person at this computer can change projects with `align supervise project`." : "");
+      if (served && !live?.V3_TOOL_MAP.has(name) && (!served.includes(name) || changesProjects)) {
+        const text = missionOff && (MISSION_TOOL_NAMES.includes(name) || name === "align_steer") ? MISSION_OFF_TEXT : "This tool action is unavailable in observation mode." + (changesProjects ? " The person at this computer can change projects with `align supervise project`." : "");
         return { response: { jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text }], isError: true } } };
       }
       if (mcpSession) db.prepare("UPDATE mcp_clients SET last_seen_at = ? WHERE mcp_session_id = ?").run(now, mcpSession);
-      const toolCtx: ToolCtx = { db, home, mcp_session_id: mcpSession, now, wake, session_cwd: sessionCwd, ingestNote };
+      const toolCtx: ToolCtx = { db, home, mcp_session_id: mcpSession, now, wake, session_cwd: sessionCwd, ingestNote, pushChecks };
       if (harness) ctxHarness.set(toolCtx, harness);
       return { response: { jsonrpc: "2.0", id: req.id, result: await callTool(toolCtx, name, req.params?.arguments, role) } };
     }
@@ -163,8 +200,10 @@ export async function handleRpc(db: Db, home: string | null, mcpSession: string 
 }
 
 /**
- * The folder an MCP client says its session works in: the x-align-cwd header the stdio program sends. It is set by the
- * program the coding app started, not by the agent, which has no say over a header. Null when absent or not a full path.
+ * The folder an MCP client says its session works in: the x-align-cwd header the stdio program sends. The program the
+ * coding app started sets it from its own working folder. It is a claim, not proof: an agent can start a client of
+ * its own from another folder (or send the header itself), so it scopes what a caller sees and is never what lets a
+ * caller act on a session (engine/dispatch.ts provenCaller is for that). Null when absent or not a full path.
  */
 export function sessionFolder(header: string | string[] | undefined): string | null {
   if (typeof header !== "string" || header.length === 0 || header.length > 8192) return null;
@@ -177,9 +216,10 @@ export function sessionFolder(header: string | string[] | undefined): string | n
 }
 
 export async function handleMcp(db: Db, home: string | null, req: http.IncomingMessage, res: http.ServerResponse, url?: URL, wake: WakeDeps | null = null, observeOnly = false,
-  ingestNote: IngestNote | null = null): Promise<void> {
-  // POST /mcp serves supervisor tools; POST /mcp?role=worker serves the worker-only check-in tools.
-  const role: Role = url?.searchParams.get("role") === "worker" ? "worker" : "supervisor";
+  ingestNote: IngestNote | null = null, pushChecks: PushChecks | null = null): Promise<void> {
+  // POST /mcp serves supervisor tools; POST /mcp?role=worker serves the worker-only check-in tools; POST
+  // /mcp?profile=mission adds the mission tools. role=worker wins; any other profile value is the default endpoint.
+  const role: Role = url?.searchParams.get("role") === "worker" ? "worker" : url?.searchParams.get("profile") === "mission" ? "mission" : "supervisor";
   if (!allowedOrigin(req.headers.origin as string | undefined)) {
     res.writeHead(403, { "content-type": "application/json" }).end(JSON.stringify({ error: "origin not allowed" }));
     return;
@@ -226,7 +266,7 @@ export async function handleMcp(db: Db, home: string | null, req: http.IncomingM
   const responses: unknown[] = [];
   let newSession: string | undefined;
   for (const r of reqs) {
-    const out = await handleRpc(db, home, sid ?? newSession ?? null, r, Date.now(), role, wake, observeOnly, sessionCwd, harness, ingestNote);
+    const out = await handleRpc(db, home, sid ?? newSession ?? null, r, Date.now(), role, wake, observeOnly, sessionCwd, harness, ingestNote, pushChecks);
     if (out.newSession) newSession = out.newSession;
     if (out.response) responses.push(out.response);
   }

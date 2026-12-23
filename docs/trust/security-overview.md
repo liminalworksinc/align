@@ -203,13 +203,15 @@ direct TLS (or loopback HTTP for local models) after local secret redaction, app
 receipt recording. Neither the hosted nor local Align server makes any model requests.
 
 Local Mission Control (part of the background service `align supervise up`) also runs only
-on the person's machine and makes no model call. Its state stays in the supervision home: a folder only the person can
+on the person's machine and makes no model call. The mission tools for agents are off until the person
+runs `align mission enable` and confirms it with their approval key; the service checks that signed answer itself, so an
+agent cannot turn them on, and `align mission disable` turns them off. <!-- packages/align-agent/src/supervision/daemon.ts; packages/align-agent/src/supervision/mission-mode.ts --> Its state stays in the supervision home: a folder only the person can
 open (mode 0700, files 0600) on macOS and Linux, and on Windows a folder inside the person's profile or local
 application data folder whose access list is narrowed to the person, then read back for the folder and every file in
 it, and refused if it names any account other than the person, SYSTEM or Administrators. <!-- packages/align-agent/src/supervision/paths.ts; packages/align-agent/src/supervision/platform/perms.ts -->
 The command line and the coding apps' hooks reach the service through a socket file in that folder, or on Windows a
 named pipe whose server must first prove it holds a secret kept in that folder, so only the same user can use it. <!-- packages/align-agent/src/supervision/platform/ipc.ts -->
-Agents can only tighten what their sessions may do. Loosening a lock or approving a held send needs the
+Agents can only tighten what their sessions may do. Loosening a lock, approving a held send or granting a pass needs the
 person's confirmation (Touch ID on a Mac, or an approval key in the terminal on Linux), and the background service checks that signed answer itself; Windows has no such
 confirmation yet, so loosening is refused there. <!-- packages/align-agent/src/supervision/engine/confirm.ts -->
 Nothing from Mission Control is sent to [LEGAL ENTITY].

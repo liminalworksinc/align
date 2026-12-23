@@ -7,7 +7,8 @@
 //   within POLL_WINDOW_MS. The window lives in this process's memory (spec 5.3 step 6), bounded per session and in
 //   sessions; a started and finished pair of one call counts once (completion events are skipped).
 // - Bloat: the session's prompt fill crosses BLOAT_TOKENS (ALIGN_COMPACT_WARN_TOKENS overrides), or its uncompacted
-//   transcript crosses BLOAT_TRANSCRIPT_BYTES. Once, at the crossing: the session is nudged.
+//   transcript crosses BLOAT_TRANSCRIPT_BYTES. Once, at the crossing: the mission's handoff is marked stale so the
+//   refresh loop rebuilds it, then the session is nudged.
 //
 // A trip queues one circuit_breaker notification (medium for a nudge, high for an alert) through notify.ts, deduped by
 // brk:<kind>:<level>:<session>:<sha8 of what tripped> for 2 hours, and steers the session a mid-turn advisory (30 min).
@@ -18,6 +19,7 @@ import type { Db } from "../db/open.ts";
 import { stmt, tx } from "../db/open.ts";
 import { isCodeFile } from "./codefiles.ts";
 import { isPollingCommand } from "./commands.ts";
+import { markPacketDirty } from "./handoff.ts";
 import { isRecent, recentEditCount, SPIN_EDIT_WINDOW_MS } from "./ingest.ts";
 import { harnessLabel, steer } from "./mailbox.ts";
 import { BLOAT_TOKENS, BLOAT_TRANSCRIPT_BYTES, POLL_ALERT, POLL_NUDGE, POLL_WINDOW_MS, THRASH_ALERT, THRASH_NUDGE } from "./mc-thresholds.ts";
@@ -123,9 +125,10 @@ export function pollTrip(session_id: string, count: number): BreakerTrip | null 
   return null;
 }
 
-function bloatTrip(session_id: string, key: "tokens" | "bytes", count: number): BreakerTrip {
+function bloatTrip(session_id: string, key: "tokens" | "bytes", count: number, mission: boolean): BreakerTrip {
+  const from = mission ? "start a fresh session from the mission handoff (align handoff prints it)" : "start a fresh session with a short summary";
   return { kind: "bloat", level: "nudge", session_id, key, shown: key === "tokens" ? "context" : "transcript", count,
-    text: `Align: this conversation is very large. Consider compacting, or start a fresh session with a short summary.` };
+    text: `Align: this conversation is very large. Consider compacting, or ${from}.` };
 }
 
 /** The person's notice for a trip. */
@@ -216,7 +219,8 @@ export function updateBreakers(db: Db, ev: BreakerEvent, now: number): BreakerTr
 /**
  * The bloat breaker: fires once when the prompt fill crosses bloatTokens() or the transcript crosses
  * BLOAT_TRANSCRIPT_BYTES between `before` and `after` (a value already above it before never fires again). A
- * transcript of a session that compacted is not judged by its size. Trips a nudge. Live observations only (`ts` within the live window).
+ * transcript of a session that compacted is not judged by its size. Marks the mission's handoff stale (markPacketDirty)
+ * and then trips a nudge. Live observations only (`ts` within the live window).
  */
 export function checkContextBloat(
   db: Db, session_id: string, before: { tokens: number | null; bytes: number | null }, after: { tokens: number | null; bytes: number | null }, ts: number, now: number,
@@ -226,10 +230,11 @@ export function checkContextBloat(
   const tokensCrossed = after.tokens != null && after.tokens >= limit && !(before.tokens != null && before.tokens >= limit);
   const bytesCrossed = after.bytes != null && after.bytes >= BLOAT_TRANSCRIPT_BYTES && !(before.bytes != null && before.bytes >= BLOAT_TRANSCRIPT_BYTES);
   if (!tokensCrossed && !bytesCrossed) return null;
-  const s = stmt(db, "SELECT compaction_count FROM sessions WHERE session_id = ?").get(session_id) as { compaction_count: number | null } | undefined;
+  const s = stmt(db, "SELECT mission_id, compaction_count FROM sessions WHERE session_id = ?").get(session_id) as { mission_id: string | null; compaction_count: number | null } | undefined;
   if (!s) return null;
   if (!tokensCrossed && Number(s.compaction_count ?? 0) > 0) return null;
-  const trip = tokensCrossed ? bloatTrip(session_id, "tokens", after.tokens as number) : bloatTrip(session_id, "bytes", after.bytes as number);
+  if (s.mission_id) markPacketDirty(db, s.mission_id, now);
+  const trip = tokensCrossed ? bloatTrip(session_id, "tokens", after.tokens as number, !!s.mission_id) : bloatTrip(session_id, "bytes", after.bytes as number, !!s.mission_id);
   tripBreaker(db, trip, now);
   return trip;
 }

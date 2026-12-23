@@ -1597,6 +1597,25 @@ record. Codex hosted tools do not reach `PreToolUse`, so no rule covers them.
 - **WHEN** the same happens with guardrails off, with only an `observe` rule, or in a session no block rule names (test `serial/block-rules` "nothing changes without guardrails, ...")
 - **THEN** the call runs
 
+### Requirement: Mission Control starts only when a person turns it on
+
+`align supervise up` and the managed service SHALL NOT offer the mission tools until a person runs
+`align mission enable`. That switch SHALL carry the person's signed approval, and the service SHALL check it itself, so
+a file, an MCP call, a hook or an environment variable written by an agent SHALL NOT turn it on. The service SHALL follow
+the switch both ways without a restart. An MCP client that asks for the mission profile while it is off SHALL get the
+default tools, and its instructions and every mission tool call SHALL say that Mission Control is off and that a person
+can turn it on with `align mission enable`. Locks, boundaries, `align audit --spend` and the brief SHALL work either way.
+
+#### Scenario: Off by default
+
+- **WHEN** the service starts with no switch, or with one an agent wrote
+- **THEN** it offers no mission tool
+
+#### Scenario: A person turns it on and off
+
+- **WHEN** a person runs `align mission enable`, and later anyone runs `align mission disable`
+- **THEN** the running service offers the mission tools, and later stops offering them, without a restart
+
 ### Requirement: Reading a command never holds the service
 
 Reading one command of 64 KB SHALL take the service about 250 ms of processor time or less on a developer's Mac. A line

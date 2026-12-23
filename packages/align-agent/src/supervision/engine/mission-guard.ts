@@ -41,6 +41,7 @@ import { scriptSendText, sealCalls, UNREAD_SEND_TEXT } from "./send-seal.ts";
 import { missionForFolder, MISSION_ID } from "./missions.ts";
 import { PENDING_TTL_MS } from "./mc-thresholds.ts";
 import { literalTarget, stateOwnCommand } from "./own-args.ts";
+import { cancelNeedsKey, type WatchRow } from "./watches.ts";
 import {
   alignModeRequestsInfo, approvalsTamperReason, lockTamperReason, mcpApprovalsTamperReason, mcpTamperReason, missionOwnCommand, ownCommandText, type TamperContext,
 } from "./guard-text.ts";
@@ -344,17 +345,10 @@ function landingLanes(db: Db, s: { id: string }, args: readonly string[], cwd: s
 }
 
 /**
- * Whether cancelling this watch needs a person's approval key: an active, unexpired row an agent did not add.
- */
-function cancelNeedsKey(row: { created_by: string; status: string; expires_at: number }, now: number): boolean {
-  return row.status === "active" && Number(row.expires_at) > now && row.created_by !== "agent_mcp" && row.created_by !== "agent_cli";
-}
-
-/**
  * The label of an `align` command (the words after `align`) that opens the person's approval window only in some
  * states (own-args.ts stateOwnCommand), when the ledger shows it would open it now, or null (R2-43): a failover whose
  * mission's newest stop was answered with Hold (mission-cli.ts failoverNow asks for the key to change it), a watch a
- * person set or a lease (cancelNeedsKey, D46), a session the budget breaker paused (cli.ts budgetResume),
+ * person set or a lease (watches.ts cancelNeedsKey, D46), a session the budget breaker paused (cli.ts budgetResume),
  * a lane whose landing a lock holds (modes.ts laneLandHold, read from the call's folder as lane-cli.ts reads it from
  * its own; R3-45), of the lanes that landing would land (landingLanes, F1-40). A target that is not a literal id (own-args.ts literalTarget: a variable, a substitution, a glob)
  * counts when any target would (R3-63). A ledger read that fails ends the guard: its failure rule decides.
@@ -377,7 +371,7 @@ function signedByState(db: Db, verifier: ProofVerifier, args: readonly string[],
   if (s.kind === "watch_cancel") {
     const rows = (/^wt_[a-f0-9]{16}$/.test(s.id)
       ? stmt(db, "SELECT created_by, status, expires_at FROM watches WHERE watch_id = ?").all(s.id)
-      : stmt(db, "SELECT created_by, status, expires_at FROM watches WHERE status = 'active' AND expires_at > ?").all(now)) as { created_by: string; status: string; expires_at: number }[];
+      : stmt(db, "SELECT created_by, status, expires_at FROM watches WHERE status = 'active' AND expires_at > ?").all(now)) as Pick<WatchRow, "created_by" | "status" | "expires_at">[];
     return rows.some((r) => cancelNeedsKey(r, now)) ? "align watch cancel" : null;
   }
   const paused = literalTarget(s.id)

@@ -53,8 +53,9 @@
 // Off the hot path: allocatePorts (ports from PORT_POOL or ALIGN_LANE_PORTS, never a block holding a reserved port),
 // createLane, landLane and dropLane (git through the injected GitRunner, never inside a transaction, D24), claimLaneOwner
 // and claimLaneForDelegate (one conditional UPDATE each), markVerified (the Proof Gate's pass path; D37 decides through
-// the laneEvidence answer the caller passes in). nodeGit and nodePorts are the real adapters (D5). There is no check
-// evidence to read yet, so landLane refuses every lane as unverified (laneEvidenceNow).
+// the laneEvidence answer the caller passes in). nodeGit and nodePorts are the real adapters (D5). landLane asks
+// verify-gate.ts laneEvidence itself, through a dynamic import (verify-gate.ts imports this module, and the hot path
+// that loads this module must not load the gate).
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -64,6 +65,7 @@ import { realExec, type ExecPort } from "../platform/exec.ts";
 import { gitCommonDirFor, gitDirFor } from "../workstream.ts";
 import { knownWorkstreamId, ledgerWorkstreamId } from "./workstream-name.ts";
 import type { ProofVerifier } from "./confirm.ts";
+import type { LaneEvidence } from "./verify-gate.ts";
 
 /** One lanes row (v14 schema). */
 export interface LaneRow {
@@ -1670,6 +1672,29 @@ export type RetiredHook = (db: Db, old_lane_id: string, retired_lane_id: string,
  */
 export type LaneResult = { ok: true; note?: string } | { ok: false; reason: string; next: string; merged?: true };
 
+/** The largest .align/verify.json landLane reads from the base branch (the size loadRepoVerify allows). */
+const BASE_VERIFY_MAX_BYTES = 4096;
+
+/**
+ * The check command `.align/verify.json` holds on branch `base` ({ "verify": "<cmd>" }, trimmed), or null when there
+ * is none or it cannot be read. Read with `git cat-file blob refs/heads/<base>:.align/verify.json`, not `git show`:
+ * cat-file prints the stored bytes and never runs a textconv program a repository's configuration could name. A
+ * symlink in the tree is not followed (its blob is the link text, which is not JSON).
+ */
+async function baseVerify(git: GitRunner, repo: string, base: string): Promise<string | null> {
+  if (!BASE_NAME.test(base)) return null;
+  const r = await runGit(git, ["cat-file", "blob", `refs/heads/${base}:.align/verify.json`], repo);
+  if (r.code !== 0 || Buffer.byteLength(r.stdout, "utf8") > BASE_VERIFY_MAX_BYTES) return null;
+  try {
+    const v: unknown = JSON.parse(r.stdout.replace(/^\ufeff/, ""));
+    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    const cmd = (v as { verify?: unknown }).verify;
+    return typeof cmd === "string" && cmd.trim() ? cmd.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Lane branch history entries (reflog subjects) that rewrite the branch or bring in work no check ran on. */
 // "commit (merge):" ends in ")" then ":", where \b never matches, so the word boundary goes only after the word forms.
 const REWRITE_SUBJECT = /^(?:(?:rebase|merge|pull|reset|cherry-pick|revert|am)\b|commit \((?:merge|cherry-pick)\)|branch: Reset\b)/;
@@ -1698,15 +1723,22 @@ async function branchRewrittenSince(git: GitRunner, repo: string, branch: string
   return null;
 }
 
-/** What a lane's check evidence says (D37). */
-export type LaneEvidence = "verified" | "failing" | "unverified" | "checked_by_agent_command";
-
 /**
- * A lane's evidence as the CLI reads it (D37). Nothing records a check's evidence for a lane yet, so every lane is
- * unverified and landLane refuses it.
+ * A lane's evidence as the CLI reads it (D37): verify-gate.ts laneEvidenceDetail with, for a check command from the
+ * repository file, the base branch's .align/verify.json (baseVerify, one `git show`), which only the CLI can read.
+ * The stored lanes.status is what the Proof Gate's pass path last marked; this is the evidence now, after any later
+ * edit, tree change or failing run. `verifier` defaults to align-d's guard verifier, else the ledger home's.
  */
-export async function laneEvidenceNow(_db: Db, _deps: LaneDeps, _lane: LaneRow, _verifier?: ProofVerifier): Promise<{ evidence: LaneEvidence; passStart: number | null }> {
-  return { evidence: "unverified", passStart: null };
+export async function laneEvidenceNow(db: Db, deps: LaneDeps, lane: LaneRow, verifier?: ProofVerifier): Promise<{ evidence: LaneEvidence; passStart: number | null }> {
+  const m = stmt(db, "SELECT verify_cmd_set_by FROM missions WHERE mission_id = ?").get(lane.mission_id) as { verify_cmd_set_by: string | null } | undefined;
+  const gate = await import("./verify-gate.ts");
+  let v = verifier;
+  if (!v) {
+    const guard = await import("./mission-guard.ts");
+    v = guard.configuredGuardVerifier() ?? (await import("./modes.ts")).dbProofVerifier(db);
+  }
+  const base_verify = m?.verify_cmd_set_by === "repo_file" ? await baseVerify(deps.git, lane.repo_root, lane.base_branch) : null;
+  return gate.laneEvidenceDetail(db, lane, v, { now: deps.now(), base_verify });
 }
 
 /**
@@ -1723,7 +1755,9 @@ export function syncLaneStatus(db: Db, lane_id: string, verified: boolean, now: 
 }
 
 /**
- * Why a lane may not land on its evidence (D37), or null when laneEvidence says 'verified'.
+ * Why a lane may not land on its evidence (D37), or null when laneEvidence says 'verified'. For a check command from the
+ * repository file, the base branch's .align/verify.json is read here (baseVerify) and passed to laneEvidence: hooks run
+ * no git, so only this read can verify such a lane.
  */
 async function evidenceRefusal(db: Db, deps: LaneDeps, lane: LaneRow, name: string, verifier: ProofVerifier | undefined): Promise<{ ok: false; reason: string; next: string } | null> {
   const m = stmt(db, "SELECT verify_cmd, verify_cmd_set_by FROM missions WHERE mission_id = ?").get(lane.mission_id) as { verify_cmd: string | null; verify_cmd_set_by: string | null } | undefined;
@@ -1804,7 +1838,8 @@ export async function laneTip(deps: Pick<LaneDeps, "git">, lane: Pick<LaneRow, "
  * Land a live lane (PR 4 task 6): fast-forward its base branch in the main checkout to lane/<name>, then remove the
  * lane folder and branch. In order, refusing with { ok: false, reason, next } at the first problem:
  *   - the row is read again by lane_id and must be live; the repository folder must be there;
- *   - unless `o.allowUnverified`, the lane's evidence must say 'verified' (D37), which no lane's does yet;
+ *   - unless `o.allowUnverified`, laneEvidence must say 'verified' (D37; evidenceRefusal reads the base branch's
+ *     .align/verify.json for a repository-file command);
  *   - when the lane folder is there: it must be on lane/<name>, and `git status --porcelain` must be empty (nothing
  *     uncommitted or untracked); a folder already gone is landed from its branch;
  *   - the main checkout must be on base_branch;

@@ -80,6 +80,11 @@ export const HELP = `align ${VERSION}: Align local agent
   align audit --since <YYYY-MM-DD> [--days <n>] [--rule "<instruction>"] [--json]
                                compare equal periods before and after the day you changed something, to see
                                whether you repeat an instruction less
+  align mission enable|disable|status|list|show|archive|pass
+                               turn mission mode on or off (enable is for a person only), or show it; list, show and
+                               archive missions; pass lets agents on a gated mission work without asking for a while
+  align handoff [<mission id>|<folder>] [--branch <name>] [--format md|json] [--refresh] [--copy]
+                               print the verified handoff of this folder's mission (or the one named), to paste into another coding app
 
   align advanced               workspace sharing, goals, budgets, data-sharing, excerpts, and supervision commands`;
 
@@ -140,6 +145,16 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
   align supervise --help       local session briefs, spend and execution logs
   align focus list | set <focus key> <percent> | clear <focus key>
                                the share of agent spend you aim for per focus key; align audit --spend shows the drift
+  align mission list [--all] [--json]
+                               missions with activity in the last 7 days, newest first; --all adds older and archived ones
+  align mission show <mission id> [--json]
+                               one mission: sessions per coding app, the last check, open items, delegated tasks, model mismatches
+  align mission archive <mission id>
+                               hide a mission from align mission list until new work starts on it; its sessions keep their records
+  align mission pass <mission id> <1h..24h|off> [--allow-software-key]
+                               under a gated lock, let agents on that mission do local reversible work without asking until
+                               the time ends (a person only, with their approval key); off ends the pass now
+                               Approve only what you started. An agent can run this command too.
   align mode [design-only|draft-only|gated|unrestricted|off|status] [--scope session|mission|repo] [--target <id>]
              [--ttl 2h] [--allow-docs] [--no-protect-main] [--reason <text>] [--allow-software-key]
                                lock what agents may do in this repository (every worktree), a mission or a session;
@@ -179,6 +194,12 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                Approve only what you started. An agent can run this command too.
   align deny-action <held send id>
                                deny a held send; it does not run
+  align mission enable [--allow-spawn] [--allow-software-key]
+                               turn Mission Control on: the mission tools for agents, off until then;
+                               --allow-spawn also lets Align start a worker session in a new lane for a task no open
+                               session can take, while Align's background service runs with --wake (a person only,
+                               with their approval key)
+                               Approve only what you started. An agent can run this command too.
 
 <session> is a local id, a native session id prefix, or "latest".`;
 
