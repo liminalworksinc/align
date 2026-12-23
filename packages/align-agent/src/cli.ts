@@ -106,7 +106,7 @@ export async function main(argv: string[]): Promise<void> {
     if (code) process.exitCode = code;
     return;
   }
-  // Mission Control commands (align audit, focus, mode, ...) keep their state in the
+  // Mission Control commands (align audit, mission, handoff, focus, mode, ...) keep their state in the
   // supervision directory and, like the v3 commands below, never create ALIGN_HOME. The registry module is tiny; each
   // command loads on use.
   const { MC_COMMANDS } = await import("./supervision/mc-cli.ts");

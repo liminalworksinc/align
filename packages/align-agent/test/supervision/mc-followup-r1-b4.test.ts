@@ -3,7 +3,7 @@
 // Antigravity's Cwd, a Codex code-mode workdir), nested texts read from every folder the outer line moved to, a sourced
 // cd in the write reader, names fed to xargs read back through line filters, glob folders of folder writers, find -name
 // and xargs deletes placed where their names are, git variables in front of a shell and a relative --work-tree before
-// -C, bracket globs, a repository named as a gh operand, and the D49 cases the review found untested. Each case
+// -C, bracket globs, a repository named as a gh operand, and the D49 and D50 cases the review found untested. Each case
 // goes through the readers a hook uses; the end-to-end cases call handleHook (online) and localMissionDenial (offline)
 // on temporary repositories and ledgers. Nothing here runs a command or reaches a host. Every repository, folder,
 // home, remote, branch and command is SYNTHETIC.
@@ -14,7 +14,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { tmpDb, tmpDir } from "./helpers.ts";
-import { MC_T0, fakeVerifier, fakeWorktreeRepo } from "./mc-support/fixtures.ts";
+import { MC_T0, fakeVerifier, fakeWorktreeRepo, seedSession } from "./mc-support/fixtures.ts";
+import { openDb } from "../../src/supervision/db/open.ts";
 import { bracketKeptAsWritten, pipeFilter, shellWriteInfo } from "../../src/supervision/engine/commands.ts";
 import { DEFAULT_PROTECTED_BRANCHES, DEFAULT_RM_ALLOW, destructiveShell, type DestructiveContext } from "../../src/supervision/engine/destructive.ts";
 import { writeLockMirror } from "../../src/supervision/engine/lock-mirror.ts";
@@ -25,6 +26,7 @@ import { commandFolder, normalizeTool, withCommandFolders } from "../../src/supe
 import { classifyEvent, classifyOutbound, type ToolCallView } from "../../src/supervision/engine/outbound.ts";
 import { handleHook, parseHookInput } from "../../src/supervision/hooks/handler.ts";
 import { localMissionDenial } from "../../src/supervision/mission-lock.ts";
+import { supervise } from "../../src/supervision/cli.ts";
 import { clearCommonDirCache, clearRepoCache, gitCommonDirFor } from "../../src/supervision/workstream.ts";
 
 const T = MC_T0;
@@ -399,6 +401,46 @@ test("F1-37: GIT_WORK_TREE in front of a shell reaches its git commands, and --w
     "git --work-tree=. -C @A@ clean -fdx",
     "git --work-tree=. -C @A@ checkout -- .",
   ].map(r.fill), ["GIT_WORK_TREE=. bash -c 'git clean -fdx'", "git --work-tree=. -C sub status"]);
+});
+
+// ---- F1-76 (D50): the person route of align supervise steer, in process --------------------------------------------
+
+test("F1-76 (D50): align supervise steer from a shell that fails the person check is sent as another agent's message; from the person it keeps its mode", async () => {
+  const base = fs.realpathSync(tmpDir("align-mc-r1b4-steer-"));
+  const sup = path.join(base, "sup");
+  const db = openDb(path.join(sup, "align.db"));
+  const now = Date.now();
+  seedSession(db, { session_id: "ses_synthetic_steer", started_at: now - 60_000, last_active_at: now - 60_000 });
+  const env = { ...process.env, HOME: path.join(base, "home"), ALIGN_HOME: path.join(base, "home", ".align"), ALIGN_SUPERVISION_HOME: sup };
+  const run = async (person: boolean, message: string): Promise<{ code: number; out: string }> => {
+    const out: string[] = [];
+    const o = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((s: string | Uint8Array) => typeof s === "string" ? (out.push(s), true) : o(s)) as typeof process.stdout.write;
+    try {
+      const code = await supervise(["steer", JSON.stringify({ target: "ses_synthetic_steer", mode: "mid_turn_interrupt", message })], env, { personPresent: person });
+      return { code, out: out.join("") };
+    } finally {
+      process.stdout.write = o;
+    }
+  };
+  try {
+    const agent = await run(false, "synthetic message from an agent shell");
+    assert.equal(agent.code, 0, agent.out);
+    assert.equal(JSON.parse(agent.out).sent_as, "agent_message");
+    const person = await run(true, "synthetic message from the person");
+    assert.equal(person.code, 0, person.out);
+    assert.equal(JSON.parse(person.out).sent_as, undefined);
+    const rows = db.prepare("SELECT body, mode, origin FROM mailbox_messages ORDER BY created_at, rowid").all() as { body: string; mode: string; origin: string | null }[];
+    const byBody = new Map(rows.map((x) => [x.body, x]));
+    const fromAgent = [...byBody.entries()].find(([b]) => b.includes("from an agent shell"))?.[1];
+    const fromPerson = byBody.get("synthetic message from the person");
+    assert.equal(fromAgent?.mode, "mid_turn_advisory");
+    assert.equal(fromAgent?.origin, "agent_peer");
+    assert.equal(fromPerson?.mode, "mid_turn_interrupt");
+    assert.notEqual(fromPerson?.origin, "agent_peer");
+  } finally {
+    db.close();
+  }
 });
 
 test("strict repository locks retain every remote from lock time and protect current destinations online and offline", posixOnly, async () => {

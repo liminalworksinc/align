@@ -15,7 +15,8 @@ import { VERSION } from "./version.ts";
 export const SUPERVISE_USAGE = `usage: align supervise <command>
 
   up [--guardrails] [--steering] [--wake] [--proxy] [--otlp]
-                             run the local supervisor in the foreground
+                             run the local supervisor in the foreground. Mission Control (the mission tools) is off
+                             until a person runs align mission enable
   stop                       stop it, in the foreground or as a background service; keeps the ledger and your rules
   install --dry-run          inspect the existing supervision install and ledger
   install --retire-legacy    save a recovery journal and retire a previous standalone installation
@@ -39,8 +40,8 @@ export const SUPERVISE_USAGE = `usage: align supervise <command>
                              task budget needs a person and their approval key
   retention status           raw-event retention windows, rows per class, and where raw history is complete from
   compact                    checkpoint the write-ahead log and rewrite the database to return free space
-  mcp-stdio [--harness <id>]
-                             stdio MCP shim for clients without HTTP MCP support
+  mcp-stdio [--harness <id>] [--profile mission]
+                             stdio MCP shim for clients without HTTP MCP support; --profile mission adds the mission tools
   adapter-hook <id> <event>  send a mapped custom hook event from stdin
   ingress-url <target>       print a private URL for anthropic, openai, google or otlp
   version
@@ -405,9 +406,9 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
       }
       // A pause records who paused (sessions.paused_by): a person at their own terminal, or an agent's shell. The
       // terminal check alone is not proof of a person; it only labels the pause, and a resume of a call pause is
-      // refused here either way (control(), D3 amendment 4). A steer from a shell that fails the check is refused in a
-      // folder where a session may be under a design-only or draft-only lock; the check is best effort (an agent can
-      // pass it under `script`, PLAN Known limits).
+      // refused here either way (control(), D3 amendment 4). A steer from a shell that fails the check is sent as a
+      // message from another agent session, with no interrupt, stop gate, guardrails, force or escalation answer (D50);
+      // the check is best effort (an agent can pass it under `script`, PLAN Known limits), so the label is a hint.
       const actor = cmd === "control" || cmd === "steer" ? ((await import("./mc-person.ts")).personPresentIn(parentEnv, deps.personPresent) ? "human_cli" : "agent_cli") : undefined;
       const result = await localTool(lay, "align_" + cmd, guardrail ? { ...args, action: rest[0] } : args, actor ? { actor, session_cwd: process.cwd() } : {});
       (result.isError ? process.stderr : process.stdout).write(result.content[0].text + "\n");

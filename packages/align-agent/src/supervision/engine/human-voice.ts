@@ -21,6 +21,7 @@ import path from "node:path";
 import { foldLookAlikes, lookAlikeFold } from "../confusables.ts";
 import { scrubText } from "../scrub.ts";
 import { redactForEgress } from "../v3/redact.ts";
+import { clipText } from "./watches.ts";
 import { harnessLabel as mailboxHarnessLabel } from "./mailbox.ts";
 import {
   countEmDashes, findLocalPaths, maskUser, pathContext, replaceEmDashes, scanSecrets, stripUnsafeText, type TermMatcher,
@@ -168,26 +169,6 @@ export function stripControls(s: string): string {
 }
 
 const EMOJI = /\p{Extended_Pictographic}\uFE0F?|[\u{1F1E6}-\u{1F1FF}]|\u20E3/gu;
-
-let graphemes: Intl.Segmenter | undefined;
-
-/**
- * s cut to at most `max` code points, ending in "..." when cut. The cut falls between grapheme clusters, so a flag,
- * a skin-tone emoji or a letter with combining marks is kept whole or dropped whole, never split.
- */
-function clipText(s: string, max: number): string {
-  if (Array.from(s).length <= max) return s;
-  graphemes ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
-  let out = "";
-  let n = 0;
-  for (const { segment } of graphemes.segment(s)) {
-    const k = Array.from(segment).length;
-    if (n + k > max - 3) break;
-    out += segment;
-    n += k;
-  }
-  return out.trimEnd() + "...";
-}
 
 /**
  * An agent's words made inert for a status update: controls stripped, secrets scrubbed (scrub.ts), Markdown images

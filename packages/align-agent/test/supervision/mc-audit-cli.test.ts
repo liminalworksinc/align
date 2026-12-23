@@ -450,13 +450,15 @@ test("every command the audit can suggest is one the align program runs: each ac
   assertNoShimRun();
 });
 
-test("help: align --help lists audit, align advanced lists focus, and each command finds its lines", async (t) => {
+test("help: align --help lists audit, mission and handoff, align advanced lists focus and the mission subcommands, and each command finds its lines", async (t) => {
   const h = makeHome();
   t.after(() => fs.rmSync(h.root, { recursive: true, force: true }));
   const help = await run(h.env, "--help");
   assert.equal(help.code, 0, help.stderr);
   assert.match(help.stdout, /^  align audit --spend \[--window 7d\] \[--cold\] \[--json\] \[--mission <mission id>\]$/m);
   assert.match(help.stdout, /^ {31}what your agents spent, where, on which models, and what to change; reads local files only$/m);
+  assert.match(help.stdout, /^  align mission enable\|disable\|status\|list\|show\|archive\|pass\n {31}turn mission mode on or off \(enable is for a person only\), or show it; list, show and\n {31}archive missions; pass lets agents on a gated mission work without asking for a while$/m);
+  assert.match(help.stdout, /^  align handoff \[<mission id>\|<folder>\] \[--branch <name>\] \[--format md\|json\] \[--refresh\] \[--copy\]\n {31}print the verified handoff/m);
   assert.match(help.stdout, /^  align advanced {15}workspace sharing, goals/m, "the advanced line keeps its column");
   // Every description in the default help starts at column 31, on the command's line or the line after it.
   for (const l of HELP.split("\n")) {
@@ -474,10 +476,13 @@ test("help: align --help lists audit, align advanced lists focus, and each comma
   const adv = await run(h.env, "advanced");
   // The same placeholder name align focus --help and its errors use.
   assert.match(adv.stdout, /^  align focus list \| set <focus key> <percent> \| clear <focus key>$/m);
+  for (const sub of ["list [--all] [--json]", "show <mission id> [--json]", "archive <mission id>"]) {
+    assert.ok(adv.stdout.includes(`\n  align mission ${sub}\n`), `align advanced lists align mission ${sub}`);
+  }
   for (const text of [help.stdout, adv.stdout, HELP, ADVANCED_HELP]) {
     assert.doesNotMatch(text, /[\u2013\u2014]/, "no en or em dashes");
   }
-  for (const [cmd, line] of [["audit", "  align audit --spend [--window 7d]"], ["focus", "  align focus list | set"]] as const) {
+  for (const [cmd, line] of [["audit", "  align audit --spend [--window 7d]"], ["mission", "  align mission enable|disable|status"], ["handoff", "  align handoff [<mission id>|<folder>]"], ["focus", "  align focus list | set"]] as const) {
     assert.ok(commandHelp(cmd).startsWith(line), cmd);
     assert.notEqual(commandHelp(cmd), HELP, `${cmd} has its own lines`);
     const r = await run(h.env, cmd, ...(cmd === "audit" ? ["--spend"] : []), "--help");

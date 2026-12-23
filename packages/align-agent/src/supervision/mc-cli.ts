@@ -2,8 +2,9 @@
 // Control block (after `align supervise`, before the v3 commands and before ALIGN_HOME is opened), so it imports
 // nothing at load time: each command module is imported only when its command runs.
 //
-// Commands: align audit, align focus and the lock commands align mode, align boundary, align fleet, align
-// approve-action and align deny-action (locks-cli.ts; its LOCK_COMMANDS names the same five).
+// Commands: align audit, align mission enable|disable|status|list|show|archive|pass, align handoff, align focus and the
+// lock commands align mode, align boundary, align fleet, align approve-action and align deny-action (locks-cli.ts; its
+// LOCK_COMMANDS names the same five; align mission pass is routed by mission-cli.ts).
 
 /** Where a command writes: whole chunks of text, newlines included. */
 export interface McIo {
@@ -12,7 +13,7 @@ export interface McIo {
 }
 
 export const MC_COMMANDS: ReadonlySet<string> = new Set([
-  "audit", "focus", "mode", "boundary", "fleet", "approve-action", "deny-action",
+  "audit", "mission", "handoff", "focus", "mode", "boundary", "fleet", "approve-action", "deny-action",
 ]);
 
 /** Command-line words split by parseOptions: positionals, single-value options and flags, by bare name. */
@@ -80,6 +81,14 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       case "audit": {
         const { auditCommand } = await import("./audit-cli.ts");
         return await auditCommand([...argv], env, { io });
+      }
+      case "mission": {
+        const { missionCommand } = await import("./mission-cli.ts");
+        return await missionCommand(argv, env, { io });
+      }
+      case "handoff": {
+        const { handoffCommand } = await import("./mission-cli.ts");
+        return await handoffCommand(argv, env, { io });
       }
       case "focus": {
         const { focusCommand } = await import("./focus-cli.ts");

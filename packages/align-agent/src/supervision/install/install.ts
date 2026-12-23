@@ -8,6 +8,7 @@
 // Uninstall restores each file from its backup byte for byte when the file is still exactly what Align wrote. When the
 // harness or the user changed it since (Claude Code rewrites ~/.claude.json constantly), only Align's own entries are
 // removed, so their newer changes survive.
+import { ANTIGRAVITY_HOT } from "../../adapters/hot.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -135,7 +136,7 @@ const TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure", 
 export const HOOK_EVENTS: Record<"claude" | "codex" | "antigravity" | "cursor" | "gemini-cli", string[]> = {
   claude: ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "Notification"],
   codex: ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"],
-  antigravity: ["SessionStart", "PreToolUse", "PostToolUse", "PreInvocation", "Stop"],
+  antigravity: [...ANTIGRAVITY_HOT.hookEvents],
   cursor: ["sessionStart", "beforeSubmitPrompt", "preToolUse", "beforeShellExecution", "postToolUse", "stop"],
   "gemini-cli": ["SessionStart", "BeforeAgent", "BeforeTool", "AfterTool", "AfterAgent"],
 };

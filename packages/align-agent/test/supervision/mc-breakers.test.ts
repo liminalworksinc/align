@@ -220,17 +220,22 @@ test("breakers never write exec_spans", () => {
   assert.deepEqual(spans(db), before);
 });
 
-test("bloat: the prompt fill crossing the threshold nudges once; ALIGN_COMPACT_WARN_TOKENS overrides", () => {
+test("bloat: the prompt fill crossing the threshold marks the handoff stale and nudges once; ALIGN_COMPACT_WARN_TOKENS overrides", () => {
   resetBreakerMemory();
   const { db } = tmpDb();
   const mission = seedMission(db, { title: "relay-refactor" });
   const sid = "ses_bloat";
   seedSession(db, { session_id: sid, harness: "claude-code", mission_id: mission.mission_id, last_active_at: NOW });
+  db.prepare(`INSERT INTO handoff_packets (packet_key, mission_id, packet_sha256, packet_json, packet_md, dirty, updated_at) VALUES (?, ?, 'sha-synthetic', '{}', '', 0, ?)`)
+    .run(`ms:${mission.mission_id}`, mission.mission_id, NOW - MIN);
+  const dirty = () => (db.prepare("SELECT dirty FROM handoff_packets WHERE packet_key = ?").get(`ms:${mission.mission_id}`) as { dirty: number }).dirty;
   assert.equal(bloatTokens({}), BLOAT_TOKENS);
   recordContextTokens(db, sid, 400_000, NOW, NOW);
   assert.equal(notes(db).length, 0);
+  assert.equal(dirty(), 0);
   recordContextTokens(db, sid, BLOAT_TOKENS + 20_000, NOW + 1000, NOW + 1000);
   assert.equal(notes(db).length, 1);
+  assert.equal(dirty(), 1, "the mission's handoff is marked for a rebuild");
   const n = notes(db)[0];
   assert.equal(n.severity, "medium");
   assert.equal(n.mission_id, mission.mission_id);
@@ -239,7 +244,7 @@ test("bloat: the prompt fill crossing the threshold nudges once; ALIGN_COMPACT_W
   const m = msgs(db);
   assert.equal(m.length, 1);
   assert.equal(m[0].mode, "mid_turn_advisory");
-  assert.equal(m[0].body, "Align: this conversation is very large. Consider compacting, or start a fresh session with a short summary.");
+  assert.equal(m[0].body, "Align: this conversation is very large. Consider compacting, or start a fresh session from the mission handoff (align handoff prints it).");
   // Staying above the threshold, an older observation, or a drop and a second crossing within 2 hours: no repeat.
   recordContextTokens(db, sid, BLOAT_TOKENS + 90_000, NOW + 2000, NOW + 2000);
   recordContextTokens(db, sid, BLOAT_TOKENS + 99_000, NOW + 500, NOW + 3000);

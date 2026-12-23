@@ -2,9 +2,12 @@
 // check-ins) produces ExecEventInput; this module scrubs it, resolves the session and workstream, assigns the span,
 // records guardrail hits, and runs the spin-loop detector. Agent prose is never an input here: only tool activity.
 //
-// PR 4 (B4.4): after the breakers, a terminal shell, git or mcp row records the outbound calls it made
-// (afterIngestLedger), in the same transaction under a savepoint, with no subprocess and no network, so a fault in it
-// never undoes the event.
+// PR 4 (B4.4): a run of the session's mission check command (verify-gate.ts missionVerifyInfo) is a check like a known
+// test run: judged with judgeCheck, given the command's own words as `extra` so masking is seen in it, and stored with
+// its scrubbed tail (exec_events.verify_tail, this module is its only writer). After the breakers, a terminal shell,
+// git or mcp row records the outbound calls it made (afterIngestLedger) and lets a stop that waited on a pending check
+// run learn how it ended (afterVerifyIngest). Both run in the same transaction under a savepoint, with no subprocess
+// and no network, so a fault in them never undoes the event.
 import os from "node:os";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
@@ -25,6 +28,8 @@ import { laneWorkstreamFor } from "./lanes.ts";
 import { bloatTokens, breakerSafely, checkContextBloat, updateBreakers } from "./breakers.ts";
 import { recordActionResult } from "./actions.ts";
 import { classifyEvent } from "./outbound.ts";
+import { afterVerifyIngest, missionVerifyInfo, verifyTail } from "./verify-gate.ts";
+import { registerLeases } from "./leases.ts";
 
 export type EventKind = "file_edit" | "file_read" | "shell" | "mcp" | "git" | "search" | "subagent_spawn" | "model_step" | "steer_delivered" | "control";
 export type EventStatus = "started" | "ok" | "error" | "denied" | "unconfirmed";
@@ -273,9 +278,12 @@ function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: st
     const full = typeof ev.target === "string" ? ev.target : target;
     const cmd_prefix = isCommand ? commandPrefix(full) : null;
     const is_test = isCommand && isTestCommand(full);
-    const is_verify = isCommand && isVerifyCommand(full);
-    // A check's exit status can belong to a filter (`npm test | tail`): its output decides what the run proved.
-    const judged = is_verify ? judgeCheck(full, ev.status, ev.output) : null;
+    // A run of the mission's own check command is a check too (PR 4): one prepared lookup, only for a mission session.
+    const mission = isCommand && session.mission_id ? missionVerifyInfo(db, ev.session_id, full, ev.args) : null;
+    const is_verify = isCommand && (isVerifyCommand(full) || mission?.matches === true);
+    // A check's exit status can belong to a filter (`npm test | tail`): its output decides what the run proved. The
+    // mission command's own segments are checks for masking too (`./scripts/check.sh | tail` without pipefail).
+    const judged = is_verify ? judgeCheck(full, ev.status, ev.output, mission?.checkWords ?? undefined) : null;
     const status = (judged?.status ?? ev.status) as EventStatus;
     const error = status === "error" && ev.status !== "error" ? judged?.reason : ev.error;
     const steering = ev.steering_snapshot_id ?? session.current_steering_id ?? null;
@@ -313,8 +321,9 @@ function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: st
 
     const res = stmt(db,
         `INSERT INTO exec_events (ts, session_id, subagent_id, harness, workstream_id, repo_root, git_branch, steering_snapshot_id, span_id, call_id,
-           kind, tool_name, target, args_redacted, status, exit_code, error_summary, duration_ms, file_hash_before, file_hash_after, cmd_prefix, is_test, is_verify)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+           kind, tool_name, target, args_redacted, status, exit_code, error_summary, duration_ms, file_hash_before, file_hash_after, cmd_prefix, is_test, is_verify,
+           verify_tail)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         ts, ev.session_id, ev.subagent_id ?? null, ev.harness, session.workstream_id, session.repo_root, session.git_branch, steering, span_id,
@@ -322,6 +331,8 @@ function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: st
         Number.isInteger(ev.exit_code) ? (ev.exit_code as number) : null, redactError(error),
         Number.isFinite(ev.duration_ms) ? Math.round(ev.duration_ms as number) : null, ev.file_hash_before ?? null, ev.file_hash_after ?? null,
         cmd_prefix, is_test ? 1 : 0, is_verify ? 1 : 0,
+        // The check's last lines (scrubbed, at most 10 lines and 1 KB): what the Proof Gate shows for a failing run.
+        is_verify ? verifyTail(ev.output ?? null) : null,
       );
     const event_id = Number(res.lastInsertRowid);
     if (call && ev.status === "started") {
@@ -344,9 +355,18 @@ function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: st
     if ((ev.kind === "file_edit" || ev.kind === "shell") && isRecent(ts, now)) {
       breakerSafely(db, () => updateBreakers(db, { session_id: ev.session_id, kind: ev.kind, status, target, full, completion, ts, repo_root: session.repo_root }, now));
     }
-    // B4.4: a terminal shell, git or mcp row records the outbound calls it made.
+    // B4.4: a terminal shell, git or mcp row records the outbound calls it made, then may settle a pending check.
     if (TERMINAL.has(ev.status) && (isCommand || ev.kind === "mcp")) {
       afterIngestSafely(db, "ledger", () => afterIngestLedger(db, ev, { ts, mission_id: session.mission_id, cwd: ev.cwd ?? session.cwd }));
+      if (isCommand) {
+        afterIngestSafely(db, "verify", () => afterVerifyIngest(db, { session_id: ev.session_id, workstream_id: session.workstream_id, event_id, kind: ev.kind, status, ts }, now));
+        // Cloud VM and Colab leases (PR 5 task 8): a live command that created one registers its watch with the event.
+        // registerLeases gets the event as it came in (its target is the whole command, not the stored 1 KB), returns
+        // before any SQL for a command that names neither, and checks kind, status and the 30-minute live window itself.
+        // The event id names the stored row, which now holds how long the call ran (its started row was folded in
+        // above): a lease is stamped with the time its command started, not the time it was read.
+        afterIngestSafely(db, "leases", () => registerLeases(db, ev, now, event_id));
+      }
     }
 
     return { event_id, span_id, session_id: ev.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, guardrail, spin };
@@ -398,7 +418,7 @@ export function afterIngestLedger(db: Db, ev: ExecEventInput, at: { ts: number; 
 const afterFaultLogged = new Set<string>();
 
 /**
- * Run an after-ingest step (the ledger) so that a fault in it never undoes the event: under a
+ * Run an after-ingest step (the ledger, the pending check) so that a fault in it never undoes the event: under a
  * savepoint inside the ingest transaction (rolled back alone on a throw), else in its own transaction. A fault is
  * logged to stderr once per step per process.
  */

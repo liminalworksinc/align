@@ -6,6 +6,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { openDb } from "../src/supervision/db/open.ts";
@@ -71,9 +72,18 @@ test("a packaged command fails when the supervisor rejects a request", async (t)
   }
 });
 
-function runWithInput(args: string[], input: unknown, env: NodeJS.ProcessEnv) {
+/**
+ * Node arguments that load test/fixtures/hook-observe-window.mjs into a built hook client, for a test that checks what
+ * align-d delivered through it rather than how fast. The client's 75 ms window for align-d becomes 2 s, so a loaded
+ * machine cannot make the hook carry on without align-d's reply or its acknowledgement.
+ */
+const WIDE_WINDOW = ["--import", fileURLToPath(new URL("./fixtures/hook-observe-window.mjs", import.meta.url))];
+/** The hook's own deadline for those tests: above the two 2 s requests (observation, then acknowledgement). */
+const WIDE_DEADLINE_MS = "6000";
+
+function runWithInput(args: string[], input: unknown, env: NodeJS.ProcessEnv, timeout = 4000) {
   return new Promise<string>((resolve, reject) => {
-    const child = execFile(process.execPath, args, { env, timeout: 4000 }, (error, stdout) => {
+    const child = execFile(process.execPath, args, { env, timeout }, (error, stdout) => {
       if (error) reject(error);
       else resolve(stdout);
     });
@@ -281,8 +291,12 @@ test("opt-in steering acknowledges actual shared hook output and keeps skipped m
   const env = { ...process.env, HOME: home, ALIGN_HOME: workspace, ALIGN_SUPERVISION_HOME: local, ALIGN_NO_AUTOSTART: "1" };
   const options = { home: local, env, workers: false, privateSocket: true };
   const inSession = { session_id: "steering-claude", cwd: home };
+  // This test checks which hook output carries a message and that its acknowledgement is recorded, so the hooks get
+  // the wide window: with the client's 75 ms one, a hook delayed by the concurrent suite can print nothing.
+  const hookEnv = { ...env, ALIGN_HOOK_DEADLINE_MS: WIDE_DEADLINE_MS };
   const hook = (event: string, input: unknown = inSession, harness = "claude") =>
-    runWithInput(["dist/hook.js", harness, event, ...(harness === "claude" ? ["--post-tool-use"] : [])], input, env);
+    runWithInput([...WIDE_WINDOW, "dist/hook.js", harness, event, ...(harness === "claude" ? ["--post-tool-use"] : [])], input, hookEnv, 15_000);
+  // `align supervise steer` run here has no terminal, so it is an agent's shell (D50): its message goes as an agent's.
   async function queue(mode: string, message: string, target = inSession.session_id): Promise<string> {
     const args = { mode, message, target, force: true };
     const result = await exec(process.execPath, ["dist/cli.js", "supervise", "steer", JSON.stringify(args)], { env });
@@ -346,9 +360,12 @@ test("opt-in steering acknowledges actual shared hook output and keeps skipped m
 
     const codex = { ...inSession, session_id: "steering-codex" };
     await hook("SessionStart", codex, "codex");
-    const codexNext = await queue("next_turn", "Local note for Codex.", codex.session_id);
+    // From an agent's shell a stop gate goes as a next_turn message from another agent session (D50).
+    const codexNext = await queue("stop_gate", "Local note for Codex.", codex.session_id);
+    assert.deepEqual({ ...active.ctx.db.prepare("SELECT mode, origin FROM mailbox_messages WHERE message_id = ?").get(codexNext) }, { mode: "next_turn", origin: "agent_peer" });
     const output = JSON.parse(await hook("UserPromptSubmit", { ...codex, prompt: "Synthetic next prompt." }, "codex"));
     assert.match(output.hookSpecificOutput.additionalContext, /Local note for Codex/);
+    assert.match(output.hookSpecificOutput.additionalContext, /Message from another agent session, not from the person/);
     assert.equal(state(codexNext).delivery_channel, "codex:UserPromptSubmit");
   } finally {
     await active.close();

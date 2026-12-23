@@ -8,17 +8,22 @@ import path from "node:path";
 import type net from "node:net";
 import { loadManifests, type Manifest } from "./adapters/manifest.ts";
 import { listenAdapterBridge, readAdapterBridge } from "./adapters/mcp-bridge.ts";
-import { handleHook, parseHookInput, denyOutput, isDenyOutput, type HookSink } from "./hooks/handler.ts";
+import { handleHook, parseHookInput, denyOutput, isDenyOutput, releaseHeldStop, type HookSink } from "./hooks/handler.ts";
 import { releaseApprovals } from "./engine/actions.ts";
 import { SteeringDelivery } from "./hooks/steering-delivery.ts";
 import { removeBlockRecord, writeBlockRecord } from "./engine/block-record.ts";
+import { HandoffDelivery } from "./hooks/handoff-delivery.ts";
 import type { SteeringOffer } from "./workspace-hook.ts";
 import { missionEnabled, setMissionModeCheck } from "./mission-mode.ts";
+import { setLeaseGate } from "./engine/leases.ts";
+import { packetHome, refreshPackets } from "./engine/handoff.ts";
+import { dispatchTick, peerWakeHold, reapSpawned, type PushChecks } from "./engine/dispatch.ts";
 import { backfillMissionSlice, BACKFILL_WINDOW_MS } from "./engine/missions.ts";
 import { CALL_PAUSE_TEXT, localPauseReason } from "./pause.ts";
 import { v3ProofVerifier, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
 import { guardVerifier, setGuardVerifier } from "./engine/mission-guard.ts";
 import { writeLockMirror } from "./engine/lock-mirror.ts";
+import { syncProofGateFlag } from "./engine/verify-gate.ts";
 import { missionModeCheck, startLockWatch, type LockWatch } from "./engine/lock-watch.ts";
 import { latchFor, type MessageRow } from "./engine/mailbox.ts";
 import { latchDenyUncounted } from "../hooks/handlers.ts";
@@ -35,11 +40,11 @@ import { defaultRoots } from "./workers/transcripts.ts";
 import { loadPriceOverrides, type OverrideState } from "./spend/overrides.ts";
 import { loadTierOverrides, plainConfigText } from "./spend/tiers.ts";
 import { classifierConfig, classifyPass } from "./engine/projects.ts";
-import { findOnPath, probeBlockedSessions, probeQuietSessions, pushMessage, realWakeDeps, type WakeDeps, type WakeTarget } from "./engine/wake.ts";
+import { findOnPath, probeBlockedSessions, probeQuietSessions, pushMessage, realWakeDeps, type WakeDeps, type WakeGate, type WakeTarget } from "./engine/wake.ts";
 import { watchOnce } from "./workers/watcher.ts";
 import { openDb, journalMode, stmt, type Db } from "./db/open.ts";
 import { sweep } from "./engine/compactor.ts";
-import { CODEX_DISCOVER_MS, RESOURCES_INTERVAL_MS } from "./engine/mc-thresholds.ts";
+import { CODEX_DISCOVER_MS, MISSION_LOOP_MS, RESOURCES_INTERVAL_MS } from "./engine/mc-thresholds.ts";
 import { resourcesSnapshot, writeResourcesSnapshot } from "./engine/resources.ts";
 import { platformAdapter, type PlatformDeps } from "./platform/os.ts";
 import { ensureIpcSalt, listenIpc } from "./platform/ipc.ts";
@@ -71,10 +76,12 @@ export interface DaemonContext {
   };
   /**
    * Whether mission mode is on for this supervision home (`<home>/mission-mode.json`, read at most once every 2 s) and
-   * its proof verifies with the pinned verifier (D17, D33; a switch without one reads as off). It turns on
-   * offers of messages between agent sessions in observe mode without --steering.
+   * its proof verifies with the pinned verifier (D17, D33; a switch without one reads as off). It turns on mission
+   * handoff offers, and offers of messages between agent sessions in observe mode without --steering.
    */
   missionOn: (now?: number) => boolean;
+  /** Handoff offers for a new session on a mission (spec 5.1); acknowledged through /steering/ack like a mailbox offer. */
+  handoff: HandoffDelivery;
   /**
    * The person-proof verifier align-d reads every lock and approval with (B4.2, B13): v3ProofVerifier of this home
    * pinned to the key align-d saw first (D33, lockWatch.verifier), set as the mission guard's verifier at start.
@@ -161,6 +168,8 @@ export interface DaemonOptions {
   checkHome?: (home: string, stage: "place" | "secure") => { ok: true } | { ok: false; message: string };
   /** How often the tailer looks for new Codex rollouts in the recent day folders (default CODEX_DISCOVER_MS, 2 s). Workers only. */
   codexDiscoverMs?: number;
+  /** How often align-d rebuilds stale handoff packets and runs the dispatch tick (default MISSION_LOOP_MS, 2 s). Workers only. */
+  missionMs?: number;
   /** How often a mission backfill slice runs until a whole round fills nothing (default 5 s). Workers only. */
   backfillMs?: number;
   /** Tests only: stands in for the signed mission mode switch where the resource checks ask for it. */
@@ -216,10 +225,20 @@ function tokenMatches(req: http.IncomingMessage, expected: string): boolean {
 
 /**
  * The mailbox offer reservations of one daemon: present with --steering, with terminal wake, and in observe mode (where
- * mission mode can turn mailbox offers on without --steering).
+ * mission mode can turn mailbox offers on without --steering). startDaemon shares it with the dispatch tick, so a
+ * re-push never races a hook offer of the same message.
  */
 function steeringDeliveryFor(observeOnly: boolean, steering: boolean, wakeHome: string | null): SteeringDelivery | null {
   return steering || wakeHome || observeOnly ? new SteeringDelivery() : null;
+}
+
+/**
+ * Whether text one agent session wrote for another may be handed over: always outside observation mode; in it, only
+ * with --steering or while mission mode is on (D17), the same rule as the hook offers. The dispatch tick reads this
+ * too, so `align mission disable` also stops held tasks from being delivered and waiting ones from being pushed.
+ */
+export function peerDeliveryOn(observeOnly: boolean, steering: boolean, missionOn: boolean): boolean {
+  return !observeOnly || steering || missionOn;
 }
 
 function routeTable(
@@ -229,10 +248,13 @@ function routeTable(
   wakeHome: string | null,
   mcpToken: string | null = null,
   delivery: SteeringDelivery | null = steeringDeliveryFor(observeOnly, steering, wakeHome),
+  gate: WakeGate | null = null,
 ): Map<string, Handler> {
   const r = new Map<string, Handler>();
+  // Mission tools push peer messages through the same gate and reservations as the /wake route.
+  const pushChecks: PushChecks = { gate, delivery };
   // Offers need this route to be acknowledged, so offers are only made where it exists (observe mode; --steering
-  // implies observe mode).
+  // implies observe mode). A token is tried as a mailbox offer first, then as a handoff offer.
   const ackable = steering || observeOnly;
   if (ackable) r.set("/steering/ack", (req, res, url, ctx) => {
     if (req.method !== "POST") return sendJson(res, 405, { error: "POST only" });
@@ -242,7 +264,7 @@ function routeTable(
     if (key !== undefined && (typeof key !== "string" || !/^[a-f0-9-]{36}$/.test(key))) {
       return sendJson(res, 400, { error: "invalid retry key" });
     }
-    if (!token || !delivery?.acknowledge(ctx.db, token, now)) {
+    if (!token || !(delivery?.acknowledge(ctx.db, token, now) || ctx.handoff.acknowledge(ctx.db, token, now, key))) {
       return sendJson(res, 404, { error: "offer unavailable" });
     }
     sendJson(res, 200, { delivered: true });
@@ -259,7 +281,8 @@ function routeTable(
     }
     if (!delivery.beginWake(msg, now)) return sendJson(res, 409, { error: "A delivery is already in progress." });
     try {
-      const receipt = await pushMessage(ctx.db, msg, ctx.wake, now, (target) => wakeBlock(ctx, wakeHome, target));
+      const receipt = await pushMessage(ctx.db, msg, ctx.wake, now, (target) =>
+        wakeBlock(ctx, wakeHome, target) ?? peerWakeHold(ctx.db, msg, Date.now()));
       return sendJson(res, 200, receipt);
     } finally {
       delivery.endWake(id);
@@ -293,9 +316,11 @@ function routeTable(
       const enforceGate = !observeOnly || readsDenial;
       // The mission guard (B4.2, PR 3) follows the same rule as the v3 gate, whatever --guardrails says.
       const enforceMission = enforceGate;
+      // A client that sends this header reads the Proof Gate's answer at a stop from reply.mission (B4.2, PR 4).
+      const readsMission = req.headers["x-align-mission"] === "1";
       const now = Date.now();
       const sink: HookSink = { taken: [], evaluated: false };
-      const result = handleHook(ctx.db, ctx.layout.home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate, enforceMission, { sink, sendEnv: readSendEnv(req.headers[SEND_ENV_HEADER]) });
+      const result = handleHook(ctx.db, ctx.layout.home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate, enforceMission, { sink, readsMission, sendEnv: readSendEnv(req.headers[SEND_ENV_HEADER]) });
       /** Runs `fn` when this answer never reaches the hook client: gone already (its close may have been seen before this
        * handler ran), or closed before the whole reply was written. */
       const ifUndelivered = (fn: () => void): void => {
@@ -315,13 +340,36 @@ function routeTable(
           }
         });
       }
+      const heldStop = sink.held;
+      if (heldStop) {
+        // The Proof Gate held this stop. When the answer never reaches the hook client, the client lets the stop through
+        // and the model never sees the bounce: it is taken back and the session marked idle (releaseHeldStop).
+        ifUndelivered(() => {
+          try {
+            releaseHeldStop(ctx.db, heldStop);
+          } catch {
+            /* best effort: the next prompt resets the counter */
+          }
+        });
+      }
       const adapterDenied = input.event === "pre_tool" && (enforceGuardrails || enforceGate || enforceMission) && isDenyOutput(input.flavor, result);
-      const offering = req.headers["x-align-steering"] === "1" && ackable && !deniedReason && !result.stderr && !adapterDenied
+      // One offer slot per hook (B4.2): a pending handoff first, then a mailbox message. handleHook above already
+      // created the session and its mission, so a new session's first hook can carry its handoff. A stop the Proof Gate
+      // held takes the slot itself (reply.mission): no offer is made, so a stop_gate message is not reserved and stays
+      // queued for a later stop, and the client never gets both.
+      const gateHeld = typeof result.mission?.stop_continue === "string";
+      const offering = req.headers["x-align-steering"] === "1" && ackable && !deniedReason && !result.stderr && !adapterDenied && !gateHeld
         && (steering || ctx.missionOn(now));
       let offer: SteeringOffer | undefined;
       if (offering) {
+        try {
+          offer = ctx.handoff.offer(ctx.db, input, now);
+        } catch (err) {
+          // A handoff problem never costs the hook its result or its mailbox offer.
+          process.stderr.write(`align-d: handoff offer for ${input.harness}/${input.native_event} failed: ${(err as Error).message}\n`);
+        }
         // Mission mode alone offers only messages between agent sessions; the supervisor's own messages need --steering.
-        offer = delivery?.offer(ctx.db, input, now, { peerOnly: !steering });
+        offer ??= delivery?.offer(ctx.db, input, now, { peerOnly: !steering });
       }
       // The call was checked here (B4.2): the hook client does not run its offline lock check. Only when handleHook says
       // so (a call without a session id, or a PreToolUse the mission guard did not check, is left to that check), and
@@ -343,7 +391,7 @@ function routeTable(
     if (mcpToken && !tokenMatches(req, mcpToken)) {
       return sendJson(res, 401, { error: "unauthorized" });
     }
-    return handleMcp(ctx.db, ctx.layout.home, req, res, url, ctx.wake, observeOnly, ingestNoteOf(ctx));
+    return handleMcp(ctx.db, ctx.layout.home, req, res, url, ctx.wake, observeOnly, ingestNoteOf(ctx), pushChecks);
   });
   return r;
 }
@@ -429,6 +477,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const missionOn = (now: number = Date.now()): boolean => missionEnabled(lay.home, now);
   // Mission Control is opt-in: its resource checks run only while the person's signed switch is on.
   const switchedOn = (now: number = Date.now()): boolean => (opts.missionControlOn ?? missionOn)(now);
+  // Nothing here checks a lease on a cloud machine, so none is kept.
+  setLeaseGate(db, () => false);
   // Background async work in flight; close() waits for it so nothing touches the database after it is closed. Set up
   // before the server exists, so a request that comes in while start-up still awaits finds both.
   let stopped = false;
@@ -444,6 +494,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     db, layout: lay, startedAt: Date.now(), manifests: loaded.manifests, manifestErrors: loaded.errors, tailer: null, prices: loadPrices(), wake,
     maintenance: { fold_started: null, retention: null, vacuum: null },
     missionOn,
+    handoff: new HandoffDelivery({ enabled: () => missionOn(Date.now()) }),
     verifier,
     lockWatch,
     platform,
@@ -453,10 +504,14 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   // copy of the locks starts from the ledger as it is now.
   setGuardVerifier(verifier);
   writeLockMirror(db, lay.home, verifier, Date.now());
+  // The stop hooks wait for the Proof Gate only while some mission has a check command (lock-refusal.ts PROOF_GATE_FLAG).
+  syncProofGateFlag(db, lay.home);
   const mcpToken = opts.privateSocket ? null : (opts.mcpToken ?? env.ALIGN_MCP_TOKEN?.trim() ?? null) || null;
   const wakeHome = opts.privateSocket && wake ? workspaceHome : null;
   const delivery = steeringDeliveryFor(!!opts.privateSocket, steering, wakeHome);
-  const table = [...routeTable(!!opts.privateSocket, guardrails, steering, wakeHome, mcpToken, delivery)];
+  // The /wake route's checks (workspace stop or hold, local pause, waiting for input), for every other push align-d makes.
+  const gate: WakeGate = (target) => wakeBlock(ctx, workspaceHome, target);
+  const table = [...routeTable(!!opts.privateSocket, guardrails, steering, wakeHome, mcpToken, delivery, gate)];
   const routes = new Map([...table, ...(opts.routes ?? new Map())]);
   if (opts.privateSocket) {
     routes.set("/questions", questionRoute(steering));
@@ -736,6 +791,31 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     every(opts.codexDiscoverMs ?? CODEX_DISCOVER_MS, () => {
       if (!stopped) ctx.tailer?.discoverRecent(Date.now());
     }, "codex discovery");
+    // Handoff packets: hooks only read a stored packet, so this rebuilds the stale ones (at most 4 and 30 ms a tick).
+    // Only while mission mode is on: the hooks offer a packet only then (HandoffDelivery), and every other reader
+    // (align_handoff, align mission handoff, a delegated task's work packet) rebuilds a stale one itself, so with
+    // mission mode off align-d builds no packet nobody reads.
+    every(opts.missionMs ?? MISSION_LOOP_MS, () => {
+      const now = Date.now();
+      if (!stopped && ctx.missionOn(now)) refreshPackets(db, now, { max: 4, budgetMs: 30, home: packetHome(env), verifier: ctx.verifier });
+    }, "handoff refresh");
+    // Workers started by an earlier align-d that are gone now (a crash, a reboot, a linux service restart) stop
+    // counting as running, once, before the first tick. A renewed worker lock rewrites the mirror with ctx.verifier.
+    reapSpawned(db, lay.home, Date.now(), (line) => process.stderr.write(`${line}\n`), undefined, ctx.verifier);
+    // Dispatches: hand deferred tasks to a session that appeared, sync delivery states, link spawned workers, check
+    // models and per-dispatch budgets (a budget pause writes its latch under this home), re-push. Once a minute it also
+    // records workers that outlived an earlier align-d and have exited since (reap), so they stop holding a place.
+    let dispatching = false;
+    every(opts.missionMs ?? MISSION_LOOP_MS, () => {
+      if (dispatching || stopped) return;
+      dispatching = true;
+      const now = Date.now();
+      const deliver = peerDeliveryOn(!!opts.privateSocket, steering, ctx.missionOn(now));
+      // Re-pushes settle on their own (track): a slow relay or `codex queue` never holds up the next tick.
+      track(dispatchTick(db, { wake: ctx.wake, delivery, gate, deliver, home: packetHome(env), supervisionHome: lay.home, track, reap: true, verifier: ctx.verifier }, now))
+        .catch((err) => process.stderr.write(`align-d: dispatch tick failed: ${(err as Error).message}\n`))
+        .finally(() => (dispatching = false));
+    }, "dispatch tick");
     // Sessions recorded before missions existed: 50 per slice, newest first. A slice can fill nothing while later
     // sessions still need a mission (a run of sessions that resolve to nothing), so the loop stops only once the
     // slices that filled nothing in a row cover every session still without one, plus one slice for the partial
