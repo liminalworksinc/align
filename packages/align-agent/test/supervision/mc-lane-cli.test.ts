@@ -459,6 +459,9 @@ function spawnedMachine(): { root: string; home: string; sup: string; env: NodeJ
   return { root: w.root, home: String(w.env.HOME), sup: w.sup, env, db: w.db };
 }
 
+/** What a command says on stderr after the line that the background service is off (record-missed.test.ts checks that line). */
+const afterOffLine = (stderr: string): string => stderr.replace(/^Align's background service is off[^\n]*\n/, "");
+
 test("routed: from an agent's pipe land --unverified and drop --force get the person-only text; under a pseudo-terminal with no agent markers and no key this terminal can use, the needs-your-key text", { skip: process.platform === "win32" ? "needs script(1) for a pseudo-terminal" : false }, async () => {
   const m = spawnedMachine();
   let hint: string;
@@ -478,7 +481,7 @@ test("routed: from an agent's pipe land --unverified and drop --force get the pe
   for (const [argv, label] of [[["lane", "land", "relay-a", "--unverified"], "align lane land --unverified"], [["lane", "drop", "relay-a", "--force"], "align lane drop --force"]] as const) {
     const piped = spawnSync(process.execPath, [CLI, ...argv], { env: m.env, encoding: "utf8", timeout: 60_000 });
     assert.equal(piped.status, 1, piped.stderr);
-    assert.equal(piped.stderr, PERSON_ONLY(label));
+    assert.equal(afterOffLine(piped.stderr), PERSON_ONLY(label));
     const quote = (x: string) => `'${x.replaceAll("'", "'\\''")}'`;
     const command = [process.execPath, CLI, ...argv];
     const [file, scriptArgs] = process.platform === "darwin"
