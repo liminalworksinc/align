@@ -883,7 +883,7 @@ test("install with Mission Control off writes --no-mission-control into the mana
   t.after(() => fs.rmSync(off.root, { recursive: true, force: true }));
   const text = serviceText(off);
   // The arguments of the service: supervise up --no-mission-control --home <home>.
-  assert.match(text, /supervise(?:<\/string>\s*<string>|\s+"?)up(?:<\/string>\s*<string>|"?\s+"?)--no-mission-control/);
+  assert.match(text, /supervise(?:<\/string>\s*<string>|"?\s+"?)up(?:<\/string>\s*<string>|"?\s+"?)--no-mission-control/);
   assert.doesNotMatch(text, /ALIGN_MISSION_CONTROL/, "Align writes the service's environment, and the switch is not in it");
   assert.ok(off.lines.includes("Watches, alerts and the Slack remote stay off for this service, even while mission mode is on (--no-mission-control). To allow them, uninstall and install again without it."), off.lines.join("\n"));
   assert.ok(off.lines.includes("Start with align supervise up --no-mission-control."), off.lines.join("\n"));
