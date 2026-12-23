@@ -13,7 +13,7 @@ import { addGuardrail, checkGuardrails, type AddGuardrailInput } from "../../src
 import { normalizeTool } from "../../src/supervision/engine/normalize.ts";
 import { fileUses, shellCommands } from "../../src/supervision/engine/shell-actions.ts";
 import { makeRecipes } from "../../src/supervision/engine/task-files.ts";
-import { tmpDb, tmpHome } from "./helpers.ts";
+import { limitHere, tmpDb, tmpHome } from "./helpers.ts";
 
 const base = fs.realpathSync(tmpHome());
 const repo = path.join(base, "repo");
@@ -338,7 +338,7 @@ describe("reading never throws, and always ends", () => {
       }
       const line = `${JSON.stringify(head.slice(0, 20) + shape)}: ${best.toFixed(1)} ms`;
       t.diagnostic(line);
-      if (best > 250) slow.push(line);
+      if (best > limitHere(250)) slow.push(line);
     }
     assert.deepEqual(slow, []);
   });
