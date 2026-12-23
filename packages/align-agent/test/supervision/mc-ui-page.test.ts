@@ -303,7 +303,7 @@ test("after a failure the wait doubles up to 30 s, and one good answer brings it
     seen.push(p.timers.waiting()[0]);
   }
   assert.deepEqual(seen, [4000, 8000, 16000, 30000, 30000, 30000]);
-  assert.match(p.text(), new RegExp(TROUBLE_TEXT.replace(/[.']/g, "\\$&")));
+  assert.match(p.text(), new RegExp(TROUBLE_TEXT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.equal(p.doc.live.textContent, TROUBLE_TEXT);
   p.answers.set("GET /ui/state", { status: 200, body: sampleState() });
   await p.timers.advance(30000);

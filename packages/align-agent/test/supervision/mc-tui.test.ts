@@ -479,7 +479,7 @@ test("the client-error banner and the offline banner sit under the header; state
   assert.match(down[3], /^\| {4}\(in the background\) or `align supervise up` \(in this terminal\)\. Retrying +\|$/);
   assert.ok(down.some((l) => l.includes("Waiting for the background service to answer.")));
   const offline = renderFrame({ ...sampleState(), offline: true, warnings: ["A synthetic warning."] }, frameOpts());
-  assert.match(offline[2], new RegExp(`!! ${OFFLINE_BANNER.replace(/[.;]/g, "\\$&")}`));
+  assert.match(offline[2], new RegExp(`!! ${OFFLINE_BANNER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
   assert.match(offline[3], /!! A synthetic warning\./);
 });
 

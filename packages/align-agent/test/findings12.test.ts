@@ -296,7 +296,7 @@ describe("C11-6: a two-workspace device with no default", () => {
     P.lid = localId("claude-code", P.sid);
     runHook(t, "claude", "SessionStart", { session_id: P.sid, source: "startup", cwd: dir });
     const elsewhere = (words: string) => prompt(t, P, words).reason as string;
-    assert.deepEqual(pasted(elsewhere("::align share --dir Side")), ["share", "--dir", fs.realpathSync(dir), "--workspace", "Side Co", "--goal", "Side quest tooling"]);
+    assert.deepEqual(pasted(elsewhere("::align share --dir Side")), ["share", "--dir", dir, "--workspace", "Side Co", "--goal", "Side quest tooling"]);
     // Names that someone else chose, to run a command of their own on the computer of whoever pastes.
     fake.workspaces = fake.workspaces.map((w) => (w.id === "ws_side" ? { ...w, name: "Side $(touch made-by-name)" } : w));
     fake.goals.set("ws_side", [fake.goal("g_side", 'Side" ; touch made-by-goal ; "', 1, true)]);

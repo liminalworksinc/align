@@ -1284,7 +1284,7 @@ test("a committed file that is mostly secrets does not come back in the diff whe
   assert.ok(selection.diff?.includes("+export const app = 2;"), "the other change is still shown");
   assert.deepEqual(selection.included.map((file) => file.path), ["app.ts"]);
   assert.doesNotMatch(rendered, /API_KEY/, "no old text of the secrets files reaches the request through the diff");
-  assert.doesNotMatch(rendered, new RegExp(REDACTED.replace(/[[\]]/g, "\\$&")), "not even as redacted lines");
+  assert.doesNotMatch(rendered, new RegExp(REDACTED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "not even as redacted lines");
 });
 
 test("the files of a change are judged for secrets only up to a fixed total, and past it the diff is dropped", (t) => {

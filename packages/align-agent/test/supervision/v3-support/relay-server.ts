@@ -6,7 +6,7 @@
 // own code (lib/v2/v3-approval.mts), against a statement, a rule and a request built here from this double's own
 // records, so a test that passes here used a decision the real server would accept for that same request.
 // scripts/test-v3-live-relay.mjs tests the real routes.
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import {
   approvalKeyId, checkPersonDecision, inviteeLabel, inviteePerson, orderedActions, personLabel, personRuleStatement, personSubject, relayItem, sha256Hex, workspaceLabel,
 } from "../../../../../lib/v2/v3-approval.mts";
@@ -384,7 +384,7 @@ export class FakeRelayServer {
     if (current?.key_id === keyId && current.public_key === publicKey) return { registered: true, key_id: keyId };
     for (const [code, r] of this.keyRequests) if (r.device === deviceId) this.keyRequests.delete(code);
     const letters = "BCDFGHJKLMNPQRSTVWXZ";
-    const pick = [...randomBytes(8)].map(n => letters[n % letters.length]).join("");
+    const pick = Array.from({ length: 8 }, () => letters[randomInt(letters.length)]).join("");
     const code = `${pick.slice(0, 4)}-${pick.slice(4)}`;
     this.keyRequests.set(code, { device: deviceId, user, key_id: keyId, public_key: publicKey, expires_at: this.now() + 600_000 });
     return { registered: false, key_id: keyId, code, verify_path: `/app/approval-key?code=${code}`, expires_at: this.now() + 600_000 };

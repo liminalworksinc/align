@@ -648,7 +648,7 @@ describe("A3-local-8: the trim keeps what the hold still reads", () => {
     assert.ok(rawActs(t.home, T.lid).filter((a) => a.t === "edit").length >= 1100, "the edits are kept");
     for (const f of ["gen/f0001.txt", "gen/f1100.txt"]) {
       const held = denyText(pre(t, G, "Write", { file_path: path.join(repo, f), content: "g\n" }).out);
-      assert.match(held, new RegExp(`Claude Code session ${shortId("claude-code", T.sid)}, working toward the same goal, edited ${f.replace(/\./g, "\\.")}`), f);
+      assert.match(held, new RegExp(`Claude Code session ${shortId("claude-code", T.sid)}, working toward the same goal, edited ${f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`), f);
     }
     // Past the hold's window the uploaded lines go.
     age(t, T, 30 * 60_000);
