@@ -85,6 +85,10 @@ const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", "'": "'", '
 const plain = (w: Word | undefined): string | null => (w && !w.quoted ? w.text : null);
 const isKeyword = (w: Word): boolean => !w.quoted && KEYWORDS.has(w.text);
 
+/** Where each brace of a `${ }` closes (undefined: nowhere), by its place in the text it was first read in. `from` is where
+ *  a reader's own text starts there. */
+interface Braces { ends: Map<number, number | undefined>; from: number }
+
 class Reader {
   readonly nodes: Node[] = [];
   complete = true;
@@ -92,11 +96,13 @@ class Reader {
   private readonly depth: number;
   private i = 0;
   private readonly lastArithmeticEnd: number;
+  private readonly braces: Braces;
   private heredocs: { end: string; tabs: boolean; literal: boolean; to: Simple }[] = [];
 
-  constructor(text: string, depth: number) {
+  constructor(text: string, depth: number, braces: Braces = { ends: new Map(), from: 0 }) {
     this.s = text;
     this.depth = depth;
+    this.braces = braces;
     this.lastArithmeticEnd = text.lastIndexOf("))");
   }
 
@@ -112,9 +118,9 @@ class Reader {
     return this;
   }
 
-  private inner(text: string, depth: number, how: "read" | "readExpansions" = "read"): void {
+  private inner(text: string, depth: number, how: "read" | "readExpansions" = "read", braces?: Braces): void {
     if (this.tooDeep(depth)) return;
-    const r = new Reader(text, depth)[how]();
+    const r = new Reader(text, depth, braces)[how]();
     this.complete &&= r.complete;
     if (!r.nodes.length) return;
     this.nodes.push("open");
@@ -399,20 +405,35 @@ class Reader {
       return becomes(v === "HOME" ? os.homedir() : v === "PWD" ? HERE : UNKNOWN);
     }
     if (n === "{") {
-      let open = 0;
-      let j = this.i + 1;
-      for (; j < s.length; j++) {
-        if (s[j] === "\\") j++;
-        else if (s[j] === "{") open++;
-        else if (s[j] === "}" && --open === 0) break;
-      }
-      const text = s.slice(this.i + 2, j);
+      const from = this.i + 2;
+      const j = this.braceEnd(this.i + 1);
+      const text = s.slice(from, j);
       this.i = j + 1;
-      if (/[$`]/.test(text)) this.inner(text, depth + 1, "readExpansions");
+      if (/[$`]/.test(text)) this.inner(text, depth + 1, "readExpansions", { ends: this.braces.ends, from: this.braces.from + from });
       return becomes(UNKNOWN);
     }
     w.text += "$";
     this.i++;
+  }
+
+  /** The place of the brace that closes the one at `at`, or the end of the text. One pass finds it for every brace inside
+   *  too, so nested expansions don't read the rest of the command again at every level. */
+  private braceEnd(at: number): number {
+    const { s, braces: { ends, from } } = this;
+    if (!ends.has(from + at)) {
+      const open: number[] = [];
+      for (let j = at; j < s.length; j++) {
+        if (s[j] === "\\") j++;
+        else if (s[j] === "{") {
+          open.push(from + j);
+          ends.set(from + j, undefined);
+        } else if (s[j] === "}") {
+          ends.set(open.pop()!, from + j);
+          if (!open.length) break;
+        }
+      }
+    }
+    return Math.min((ends.get(from + at) ?? Infinity) - from, s.length);
   }
 }
 
