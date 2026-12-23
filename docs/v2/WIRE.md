@@ -123,16 +123,23 @@ Omitted origin and legacy rows have null origin. The three suggestion origins us
 `GET /api/v2/workspaces/:ws/sessions` (cookie) includes origin in each `mine[].current_epoch`. When there is no current
 epoch, `mine[].last_epoch` gives `{origin}` from the most recent closed epoch if one exists, or null otherwise.
 For workspace owners, `all[]` includes `origin` of the current or most recent closed epoch and `origin_scope` ("current",
-"last", or null when no epoch exists), without the binding's goal or directive.
+"last", or null when no epoch exists), without the binding's goal or directive. `mine_total` and `all_total` (null when `all`
+is) say how many sessions each list has in all. `?limit=<n>` (a whole number from 1, else 400) returns only the newest n
+of each list, by `started_at`; without it both lists are complete, so a client that shows a cut list must say so.
 
 `POST /api/v2/workspaces/:ws/sessions/:session_key/usage` (Bearer): idempotent batch, ≤500 rows, ≤256 KB
 → req `{ "rows": [ UsageRow ] }`
 `UsageRow = { "request_key" (b64url HMAC of provider request id), "ts", "epoch_id", "model", "query_source": "main"|"subagent"|"auxiliary"|"unknown", "input", "output", "cache_read", "cache_write_5m", "cache_write_1h", "cache_write_unsplit", "basis": "api_usd"|"subscription_included"|"workspace_credits"|"estimated_list_usd"|"unknown", "est_list_usd_micros": int|null, "price_table_version", "source": "otel"|"transcript"|"rollout" }`
 → 200 `{ "accepted": n, "duplicates": n, "conflicts": n, "refused": [request_key] }`. Same key with different values = conflict, never overwritten.
 `refused` names the conflicts that were not stored (below), so the device counts them as not shared.
+Each token count is at most 1,000,000,000 and `est_list_usd_micros` at most 1,000,000,000,000 (one million US dollars) in one
+row, which is one request; a row over either is `400 bad_request` naming the row, and nothing in the batch is stored.
 Rows whose epoch is unknown or belongs to another session → rejected per row (counted as conflicts).
 So are rows whose `ts` is at or after their epoch's end at a time no epoch of the session covers (made while the
-session was not shared, before it was shared again), and rows whose `ts` is before their epoch's `starts_at`.
+session was not shared, before it was shared again), and rows whose `ts` is before their epoch's `starts_at` or more than
+5 minutes ahead of the server's clock. While the person is a viewer, so are rows whose `ts` is at or after the moment they
+became one (all rows, when the audit trail no longer has that change); earlier rows are stored. A viewer's new epoch is
+`403 read_only`.
 A stopped session's usage (and epochs) → `409 { "error": "sharing_stopped", "ended_reason": "member_removed"|"device_signed_out"|null }`:
 `null` when its person stopped sharing it; `member_removed` when it ended because they left the workspace or were
 removed (once they are back, their device shares it again with a `PUT`).
@@ -151,6 +158,7 @@ Never alignment notes or counters; the only person-written text is a request's q
 plus `request` on kind `request` and `hold` on kinds `hold` and `release` (absent on the other kinds).
 - `goal_version`: a goal bound/governing for these sessions got a new version or status. Its `goal` snapshot carries
   that version's `limits` (a snapshot stored before limits existed reads `[]`); limit text reaches agents only this way.
+  `goal.depends_on` in every directive lists only the goals the device's person can read now, as in the goals feed.
 - `binding_changed`: open a new epoch at the next root turn with `binding.goal_id` (approved allocation transfer).
 - `binding_suspended`: the current binding lost its authority (revoked alignment, or, with `cause`
   `goal_closed:<al_id>`, the alignment's target goal was achieved or dropped): stop uploading usage for the session
@@ -496,7 +504,8 @@ confirm, `409 last_owner` while the only owner of a workspace with other members
 `DELETE .../members/:user[?delete_sessions=1]` (owners remove; anyone leaves with their own id; `409 last_owner`;
 `delete_sessions=1` also deletes the person's shared sessions there now), `GET .../audit` (owners,
 newest 200 `{ at, actor: {id, name}|null, action, object_id }`), `GET/POST .../invites` (`{ email, role, team_id?,
-team_role? }`), `DELETE .../invites/:id`, `GET /api/v2/invites/:token` (→ `{ workspace, role, team, team_role, email_matches,
+team_role? }`; the list also has `created_by: {id, name}` and `usable`; an invite works only while its maker is an owner, else it
+is 404 like an unknown one), `DELETE .../invites/:id`, `GET /api/v2/invites/:token` (→ `{ workspace, role, team, team_role, email_matches,
 invited_email, devices: [ { id, name, last_seen_at } ] }`, the devices only for the invitee: their paired devices that
 are not revoked), `POST .../accept` (`{ device_ids? }`: those of the invitee's devices also get the workspace, audited
 `device.workspace_added`; needs a sign-in from the last 15 minutes when not empty, `403 reauth_required`; another
@@ -588,7 +597,9 @@ Passkeys (`@better-auth/passkey`; relying party the public host, or `localhost` 
 `GET /api/v2/account/passkeys` (`{ passkeys: [{ id, name, created_at, last_used_at }], prompt }`),
 `PATCH /api/v2/account/passkeys/:id` (`{ name }`), `DELETE /api/v2/account/passkeys/:id`,
 `DELETE /api/v2/account/passkey-prompt` (dismiss the add-a-passkey prompt), and
-`POST /api/v2/account/sign-out-everywhere` (`{ devices?, apps? }` → `{ sessions, devices, apps }`).
+`POST /api/v2/account/sign-out-everywhere` (`{ devices?, apps? }` → `{ sessions, devices, apps }`); `devices` also denies
+pairings approved and not collected yet, `apps` also ends authorization codes not exchanged yet. Every other Better Auth
+route is 404 (`OPEN_AUTH_PATHS`, `lib/v2/auth.ts`); a display name is changed with `PATCH /api/v2/me { name }`.
 
 Sessions last 7 days from last use and never more than `ALIGN_SESSION_MAX_DAYS` (30) after sign-in. A sign-in from
 the last 15 minutes is needed (else `403 reauth_required`) to approve a device or an MCP app, for an owner to change a
@@ -601,7 +612,10 @@ passkeys and their dismissal of the passkey prompt.
 The goal owner selects **CI result** on the measure and enters the repository, branch and check name.
 A workspace owner opens **Apps**, creates a CI reading credential and saves the secret in that job's
 secret store as `ALIGN_CI_READING_TOKEN`. The credential only submits readings in that workspace.
-Revoke it from Apps when the job stops using it or to rotate it. Align describes these values as reported
+Revoke it from Apps when the job stops using it or to rotate it. It works only while the person who created it is an
+owner of the workspace. After they leave or change role the job gets 403 `credential_inactive` and its readings stop
+until an owner creates a new credential and replaces the job's secret. Apps shows who created each credential and marks
+one that no longer works. Align describes these values as reported
 with a CI credential.
 
 Run this step after the check has written one plain decimal to `measure-value.txt`. Set the workspace,

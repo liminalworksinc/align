@@ -334,10 +334,23 @@ export function eachBlob(
 // ---- Exclusions ------------------------------------------------------------------------------------------------
 
 const DENY_ALLOWED = new Set([".env.example", ".env.sample"]);
-const DENY_NAMES = new Set([".env", ".npmrc", ".netrc", ".pypirc"]);
-const DENY_SUFFIXES = Object.freeze([".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".tfstate", ".tfvars", ".tfvars.json"]);
+const DENY_NAMES = new Set([
+  ".env", ".npmrc", ".netrc", "_netrc", ".pypirc", ".git-credentials", ".pgpass", "pgpass.conf", ".htpasswd", ".htdigest", ".dockercfg",
+  ".my.cnf", ".mylogin.cnf", ".vault-token", "kubeconfig", "credentials",
+]);
+const DENY_SUFFIXES = Object.freeze([".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".tfstate", ".tfvars", ".tfvars.json", ".ppk", ".kubeconfig"]);
 const DENY_PREFIXES = Object.freeze(["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]);
-const DENY_DIRECTORIES = new Set([".aws", ".ssh", ".gnupg"]);
+const DENY_DIRECTORIES = new Set([".aws", ".ssh", ".gnupg", ".kube"]);
+/** Names with a part that varies: `prod.env`, `secrets.yaml`, `credentials.yml.enc`, `gcp-key.json`, `wg0.conf`. */
+const DENY_PATTERNS = Object.freeze([
+  /^(?!(?:.*[._-])?(?:example|sample|template|dist)\.env$).+\.env$/,
+  /^(?:secrets?|credentials?)\.(?:ya?ml|json|toml|ini|conf|env|properties|txt|csv|xml)(?:\.enc)?$/,
+  /^(?:.*[._-])?service[._-]?account(?:[._-].*)?\.json$/,
+  /^(?:.*[._-])?(?:gcp|gcloud|google|firebase)(?:[._-].*)?[._-]key\.json$/,
+  /^wg\d+\.conf$/,
+]);
+/** A file whose name says nothing by itself, and says it in this folder. */
+const DENY_PATHS = Object.freeze([/(?:^|\/)\.docker\/config\.json$/]);
 
 /** True when a repository-relative path names a file that usually holds credentials. Never sent, never snapshotted. */
 export function isDenyListed(relPath: string): boolean {
@@ -349,6 +362,7 @@ export function isDenyListed(relPath: string): boolean {
   if (DENY_NAMES.has(base) || base.startsWith(".env")) return true;
   if (DENY_SUFFIXES.some((suffix) => base.endsWith(suffix)) || base.includes(".tfstate.")) return true;
   if (DENY_PREFIXES.some((prefix) => base.startsWith(prefix))) return true;
+  if (DENY_PATTERNS.some((pattern) => pattern.test(base)) || DENY_PATHS.some((pattern) => pattern.test(relPath.toLowerCase()))) return true;
   return base.startsWith("credentials") && base.endsWith(".json");
 }
 
@@ -483,7 +497,8 @@ const KEPT_PER_REPO = 4;
  * goes up by one whenever the code of a rule changes without its lists changing.
  */
 const RULES_ID = (): string => createHash("sha256")
-  .update(JSON.stringify([4, MAX_FILE_BYTES, SNIFF_BYTES, [...DENY_ALLOWED], [...DENY_NAMES], DENY_SUFFIXES, DENY_PREFIXES, [...DENY_DIRECTORIES]])).digest("hex");
+  .update(JSON.stringify([5, MAX_FILE_BYTES, SNIFF_BYTES, [...DENY_ALLOWED], [...DENY_NAMES], DENY_SUFFIXES, DENY_PREFIXES, [...DENY_DIRECTORIES],
+    DENY_PATTERNS.map(String), DENY_PATHS.map(String)])).digest("hex");
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const FILE_MODE = /^100(?:644|755)$/;
 const REASONS: ReadonlySet<string> = new Set<ExclusionReason>(["deny_list", "symlink", "submodule", "binary", "too_large"]);

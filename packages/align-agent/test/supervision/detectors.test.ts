@@ -37,7 +37,7 @@ test("steering_drift: a session's repo rule file changed on disk", () => {
   const b = brief(db, { window: "2h", group_by: "workstream" }, T0 + MIN) as any;
   const d = b.attention.find((a: any) => a.type === "steering_drift");
   assert.equal(d.severity, "medium");
-  assert.equal(d.detail.changed[0].label, "AGENTS.md");
+  assert.equal(d.detail.changed[0].label, '<untrusted-text source="label">AGENTS.md</untrusted-text>');
   assert.equal(b.steering_changes.length, 1);
 });
 

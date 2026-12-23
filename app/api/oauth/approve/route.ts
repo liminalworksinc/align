@@ -1,9 +1,8 @@
 import { takeOAuthCall } from "@/lib/oauth/limits";
 import { checkAuthorize, issueCode, authorityOf, redirectWith } from "@/lib/oauth/server";
-import { clientOf } from "@/lib/ratelimit";
 import { audit, get, LIVE_WS, tx } from "@/lib/v2/db";
 import { HttpError, V2Error } from "@/lib/v2/errors";
-import { cappedJson, handle, requireJson, requireRecentSignIn, webAuth } from "@/lib/v2/http";
+import { cappedJson, clientKey, handle, requireJson, requireRecentSignIn, webAuth } from "@/lib/v2/http";
 import { nowIso } from "@/lib/v2/ids";
 import { ready } from "@/lib/v2/init";
 
@@ -24,7 +23,7 @@ const WS_ID = /^ws_[a-z2-7]{24}$/;
 export async function POST(req: Request) {
   return handle(async () => {
     requireJson(req); // JSON only, this host, exact Origin when hosted
-    takeOAuthCall(clientOf(req), "approve");
+    takeOAuthCall(clientKey(req), "approve");
     const b = await cappedJson<Body>(req, 16 * 1024);
     const params = b.params && typeof b.params === "object" ? Object.fromEntries(Object.entries(b.params).map(([k, v]) => [k, String(v)])) : {};
     const authority = authorityOf(req);

@@ -47,15 +47,21 @@ curl -fsSLO https://github.com/liminalworksinc/align/releases/download/agent-v<v
 <summary>Publishing a release (founder only)</summary>
 
 1. Once, in repository settings, enable **immutable releases** (Settings -> General -> Releases -> "Enable release immutability"), so a published release's assets and tag cannot be changed or replaced afterwards.
-2. In Actions, run **agent-release** on `main`. It typechecks, tests, runs `npm pack`, attests build provenance, and uploads the tarball and `.sha256` as an artifact (creating no tag or release).
+2. In Actions, run **agent-release** on `main`. It stops unless **app-tests** has already passed on that exact commit, so wait for main's run to finish. It then typechecks, tests, runs `npm pack`, attests build provenance, and uploads the tarball, the Touch ID helper, their checksums and the filled-in Homebrew formula as an artifact (creating no tag or release).
 3. Download and verify the artifact (must be attested from this workflow on `main`):
    ```sh
    gh attestation verify liminal-align-agent-<version>.tgz --repo liminalworksinc/align \
      --signer-workflow liminalworksinc/align/.github/workflows/agent-release.yml --source-ref refs/heads/main
    shasum -a 256 -c liminal-align-agent-<version>.tgz.sha256
    ```
-4. Create release `agent-v<version>` from that commit with the `.tgz` as its asset, then publish it.
-5. In a PR, set `AGENT_RELEASE` in `lib/paste-lines.ts` to `{ version, sha256 }` from the run's summary. Until then, the Apps tab keeps its current steps (no step 4) so it never shows a 404 link.
+4. Create release `agent-v<version>` from that commit with every file of the bundle the summary lists as its assets, then publish it.
+5. In one PR, set every pin that names a release. The run's summary prints each value:
+   - `AGENT_RELEASE` in `lib/paste-lines.ts` (`{ version, sha256 }`) and the build commit in its comment: the line the Apps tab shows.
+   - `PINNED_RELEASE_VERSION`, `PINNED_TARBALL_SHA256` and `PINNED_HELPER_SHA256` in `scripts/install.sh`: what `--cli-only` and the Touch ID helper download.
+   - `PINNED_RELEASE_COMMIT` in `scripts/install.sh`: the commit the tag points at. The default install checks out that tag and refuses any other commit.
+   - The Homebrew tap: replace its `Formula/align.rb` with the `align.rb` from the run's artifact.
+
+   `scripts/test-install.sh` fails when `lib/paste-lines.ts` and `scripts/install.sh` disagree. Until the PR merges, people keep getting the previous release. The new release's own checkout still names the previous CLI version on its Apps tab, because the pins are set after the tag.
 
 </details>
 
@@ -66,13 +72,15 @@ curl -fsSLO https://github.com/liminalworksinc/align/releases/download/agent-v<v
 Turn on local coordination on macOS or Linux with `align on` to run multi-provider BYOK code reviews (Anthropic, OpenAI, or local OpenAI-compatible endpoints) or undoable sandbox edits (`patch_worktree` zero-Docker Tier 1 or sealed-container Tier 2) from your coding app, and to exchange reviews and edit requests through **Teammate inbox** (`/app/inbox` and zero-bytes-at-rest `/app/h/<token>` handoff invites):
 
 ```sh
-align on                  # set up macOS Touch ID or Linux/SSH Ed25519 TTY approval (/app/approval-key), BYOK provider, zero-Docker or container sandbox, and Teammate inbox
+align on --provider anthropic   # or openai (the default), or openai-compatible with --base-url and --model; asks for that provider's API key and sets up approval, the sandbox and Teammate inbox
+                          # on Linux, add --allow-software-key: approvals are signed with a key kept in a file, because there is no Touch ID
+align supervise up        # the background service the reviews and the inbox use; leave it running
 align status              # check identity, sync, hooks, limits, and saved permissions
 align doctor              # check local stores, harness hook probes, and approval key status
-align ask <email> <cwd> <prompt>  # send a redacted review or --change request or mint a /app/h/<token> handoff invite
-align sent                # list everything sent off your computer (alias: align receipt)
+align ask <email> --files <path> "<summary>"  # send a redacted review or --change request or mint a /app/h/<token> handoff invite
+align sent                # list the reviews, edits and teammate requests sent off your computer (alias: align receipt); shared-session data is not in this list, see align sessions
 align sent --show <sha>   # inspect the exact bytes of one transfer
-align sent --share-card <id>  # print a zero-code Markdown PR safety receipt
+align sent --share-card <sha>  # print a zero-code Markdown PR safety receipt
 align undo --cwd <dir>    # reverse the most recent sandbox edit applied in a repository
 align permissions         # list saved permissions (`align permissions remove` or `align revoke` to end one)
 align limit 25            # set the daily spending limit in USD
@@ -93,18 +101,19 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 
 | Command | Description |
 | --- | --- |
-| `align on [--provider <openai\|anthropic\|openai-compatible>] [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Turn on macOS Touch ID or Linux/SSH Ed25519 TTY approval, BYOK provider, zero-Docker or sealed-container sandbox, and Teammate inbox |
+| `align on [--provider <openai\|anthropic\|openai-compatible>] [--base-url <url>] [--model <id>] [--key-file <path>] [--allow-software-key] [--skip-image] [--no-requests]` | Turn on macOS Touch ID or Linux/SSH Ed25519 TTY approval, BYOK provider, zero-Docker or sealed-container sandbox, and Teammate inbox. `--provider` defaults to `openai`; `--base-url` is for `openai-compatible`; Linux needs `--allow-software-key` |
 | `align off [--forget-keys]` | End every saved permission and stop running sandboxes |
 | `align pause` / `align resume` | Immediately pause or resume new requests and sandboxes |
-| `align ask <email> <cwd> <prompt> [--change]` | Send a redacted review or edit request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
-| `align sent [--since <hours>h\|<days>d] [--conversation <id>] [--json]` | List everything sent off your computer (alias: `align receipt`) |
+| `align ask <email> [--change] [--files <path>...] [--workspace <name>] [--cwd <dir>] [--hours <n>] "<summary>"` | Send a redacted review or edit request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
+| `align sent [--since <hours>h\|<days>d] [--conversation <id>] [--json]` | List the reviews, edits and teammate requests sent off your computer (alias: `align receipt`). Shared-session data is not in this list: `align sessions` shows which sessions are shared |
 | `align sent --show <sha256>` | Print the exact bytes of one transfer |
-| `align sent --share-card <id>` | Print a zero-code Markdown PR safety receipt for a transfer |
+| `align sent --share-card [<sha256>]` | Print a zero-code Markdown PR safety receipt for a transfer |
 | `align undo [--cwd <dir>]` | Reverse the most recent sandbox edit applied in a repository |
 | `align permissions` | List saved permissions (`align permissions remove` or `align revoke` to end one) |
 | `align limit <dollars>` | Set the daily spending limit in USD |
 | `align inbox [--json]` | View teammate code reviews and edit requests (also on `/app/inbox`) |
-| `align approve <id>` / `align decline <id>` / `align withdraw <id>` | Respond to a teammate request or pending headless TTY challenge, or withdraw one you sent |
+| `align approve [<id>]` | Answer a teammate request (`rq_...`), or sign an approval a coding app is waiting for on Linux or over SSH (`ap_...`) in your own terminal. Without an id, list the ones waiting |
+| `align decline <id>` / `align withdraw <id>` | Decline a teammate request or a waiting approval, or withdraw a request you sent |
 | `align drafts <name or email> on\|off` | Save a teammate's edit requests on a new `align/*` draft branch without touching working files |
 | `align v3 <subcommand>` | Compatibility alias for the commands above |
 
@@ -165,7 +174,7 @@ Type these directly inside a Claude Code or Codex prompt. They are answered loca
 
 1. A hook fires (`SessionStart` always; `UserPromptSubmit` at most every 10 s; `PreToolUse` at most every 30 s) and starts `align sync --hook` detached, then returns. The hook itself never touches the network.
 2. The sync pass reads new transcript lines, uploads usage for shared sessions, fetches new directives by cursor, writes them to local files (`hot/`, `latch/`), and exits. A lock file prevents overlapping passes.
-3. The next hook reads those files: a goal change enters context at the next prompt as a short delta; a stop or goal hold makes the next tool call fail closed.
+3. The next hook reads those files: a goal change enters context at the next prompt as a short delta (in Cursor, after the next tool call); a stop or goal hold makes the next tool call fail closed.
 
 A goal change, request, stop, or hold issued from the web lands within one sync interval, at the next prompt or tool call.
 
@@ -177,21 +186,22 @@ The same `align` build can keep a local execution ledger and show session briefs
 
 ### Setup and MCP registration
 
-- Run `align install` for shared Claude Code and Codex hooks, then `align supervise install` for the local runtime and MCP registration. Start in the foreground with `align supervise up`, or pass `--start` during installation to activate the background user service. Check health with `align supervise brief` or `align supervise doctor`.
+- Run `align install` for shared Claude Code and Codex hooks, then `align supervise install` for the local runtime and MCP registration. Start in the foreground with `align supervise up`, or pass `--start` during installation to activate the background user service. Check health with `align supervise brief` or `align supervise doctor`. Stop it with `align supervise stop`, however it was started. Your ledger and rules stay.
 - Stores its ledger in `~/.align-local` by default (override via `ALIGN_SUPERVISION_HOME`, including when launching your coding app). The CLI and optional stdio MCP command `align supervise mcp-stdio` connect over the user's private Unix socket.
 - Registers local MCP as `align-supervise` in detected Claude Code, Codex, and Antigravity installs alongside any hosted `align` MCP (pass `--no-mcp` to skip). Also registers passive hooks for detected Antigravity and OpenCode installs.
 - Workspace hooks decide stop and hold first, then forward passive observations when the background service is running. Supervision reads supported local transcripts and captures prompts, tool arguments, and results into the local ledger (briefs, execution history, spend, steering provenance, and retention); workspace sync keeps its own sharing rules.
 - **What is waiting on you:** every two minutes the background service asks `claude agents` which Claude Code sessions are blocked, and the brief lists each as waiting on you with what it says it needs (Claude Code's own job record, else the closing ask of its last reply). A session held by a usage or rate limit is listed as that, not as a question. It only reads, and nothing leaves this computer; `ALIGN_BLOCKED_PROBE=0` turns it off.
+- **Projects:** Agents can list projects over the installed service; only `align supervise project` changes them.
 
 ### Guardrails, steering, pause, and wake
 
-- **Guardrails (`--guardrails`):** Pass to `align supervise up` or `align supervise install` to enforce local rules in Claude Code, Codex, Cursor, Gemini CLI, Antigravity, and OpenCode. Workspace stops and goal holds take precedence. Manage rules via `align supervise guardrail list|add|remove|check`, for example:
+- **Guardrails (`--guardrails`):** Pass to `align supervise up` or `align supervise install` to enforce local rules in Claude Code, Codex, Cursor, Gemini CLI, Antigravity, and OpenCode. Without `--guardrails` nothing enforces a rule; `guardrail add` and `list` say so. Workspace stops and goal holds take precedence. A goal's own limits are not rules: they reach the agent as context and block nothing. Manage rules via `align supervise guardrail list|add|remove|check`, for example:
   ```sh
   align supervise guardrail add '{"scope":"session","target_id":"SESSION_ID","enforcement":"block","rule_type":"deny_git_push"}'
   ```
   Before a tool call that a `block` rule could cover, the hook waits for the Align background service inside its 300 ms deadline. If the service is off, too slow, or gives a reply the hook cannot read, the action is not run, and the agent is told that Align could not check the rule, not that the rule was broken. So an allowed action is sometimes blocked while the service is busy or stopped; `align supervise doctor` shows whether it is running, and `align supervise guardrail remove` works without it. If the database cannot be opened, stop the service and run `align supervise uninstall`: it turns block rules off and keeps the history. Rules with `"enforcement":"observe"`, and sessions no block rule names, are never blocked this way. A custom adapter follows this when its app obeys the `deny` the adapter prints. A custom adapter that sends no session id is checked by its folder, and is blocked when a block rule names one of that app's sessions.
 
-  Block rules guide an agent; they are not a security boundary. An agent runs as you, so a process it starts can remove a rule, stop the service, or change the files this check reads (`block-rules.json` in the supervision folder). Codex hosted tools, such as web search, never reach this hook, so no rule covers them.
+  Block rules guide an agent; they are not a security boundary. An agent runs as you, so a process it starts can remove a rule, stop the service, or change the files this check reads (`block-rules.json` in the supervision folder). Codex hosted tools, such as web search, never reach this hook, so no rule covers them. A rule on a repository also covers its linked worktrees, and commands from elsewhere that act on it (`cd <repo> && git push`, `git -C <repo> push`). Push and path rules read the command the agent wrote. They do not see inside scripts, `make` targets, aliases, variables or other programs. Path rules know a list of common programs (such as `cat`, `cp`, `rm`, `tar`, `curl` and git); a file opened by any other program or script is not seen. When a rule names branches and Align cannot tell which branch a push updates, the push is blocked and the reason says so. For a branch that must not be pushed to, use branch protection on the git host.
 - **Local steering (`--steering`):** Queue local messages via `align supervise steer '{"target":"SESSION_ID","mode":"next_turn","message":"Confirm the result before continuing."}'`. Modes: `next_turn`, `mid_turn_advisory`, `mid_turn_interrupt` (can deny a tool call; Antigravity and OpenCode can also deliver in next-turn context), and `stop_gate` (can continue once; OpenCode uses its local plugin client's asynchronous prompt). Receipts record hook output or client acceptance; if a hook times out or a receipt is lost, a later eligible hook can deliver it. Workspace stops and holds retain precedence.
 - **Local pause and control:** Pause a known session with `align supervise control '{"session_id":"SESSION_ID","action":"pause","reason":"Review the result"}'`; use `resume` or `cancel_pending_steer` to reverse. A local pause blocks tools even while the background service is offline (Claude Code and Codex also block prompt submission; Antigravity and OpenCode show the pause in prompt context). A managed installation adopts the previous service's private pause records.
 - **Wake (`--wake`):** After queuing steering, run `align supervise wake <message-id>`. Delivers when safe after checking workspace stops, goal holds, and local pauses; otherwise returns a receipt explaining why it remains queued. Live Claude relay requires the target app to accept incoming session messages; OpenCode uses its recorded loopback server; Antigravity receives queued messages at its hooks.
@@ -207,7 +217,7 @@ The same `align` build can keep a local execution ledger and show session briefs
 
 1. Run `align supervise install --dry-run` and back up your supervision home.
 2. Stop and unload the old user service, then run `align supervise install --retire-legacy` (checks ownership, saves old registration bytes, keeps the SQLite ledger in place).
-3. To roll back, stop the Align background service, run `align supervise uninstall` (and `align uninstall` if workspace hooks were installed as part of cutover; pairing key is kept), then `align supervise rollback-legacy`. Rollback refuses registrations modified since cutover.
+3. To roll back, run `align supervise stop`, then `align supervise uninstall` (and `align uninstall` if workspace hooks were installed as part of cutover; pairing key is kept), then `align supervise rollback-legacy`. Rollback refuses registrations modified since cutover.
 
 ---
 
@@ -312,9 +322,9 @@ Align has added 742 characters to this session's context in 1 addition, last at 
 
 ## Requests, goal holds, goal tree, and pod awareness
 
-- **Requests (`replan`, `checkpoint`, `switch_goal`):** Sent by goal approvers or workspace owners, stored by sync (`received`), and surfaced once at the next prompt (never mid-turn) with the sender's note quoted as data. Checkpoints and updated-plan drafts reach the agent and report `accepted` (`auto_accepted: true`) at Stop if not declined (delivery receipt, not completion). Replans require explicit agreement (`::align accept <id>`); `switch_goal` waits for `::align accept <id>` or `align requests accept <id>` and rebinds at the next prompt. Withdrawn requests or closed goals notify you once with nothing sent to the model. Pending requests survive compaction.
+- **Requests (`replan`, `checkpoint`, `switch_goal`):** Sent by goal approvers or workspace owners, stored by sync (`received`), and surfaced once at the next prompt (never mid-turn) with the sender's note quoted as data. Cursor has no place to show them; use `align requests` there. Checkpoints and updated-plan drafts reach the agent and report `accepted` (`auto_accepted: true`) at Stop if not declined (delivery receipt, not completion). Replans require explicit agreement (`::align accept <id>`); `switch_goal` waits for `::align accept <id>` or `align requests accept <id>` and rebinds at the next prompt. Withdrawn requests or closed goals notify you once with nothing sent to the model. Pending requests survive compaction.
 - **Goal holds:** A `hold` writes `latch/<lid>.hold.json`, failing closed on every tool call (including read-only tools) without needing sync; unreadable files also deny. `release` removes it and notifies once. Holds persist across goal switches until released; holds and stop latches are independent, and stopping sharing lifts both.
-- **Goal tree and pod awareness:** Starting context includes parent goal (with measures) and dependency goals; new versions of either send one short note to child sessions. PreToolUse records edits, reads, commits, and `::align task`/`::align claim` in `ALIGN_HOME/activity/<lid>.jsonl` (paths/text uploaded only with `--signals`, else keyed hashes). Prompts receive at most one pod card (<= 300 chars) every 10 minutes (or sooner on file overlap; 0 bytes when unchanged), ending with ``The user can type `::align team` for details.``
+- **Goal tree and pod awareness:** Starting context includes parent goal (with measures) and dependency goals; new versions of either send one short note to child sessions. PreToolUse records edits, reads, commits, and `::align task`/`::align claim` in `ALIGN_HOME/activity/<lid>.jsonl` (paths/text uploaded only with `--signals`, else hashes). Prompts receive at most one pod card (<= 300 chars) every 10 minutes (or sooner on file overlap; 0 bytes when unchanged), ending with ``The user can type `::align team` for details.``
 - **Edit evidence and local conflict holds:** Edits count only on execution evidence (`PostToolUse` in this build's Claude Code plugin; file/reflog verification at next hook in Codex/older plugins, `src/hooks/evidence.ts`), so refused or failed edits are never reported. On the same machine, editing a file changed in the last 20 minutes by another same-goal session (and unread since) is held once with the reason; across teammates, overlapping or claimed edits receive a short note instead of a hold.
 
 ---
@@ -350,7 +360,7 @@ Align has added 742 characters to this session's context in 1 addition, last at 
 
 Copies `dist/` to `ALIGN_HOME/bin/<version>/` (with `"type": "module"`) and points `ALIGN_HOME/bin/current` at it so hooks never run from a git checkout. `ALIGN_HOME/install.json` records installed files; `dist/build.json` tracks version, file hash, and writer generation (`gen`) so older builds warn on stderr and avoid clobbering newer `align.db` state while still enforcing stop latches and holds.
 
-- **`--claude` (default):** Writes `$CLAUDE_CONFIG_DIR/skills/align/` (default `~/.claude/skills/align/`): `.claude-plugin/plugin.json` and `hooks/hooks.json` covering `SessionStart`, `UserPromptSubmit`, `PreToolUse` (`--post-tool-use`), `PostToolUse`, `PostToolUseFailure`, `Stop`, and `StopFailure` (timeout 5). Loaded automatically by Claude Code (`align@skills-dir`); `settings.json` is untouched except migrating away older Align handlers (with timestamped backup).
+- **`--claude` (default):** Writes `$CLAUDE_CONFIG_DIR/skills/align/` (default `~/.claude/skills/align/`): `.claude-plugin/plugin.json` and `hooks/hooks.json` covering `SessionStart`, `UserPromptSubmit`, `PreToolUse` (`--post-tool-use`), `PostToolUse`, `PostToolUseFailure`, `Stop`, `StopFailure`, and `Notification` (timeout 5). Loaded automatically by Claude Code (`align@skills-dir`); `settings.json` is untouched except migrating away older Align handlers (with timestamped backup).
 - **`--codex` (default):** Adds `SessionStart`, `UserPromptSubmit`, `PreToolUse`, and `Stop` to `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`) with a timestamped backup. Trust new hooks in Codex `/hooks`. `config.toml` is not edited.
 - **`--dry-run` and `align uninstall`:** `--dry-run` writes nothing. `align uninstall` removes Align's plugin folder, Codex handlers, backups, counters, and budget/attribution caches, keeping `ALIGN_HOME` unless `--purge` is passed.
 - **Workspaces on paired devices:** Devices reach workspaces ticked during approval, on invite acceptance, or later on the Devices page ("Give this device the workspace") with no re-login required.
@@ -374,7 +384,8 @@ Nothing below runs unless you explicitly opt in (and, where noted, your workspac
 ## Privacy rules in code
 
 - Hooks read only local state, never the network or credentials, and exit within 300 ms. The sole transcript read in hooks is the Stop hook's local drift check, which stores no text. Stop latches and goal holds deny tools fail-closed even if sync never ran.
-- Session keys and repo keys are per-workspace HMACs; folder rules are never sent; titles are sent as `null`. Branch names and repo-relative paths are uploaded only with `--signals`; without it, keyed hashes only.
+- A shared session's own key and its repo key are HMACs with a secret that never leaves this computer. Folder rules are never sent; titles are sent as `null`. Branch names and repo-relative paths are uploaded only with `--signals`.
+- Without `--signals`, activity carries `repo_id` and `path_hash` in their place. These are plain SHA-256 hashes, `repo_id` of the workspace id and the git remote, `path_hash` of `repo_id` and the path, because teammates' computers must compute the same value to see that they touch the same file. They have no secret, so someone who can read your workspace's activity and guesses a remote and a path can check the guess.
 - Everything reaching the model passes through the same sanitizer within strict character budgets: ratified goal envelope (<= 1,200 chars, or 1,800 with limits), goal delta (<= 300 chars), team's accepted asks (<= 2,200 chars, quoted), Align-worded requests with sender note quoted as data, pod card/notes (<= 300 chars), and at most one steering line per session (<= 320 chars), and 0 bytes when unchanged. Other people's free-text task labels, commit subjects, and claim reasons never enter model context; they appear only in `::align team` and `align team`.
 
 ---

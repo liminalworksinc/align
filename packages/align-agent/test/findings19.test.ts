@@ -463,11 +463,19 @@ describe("A2-local-1: `align status` and `align doctor` say when the Claude Code
     fs.writeFileSync(file, JSON.stringify(noFlag));
     assert.ok((await runCli(t, ["status"])).stdout.includes(`Claude Code installed by an older Align (${older});`));
     assert.ok((await runCli(t, ["doctor"])).stdout.includes(`WARN  claude hooks     installed by an older Align (${older})`));
+    // The previous release's plugin: everything but the permission prompts.
+    const noPrompts = JSON.parse(JSON.stringify(hooks));
+    delete noPrompts.hooks.Notification;
+    fs.writeFileSync(file, JSON.stringify(noPrompts));
+    const prompts = "partial (7/8; permission prompts are not reported; run `align install`)";
+    assert.ok((await runCli(t, ["status"])).stdout.includes(`Claude Code ${prompts};`));
+    assert.ok((await runCli(t, ["doctor"])).stdout.includes(`WARN  claude hooks     ${prompts}`));
     // An older one still: no PostToolUse at all.
     delete noFlag.hooks.PostToolUse;
     delete noFlag.hooks.PostToolUseFailure;
+    delete noFlag.hooks.Notification;
     fs.writeFileSync(file, JSON.stringify(noFlag));
-    assert.ok((await runCli(t, ["status"])).stdout.includes(`Claude Code partial (5/7; ${older});`));
+    assert.ok((await runCli(t, ["status"])).stdout.includes(`Claude Code partial (5/8; ${older});`));
     assert.equal((await runCli(t, ["install", "--claude"])).code, 0);
     assert.match((await runCli(t, ["status"])).stdout, /Hooks: {6}Claude Code installed;/);
   });

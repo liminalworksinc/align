@@ -5,10 +5,9 @@ import { Suspense } from "react";
 import { takeOAuthCall } from "@/lib/oauth/limits";
 import { knownProvider } from "@/lib/oauth/clients";
 import { checkAuthorize, EVIDENCE_SCOPE, authorityFromHost } from "@/lib/oauth/server";
-import { clientOf } from "@/lib/ratelimit";
 import { getAuth } from "@/lib/v2/auth";
 import { all } from "@/lib/v2/db";
-import { isRecentSignIn } from "@/lib/v2/http";
+import { clientKey, isRecentSignIn } from "@/lib/v2/http";
 import { ready } from "@/lib/v2/init";
 import AuthorizeForm, { type Person } from "./AuthorizeForm";
 
@@ -62,7 +61,7 @@ async function Authorize({ searchParams }: { searchParams: PageProps<"/oauth/aut
   const h = await headers();
   try {
     // Each view can make Align fetch an app's client document, so views are limited per client like the token endpoint.
-    takeOAuthCall(clientOf(new Request("http://align.invalid/", { headers: h })), "authorize");
+    takeOAuthCall(clientKey(new Request("http://align.invalid/", { headers: h })), "authorize");
   } catch {
     return (
       <Refused>

@@ -497,7 +497,10 @@ show the secret once, store only its hash and audit creation and revocation. A c
 `POST /api/v2/workspaces/{ws}/goals/{goal}/measures/{measure}/ci-reading`. The route SHALL refuse browser
 credentials and require the configured repository, branch and check to match. Its closed payload SHALL contain
 only the source identifiers, run, commit, and reading. An exact retry SHALL return the original reading ID.
-An unavailable or mismatched target SHALL return 404. A credential SHALL submit no readings after revocation. Align SHALL provide an example CI step using the team
+An unavailable or mismatched target SHALL return 404. A credential SHALL submit no readings after revocation.
+A credential SHALL work only while the person who created it is an owner of the workspace; otherwise the route SHALL
+answer 403 `credential_inactive` and say that an owner can create a new one (`scripts/test-access.mjs`). The list SHALL
+give each credential's `created_by` and `active`. Align SHALL provide an example CI step using the team
 secret and the named check's parsed result.
 
 #### Scenario: CI opts in for one workspace and measure
@@ -706,6 +709,8 @@ The server SHALL let a workspace owner or member (viewers 403 `read_only`) reque
 
 - **WHEN** a request lists another person's session, a stopped session, an inactive target, no session for `work_toward`, or a session already governed through another alignment
 - **THEN** the server responds 404, 409 `sharing_stopped`, 409 `goal_not_active`, 400, or 409 `already_governed` respectively
+- **WHEN** the target or source goal is dropped, or the person becomes a viewer, after the request arrives and before it is written (`scripts/test-server-load.mjs`, "an alignment is not approved toward a goal dropped while it waited to be written")
+- **THEN** the server responds 409 `goal_not_active` or 403 `read_only`, and no alignment, binding or audit row is written
 
 #### Scenario: Already following this goal
 

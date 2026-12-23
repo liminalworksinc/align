@@ -366,11 +366,23 @@ function passNameOn(revokedId: string, nextId: string) {
   run("UPDATE v2_devices SET name = ? WHERE id = ?", gone.name, nextId);
 }
 
-/** Revoke every unrevoked device of this person, inside the caller's tx() (signing out everywhere). How many. */
+/** Revoke every unrevoked device of this person, inside the caller's tx() (signing out everywhere). How many. A pairing
+ *  they approved whose device has not collected its tokens yet is denied, or it would become a new device at its next
+ *  poll. (A pending pairing names nobody until someone approves it, so it is nobody's to end.) */
 export function revokeDevicesOf(userId: string, reason: string, actor: string): number {
+  run("UPDATE v2_device_requests SET state = 'denied' WHERE user_id = ? AND state = 'approved'", userId);
   const ids = all<{ id: string }>("SELECT id FROM v2_devices WHERE user_id = ? AND revoked_at IS NULL", userId);
   for (const { id } of ids) revokeInTx(id, reason, actor);
   return ids.length;
+}
+
+/** A person stopped being a member: a pairing they approved for this workspace, and not collected yet, no longer gives
+ *  it, even if they are invited back before the device polls. Inside the caller's tx(). */
+export function dropPendingGrant(userId: string, wsId: string) {
+  for (const r of all<{ id: string; ws_ids_json: string | null }>("SELECT id, ws_ids_json FROM v2_device_requests WHERE user_id = ? AND state = 'approved'", userId)) {
+    const ws = JSON.parse(r.ws_ids_json || "[]") as string[];
+    if (ws.includes(wsId)) run("UPDATE v2_device_requests SET ws_ids_json = ? WHERE id = ?", JSON.stringify(ws.filter((id) => id !== wsId)), r.id);
+  }
 }
 
 /** The device behind a Bearer access token, or null (unknown, expired, revoked). */

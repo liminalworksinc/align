@@ -13,8 +13,12 @@ import { iso, resolveWindow, WINDOW_PATTERN, type WindowSpec } from "../time.ts"
 import { autoClassify, warmCommonRoots, bind, createProject, listProjects, merge, renameProject, setAutoClassify, unclassified } from "../engine/projects.ts";
 import { pushWithin, type WakeDeps } from "../engine/wake.ts";
 import { rawCompleteSince } from "../engine/retention.ts";
-import { untrusted } from "../untrusted.ts";
+import { envelopeResult, untrusted } from "../untrusted.ts";
+import { guardrailsOff, GUARDRAILS_OFF } from "../engine/block-record.ts";
 import type { Schema } from "./validate.ts";
+
+/** Why local log reading is behind or stopped for a window that starts at `fromMs`, or null when it is current. */
+export type IngestNote = (fromMs: number, now: number) => string | null;
 
 export interface ToolCtx {
   db: Db;
@@ -23,7 +27,9 @@ export interface ToolCtx {
   now: number;
   /** Active push transports; null means queue only (hooks deliver). */
   wake?: WakeDeps | null;
+  /** A person's command on this computer, run on the ledger itself instead of through an MCP client. */
   localTerminal?: boolean;
+  ingestNote?: IngestNote | null;
   /**
    * The folder the calling session works in, when its MCP client was started there and said so (the stdio program
    * does). Null for a client that speaks to the daemon directly.
@@ -64,6 +70,12 @@ const GUARDRAIL_SPEC: Schema = {
   required: ["rule_type"],
   additionalProperties: false,
 };
+
+/** So that a reader never takes "no activity" or $0 for a fact while the logs are not all read. */
+function ingestNote(ctx: ToolCtx, fromMs: number): { ingest_note?: string } {
+  const note = ctx.ingestNote?.(fromMs, ctx.now);
+  return note ? { ingest_note: note } : {};
+}
 
 const usd = (m: number | null | undefined) => Math.round((m ?? 0) / 100) / 10_000;
 
@@ -122,7 +134,10 @@ const alignBrief: Tool = {
     },
     additionalProperties: false,
   },
-  handler: (ctx, a) => brief(ctx.db, { ...a, window: a.window ?? "2h", viewer: viewerKey(ctx) }, ctx.now),
+  handler: (ctx, a) => {
+    const window = (a.window ?? "2h") as WindowSpec;
+    return { ...brief(ctx.db, { ...a, window, viewer: viewerKey(ctx) }, ctx.now), ...ingestNote(ctx, resolveWindow(window, ctx.now).from) };
+  },
 };
 
 const alignExecLog: Tool = {
@@ -168,7 +183,7 @@ const alignExecLog: Tool = {
     const page = fetched.slice(0, limit);
     const span = a.span_id ? (ctx.db.prepare("SELECT * FROM exec_spans WHERE span_id = ?").get(a.span_id) as any) : null;
     const onsets = new Set((ctx.db.prepare(`SELECT DISTINCT failure_onset_event_id AS id FROM exec_spans WHERE failure_onset_event_id IS NOT NULL AND span_id IN (${[...new Set(page.map((r) => r.span_id))].map(() => "?").join(",") || "NULL"})`).all(...new Set(page.map((r) => r.span_id))) as any[]).map((r) => r.id));
-    const rows = page.map((r) => ({ row: eventRow(r), priority: r.status === "error" || r.status === "denied" || onsets.has(r.event_id) }));
+    const rows = page.map((r) => ({ row: envelopeResult(eventRow(r)), priority: r.status === "error" || r.status === "denied" || onsets.has(r.event_id) }));
     const head = { ...(span ? { span: spanRow(span) } : {}), next_cursor: more ? page[page.length - 1].event_id : null };
     // Total budget: drop the oldest ordinary rows first, then the oldest failures, until the response fits.
     let omitted = 0;
@@ -311,6 +326,7 @@ const alignSpend: Tool = {
       groups: list.slice(0, 50),
       ...(list.length > 50 ? { groups_more: list.length - 50 } : {}),
       note: "estimated = list price from exact token counts; unpriced rows keep exact tokens and are excluded from dollar totals",
+      ...ingestNote(ctx, w.from),
     };
   },
 };
@@ -371,10 +387,20 @@ const alignSteer: Tool = {
         delivery_state: receipts[i].delivery_state, delivery_channel: receipts[i].delivery_channel, ...(receipts[i].note ? { delivery_note: receipts[i].note } : {}),
       })),
       guardrails: r.guardrails.map((g) => ({ guardrail_id: g.guardrail_id, scope: g.scope, target_id: g.target_id, rule_type: g.rule_type, enforcement: g.enforcement })),
+      ...enforcement(ctx, r.guardrails),
       escalation_resolved: r.escalation_resolved,
     };
   },
 };
+
+/**
+ * Says so when nothing enforces the rules just added or listed. Only for the terminal commands: a service that offers
+ * these tools over MCP is one that enforces the rules itself.
+ */
+function enforcement(ctx: ToolCtx, rules: { rule_type: string; enforcement: string; active: number }[]): { enforced?: false; enforcement_note?: string } {
+  if (!rules.some((g) => g.active && (g.enforcement === "block" || g.rule_type === "intent_note")) || !ctx.localTerminal || !guardrailsOff(ctx.home)) return {};
+  return { enforced: false, enforcement_note: GUARDRAILS_OFF };
+}
 
 const alignGuardrail: Tool = {
   name: "align_guardrail",
@@ -407,10 +433,12 @@ const alignGuardrail: Tool = {
         if (!a.scope || !a.target_id || !a.rule_type) throw new Error("add needs scope, target_id and rule_type");
         const g = addGuardrail(ctx.db, a as AddGuardrailInput, ctx.now);
         if (ctx.home) refreshBlockRecord(ctx.db, ctx.home);
-        return { added: { ...g, rule_spec: JSON.parse(g.rule_spec_json), rule_spec_json: undefined } };
+        return { added: { ...g, rule_spec: JSON.parse(g.rule_spec_json), rule_spec_json: undefined }, ...enforcement(ctx, [g]) };
       }
-      case "list":
-        return { guardrails: listGuardrails(ctx.db, a).map((g) => ({ ...g, rule_spec: JSON.parse(g.rule_spec_json), rule_spec_json: undefined, active: !!g.active, created_at: iso(g.created_at) })) };
+      case "list": {
+        const rows = listGuardrails(ctx.db, a);
+        return { ...enforcement(ctx, rows), guardrails: rows.map((g) => ({ ...g, rule_spec: JSON.parse(g.rule_spec_json), rule_spec_json: undefined, active: !!g.active, created_at: iso(g.created_at) })) };
+      }
       case "remove": {
         if (!a.guardrail_id) throw new Error("remove needs guardrail_id");
         const removed = removeGuardrail(ctx.db, a.guardrail_id);
@@ -547,7 +575,7 @@ const alignProject: Tool = {
     const wsIds = [a.workstream_id, ...(a.workstream_ids ?? [])].filter(Boolean);
     if (wsIds.length) await warmCommonRoots(ctx.db, wsIds);
     // The align CLI is a person at a terminal; any other MCP client is a supervising agent.
-    const source = viewerKey(ctx).startsWith("align-cli") ? ("human" as const) : ("supervisor" as const);
+    const source = ctx.localTerminal || viewerKey(ctx) === "align-cli" ? ("human" as const) : ("supervisor" as const);
     switch (a.action) {
       case "list":
         return { projects: listProjects(ctx.db, ctx.now), unclassified_workstreams: unclassified(ctx.db, ctx.now, 20).map((u) => u.workstream_id), auto: autoClassify(ctx.db) };

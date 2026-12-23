@@ -82,6 +82,6 @@ test("ingested events record guardrail hits once per call and surface a guardrai
   const b = brief(db, { window: "2h", group_by: "workstream" }, T0 + 1000) as any;
   const v = b.attention.find((x: any) => x.type === "guardrail_violation");
   assert.equal(v.detail.hits, 2);
-  assert.equal(v.detail.label, "watch pushes");
+  assert.equal(v.detail.label, '<untrusted-text source="label">watch pushes</untrusted-text>');
   assert.match(v.detail.last_target, /^<untrusted-text source="exec_log">git push -f<\/untrusted-text>$/);
 });

@@ -46,13 +46,13 @@ const ROLLED_FRESH = freshTokensSql();
 
 function monthUsage(ws: string, from: string, to: string) {
   const rows = all<{ goal_id: string; fresh: number; last_at: string }>(
-    `SELECT goal_id, SUM(fresh) AS fresh, MAX(last_at) AS last_at FROM (
-       SELECT e.goal_id, SUM(${FRESH}) AS fresh, MAX(u.ts) AS last_at
+    `SELECT goal_id, TOTAL(fresh) AS fresh, MAX(last_at) AS last_at FROM (
+       SELECT e.goal_id, TOTAL(${FRESH}) AS fresh, MAX(u.ts) AS last_at
        ${USAGE_EPOCHS}
        WHERE u.ws_id = ? AND u.ts >= ? AND u.ts < ? AND e.goal_id IS NOT NULL AND ${FRESH} > 0
        GROUP BY e.goal_id
        UNION ALL
-       SELECT goal_id, SUM(${ROLLED_FRESH}), MAX(day) || 'T00:00:00.000Z'
+       SELECT goal_id, TOTAL(${ROLLED_FRESH}), MAX(day) || 'T00:00:00.000Z'
        FROM v2_spend_rollups
        WHERE ws_id = ? AND day >= ? AND day < ? AND goal_id <> '' AND ${ROLLED_FRESH} > 0
        GROUP BY goal_id
@@ -70,7 +70,7 @@ function unboundShare(ws: string, from: string, to: string, workspaceGoalTokens:
   if (released?.usage_hash === null) return null;
 
   const row = get<{ fresh: number }>(
-    `SELECT SUM(${FRESH}) AS fresh ${USAGE_EPOCHS}
+    `SELECT TOTAL(${FRESH}) AS fresh ${USAGE_EPOCHS}
      JOIN v2_sessions s ON s.ws_id = u.ws_id AND s.session_key = u.session_key
      LEFT JOIN ba_user person ON person.id = s.user_id
      WHERE u.ws_id = ? AND u.ts >= ? AND u.ts < ? AND e.goal_id IS NULL AND ${FRESH} > 0
@@ -90,10 +90,12 @@ function unboundShare(ws: string, from: string, to: string, workspaceGoalTokens:
 function inactivity(ws: string, goal: GoalRow, to: string, latest: string | undefined) {
   const cutoff = shift(to, -THREE_WEEKS);
   if (goal.created_at > cutoff || (latest && (latest >= cutoff || goal.target_share == null))) return null;
+  // From the goal's epochs to their usage: from the newest usage back, each goal with none would read all of it.
   const prior = latest ?? get<{ last_at: string | null }>(
     `SELECT MAX(last_at) AS last_at FROM (
-       SELECT MAX(u.ts) AS last_at ${USAGE_EPOCHS}
-       WHERE u.ws_id = ? AND e.goal_id = ? AND u.ts < ? AND ${FRESH} > 0
+       SELECT MAX(u.ts) AS last_at
+       FROM v2_epochs e CROSS JOIN v2_usage u ON u.ws_id = e.ws_id AND u.session_key = e.session_key AND u.epoch_id = e.epoch_id
+       WHERE e.ws_id = ? AND e.goal_id = ? AND u.ts < ? AND ${FRESH} > 0
        UNION ALL
        SELECT MAX(day) || 'T00:00:00.000Z' FROM v2_spend_rollups
        WHERE ws_id = ? AND goal_id = ? AND day < ? AND ${ROLLED_FRESH} > 0

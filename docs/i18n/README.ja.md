@@ -74,7 +74,7 @@
 <table>
   <tr>
     <td><b>バージョン管理された目標と提案</b></td>
-    <td>オーナー、指標、制約（<code>must</code>、<code>must not</code>、<code>out of scope</code>）を備えた会社・チーム目標を定義できます。誰でも <b>Goal proposals</b>（<code>/app/w/&lt;ws&gt;/requests</code>）で変更を提案でき、決定できるのは承認者グループのみ（その他は HTTP 403）。さらに<b>承認と反映（ローンチ）は分離</b>されており、承認者が更新をローンチするまで接続済みセッションは現行バージョンに留まります。</td>
+    <td>オーナー、指標、制約（<code>must</code>、<code>must not</code>、<code>out of scope</code>）を備えた会社・チーム目標を定義できます。誰でも <b>Goal proposals</b>（<code>/app/w/&lt;ws&gt;/requests</code>）で変更を提案でき、決定できるのは承認者グループのみ（その他は HTTP 403）。さらに<b>承認と反映（ローンチ）は分離</b>されており、承認者が更新をローンチするまで接続済みセッションは現行バージョンに留まります。目標のオーナーは提案なしで新しいバージョンを直接保存することもでき、その目標のセッションには次のターンで届きます。</td>
   </tr>
   <tr>
     <td><b>5 つのコーディングハーネスにまたがるリアルタイムフック</b></td>
@@ -98,7 +98,7 @@
   </tr>
   <tr>
     <td><b>ローカルファーストと組み込みトラストページ</b></td>
-    <td>単一の SQLite ファイルと外部依存ゼロでローカルの <code>127.0.0.1:3100</code> 上で動作します（Teammate Inbox も標準で有効）。またホストモード（<code>HOSTED=1</code>）でのセルフホストにも対応し、Turnstile、パスキー、Google/GitHub OAuth、メール認証コード、自動データ保持ポリシー、<code>docs/trust/</code> から直接生成される <code>/privacy</code> および <code>/trust</code> ページを提供します。</td>
+    <td>単一の SQLite ファイルと外部アカウントやデータベースなしでローカルの <code>127.0.0.1:3100</code> 上で動作します（Teammate Inbox も標準で有効）。またホストモード（<code>HOSTED=1</code>）でのセルフホストにも対応し、Turnstile、パスキー、Google/GitHub OAuth、メール認証コード、自動データ保持ポリシー、<code>docs/trust/</code> から直接生成される <code>/privacy</code> および <code>/trust</code> ページを提供します。</td>
   </tr>
 </table>
 
@@ -120,7 +120,7 @@ flowchart LR
 ```
 
 1. **意思決定は人が Web アプリで行う。** 目標にはイミュータブルなバージョン、指標、制約、目標配分率を持たせます。承認者が提案を判断し、稼働中セッションへいつローンチするかを決めます。
-2. **ローカルフックがセッションを同期し続ける。** Claude Code、Codex、Antigravity、Cursor、Gemini CLI にわたるオフラインフックはローカルファイルのみを読み取り（ネットワーク通信は一切行わず）、300 ms 以内に終了して、バックグラウンドで単発の軽量な `align sync` を起動します。停止ラッチと目標保留は即座にフェイルクローズで適用されます。
+2. **ローカルフックがセッションを同期し続ける。** Claude Code、Codex、Antigravity、Cursor、Gemini CLI にわたるオフラインフックはローカルファイルのみを読み取り（ネットワーク通信は一切行わず）、300 ms 以内に終了して、バックグラウンドで単発の軽量な `align sync` を起動します。停止と目標保留は、同期でマシンに届いた時点からフェイルクローズで適用されます。その直前のツール呼び出しは実行されます。
 3. **機密性の高いローカル操作は常にゲート管理される。** 直接 BYOK レビュー（Anthropic、OpenAI、またはローカルエンドポイント）、ゼロ Docker または密閉コンテナでのサンドボックス編集、そして `/app/h/<token>` チームハンドオフは人の承認（macOS Touch ID または Linux/SSH Ed25519 TTY、ブラウザサインインは WebAuthn パスキー）を必要とし、完全なローカルレシート（`align sent --share-card`）を残し、きれいに元へ戻せます。
 
 ---
@@ -128,11 +128,17 @@ flowchart LR
 <a id="quick-start"></a>
 ## クイックスタート
 
-**Node.js 24 以降**が必要です。1 行で `align` CLI をインストールし、外部アカウント不要で 30 秒以内にローカルで Align を起動できます。
+**Node.js 24 以降**と git が必要です。すべて自分のマシン上で動作し、外部アカウントは不要です。初回はパッケージをダウンロードするため数分かかります。インストーラーは最新のリリース版を取得してコミット ID で検証します。もう一度実行すると更新されます。
 
 ```sh
-# 1 行で align CLI をインストール（macOS / Linux、Node.js 24+）
+# macOS または Linux: align CLI とローカル Web アプリ（~/.align-app）
 curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
+# または macOS で: Homebrew から CLI、続いて Web アプリのみ
+brew install liminalworksinc/tap/align
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --app-only
 ```
 
 ```sh
@@ -145,12 +151,24 @@ npm run quickstart    # 依存関係をインストールして Align を起動�
 初回起動時、Align はログイン不要のインタラクティブな公開プレビューを `/` で配信し、**Local owner** アカウント（`owner@align.localhost`）を作成してワンタイムサインイン用リンクをターミナルに出力します（`data/v2/sign-in.txt` にも保存されます）。リンクを開くとワークスペースを作成できるほか、組み込みの **Northstar** サンプルワークスペースも試せます。
 
 ```sh
-# 2. align CLI をローカルサーバーとペアリング
+# 2. 別のターミナルで align CLI をローカルサーバーとペアリング
 align login --server http://127.0.0.1:3100   # /app/device でコードを承認
 align install                                # 検出されたハーネス用のフックを導入（Claude Code、Codex、Antigravity、Cursor、Gemini CLI）
 
-# 3. BYOK レビュー、ゼロ Docker サンドボックス、クロス OS 承認、Teammate Inbox を有効化
-align on                                     # Anthropic、OpenAI、またはローカル OpenAI 互換エンドポイントに対応
+# 3. フォルダーの新しいセッションを目標に共有する。それまではエージェントに何も届かず、セッションのデータも送信されません
+cd ~/your-project
+align goals                                  # 選択できる目標
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # 送信される内容を表示
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # 有効化
+```
+
+そのフォルダーで Claude Code または Codex の新しいセッションを開始すると、目標とその指標、制限が最初に読み込まれます。Codex では先に `/hooks` を開き、Align のフックを信頼してください。
+
+```sh
+# 4. 任意: モデルによるレビュー、サンドボックス編集、承認、Teammate Inbox。プロバイダーの API キーを尋ねます
+align on --provider anthropic                # または openai（既定）、または --base-url と --model を付けた openai-compatible
+                                             # Linux では --allow-software-key を追加
+align supervise up                           # レビューと Inbox が使うサービス。起動したままにします
 ```
 
 詳細な手順（パスキー、チームメンバーの招待、MCP 設定、日々の使い方）は [docs/user/getting-started.md](../user/getting-started.md) をご覧ください。環境変数、データ保持ポリシー、チーム予算、テスト、セルフホスト（`HOSTED=1`）については [docs/OPERATIONS.md](../OPERATIONS.md) を参照してください。
@@ -166,11 +184,11 @@ align on                                     # Anthropic、OpenAI、またはロ
 | `align status` | ペアリング済みワークスペース、有効なフック、レビュー、Teammate Inbox、ローカルサービスの統合読み取り専用サマリー（`--json` 対応） |
 | `align doctor` | ローカル状態ストア、ハーネスフックのプローブ、承認鍵の状態、オプションのオンライン接続性を検証（`--fix`、`--online`） |
 | `align on` | クロス OS 承認（macOS Touch ID または Linux/SSH Ed25519 TTY）、BYOK プロバイダー（Anthropic / OpenAI / ローカル）、ゼロ Docker または密閉コンテナサンドボックス、Teammate Inbox を設定 |
-| `align ask <email> <cwd> <prompt>` | チームメンバーへ墨消し済みのレビューまたは `--change` 編集リクエストを送信、あるいは静止時ゼロバイトの `/app/h/<token>` ハンドオフ招待リンクを発行 |
-| `align sent` | マシン外へ送信された全ペイロードを一覧表示（`align sent --show <sha256>` で正確なバイト列を確認、`align sent --share-card` でソースコードを含まない Markdown PR 安全レシートを出力） |
+| `align ask <email> --files <path> "<summary>"` | チームメンバーへ墨消し済みのレビューまたは `--change` 編集リクエストを送信、あるいは静止時ゼロバイトの `/app/h/<token>` ハンドオフ招待リンクを発行 |
+| `align sent` | マシン外へ送信したレビュー、編集、チームメンバーへのリクエストを一覧表示（`align sent --show <sha256>` で正確なバイト列を確認、`align sent --share-card` でソースコードを含まない Markdown PR 安全レシートを出力）。共有セッションのデータはこの一覧に含まれず、どれを共有しているかは `align sessions` で確認できます |
 | `align undo` | 現在のリポジトリに適用された直近のサンドボックス編集を取り消し |
 | `align inbox` | チームメンバーとの送受信レビュー・編集リクエストを表示（`/app/inbox` と同期） |
-| `align approve <id>` | チームメンバーからのリクエストや保留中のヘッドレス TTY チャレンジを承認（`align decline`、`align withdraw` も利用可能） |
+| `align approve <id>` | チームメンバーからのリクエストを承認（`align decline`、`align withdraw` も利用可能） |
 | `align drafts <person> on` | ワーキングツリーを変更せず、指定メンバーからの編集リクエストを新しいドラフトブランチに反映 |
 | `align permissions` | リポジトリやメンバー単位で保存された権限の一覧表示および取り消し |
 | `align limit <dollars>` | 1 日あたりの利用上限額（米ドル）を設定 |

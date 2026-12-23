@@ -141,7 +141,7 @@ export interface Challenge {
   /** Exact text the helper renders. The decision binds its SHA-256. */
   readonly statement: string;
   readonly statementSha256: string;
-  /** Optional longer text behind the "View exact content" control. Not part of the binding. */
+  /** Optional longer text behind the "View exact content" control. Only a software key's decision binds its SHA-256. */
   readonly detail?: string;
   readonly choices: readonly DecisionChoice[];
 }

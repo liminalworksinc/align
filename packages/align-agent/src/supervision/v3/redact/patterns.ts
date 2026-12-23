@@ -6,7 +6,7 @@ export type RedactionKind =
   | "private_key" | "anthropic_key" | "openai_key" | "github_token" | "gitlab_token" | "aws_access_key"
   | "aws_secret_key" | "google_api_key" | "gcp_service_account_key" | "azure_key" | "slack_token" | "slack_webhook"
   | "stripe_key" | "npm_token" | "pypi_token" | "huggingface_token" | "twilio_key" | "twilio_auth_token"
-  | "sendgrid_key" | "jwt" | "connection_string" | "url_credentials" | "bearer_token" | "basic_auth"
+  | "sendgrid_key" | "vendor_token" | "password_hash" | "jwt" | "connection_string" | "url_credentials" | "bearer_token" | "basic_auth"
   | "assignment" | "email" | "high_entropy" | "fallback";
 
 /** Tie break for equal-length overlapping matches: the more specific detector names the redaction. */
@@ -14,8 +14,8 @@ export const RANK: Readonly<Record<RedactionKind, number>> = Object.freeze({
   private_key: 0, anthropic_key: 1, openai_key: 2, github_token: 3, gitlab_token: 4, aws_access_key: 5,
   aws_secret_key: 6, google_api_key: 7, gcp_service_account_key: 8, azure_key: 9, slack_token: 10, slack_webhook: 11,
   stripe_key: 12, npm_token: 13, pypi_token: 14, huggingface_token: 15, twilio_key: 16, twilio_auth_token: 17,
-  sendgrid_key: 18, jwt: 19, connection_string: 20, url_credentials: 21, bearer_token: 22, basic_auth: 23,
-  assignment: 24, email: 25, high_entropy: 26, fallback: 27,
+  sendgrid_key: 18, vendor_token: 19, password_hash: 20, jwt: 21, connection_string: 22, url_credentials: 23,
+  bearer_token: 24, basic_auth: 25, assignment: 26, email: 27, high_entropy: 28, fallback: 29,
 });
 
 export interface Span { s: number; e: number; kind: RedactionKind | null }
@@ -238,6 +238,18 @@ export const TOKEN_RULES: readonly TokenRule[] = [
     re: /(?<![A-Za-z0-9])(?:SK|AC)[0-9a-fA-F]{32}(?::[0-9a-fA-F]{32})?(?![A-Za-z0-9])/g,
   },
   { kind: "sendgrid_key", hints: ["SG."], re: /(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g },
+  {
+    // Tokens that are a prefix and then hex. The random test leaves 40 and 64 hex characters alone as digests, so
+    // only the prefix says what these are: DigitalOcean, Supabase, Pulumi, SonarQube and Shippo.
+    kind: "vendor_token", hints: ["_v1_", "sbp_", "pul-", "sqp_", "squ_", "sqa_", "shippo_"],
+    re: /(?<![A-Za-z0-9])(?:do[opr]_v1_[0-9a-f]{64}|sbp_(?:oauth_|v0_)?[0-9a-f]{40}|pul-[0-9a-f]{40}|sq[pua]_[0-9a-f]{40}|shippo_(?:live|test)_[0-9a-f]{40})(?![A-Za-z0-9])/g,
+  },
+  { kind: "vendor_token", hints: ["GOCSPX-"], re: /(?<![A-Za-z0-9])GOCSPX-[A-Za-z0-9_-]{24,}/g },
+  {
+    // Password files: `$apr1$` and `$1$` (MD5), `$5$` and `$6$` (SHA-2 crypt), and `{SHA}`.
+    kind: "password_hash", hints: ["$apr1$", "$1$", "$5$", "$6$", "{SHA}"],
+    re: /(?<![A-Za-z0-9])(?:\$(?:apr1|[156])\$(?:rounds=\d{1,9}\$)?[.\/A-Za-z0-9]{1,16}\$[.\/A-Za-z0-9]{22,86}|\{SHA\}[A-Za-z0-9+\/]{27}=)/g,
+  },
   { kind: "jwt", hints: ["eyJ"], re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*/g },
   {
     kind: "bearer_token", hints: ["earer", "EARER"],
@@ -396,8 +408,15 @@ export const DIGEST_WORDS = new Set([
 export const KEY_WORDS = new Set([
   "key", "keys", "secret", "secrets", "hmac", "jwt", "jws", "jwe", "signing", "sign", "cipher", "encrypt", "encryption",
   "decrypt", "decryption", "aes", "salt", "seed", "nonce", "iv", "private", "priv", "passphrase", "password", "token",
-  "mac", "hkdf", "kdf", "pepper", "otp", "totp", "credential", "credentials",
+  "mac", "hkdf", "kdf", "pepper", "otp", "totp", "credential", "credentials", "cred", "creds", "auth", "authenticate",
+  "authorize", "login", "bearer", "signer", "wallet", "mnemonic", "client", "apikey",
 ]);
+/**
+ * A literal decoded into bytes on the spot: `Buffer.from("...", "hex")`, `bytes.fromhex("...")`. A digest is compared
+ * as text; 20 or 32 bytes written out to be decoded are key material, unless a word for a hash stands beside them.
+ */
+export const HEX_DECODER = /(?:\b(?:fromhex|unhexlify|a2b_hex|hexToBytes|hex2bin|hexdec|DecodeString)|(\bBuffer\.from))\(\s{0,4}[bBuU]?["']$/;
+export const HEX_ENCODING_NEXT = /^["']\s{0,2},\s{0,4}["']hex["']/;
 export const WORD_SPLIT = /[^A-Za-z]+|(?<=[a-z])(?=[A-Z])/;
 /**
  * A quoted hash algorithm name such as `"sha256"` in `createHmac("sha256", key)` names the algorithm, not what the next
@@ -429,6 +448,8 @@ export interface KeyInfo {
   readonly codeRoot: boolean;
   /** The name has a dot: a property or a member such as `e.CONNECTION_TOKEN_CHARS`, never an env variable. */
   readonly dotted: boolean;
+  /** The whole name is `pass`, which counts tests as often as it holds a password. The value or its neighbours decide. */
+  readonly bare: boolean;
 }
 
 export const KEY_HINT = /secret|token|pass|pwd|key|auth|cred|dsn|sig/gi;
@@ -487,7 +508,7 @@ function classifyKeyUncached(name: string): KeyInfo | null {
   for (let i = 0; i < words.length; i++) {
     const word = words[i];
     if (EXACT_WORDS.has(word)) { if (i === words.length - 1) at = i; }
-    else if (word === "pass") { if (words.length > 1 && i === words.length - 1) at = i; }
+    else if (word === "pass") { if (i === words.length - 1) at = i; }
     else if ((word === "key" || word === "keys") && i > 0 && KEY_QUALIFIERS.has(words[i - 1])) at = i;
     // Plural "tokens" is nearly always a count (input_tokens, max_tokens) unless a qualifier says otherwise.
     else if (word === "tokens") { if (i > 0 && TOKEN_QUALIFIERS.has(words[i - 1])) at = i; }
@@ -512,7 +533,18 @@ function classifyKeyUncached(name: string): KeyInfo | null {
     workingDirectory: flat === "pwd" || flat === "oldpwd",
     codeRoot: CODE_ROOT.test(name),
     dotted: name.includes("."),
+    bare: words.length === 1 && last === "pass",
   };
+}
+
+/** A user name, a mail host or a login beside `pass`, on its line or the few lines before it. */
+const LOGIN_FIELD = /(?:^|[^A-Za-z])(?:user|users|username|user_name|userName|login|email|smtp|imap|auth|credentials)["']?\s{0,4}[:=]/i;
+
+/** Whether `pass` names a password here: a login field stands near it, or the value looks chosen as one. */
+export function passIsPassword(before: string, value: string): boolean {
+  if (/^\d+$/.test(value) || /\s/.test(value)) return false;
+  if (LOGIN_FIELD.test(before)) return true;
+  return value.length >= 8 && /^[\x21-\x7e]+$/.test(value) && /[A-Za-z]/.test(value) && /\d/.test(value) && (/[^A-Za-z0-9._\/-]/.test(value) || !readsAsWords(value));
 }
 
 export function valueKind(info: KeyInfo, value: string): RedactionKind {

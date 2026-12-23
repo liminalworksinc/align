@@ -4,8 +4,8 @@ import { stmt } from "../db/open.ts";
 // agent prose.
 import type { Db } from "../db/open.ts";
 import { iso, resolveWindow, type ResolvedWindow, type WindowSpec } from "../time.ts";
-import { untrusted } from "../untrusted.ts";
-import { allAttention, BLOCKED_FRESH_MS, blockedFilterSql, detectorConfig, type Attention } from "./detectors.ts";
+import { envelopeResult, untrusted } from "../untrusted.ts";
+import { allAttention, BLOCKED_FRESH_MS, blockedFilterSql, detectorConfig, QUIET_QUESTION_MS, quietQuestion, type Attention } from "./detectors.ts";
 import { filterSql, GROUP_COL, resolveCwd, type Filter, type GroupBy } from "./filter.ts";
 import { splitWindow } from "./rollup.ts";
 import { unclassified } from "./projects.ts";
@@ -81,10 +81,13 @@ const BASIS = "CASE WHEN model = 'antigravity-checkpoint' THEN 'checkpoint' ELSE
 function summarySection(db: Db, win: ResolvedWindow, f: Filter | undefined, now: number) {
   const w = filterSql(f);
   const sess = stmt(db,
-      `SELECT COUNT(*) AS total, SUM(status IN ('active','waiting_for_input','paused')) AS live, SUM(status = 'waiting_for_input') AS waiting, SUM(status = 'paused') AS paused
+      `SELECT COUNT(*) AS total, SUM(status IN ('active','waiting_for_input','paused')) AS live, SUM(status = 'waiting_for_input' AND last_active_at >= ?) AS waiting, SUM(status = 'paused') AS paused
        FROM sessions WHERE last_active_at >= ? AND started_at < ?${w.sql}`,
     )
-    .get(win.from, win.to, ...w.args) as any;
+    .get(now - QUIET_QUESTION_MS, win.from, win.to, ...w.args) as any;
+  // Questions too old to count as waiting are counted here instead, whatever the window.
+  const quiet = quietQuestion(now);
+  const unanswered = (stmt(db, `SELECT COUNT(*) AS n FROM escalations WHERE status = 'open' AND ${quiet.sql}${w.sql}`).get(...quiet.args, ...w.args) as { n: number }).n;
   // Blocked Claude Code sessions (agent_blocked) wait on a person whatever the window: a job blocked for a week has
   // logged nothing in the last 2 hours. Counted apart from the window's sessions: waiting_for_input takes those that ask
   // something of the person; blocked_limited (a usage or rate limit) and blocked_unstated are reported beside it.
@@ -144,7 +147,7 @@ function summarySection(db: Db, win: ResolvedWindow, f: Filter | undefined, now:
     }
   }
   return {
-    sessions: { total: sess.total ?? 0, live: sess.live ?? 0, waiting_for_input: (sess.waiting ?? 0) + (blocked.asking ?? 0), blocked: blocked.n ?? 0, blocked_limited: blocked.limited ?? 0, blocked_unstated: (blocked.n ?? 0) - (blocked.asking ?? 0) - (blocked.limited ?? 0), paused: sess.paused ?? 0, by_harness: Object.fromEntries(byHarness.map((r) => [r.harness, r.n])) },
+    sessions: { total: sess.total ?? 0, live: sess.live ?? 0, waiting_for_input: (sess.waiting ?? 0) + (blocked.asking ?? 0), blocked: blocked.n ?? 0, blocked_limited: blocked.limited ?? 0, blocked_unstated: (blocked.n ?? 0) - (blocked.asking ?? 0) - (blocked.limited ?? 0), paused: sess.paused ?? 0, ...(unanswered ? { unanswered_quiet: unanswered } : {}), by_harness: Object.fromEntries(byHarness.map((r) => [r.harness, r.n])) },
     exec_events: events,
     exec_spans: spans.n ?? 0,
     spend,
@@ -469,7 +472,7 @@ const EMPTY_LISTS = ["top_edited_files", "recent_spans", "guardrails", "steering
 function omitEmpty(list: any[] | undefined): boolean {
   let changed = false;
   for (const x of list ?? []) {
-    if (x.label != null && x.label === x.id) delete x.label, (changed = true);
+    if (x.label != null && (x.label === x.id || x.label === untrusted("label", String(x.id)))) delete x.label, (changed = true);
     for (const k of EMPTY_LISTS) if (Array.isArray(x[k]) && !x[k].length) delete x[k], (changed = true);
     for (const [k, v] of Object.entries(x.actual_work ?? {})) if (v === 0) delete x.actual_work[k], (changed = true);
   }
@@ -648,5 +651,6 @@ export function brief(db: Db, input: BriefInput = {}, now = Date.now()): Record<
   }
   if (include.has("steering_changes")) out.steering_changes = steeringChanges(db, win, f);
   if (include.has("pending_deliveries")) out.pending_deliveries = pendingDeliveries(db, f);
-  return fitBudget(out);
+  // Before the budget, so the envelopes count toward it.
+  return fitBudget(envelopeResult(out));
 }

@@ -221,6 +221,10 @@ test("the commands that widen what Align may do are left to the person, and the 
     ["npx align v3 on", "align v3 on"],
     ["true; align v3 approve rq_synthetic | cat", "align v3 approve"],
     ["echo \"$(align v3 resume)\"", "align v3 resume"],
+    ["align approve ap_0123456789ab", "align approve"],
+    // A program that gives a command a terminal of its own does not make it a person's.
+    ["script -qc \"align approve ap_0123456789ab\" /dev/null", "align approve"],
+    ["script -q /dev/null align approve ap_0123456789ab", "align approve"],
   ];
   for (const [command, name] of own) assert.equal(ownCommand(command), name, command);
   const passes = [

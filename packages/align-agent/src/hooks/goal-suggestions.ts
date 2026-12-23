@@ -5,6 +5,7 @@ import { readJson, writeJsonAtomic } from "../shared/fsx.ts";
 import { invalidatePastOffer, setSuggestionsQuiet, suggestionsQuiet, type GoalSuggestion, type SuggestionReply, type SuggestionStage } from "../shared/goal-suggestions.ts";
 import { layout, spoolWrite } from "../shared/layout.ts";
 import type { FeedFile } from "../shared/types.ts";
+import { whenTold } from "./delivery.ts";
 
 function available(home: string, lid: string, stage: SuggestionStage, feed: FeedFile | null, binding: string | null, suggestion = readJson<GoalSuggestion>(layout.suggestion(home, lid))) {
   if (readJson<{ signed_out?: boolean }>(layout.me(home))?.signed_out || !suggestion || !feed || suggestion.stage !== stage || suggestion.binding !== binding || suggestion.workspace !== feed.workspace_id
@@ -27,11 +28,7 @@ export function takeGoalSuggestion(home: string, lid: string, cwd: string | null
   if (!cwd || saved?.stage !== stage || readJson(layout.suggestionSeen(home, lid, stage))) return null;
   const current = available(home, lid, stage, getFeed(), binding, saved);
   if (!current || current.suggestion.folder !== path.resolve(cwd)) return null;
-  try {
-    fs.writeFileSync(layout.suggestionSeen(home, lid, stage), "true", { flag: "wx", mode: 0o600 });
-  } catch {
-    return null;
-  }
+  whenTold(() => fs.writeFileSync(layout.suggestionSeen(home, lid, stage), "true", { flag: "wx", mode: 0o600 }));
   const names = current.goals.map(({ title }) => `"${clean(title, 100)}"`).join(" or ");
   const how = stage === "move" ? "`::align bind <goal>` to preview changing the goal" : current.goals.length === 1 ? "`::align share` to preview sharing" : "`::align share <goal>` to pick one";
   return `Align: this session looks like work toward ${names}. Type ${how}, \`::align not this\` if the goal is wrong, \`::align dismiss\` to skip, or \`::align quiet\` to stop suggestions in this folder.`;

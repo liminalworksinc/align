@@ -74,7 +74,7 @@ Coding agent chạy rất nhanh, nhưng kế hoạch thay đổi còn nhanh hơn
 <table>
   <tr>
     <td><b>Mục tiêu có phiên bản &amp; đề xuất</b></td>
-    <td>Định nghĩa mục tiêu công ty và nhóm với người phụ trách, thước đo và giới hạn rõ ràng (<code>must</code>, <code>must not</code>, <code>out of scope</code>). Bất kỳ ai cũng có thể đề xuất thay đổi tại <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>), chỉ nhóm phê duyệt mới có quyền quyết định (HTTP 403 cho mọi người khác), và <b>phê duyệt không đồng nghĩa với phát hành</b>: các phiên đang kết nối giữ nguyên phiên bản hiện tại cho đến khi người phê duyệt phát hành bản cập nhật.</td>
+    <td>Định nghĩa mục tiêu công ty và nhóm với người phụ trách, thước đo và giới hạn rõ ràng (<code>must</code>, <code>must not</code>, <code>out of scope</code>). Bất kỳ ai cũng có thể đề xuất thay đổi tại <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>), chỉ nhóm phê duyệt mới có quyền quyết định (HTTP 403 cho mọi người khác), và <b>phê duyệt không đồng nghĩa với phát hành</b>: các phiên đang kết nối giữ nguyên phiên bản hiện tại cho đến khi người phê duyệt phát hành bản cập nhật. Chủ sở hữu mục tiêu cũng có thể lưu trực tiếp một phiên bản mới mà không cần đề xuất; các phiên của mục tiêu nhận được ở lượt kế tiếp.</td>
   </tr>
   <tr>
     <td><b>Hook trực tiếp trên 5 coding harness</b></td>
@@ -98,7 +98,7 @@ Coding agent chạy rất nhanh, nhưng kế hoạch thay đổi còn nhanh hơn
   </tr>
   <tr>
     <td><b>Ưu tiên cục bộ &amp; trang tin cậy tích hợp sẵn</b></td>
-    <td>Chạy cục bộ tại <code>127.0.0.1:3100</code> chỉ với một tệp SQLite duy nhất và không cần dịch vụ bên ngoài (Teammate Inbox bật sẵn ngay từ đầu), hoặc tự lưu trữ ở chế độ hosted (<code>HOSTED=1</code>) với Turnstile, passkey, Google/GitHub OAuth, mã email, lưu giữ dữ liệu tự động và các trang <code>/privacy</code>, <code>/trust</code> trực tiếp dựng từ <code>docs/trust/</code>.</td>
+    <td>Chạy cục bộ tại <code>127.0.0.1:3100</code> chỉ với một tệp SQLite duy nhất và không cần tài khoản hay cơ sở dữ liệu bên ngoài (Teammate Inbox bật sẵn ngay từ đầu), hoặc tự lưu trữ ở chế độ hosted (<code>HOSTED=1</code>) với Turnstile, passkey, Google/GitHub OAuth, mã email, lưu giữ dữ liệu tự động và các trang <code>/privacy</code>, <code>/trust</code> trực tiếp dựng từ <code>docs/trust/</code>.</td>
   </tr>
 </table>
 
@@ -120,7 +120,7 @@ flowchart LR
 ```
 
 1. **Con người quyết định trên ứng dụng web.** Mục tiêu mang các phiên bản bất biến, thước đo, giới hạn và tỷ trọng mục tiêu. Người phê duyệt quyết định các đề xuất và chọn thời điểm phát hành tới các phiên đang chạy.
-2. **Hook cục bộ giữ các phiên luôn đồng bộ.** Hook ngoại tuyến trên Claude Code, Codex, Antigravity, Cursor và Gemini CLI chỉ đọc tệp cục bộ (không bao giờ gọi mạng), kết thúc trong vòng 300 ms và kích hoạt một lượt `align sync` ngắn ở chế độ nền. Chốt dừng và trạng thái tạm giữ mục tiêu có hiệu lực fail-closed ngay lập tức.
+2. **Hook cục bộ giữ các phiên luôn đồng bộ.** Hook ngoại tuyến trên Claude Code, Codex, Antigravity, Cursor và Gemini CLI chỉ đọc tệp cục bộ (không bao giờ gọi mạng), kết thúc trong vòng 300 ms và kích hoạt một lượt `align sync` ngắn ở chế độ nền. Lệnh dừng và trạng thái tạm giữ mục tiêu chặn theo kiểu fail-closed ngay khi một lần đồng bộ đưa chúng về máy; lệnh gọi công cụ ngay trước đó vẫn chạy.
 3. **Các hành động cục bộ nhạy cảm luôn có cổng kiểm soát.** Review BYOK trực tiếp (Anthropic, OpenAI hoặc endpoint cục bộ), chỉnh sửa sandbox không cần Docker hoặc trong container cô lập, cùng các lượt chuyển giao đồng đội `/app/h/<token>` đều yêu cầu con người phê duyệt (macOS Touch ID hoặc Linux/SSH Ed25519 TTY; passkey WebAuthn dùng cho đăng nhập trình duyệt), lưu đầy đủ biên nhận cục bộ (`align sent --share-card`) và hoàn tác gọn gàng.
 
 ---
@@ -128,11 +128,17 @@ flowchart LR
 <a id="quick-start"></a>
 ## Bắt đầu nhanh
 
-Yêu cầu **Node.js 24 trở lên**. Cài đặt `align` CLI bằng một dòng lệnh, sau đó khởi chạy Align cục bộ trong 30 giây mà không cần tài khoản bên ngoài:
+Yêu cầu **Node.js 24 trở lên** và git. Mọi thứ chạy trên máy của bạn và không cần tài khoản bên ngoài. Lần chạy đầu tải các gói và mất vài phút. Trình cài đặt lấy phiên bản phát hành mới nhất, được xác minh bằng mã commit; chạy lại để cập nhật.
 
 ```sh
-# Cài đặt nhanh align CLI bằng một dòng lệnh (macOS / Linux, Node.js 24+)
+# macOS hoặc Linux: align CLI và ứng dụng web cục bộ, trong ~/.align-app
 curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
+# Hoặc trên macOS: CLI từ Homebrew, sau đó chỉ ứng dụng web
+brew install liminalworksinc/tap/align
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --app-only
 ```
 
 ```sh
@@ -145,12 +151,24 @@ npm run quickstart    # cài đặt gói phụ thuộc, khởi chạy Align và 
 Trong lần khởi chạy đầu tiên, Align phục vụ bản xem trước công khai có tương tác tại `/` (không cần đăng nhập), tạo một tài khoản **Local owner** (`owner@align.localhost`) và in liên kết đăng nhập dùng một lần ra terminal (đồng thời lưu tại `data/v2/sign-in.txt`). Mở liên kết này để tạo workspace hoặc khám phá workspace mẫu **Northstar** có sẵn.
 
 ```sh
-# 2. Ghép nối align CLI với máy chủ cục bộ của bạn
+# 2. Trong một terminal khác, ghép nối align CLI với máy chủ cục bộ
 align login --server http://127.0.0.1:3100   # phê duyệt mã tại /app/device
 align install                                # cài đặt hook cho các harness được phát hiện (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 
-# 3. Bật review BYOK, sandbox không cần Docker, phê duyệt đa hệ điều hành và Teammate Inbox
-align on                                     # hỗ trợ Anthropic, OpenAI hoặc endpoint tương thích OpenAI cục bộ
+# 3. Chia sẻ các phiên mới của một thư mục cho một mục tiêu. Trước đó, không có gì tới agent và không có dữ liệu phiên nào được gửi đi
+cd ~/your-project
+align goals                                  # các mục tiêu bạn có thể chọn
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # in ra những gì sẽ được gửi
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # bật chia sẻ
+```
+
+Bây giờ hãy mở một phiên Claude Code hoặc Codex mới trong thư mục đó: phiên bắt đầu với mục tiêu, các thước đo và giới hạn của nó. Trong Codex, trước tiên hãy mở `/hooks` và tin cậy các hook của Align.
+
+```sh
+# 4. Tùy chọn: review bằng mô hình, chỉnh sửa trong sandbox, phê duyệt và Teammate Inbox. Sẽ hỏi khóa API của nhà cung cấp
+align on --provider anthropic                # hoặc openai (mặc định), hoặc openai-compatible kèm --base-url và --model
+                                             # trên Linux, thêm --allow-software-key
+align supervise up                           # dịch vụ mà các review đó và hộp thư dùng; hãy để nó chạy
 ```
 
 Để xem hướng dẫn đầy đủ (passkey, mời đồng đội, thiết lập MCP và sử dụng hằng ngày), hãy đọc [docs/user/getting-started.md](../user/getting-started.md). Về biến môi trường, chính sách lưu giữ, ngân sách nhóm, kiểm thử và tự lưu trữ (`HOSTED=1`), hãy xem [docs/OPERATIONS.md](../OPERATIONS.md).
@@ -166,11 +184,11 @@ Các lệnh cấp cao nhất cho điều phối cục bộ, quyền riêng tư, 
 | `align status` | Tóm tắt chỉ đọc thống nhất trên các workspace đã ghép nối, hook đang hoạt động, lượt review, Teammate Inbox và dịch vụ cục bộ (hỗ trợ `--json`) |
 | `align doctor` | Kiểm tra kho trạng thái cục bộ, đầu dò hook của harness, trạng thái khóa phê duyệt và kết nối trực tuyến tùy chọn (`--fix`, `--online`) |
 | `align on` | Cấu hình phê duyệt đa hệ điều hành (macOS Touch ID hoặc Linux/SSH Ed25519 TTY), nhà cung cấp BYOK (Anthropic / OpenAI / cục bộ), sandbox không cần Docker hoặc container cô lập và Teammate Inbox |
-| `align ask <email> <cwd> <prompt>` | Gửi yêu cầu review đã ẩn thông tin nhạy cảm hoặc yêu cầu `--change` tới đồng đội, hoặc tạo liên kết mời chuyển giao không lưu mã nguồn `/app/h/<token>` |
-| `align sent` | Liệt kê mọi payload đã gửi khỏi máy của bạn (`align sent --show <sha256>` in chính xác từng byte; `align sent --share-card` in biên nhận an toàn Markdown PR không chứa mã nguồn) |
+| `align ask <email> --files <path> "<summary>"` | Gửi yêu cầu review đã ẩn thông tin nhạy cảm hoặc yêu cầu `--change` tới đồng đội, hoặc tạo liên kết mời chuyển giao không lưu mã nguồn `/app/h/<token>` |
+| `align sent` | Liệt kê các review, chỉnh sửa và yêu cầu tới đồng đội đã gửi khỏi máy của bạn (`align sent --show <sha256>` in chính xác từng byte; `align sent --share-card` in biên nhận an toàn Markdown PR không chứa mã nguồn). Dữ liệu của các phiên được chia sẻ không nằm trong danh sách này: `align sessions` cho biết phiên nào đang chia sẻ |
 | `align undo` | Đảo ngược chỉnh sửa sandbox gần nhất đã áp dụng trong kho lưu trữ hiện tại |
 | `align inbox` | Xem các review mã và yêu cầu chỉnh sửa gửi đến và gửi đi của đồng đội (đồng bộ với `/app/inbox`) |
-| `align approve <id>` | Phê duyệt yêu cầu từ đồng đội hoặc thử thách TTY không giao diện đang chờ (xem thêm `align decline`, `align withdraw`) |
+| `align approve <id>` | Phê duyệt yêu cầu từ đồng đội (xem thêm `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Đưa các yêu cầu chỉnh sửa gửi đến từ một đồng đội vào nhánh nháp mới mà không chạm vào tệp đang làm việc của bạn |
 | `align permissions` | Liệt kê hoặc thu hồi các quyền đã lưu cho một kho lưu trữ hoặc đồng đội |
 | `align limit <dollars>` | Đặt hạn mức chi tiêu hằng ngày theo USD |

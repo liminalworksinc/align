@@ -61,8 +61,8 @@ the [subprocessor list](subprocessors.md), the [retention schedule](../RETENTION
 | --- | --- | --- | --- |
 | 29 | Are requests protected against cross-site request forgery? | Yes | Cookie-authenticated writes must carry the server's exact `Origin`; cookies are `SameSite=Lax`. |
 | 30 | Is there rate limiting and abuse protection? | Yes | Durable limits on sign-in codes, limits on creation, invites and pairing, caps, a disposable-domain block, and Cloudflare Turnstile when enabled. |
-| 31 | Are dependencies locked and tracked? | Partial | `package-lock.json`, with the sign-in library pinned exactly; no automated dependency scanning yet. |
-| 32 | Is code tested before release? | Yes | Integration tests start real servers and cover sign-in, authorization, the hosted edge, connected apps, budgets, and Teammate Inbox; GitHub Actions (`app-tests.yml`) runs the full suite on every pull request and push to `main`. |
+| 31 | Are dependencies locked and tracked? | Partial | `package-lock.json`, with the sign-in library pinned exactly. Dependabot opens weekly update pull requests for npm packages, GitHub Actions and the base image. Known-vulnerability alerts are not turned on. |
+| 32 | Is code tested before release? | Yes | Integration tests start real servers and cover sign-in, authorization, the hosted edge, connected apps, budgets, and Teammate Inbox. GitHub Actions (`app-tests.yml`) runs them on every pull request and push to `main`. Not run there: the sealed container tests of local review, and tests against real model providers. |
 | 33 | Is the access of connected AI apps limited? | Yes | Read one workspace, as the person who connected them, through nine read-only tools. With the separate `changes:evidence` scope an app may also add agent-reported evidence links. |
 | 34 | Are AI-agent prompt-injection risks addressed? | Partial | Text written by people is marked untrusted for AI apps; Align sends agents only facts and an enforced stop, and never wakes an idle agent. |
 
@@ -71,10 +71,10 @@ the [subprocessor list](subprocessors.md), the [retention schedule](../RETENTION
 | # | Question | Answer | Detail |
 | --- | --- | --- | --- |
 | 35 | Are security events logged? | Yes | A per-workspace audit log (who, what, when), kept 1 year and readable by owners; it records approvals made without evidence. |
-| 36 | Do logs avoid personal and secret data? | Yes | When hosted, the server logs no request body, path, address, email or code. |
+| 36 | Do logs avoid personal and secret data? | Yes | When hosted, the server logs no request body, address, email or code. An unexpected error logs its name and code, the route's shape without its ids, and the built file and line, never its message. |
 | 37 | Are there backups? | Yes | Daily Fly.io volume snapshots, kept 7 days. No off-site backups. |
-| 38 | Is there high availability or a disaster recovery plan? | No | One machine in one region, no standby; recovery is a restore from the latest snapshot. |
-| 39 | Is there monitoring and alerting? | Partial | Fly checks the server's health every 30 seconds. No alerting on top of it yet. |
+| 38 | Is there high availability or a disaster recovery plan? | No | One machine in one region, no standby; recovery is a restore from the latest snapshot, with written steps that have not been rehearsed yet. |
+| 39 | Is there monitoring and alerting? | Partial | Fly checks the server's health, including that its database can be written, every 30 seconds. No alerting on top of it yet. |
 
 ## Incidents, vendors and privacy
 
@@ -82,6 +82,6 @@ the [subprocessor list](subprocessors.md), the [retention schedule](../RETENTION
 | --- | --- | --- | --- |
 | 40 | Do you notify customers of a personal data breach? | Yes | Within 72 hours of becoming aware, under the DPA. No written incident runbook yet. |
 | 41 | Do you publish your subprocessors and give notice of changes? | Yes | [Subprocessors](subprocessors.md); 30 days' notice with a right to object. |
-| 42 | Do you offer a DPA with Standard Contractual Clauses? | Yes | The Common Paper DPA with the 2021 EU SCCs and the UK Addendum. [DPA note](dpa.md). |
+| 42 | Do you offer a DPA with Standard Contractual Clauses? | Not yet | A draft is prepared and is not yet offered for signature: the Common Paper DPA with the 2021 EU SCCs and the UK Addendum. [DPA note](dpa.md). |
 | 43 | Do you use third-party analytics or advertising trackers? | No | Product events are content-free and kept in Align's own database for 13 months, for the operator only. |
 | 44 | Can the product run without sending data to you? | Yes | Local mode runs the Align server on the person's machine. A separately enabled decision check can send the final reply to the configured service. |

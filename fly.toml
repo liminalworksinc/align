@@ -1,4 +1,5 @@
-# Align hosted mode (HOSTED=1); deploy steps and Phase A Cloud runbook in docs/HOSTING.md. Secrets (ALIGN_SECRET,
+# Align hosted mode (HOSTED=1); deploy steps, rollback and the Phase A Cloud runbook in docs/HOSTING.md. Deploy with
+# --build-arg ALIGN_BUILD_COMMIT=$(git rev-parse HEAD), so /api/v2/health names the commit. Secrets (ALIGN_SECRET,
 # BETTER_AUTH_SECRET, ALIGN_EMAIL_API_KEY, ALIGN_TURNSTILE_SECRET_KEY, Google/GitHub OAuth clients) are set with
 # fly secrets, never here.
 # One machine only: most limits are in process memory and the volume attaches to a single machine (docs/HOSTING.md).
@@ -11,7 +12,7 @@ primary_region = "sjc"
 [env]
   HOSTED = "1"
   ALIGN_DATA_DIR = "/data"
-  # For production Align Cloud, update app, ALIGN_HOSTS, ALIGN_PUBLIC_ORIGIN, and health-check Host together (e.g. app.align.dev).
+  # For production Align Cloud, update app, ALIGN_HOSTS, ALIGN_PUBLIC_ORIGIN, and the Host of both health checks together (e.g. app.align.dev).
   ALIGN_HOSTS = "align-pg-draft.fly.dev"
   ALIGN_PUBLIC_ORIGIN = "https://align-pg-draft.fly.dev"
   # Sign-in codes by email (all three settings, or none and a Google or GitHub client; the key is a secret).
@@ -52,13 +53,31 @@ primary_region = "sjc"
   # The health check comes from inside Fly's network, so it sends what Fly's edge would: the allowlisted Host,
   # forwarded https and a Fly-Client-IP. Without them proxy.ts answers 421 or 403 and the check would fail. It calls
   # /api/v2/health, which no sign-in rate limit counts (get-session, the earlier path, refused every 101st check).
+  # Fly sends no requests to a machine whose check here fails, so ?for=routing leaves out the write test: with a full
+  # disk people can still read. [checks.database] below reports that.
   [[http_service.checks]]
     grace_period = "20s"
     interval = "30s"
     timeout = "5s"
     method = "GET"
-    path = "/api/v2/health"
+    path = "/api/v2/health?for=routing"
     [http_service.checks.headers]
+      Host = "align-pg-draft.fly.dev"
+      X-Forwarded-Proto = "https"
+      Fly-Client-IP = "fly-health-check"
+
+# Can the database be written? A top-level check never changes routing; it shows as failing in `fly checks list`
+# (docs/HOSTING.md). Nothing alerts anyone yet.
+[checks]
+  [checks.database]
+    type = "http"
+    port = 8080
+    grace_period = "20s"
+    interval = "30s"
+    timeout = "5s"
+    method = "GET"
+    path = "/api/v2/health"
+    [checks.database.headers]
       Host = "align-pg-draft.fly.dev"
       X-Forwarded-Proto = "https"
       Fly-Client-IP = "fly-health-check"

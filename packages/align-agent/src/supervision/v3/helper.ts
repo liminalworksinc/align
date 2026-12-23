@@ -22,6 +22,8 @@ export interface SwiftHelperOptions { readonly binary: string; readonly keyPath:
 export interface DecisionPayloadV2 extends Omit<DecisionPayload, "v"> {
   readonly v: 2;
   readonly assurance: ApprovalAssurance;
+  /** SHA-256 of the exact content that came with the statement. A software key always names it when there was any. */
+  readonly detail_sha256?: string;
 }
 export type VerifiedDecisionPayload = DecisionPayload | DecisionPayloadV2;
 
@@ -164,7 +166,9 @@ function asDecisionPayload(value: unknown): VerifiedDecisionPayload | null {
   if (version !== 1 && version !== 2) return null;
   const expectedFields = version === 1 ? PAYLOAD_FIELDS_V1 : PAYLOAD_FIELDS_V2;
   const keys = Object.keys(value);
-  if (keys.length !== expectedFields.length || !expectedFields.every(key => Object.hasOwn(value, key))) return null;
+  // Only a v: 2 payload may also name the longer text that was available with the statement.
+  const hasDetail = version === 2 && Object.hasOwn(value, "detail_sha256");
+  if (keys.length !== expectedFields.length + (hasDetail ? 1 : 0) || !expectedFields.every(key => Object.hasOwn(value, key))) return null;
   if (typeof p.kind !== "string" || !(DECISION_KINDS as readonly string[]).includes(p.kind)) return null;
   if (typeof p.decision !== "string" || !(DECISION_CHOICES as readonly string[]).includes(p.decision)) return null;
   if (typeof p.challenge_id !== "string" || !p.challenge_id || typeof p.nonce !== "string" || !p.nonce) return null;
@@ -180,10 +184,12 @@ function asDecisionPayload(value: unknown): VerifiedDecisionPayload | null {
     });
   }
   if (!isApprovalAssurance(p.assurance)) return null;
+  if (hasDetail && (typeof p.detail_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(p.detail_sha256))) return null;
   return Object.freeze({
     v: 2, kind: p.kind as DecisionKind, challenge_id: p.challenge_id, nonce: p.nonce, statement_sha256: p.statement_sha256,
     decision: p.decision as DecisionChoice, device_id: p.device_id, policy_rev: p.policy_rev, decided_at: p.decided_at,
     helper_version: p.helper_version, assurance: p.assurance,
+    ...(hasDetail ? { detail_sha256: p.detail_sha256 as string } : {}),
   });
 }
 

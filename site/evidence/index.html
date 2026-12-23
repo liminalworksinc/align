@@ -199,19 +199,19 @@ section.first .legend { margin-top:.6rem; }
 </section>
 
 <section>
-  <div class="top" style="justify-content:flex-end"><div class="tags"><span>From the public demo · fictional sample company</span><span>agent v0.3.0 · open source</span></div></div>
+  <div class="top" style="justify-content:flex-end"><div class="tags"><span>From the public demo · fictional sample company</span><span>open source</span></div></div>
   <h1 style="font-size:3.4rem">Before the work: <em>a person approves the plan.</em></h1>
   <div class="ctl">
     <div class="card">
       <div class="k">Security team goal</div><h4>Pass the security review</h4>
-      <span class="chip">Enforced: PreToolUse hook</span><span class="chip">Pending approval</span>
+      <span class="chip">Given to the agent as context</span><span class="chip">Pending approval</span>
       <div class="diff"><div><span>Open high-severity findings</span><span>0</span></div><div><span>Review signed off</span><span>end of quarter</span></div><div class="add"><span>+ Pen test window booked</span><span>before launch</span></div><div class="not"><span>MUST NOT: push the pen-test window past May</span></div></div>
       <span class="btn pri">Approve proposal</span><span class="btn sec">Request changes</span>
     </div>
     <div class="card">
-      <div class="k">After approval · illustrative monitor · Claude Code hook</div><h4>Hooks enforce the configured limits</h4>
+      <div class="k">After approval · illustrative monitor · Claude Code hook</div><h4>Hooks deliver the plan and enforce holds</h4>
       <div class="mon">$ PreToolUse check · offline 24 ms<br>Active plan: Pass the security review (v1)<br><span class="lim">Limit: push the pen-test window past May</span><br><span class="ok">Status: allow · no unlaunched changes injected</span><br>Delivery: received (v1) · 0 prompts proxied</div>
-      <p style="color:var(--dim);font-size:.95rem;margin:.9rem 0 0">Supported hooks enforce the limits a person configured. They do not prove an agent fulfilled the plan; that is what the evidence is for. In this local-hook setup, prompts and model traffic go directly from the developer's machine to their model provider. Optional sharing features add other data flows.</p>
+      <p style="color:var(--dim);font-size:.95rem;margin:.9rem 0 0">Supported hooks give the agent the approved plan and its limits, and block tools while a goal is on hold or stopped. They do not block a tool call for breaking a goal's limit, and they do not prove an agent fulfilled the plan; that is what the evidence is for. In this local-hook setup, prompts and model traffic go directly from the developer's machine to their model provider. Optional sharing features add other data flows.</p>
     </div>
   </div>
   <div class="hand">
@@ -225,7 +225,7 @@ section.first .legend { margin-top:.6rem; }
   <div class="loop">
     <div class="st"><div class="k">01</div><b>Evidence</b><p>Supported reads, edits and commands, in order, with recorded status and exit code where available. Missing evidence stays visibly missing; it is not proof an action never happened.</p><span class="pill">Works today</span></div>
     <div class="arr">&rarr;</div>
-    <div class="st"><div class="k">02</div><b>Human judgment</b><p>A person reads the evidence and names the pattern: &ldquo;edited before inspecting, no test.&rdquo; They can already approve a limit and have hooks hold agents to it.</p><span class="pill">Approve + enforce today</span></div>
+    <div class="st"><div class="k">02</div><b>Human judgment</b><p>A person reads the evidence and names the pattern: &ldquo;edited before inspecting, no test.&rdquo; They can already approve a limit, have hooks give it to every connected agent, and put the goal on hold.</p><span class="pill">Approve + hold today</span></div>
     <div class="arr">&rarr;</div>
     <div class="st next"><div class="k">03</div><b>Reusable intervention</b><p>Align proposes the rule from the observed pattern. A person approves it. It applies to every future session.</p><span class="pill p">Roadmap · not built</span></div>
   </div>
@@ -250,9 +250,9 @@ section.first .legend { margin-top:.6rem; }
     <div class="card">
       <div class="k">What you get</div><h4>Today, and next</h4>
       <p style="margin:.2rem 0 .7rem"><span class="pill">Works today</span></p>
-      <p style="color:var(--dim);font-size:1rem;margin:0 0 1rem">A local execution ledger and session briefs. Versioned goals a person approves. Opt-in hooks that hold agents to the limits you set. Nothing proxies your prompts.</p>
+      <p style="color:var(--dim);font-size:1rem;margin:0 0 1rem">A local execution ledger and session briefs. Versioned goals a person approves. Opt-in hooks that give agents the approved goal and its limits, and block tools while a goal is on hold. <code>align audit</code>, which reads your own recent sessions and returns one change to try. Nothing proxies your prompts.</p>
       <p style="margin:.2rem 0 .7rem"><span class="pill p">In build · not released</span></p>
-      <p style="color:var(--dim);font-size:1rem;margin:0">An audit that reads your recent agent runs against a goal you state and returns one change to try. Align proposing a reusable rule from the patterns it observes.</p>
+      <p style="color:var(--dim);font-size:1rem;margin:0">An audit that reads those runs against a goal you state. Align proposing a reusable rule from the patterns it observes.</p>
     </div>
   </div>
   <div class="fine" style="text-align:center"><b>Align</b> is open source, by Liminal. Everything on these screens except the roadmap items runs locally on your machine.</div>

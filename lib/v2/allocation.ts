@@ -28,8 +28,8 @@ interface GoalAgg {
 /** Fresh tokens, list price, unpriced requests and sessions per goal (null: no goal) in [from, to). */
 function sums(wsId: string, from: string | null, to: string | null): GoalAgg[] {
   const live = all<GoalAgg>(
-    `SELECT e.goal_id, SUM(${freshTokensSql("u.")}) AS fresh,
-            COALESCE(SUM(u.est_list_usd_micros), 0) AS est,
+    `SELECT e.goal_id, TOTAL(${freshTokensSql("u.")}) AS fresh,
+            TOTAL(u.est_list_usd_micros) AS est,
             SUM(CASE WHEN u.est_list_usd_micros IS NULL THEN 1 ELSE 0 END) AS unpriced, COUNT(DISTINCT u.session_key) AS sessions
      FROM v2_usage u
      JOIN v2_epochs e ON e.ws_id = u.ws_id AND e.session_key = u.session_key AND e.epoch_id = u.epoch_id
@@ -42,7 +42,7 @@ function sums(wsId: string, from: string | null, to: string | null): GoalAgg[] {
     to,
   );
   const rolled = all<GoalAgg>(
-    `SELECT NULLIF(goal_id, '') AS goal_id, SUM(${freshTokensSql()}) AS fresh, SUM(est_list_usd_micros) AS est, SUM(unpriced_requests) AS unpriced, 0 AS sessions
+    `SELECT NULLIF(goal_id, '') AS goal_id, TOTAL(${freshTokensSql()}) AS fresh, TOTAL(est_list_usd_micros) AS est, SUM(unpriced_requests) AS unpriced, 0 AS sessions
      FROM v2_spend_rollups
      WHERE ws_id = ? AND (? IS NULL OR day || 'T00:00:00.000Z' >= ?) AND (? IS NULL OR day || 'T00:00:00.000Z' < ?)
      GROUP BY goal_id`,

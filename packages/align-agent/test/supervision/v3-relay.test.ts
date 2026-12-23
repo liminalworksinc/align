@@ -266,8 +266,11 @@ test("Allow once covers one request on each side", async () => {
   assert.equal(await refused(w, Promise.resolve().then(() => readRequest(w.bo.relay, BO, waiting.request_id))), "relay_refused");
 
   w.bo.s.helper.script("cancel");
-  await approve(w.bo.relay, waiting.request_id);
-  assert.equal(w.server.handoffs[1].state, "denied", "Deny in the window declines that request");
+  const left = await approve(w.bo.relay, waiting.request_id);
+  assert.equal(left.state, "waiting", "a cancelled window answers nothing");
+  assert.equal(w.server.handoffs[1].state, "pending_consent", "and the server still has the request open");
+  await decline(w.bo.relay, waiting.request_id);
+  assert.equal(w.server.handoffs[1].state, "denied", "only an explicit decline declines it");
   assert.equal(inbox(w.bo.relay).find(e => e.request_id === waiting.request_id)!.state, "denied");
   await pollOnce(w.ann.relay);
   assert.match(outbox(w.ann.relay)[0].note, /declined/);

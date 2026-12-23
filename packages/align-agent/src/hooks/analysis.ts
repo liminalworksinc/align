@@ -5,6 +5,7 @@ import { readJson, writeJsonAtomic } from "../shared/fsx.ts";
 import { clean, LIMIT_WORDS } from "../shared/envelope.ts";
 import { EVIDENCE_WORDS, type AnalysisNotice, type AnalysisTurn } from "../shared/analysis.ts";
 import type { Harness, InjectedState } from "../shared/types.ts";
+import { whenTold } from "./delivery.ts";
 
 type LastNotice = { id: string; root: string; version: number; limit: string; digest: string }[];
 
@@ -82,13 +83,15 @@ export function takeAnalysisNotice(home: string, lid: string, inj: InjectedState
   }
   const selected = [...named.values()];
   const last: LastNotice = selected.flatMap((group) => group.map((f) => ({ id: f.id, root: f.root, version: f.version, limit: f.limit.id, digest: f.digest })));
-  rememberNotice(home, lid, last);
   for (const group of selected) {
     const id = group[0].limit.id;
     counts[id] = (counts[id] ?? 0) + 1;
     for (const finding of group) seen.add(`${id}:${finding.repeat ?? finding.digest}`);
   }
-  writeJsonAtomic(layout.analysisSeen(home, lid), { seen: [...seen], count: counts });
+  whenTold(() => {
+    rememberNotice(home, lid, last);
+    writeJsonAtomic(layout.analysisSeen(home, lid), { seen: [...seen], count: counts });
+  });
   const detail = selected.map((group) => {
     const { limit } = group[0];
     const reasons = [...new Set(group.map((f) => EVIDENCE_WORDS[f.evidence]))];

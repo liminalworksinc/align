@@ -262,7 +262,7 @@
               <h3 class="demo-card-title">Pass the security review</h3>
             </div>
             <div class="term-pills">
-              <span class="pill pill-receipt">Enforced: PreToolUse hook</span>
+              <span class="pill pill-receipt">Given to the agent as context</span>
               <span class="pill pill-pending" data-goal-status>Pending approval</span>
             </div>
           </div>
@@ -715,7 +715,7 @@
           <span class="pill pill-approved">Hook-enforced</span>
           <h3>Fail-closed local gates</h3>
           <ul class="boundary-list">
-            <li><strong>Goal holds &amp; stop latches:</strong> Local hooks block tool calls offline under 300 ms on connected CLI harnesses until an owner releases the hold.</li>
+            <li><strong>Goal holds &amp; stop latches:</strong> Local hooks block tool calls offline under 300 ms on connected CLI harnesses, from the next sync after they are set until someone releases them. A goal's limits are context for the agent: hooks do not block a tool call for breaking one.</li>
             <li><strong>Transfer &amp; sandbox consent:</strong> Outbound BYOK reviews, sandbox edits, and Teammate Inbox deliveries require macOS Touch ID or Linux/SSH Ed25519 TTY approval with SHA-256 receipts (WebAuthn passkeys are used for browser sign-in).</li>
             <li><strong>Zero prompt proxy:</strong> Model prompts and responses travel directly between your computer and your model provider.</li>
           </ul>

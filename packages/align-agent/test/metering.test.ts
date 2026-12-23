@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, describe, test } from "node:test";
-import { applyEvents, ensureSession, epochFor, recordRootTurn } from "../src/ledger.ts";
+import { applyEvents, basisFor, ensureSession, epochFor, recordRootTurn, repriceRequests } from "../src/ledger.ts";
 import { deviceSecret, repoKey, requestKey, sessionKey } from "../src/keys.ts";
 import { layout, localId } from "../src/shared/layout.ts";
 import { picoToMicros, PRICE_TABLE_VERSION, priceRequest } from "../src/spend/prices.ts";
@@ -269,9 +269,13 @@ describe("codex rollout", () => {
     assert.equal(g.est_list_usd_micros, null);
   });
 
-  test("OpenAI input above 272K stays unpriced", () => {
-    const r = priceRequest("gpt-6.1-sol", { input: 200_000, output: 10, cache_read: 100_000, cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: 0 }, 300_000);
-    assert.equal(r.unpriced, "long_context_unmodeled");
+  test("OpenAI input above 272K uses the published second rate card, and stays unpriced for a model without one", () => {
+    const c = { input: 200_000, output: 10_000, cache_read: 100_000, cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: 0 };
+    // 200K x $4 + 100K x $0.20 + 10K x $15 = 0.80 + 0.02 + 0.15
+    assert.equal(priceRequest("gpt-6.1-sol", c, 300_000).est_list_usd_micros, 970_000);
+    // At the threshold the first card still applies: 172K x $2 + 100K x $0.10 + 10K x $10.
+    assert.equal(priceRequest("gpt-6.1-sol", { ...c, input: 172_000 }, 272_000).est_list_usd_micros, 344_000 + 10_000 + 100_000);
+    assert.equal(priceRequest("gpt-5.2", c, 300_000).unpriced, "long_context_unmodeled");
   });
 });
 
@@ -284,6 +288,85 @@ describe("keys, prices, epochs", () => {
     assert.equal(priceRequest("claude-haiku-5-5", { ...zero, input: 50_000, output: 10_000 }).est_list_usd_micros, 10_000);
     // Long prompt (cache reads count toward length): 20K input + 200K cache read at the $0.50 card, cache read 0.05.
     assert.equal(priceRequest("claude-haiku-5-5", { ...zero, input: 20_000, cache_read: 200_000, output: 1_000 }).est_list_usd_micros, 10_000 + 10_000 + 2_500);
+  });
+
+  test("current Claude models have a price, with the published cache-read rates", () => {
+    const zero = { input: 0, output: 0, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: 0 };
+    const M = 1_000_000;
+    // [input, output, cache read, 5m write, 1h write] in micro-USD per million tokens, read from the price page 2026-12-21.
+    for (const [model, ...usd] of [
+      ["claude-fable-5-2", 8, 40, 0.2, 10, 16], ["claude-mythos-5-2", 8, 40, 0.2, 10, 16], ["claude-opus-5-6", 4, 20, 0.2, 5, 8],
+      ["claude-sonnet-5-6", 2, 10, 0.1, 2.5, 4], ["claude-sonnet-5-5", 2, 10, 0.1, 2.5, 4], ["claude-sonnet-5", 2, 10, 0.2, 2.5, 4],
+    ] as [string, number, number, number, number, number][]) {
+      const got = (["input", "output", "cache_read", "cache_write_5m", "cache_write_1h"] as const).map((k) => priceRequest(model, { ...zero, [k]: M }).est_list_usd_micros! / M);
+      assert.deepEqual(got, usd, model);
+    }
+  });
+
+  test("a dated snapshot costs what its model costs; an unknown model with a date stays unpriced", () => {
+    const c = { input: 1000, output: 1000, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: 0 };
+    assert.equal(priceRequest("claude-sonnet-4-5-20250929", c).est_list_usd_micros, priceRequest("claude-sonnet-4-5", c).est_list_usd_micros);
+    assert.equal(priceRequest("claude-opus-4-5-20251101", c).est_list_usd_micros, 30_000);
+    assert.equal(priceRequest("claude-nova-9-20270101", c).unpriced, "unknown_model");
+    assert.equal(priceRequest("constructor", c).unpriced, "unknown_model");
+  });
+
+  test("fast mode doubles every rate where a fast price is published and changes nothing elsewhere", () => {
+    const c = { input: 100_000, output: 10_000, cache_read: 1_000_000, cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: 0 };
+    assert.equal(priceRequest("claude-opus-5-5", c).est_list_usd_micros, 800_000);
+    assert.equal(priceRequest("claude-opus-5-5", c, undefined, { fast: true }).est_list_usd_micros, 1_600_000);
+    assert.equal(priceRequest("claude-sonnet-5-5", c, undefined, { fast: true }).est_list_usd_micros, priceRequest("claude-sonnet-5-5", c).est_list_usd_micros);
+  });
+
+  test("a published price change applies from its date, by the time the request ran", () => {
+    const c = { input: 1_000_000, output: 0, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: 0 };
+    const at = (d: string) => priceRequest("gemini-3.8-flash", c, undefined, { at: Date.parse(d) }).est_list_usd_micros;
+    assert.equal(at("2026-12-31T23:59:59Z"), 750_000);
+    assert.equal(at("2027-01-01T00:00:00Z"), 1_500_000);
+  });
+
+  test("a price table update prices rows an older table did not know, except rows already uploaded", () => {
+    const { t, ctx } = sandbox();
+    const file = path.join(t.claudeDir, "projects", "p", `${SID}.jsonl`);
+    writeLines(file, [
+      claudeAssistant(SID, "req_1", "2026-12-20T10:00:01.000Z", usage(1000, 1000)),
+      claudeAssistant(SID, "req_2", "2026-12-20T10:00:02.000Z", usage(1000, 1000)),
+    ]);
+    tailFile(ctx, file, "claude-code");
+    ctx.db.prepare("UPDATE requests SET model='claude-opus-5-6', est_list_usd_micros=NULL, unpriced='unknown_model', price_table_version='older'").run();
+    ctx.db.prepare("UPDATE requests SET uploaded=1 WHERE request_key=?").run(requestKey(ctx.secret, "anthropic", "req_2"));
+    assert.equal(repriceRequests(ctx), 1);
+    const by = (id: string) => rows(ctx).find((x) => x.request_key === requestKey(ctx.secret, "anthropic", id));
+    assert.deepEqual([by("req_1").est_list_usd_micros, by("req_1").unpriced, by("req_1").price_table_version], [24_000, null, PRICE_TABLE_VERSION]);
+    assert.deepEqual([by("req_2").est_list_usd_micros, by("req_2").price_table_version], [null, "older"]);
+    assert.equal(repriceRequests(ctx), 0, "once per table version");
+  });
+
+  test("one line longer than a whole read is skipped and counted, and the lines after it are metered", () => {
+    const { t, ctx } = sandbox();
+    const file = path.join(t.claudeDir, "projects", "p", `${SID}.jsonl`);
+    writeLines(file, [claudeAssistant(SID, "req_1", "2026-12-20T10:00:01.000Z", usage(1, 1))]);
+    fs.appendFileSync(file, `{"type":"user","x":"${"x".repeat(17 * 1024 * 1024)}`);
+    tailFile(ctx, file, "claude-code");
+    tailFile(ctx, file, "claude-code");
+    assert.equal(rows(ctx).length, 1, "the long line is still being written");
+    fs.appendFileSync(file, '"}\n');
+    appendLines(file, [claudeAssistant(SID, "req_2", "2026-12-20T10:00:03.000Z", usage(1, 1))]);
+    for (let i = 0; i < 3; i++) tailFile(ctx, file, "claude-code");
+    assert.equal(rows(ctx).length, 2);
+    assert.deepEqual(rows(ctx, "SELECT reason, n FROM gaps").map((g) => [g.reason, g.n]), [["oversized_line", 1]]);
+  });
+
+  test("only Codex takes its billing basis from the Codex login", () => {
+    const { t, ctx } = sandbox();
+    fs.mkdirSync(ctx.paths.codexHome, { recursive: true });
+    fs.writeFileSync(path.join(ctx.paths.codexHome, "auth.json"), JSON.stringify({ auth_mode: "chatgpt" }));
+    void t;
+    const lid = ensureSession(ctx.db, "gemini-cli", "g1");
+    assert.equal(basisFor(ctx, "gemini-cli", lid), "unknown");
+    ctx.db.prepare("UPDATE sessions SET api_key_env=1 WHERE local_id=?").run(lid);
+    assert.equal(basisFor(ctx, "gemini-cli", lid), "api_usd");
+    assert.equal(basisFor(ctx, "codex", ensureSession(ctx.db, "codex", "c1")), "subscription_included");
   });
 
   test("device secret: created once, stable, never silently replaced", () => {

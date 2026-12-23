@@ -73,6 +73,8 @@ export interface About {
   readonly purpose: "send" | "accept" | "release"; readonly id: string; readonly action: RelayAction; readonly digest: string; readonly bytes: number;
   /** The id the person knows the request by, when it is not the server's. */
   readonly shownId?: string;
+  /** The summary this computer sends with the request. Only for a send: a sender's words are never shown here. */
+  readonly summary?: string;
   /** The files the request carries, by their names in the folder it was made in. */
   readonly files?: readonly string[];
 }
@@ -86,7 +88,10 @@ function aboutText(about: About): string {
   const what = `${KIND_WORDS[about.action]} of ${about.bytes} bytes, request ${about.shownId ?? about.id}`;
   if (about.purpose === "release") return `This releases one request only: ${what}.`;
   const files = about.files?.length ? `\nFiles in it (${about.files.length}): ${about.files.join(", ")}.` : "";
-  return `Allow once ${about.purpose === "send" ? "sends" : "accepts"} this one request only: ${what}.${files}`;
+  const rest = about.purpose === "accept"
+    ? `\nClosing this without an answer leaves the request waiting. To decline it, run: align decline ${about.shownId ?? about.id}`
+    : about.summary !== undefined ? `\nThe summary they see before they accept: ${about.summary}` : "";
+  return `Allow once ${about.purpose === "send" ? "sends" : "accepts"} this one request only: ${what}.${files}${rest}`;
 }
 
 /**
@@ -219,18 +224,6 @@ export async function settleRules(relay: Relay): Promise<void> {
     if (ruleStillValid(rt.db, rule_id)) await registerRule(relay, rule_id, false);
     else rt.db.prepare("DELETE FROM v3_relay_rules WHERE rule_id = ?").run(rule_id);
   }
-}
-
-/**
- * Decline a request here at once, and on the server as soon as it can be reached. Until the server has heard it the
- * request is marked, and each pass sends the decline again.
- */
-export async function denyOnServer(relay: Relay, row: { id: string; workspace: string }): Promise<void> {
-  setIn(relay, row.id, "denied");
-  mark(relay, "deny", row.id, row.workspace);
-  const answer = await relay.client.decide(row.workspace, row.id, "deny");
-  // Refused as no longer open: it ended on the server, which is all a decline needs.
-  if (answer.ok || answer.code === "relay_conflict") mark(relay, "deny", row.id, null);
 }
 
 /** Send each decline the server has not heard yet. One for a request past its deadline is dropped: it has ended. */

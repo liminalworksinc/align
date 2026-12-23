@@ -39,8 +39,9 @@ The server prints the new link in its own terminal. Any address can sign in by e
 ```sh
 cd packages/align-agent && npm ci && npm run build
 node dist/cli.js login --server http://127.0.0.1:3100   # approve the code at /app/device
-node dist/cli.js install                                # Claude Code and Codex hooks
-node dist/cli.js on                                     # optional: Touch ID, sandbox, Teammate inbox
+node dist/cli.js install                                # hooks for the coding apps it finds
+node dist/cli.js share --dir <folder> --goal "<goal>"    # share a folder's new sessions toward a goal (--yes to confirm)
+node dist/cli.js on --provider anthropic                # optional: model reviews, sandbox, Teammate inbox (Linux: --allow-software-key)
 ```
 
 The CLI and its hooks require Node.js 24 or later and refuse an older Node with one message; `ALIGN_ALLOW_UNSUPPORTED_NODE=1` skips that check (for development on an older Node, unsupported). See [packages/align-agent/README.md](../packages/align-agent/README.md) for all commands, and [docs/MCP.md](MCP.md) to connect an AI app.
@@ -209,8 +210,11 @@ Always run test suites from a git worktree (never the main checkout) and never u
 npm run lint
 npx next typegen && npx tsc --noEmit
 node scripts/check-docs.mjs
+node scripts/check-gates.mjs            # every scripts/test-* file runs in both test-all.sh and app-tests.yml
 node scripts/test-v2.mjs <port>         # the server: sign-in, workspaces, goals, Goal proposals, computers, sessions,
                                         # directives, spend, the web UI (needs Chrome: CHROME_PATH), the edge, hosted mode
+node --test scripts/test-access.mjs      # what ends with a person's access: invites, pairings, app codes, CI credentials
+node scripts/test-server-load.mjs       # a large workspace: live pages, usage limits, viewers, retention (no server)
 node scripts/test-budgets.mjs           # spending domain, migrations, races, and retention (no server)
 node scripts/test-oauth.mjs <port>      # connected AI apps: the OAuth server, consent, grants, /api/mcp, align-connect
 node scripts/test-agent-live.mjs <port>
@@ -221,8 +225,9 @@ node --test scripts/test-v3-live-relay.mjs
 cd packages/align-agent && npm test     # the align CLI, hooks, sandbox, and Touch ID verification tests
 npm run --prefix packages/align-agent test:confirm-helper
                                         # macOS Touch ID helper and agent confirmation tests
-scripts/test-all.sh <port>              # all of the above in order, one summary line each
 scripts/test-image.sh                   # the hosted Docker image (needs Docker)
+scripts/test-all.sh <port>              # all of the above and the other test scripts, one summary line each; the image
+                                        # test is skipped without Docker, and the Touch ID helper off macOS
 ```
 
 `test-v2`, `test-oauth`, and `test-agent-live` build the app (skip with `--no-build` on the last two) and start their own production servers on `<port>` with temporary data directories (`test-v2` also uses `<port>+1`); `test-agent-live` also builds the agent's `dist/` and gives the CLI an isolated `ALIGN_HOME`. They refuse port 3100, the main checkout, and a port that is already in use.

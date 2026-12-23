@@ -13,6 +13,6 @@ Read and follow `AGENTS.md` at the repository root.
   - `npm run --prefix packages/align-agent test:confirm-helper`
   - `node scripts/check-docs.mjs`
 - **Hard invariants:**
-  - Never mutate historical SQL migrations `1..38` in `lib/v2/migrations/`.
+  - Never mutate historical SQL migrations `1..40` in `lib/v2/migrations/`.
   - Never commit secrets, machine-local home directory paths, local file-scheme URLs, em dashes, or AI attribution (`Co-Authored-By`, tool names) in commits or docs.
   - Check `node_modules/next/dist/docs/` for Next.js 16 APIs and conventions.

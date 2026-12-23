@@ -172,10 +172,11 @@ test("forgetting a person declines what they sent on the server too, so an Allow
 test("a decline that could not reach the server is sent again, and the request is not reopened meanwhile", async () => {
   const w = await world();
   await send(w.ann.relay, ask({ body: "Will be declined offline." }));
-  // Bo cancels the window. His decline never reaches the server.
-  w.bo.s.helper.script("cancel");
-  w.server.holdBack = (method, path) => method === "POST" && /\/requests\/[A-Za-z0-9_-]+$/.test(path);
+  w.bo.s.helper.script("timeout");
   await pollOnce(w.bo.relay);
+  // Bo forgets Ann, which declines what she sent. That decline never reaches the server.
+  w.server.holdBack = (method, path) => method === "POST" && /\/requests\/[A-Za-z0-9_-]+$/.test(path);
+  await revokePerson(w.bo.relay, { workspace: WS, person: "u_ann" });
   w.server.holdBack = null;
   const h = w.server.handoffs[0];
   assert.equal(h.state, "pending_consent");
@@ -185,6 +186,33 @@ test("a decline that could not reach the server is sent again, and the request i
   assert.equal(h.state, "denied", "the next pass told the server");
   await pollOnce(w.ann.relay);
   assert.match(outbox(w.ann.relay)[0].note, /declined/);
+});
+
+test("a cancelled window leaves the request waiting, says how to answer it, and does not come back by itself", async () => {
+  const w = await world();
+  await send(w.ann.relay, ask({ body: "Still waiting afterwards." }));
+  // The window program answers the same for the close button, a system cancel and a failed Touch ID.
+  w.bo.s.helper.script("cancel");
+  await pollOnce(w.bo.relay);
+  const h = w.server.handoffs[0];
+  assert.equal(h.state, "pending_consent", "nothing was declined on the server");
+  assert.equal(inboxEntry(w.bo, h.id).state, "waiting");
+  assert.match(inboxEntry(w.bo, h.id).note, /align approve.*align decline/);
+  assert.ok(w.bo.s.helper.calls[0].detail!.endsWith(`To decline it, run: align decline ${h.id}`), "the window says how to decline");
+  assert.ok(w.bo.s.notifications.some(n => n.text.includes(`align approve ${h.id}`) && n.text.includes(`align decline ${h.id}`)));
+
+  // No later pass asks again, also long after, and a second request from the same person asks nothing at once either.
+  for (let pass = 0; pass < 3; pass++) await pollOnce(w.bo.relay);
+  await send(w.ann.relay, ask({ body: "Right after." }));
+  await pollOnce(w.bo.relay);
+  assert.equal(windows(w.bo), 1, "one window, once");
+  const told = w.bo.s.notifications.filter(n => n.text.includes(`align decline ${h.id}`));
+  assert.equal(told.length, 1, "and one notification");
+
+  // The person comes back to it.
+  w.bo.s.helper.script("once");
+  assert.equal((await approve(w.bo.relay, h.id)).state, "accepted");
+  assert.equal(h.state, "accepted");
 });
 
 test("a revocation the server answers with not found while the relay is off is tried again later", async () => {
@@ -302,10 +330,12 @@ test("a window about one request names that request", async () => {
   const w = await world();
   const sent = await send(w.ann.relay, ask({ action: "change", body: "Rename the helper." }));
   assert.equal(w.ann.s.helper.calls[0].detail,
-    `Allow once sends this one request only: a change request of ${Buffer.byteLength("Rename the helper.")} bytes, request ${sent.request_id}.`);
+    `Allow once sends this one request only: a change request of ${Buffer.byteLength("Rename the helper.")} bytes, request ${sent.request_id}.\n` +
+    "The summary they see before they accept: A change request, 18 bytes. No summary was given.");
   await pollOnce(w.bo.relay);
   const id = w.server.handoffs[0].id;
-  assert.equal(w.bo.s.helper.calls[0].detail, `Allow once accepts this one request only: a change request of 18 bytes, request ${id}.`);
+  assert.equal(w.bo.s.helper.calls[0].detail, `Allow once accepts this one request only: a change request of 18 bytes, request ${id}.\n` +
+    `Closing this without an answer leaves the request waiting. To decline it, run: align decline ${id}`);
   // A window about no one request names none.
   await setDraftBranch(w.bo.relay, { workspace: WS, person: "u_ann", on: true });
   assert.equal(w.bo.s.helper.calls.at(-1)!.detail, undefined);
@@ -528,4 +558,29 @@ test("a long summary is never cut inside a character", async () => {
   const shown = (proposed.body as { summary: string }).summary;
   assert.ok(shown.isWellFormed());
   assert.equal(shown, `${"a".repeat(196)}...`);
+});
+
+test("a proposal never carries the text of a request that came without a summary", async () => {
+  const w = await world();
+  const proposal = (): string => (w.server.calls.filter(c => c.method === "POST" && c.path.endsWith("/relay/requests")).at(-1)!.body as { summary: string }).summary;
+  const body = "Prod is down: the billing worker drops invoices.\nSecond line.";
+  const sent = await send(w.ann.relay, ask({ body, action: "review", summary: undefined }));
+  assert.equal(sent.state, "pending_consent");
+  assert.equal(proposal(), `A review request, ${Buffer.byteLength(body)} bytes. No summary was given.`);
+  assert.equal(w.server.handoffs[0].summary, proposal());
+  assert.equal(sent.summary, proposal(), "the result states what they see");
+  assert.match(sent.summary_note, /before the request is accepted\. Next time pass a summary/);
+  assert.ok(w.ann.s.helper.calls[0].detail!.endsWith(`The summary they see before they accept: ${proposal()}`), "and so does the window");
+  assert.doesNotMatch(w.ann.s.helper.calls[0].statement, /summary/, "the signed statement is unchanged");
+
+  // The whole text passed again as the summary is still the text.
+  await send(w.ann.relay, ask({ body: "The Acme deal closes on Friday.", summary: " The Acme deal closes on  Friday. " }));
+  assert.equal(proposal(), "A message, 31 bytes. No summary was given.");
+  await send(w.ann.relay, ask({ body: `Long.\n${"x ".repeat(2000)}`, summary: "" }));
+  assert.equal(proposal(), "A message, 4 KB. No summary was given.");
+
+  const named = await send(w.ann.relay, ask({ body, summary: "Billing worker question" }));
+  assert.equal(proposal(), "Billing worker question");
+  assert.equal(named.summary, "Billing worker question");
+  assert.doesNotMatch(named.summary_note, /Next time/);
 });

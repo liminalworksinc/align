@@ -8,9 +8,26 @@ const R = "[REDACTED]";
 
 /** Key names whose values are always secret, wherever they appear (JSON keys, env assignments, CLI flags). */
 // Suffix match: "github_token" and "client_secret" are secret, "max_tokens" and "secretary" are not.
-const SECRET_KEY = /(?:api[_-]?key|apikey|secret|secret[_-]?key|token|passw(?:or)?d|private[_-]?key|access[_-]?key|credentials?|auth|authorization|session[_-]?key|cookie)$/i;
+const SECRET_KEY = /(?:api[_-]?key|apikey|secret|secret[_-]?key|token|passw(?:or)?d|private[_-]?key|access[_-]?key|encryption[_-]?key|signing[_-]?key|credentials?|auth|authorization|session[_-]?key|cookie|_pwd)$/i;
+/** An environment variable such as STRIPE_KEY. Upper case only, and not the words that name a database or cache key. */
+const ENV_KEY = String.raw`(?!(?:[A-Z0-9_]*_)?(?:PUBLIC|PRIMARY|FOREIGN|PARTITION|SORT|CACHE|GROUP|INDEX|LOOKUP|ROW)_KEY(?![A-Z0-9_]))[A-Z][A-Z0-9_]*_KEY`;
+const ENV_KEY_FIELD = new RegExp(`^${ENV_KEY}$`);
 
-export function isSecretField(key: string): boolean { return SECRET_KEY.test(key); }
+export function isSecretField(key: string): boolean { return SECRET_KEY.test(key) || ENV_KEY_FIELD.test(key); }
+
+/** One shell word: quoted, or up to the next space. */
+const WORD = String.raw`"[^"]*"|'[^']*'|[^\s"';|&]+`;
+/** The start of `command`, then at most 400 characters of the same command line. The bound keeps the match linear. */
+const inCommand = (command: string, flag: string) => new RegExp(String.raw`(?<![\w-])((?:${command})(?![\w-])[^\n|;&]{0,400}?\s${flag})(${WORD})`, "g");
+
+/** Keep the user name of `user:password`. With an empty password the first part is the secret (`curl -u <key>:`). */
+function userPassword(word: string): string {
+  const quote = /^["']/.exec(word)?.[0] ?? "";
+  const body = quote ? word.slice(1, -1) : word;
+  const at = body.indexOf(":");
+  if (at < 0) return word;
+  return quote + (at === body.length - 1 ? `${R}:` : `${body.slice(0, at)}:${R}`) + quote;
+}
 
 const PATTERNS: [RegExp, string | ((m: string, ...g: string[]) => string)][] = [
   // PEM private key blocks.
@@ -23,6 +40,13 @@ const PATTERNS: [RegExp, string | ((m: string, ...g: string[]) => string)][] = [
   [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, R],
   [/\bglpat-[A-Za-z0-9_\-]{16,}/g, R],
   [/\bxox[abprs]-[A-Za-z0-9\-]{10,}/g, R],
+  [/\bxapp-[A-Za-z0-9\-]{10,}/g, R],
+  [/\bhf_[A-Za-z0-9]{20,}/g, R],
+  [/\blin_(?:api|oauth)_[A-Za-z0-9]{20,}/g, R],
+  [/\bwhsec_[A-Za-z0-9+\/=]{16,}/g, R],
+  [/\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}/g, R],
+  [/\bya29\.[A-Za-z0-9_.\-]{20,}/g, R],
+  [/\bfm[12][a-z]?_[A-Za-z0-9+\/=_\-]{20,}/g, R],
   [/\bAIza[0-9A-Za-z_\-]{30,}/g, R],
   [/\bnpm_[A-Za-z0-9]{30,}/g, R],
   [/\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA)[0-9A-Z]{16}\b/g, R],
@@ -41,12 +65,19 @@ const PATTERNS: [RegExp, string | ((m: string, ...g: string[]) => string)][] = [
     /\b([A-Z0-9_]*(?:API_?KEY|SECRET|SECRET_KEY|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?|AUTH))\s*=\s*("[^"]*"|'[^']*'|[^\s"'&;|]+)/gi,
     (_m, k) => `${k}=${R}`,
   ],
+  // The same for names that end in _KEY or _PWD (STRIPE_KEY, MYSQL_PWD), in upper case only.
+  [new RegExp(String.raw`(?<![A-Za-z0-9_])(${ENV_KEY}|[A-Z][A-Z0-9_]*_PWD)=(${WORD})`, "g"), (_m, k) => `${k}=${R}`],
   // JSON / YAML style "key": "value" where the key looks secret.
   [
-    /(["']?)(?<![A-Za-z0-9_\-.])([A-Za-z0-9_\-.]*(?:api[_-]?key|apikey|secret|secret[_-]?key|token|password|passwd|private[_-]?key|access[_-]?key|credentials?|authorization))\1(\s*[:=]\s*)(?!(?:Bearer|Basic|Token)\s+\[REDACTED\]|"?\[REDACTED\])("[^"]*"|'[^']*'|[^\s,}\]]+)/gi,
+    /(["']?)(?<![A-Za-z0-9_\-.])([A-Za-z0-9_\-.]*(?:api[_-]?key|apikey|secret|secret[_-]?key|token|password|passwd|private[_-]?key|access[_-]?key|encryption[_-]?key|signing[_-]?key|credentials?|authorization))\1(\s*[:=]\s*)(?!(?:Bearer|Basic|Token)\s+\[REDACTED\]|"?\[REDACTED\])("[^"]*"|'[^']*'|[^\s,}\]]+)/gi,
     (_m, q, k, sep) => `${q}${k}${q}${sep}"${R}"`,
   ],
-  // CLI flags: --password foo, --token=foo, -p'foo' is too ambiguous to catch safely and is left alone.
+  // Short password flags mean different things to different programs (mkdir -p), so each is read only after its own.
+  [inCommand("curl", String.raw`(?:-[A-Za-z]{0,8}[uU]\s*|--(?:proxy-)?user[=\s]\s*)`), (_m, before, word) => before + userPassword(word)],
+  [inCommand("mysql|mysqldump|mysqladmin|mysqlimport|mariadb|mariadb-dump|mariadb-admin", "-p"), (_m, before) => before + R],
+  [inCommand("sshpass", String.raw`-p\s*`), (_m, before) => before + R],
+  [inCommand(String.raw`(?:docker|podman|helm\s+registry)\s+login`, String.raw`-p\s*`), (_m, before) => before + R],
+  // CLI flags: --password foo, --token=foo.
   [/(--?(?:password|passwd|token|api-key|apikey|secret|access-key|client-secret)(?:=|\s+))("[^"]*"|'[^']*'|\S+)/gi, (_m, f) => `${f}${R}`],
 ];
 

@@ -5,7 +5,8 @@ import type { Db } from "../db/open.ts";
 import { tx, stmt } from "../db/open.ts";
 import { redactArgs, redactError, scrubPrefix, truncateBytes } from "../scrub.ts";
 import { MIN, toMs } from "../time.ts";
-import { anchoredNogitCwd, resolveRepo, workstreamId } from "../workstream.ts";
+import { anchoredNogitCwd, resolveRepo } from "../workstream.ts";
+import { ledgerWorkstreamId } from "./workstream-name.ts";
 import { commandPrefix, gitSubcommands, isTestCommand, isVerifyCommand, judgeCheck } from "./commands.ts";
 import { recordOutcome } from "./outcomes.ts";
 import { isCodeFile } from "./codefiles.ts";
@@ -106,7 +107,7 @@ export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.
     repo_root = existing.repo_root;
     git_branch ??= existing.git_branch;
   }
-  const workstream_id = workstreamId(repo_root, git_branch, cwd);
+  const workstream_id = ledgerWorkstreamId(db, repo_root, git_branch, cwd);
   if (!existing) {
     stmt(db,
       `INSERT INTO sessions (session_id, harness, capture_tier, repo_root, git_branch, workstream_id, cwd, model, transcript_path, current_steering_id, status, started_at, last_active_at)

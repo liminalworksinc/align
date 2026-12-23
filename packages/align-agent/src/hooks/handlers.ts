@@ -20,7 +20,7 @@ import {
   LIMIT_WORDS,
   limitChange,
   limitsSeen,
-  measureKey,
+  measuresSeen,
   renderAsksDelta,
   renderAsksGone,
   renderFollowedAsksEnded,
@@ -49,10 +49,11 @@ import { isShareStateNotice, noticeKind, resumedButHeld } from "../shared/notice
 import { matchRule, readRules, realDir } from "../shared/rules.ts";
 import { queueSteering, steeringLine, unsharedNote, type UnsharedDigest } from "../shared/steering.ts";
 import { budgetNotes, claimBudgetNotes } from "../shared/budget-notes.ts";
-import type { DriftFile, FeedFile, GoalSnapshot, Harness, HoldLatch, HotRequest, HotState, InjectedState, Latch, MeFile, TeamAsks } from "../shared/types.ts";
+import type { DriftFile, FeedFile, GoalSnapshot, Harness, HoldLatch, HotRequest, HotState, InjectedState, Latch, MeFile, ShareState, TeamAsks } from "../shared/types.ts";
 import { collisions, commitSubject, crossOverlap, display, editedPaths, liveGoalId, rawActs, readPaths, record, shellWrites, siblingChanges, siblingNews, activityHot, type Act, type StartingShare } from "./siblings.ts";
 import { changedSince, changedSinceToolStart, COMMIT, commitMade, expectations, explainer, reflogMark, settle, shows, type SettleBy } from "./evidence.ts";
 import { markPrivate } from "./private.ts";
+import { telling, whenSettled, whenTold } from "./delivery.ts";
 import {
   commandUncounted,
   driftOn,
@@ -98,7 +99,11 @@ function markInjected(inj: InjectedState, goal: GoalSnapshot | null, shareState:
   inj.goal_status = goal ? goal.status : null;
   inj.share_state = shareState;
   inj.limits_seen = limitsSeen(goal);
+  if (goal) inj.context_measures = { ...(inj.context_measures || {}), [goal.id]: measuresSeen(goal) };
 }
+
+/** What changed in the bound goal's measures is told against the ones last put into context for it. */
+const measuresBefore = (inj: InjectedState, goal: GoalSnapshot | null): string[] | undefined => (goal && inj.goal_id === goal.id ? inj.context_measures?.[goal.id] : undefined);
 
 /** The accepted asks put into context with an envelope; a fresh envelope replaces whatever context held before. */
 function markAsks(inj: InjectedState, ta: TeamAsks | null): void {
@@ -161,8 +166,10 @@ export const DRIFT_PER_LIMIT = 3;
 function takeDrift(home: string, lid: string, hot: HotState | null, inj: InjectedState): string | null {
   const file = readJson<DriftFile>(layout.drift(home, lid));
   if (!file || readJson<MeFile>(layout.me(home))?.signed_out) return null;
-  removeFile(layout.drift(home, lid));
-  if (hot?.share?.state !== "shared" || !Array.isArray(file.items)) return null;
+  if (hot?.share?.state !== "shared" || !Array.isArray(file.items)) {
+    removeFile(layout.drift(home, lid));
+    return null;
+  }
   delete inj.drift_shown;
   const count = inj.drift_count || {};
   const seen = new Set([...(inj.drift_seen || []), ...analysisNoticeSeen(home, lid)]);
@@ -171,10 +178,12 @@ function takeDrift(home: string, lid: string, hot: HotState | null, inj: Injecte
     ...item,
     digests: (item.digests || []).filter((digest) => !!item.turns?.[digest]?.root),
   })).filter((i) => (count[i.limit_id] || 0) + (analysisCounts[i.limit_id] || 0) < DRIFT_PER_LIMIT && i.digests.some((d) => !seen.has(`${i.limit_id}:${d}`)));
-  if (!items.length) return null;
+  if (!items.length) {
+    removeFile(layout.drift(home, lid));
+    return null;
+  }
   const named = items.slice(0, DRIFT_PER_PROMPT);
   const later = items.slice(DRIFT_PER_PROMPT);
-  if (later.length) writeJsonAtomic(layout.drift(home, lid), { ...file, items: later });
   const notice = named.flatMap((i) => {
     count[i.limit_id] = (count[i.limit_id] || 0) + 1;
     return (i.digests || []).flatMap((digest) => {
@@ -187,7 +196,11 @@ function takeDrift(home: string, lid: string, hot: HotState | null, inj: Injecte
       return [{ id, ...turn, limit: i.limit_id, digest }];
     });
   });
-  rememberNotice(home, lid, notice);
+  whenTold(() => {
+    if (later.length) writeJsonAtomic(layout.drift(home, lid), { ...file, items: later });
+    else removeFile(layout.drift(home, lid));
+    rememberNotice(home, lid, notice);
+  });
   inj.drift_count = count;
   inj.drift_seen = [...seen];
   delete inj.drift_shown;
@@ -203,12 +216,12 @@ function sameAsInjected(inj: InjectedState, goal: GoalSnapshot | null, shareStat
   return inj.goal_id === goal.id && inj.goal_version === goal.version && inj.goal_status === goal.status;
 }
 
-/** Spool `applied` for directives whose effect is now in context, once each. */
+/** Spool `applied` for directives whose effect is in context once this hook's output is out, once each. */
 function reportApplied(home: string, lid: string, inj: InjectedState, ids: (string | null | undefined)[]): void {
   const fresh = [...new Set(ids.filter((x): x is string => !!x && !inj.applied.includes(x)))];
   if (!fresh.length) return;
   inj.applied.push(...fresh);
-  spoolWrite(home, { type: "applied", local_id: lid, directive_ids: fresh, ts: new Date().toISOString() });
+  whenTold(() => spoolWrite(home, { type: "applied", local_id: lid, directive_ids: fresh, ts: new Date().toISOString() }));
 }
 
 /** The notices a prompt (or a session start) would tell now, which notice ids that marks as seen, and what the session is
@@ -342,15 +355,19 @@ function blockingHolds(home: string, lid: string, cwd: string | null): BlockingH
 
 function recentSharedSibling(home: string, cwd: string | null, selfLid: string): HotState | null {
   if (!cwd) return null;
-  let names: string[] = [];
+  const dayAgo = Date.now() - 86_400_000;
+  let recent: { file: string; at: number }[] = [];
   try {
-    names = fs.readdirSync(layout.hotDir(home)).slice(0, 500);
+    recent = fs.readdirSync(layout.hotDir(home)).flatMap((n) => {
+      const file = path.join(layout.hotDir(home), n);
+      const at = fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+      return at > dayAgo ? [{ file, at }] : [];
+    });
   } catch {
     return null;
   }
-  const dayAgo = Date.now() - 86_400_000;
-  for (const n of names) {
-    const h = readJson<HotState>(path.join(layout.hotDir(home), n));
+  for (const { file } of recent.sort((a, b) => b.at - a.at).slice(0, 200)) {
+    const h = readJson<HotState>(file);
     if (h && h.local_id !== selfLid && h.cwd === cwd && h.share?.state === "shared" && Date.parse(h.updated_at) > dayAgo) return h;
   }
   return null;
@@ -414,6 +431,8 @@ function autoShare(home: string, harness: Harness, sid: string, cwd: string | nu
     /* the share still comes with the next pass */
   }
   inj.rule_share = { workspace_id: rule.workspace_id, workspace_name: rule.workspace_name, goal_id: rule.goal_id, goal_title: goal?.title ?? rule.goal_title, at: new Date().toISOString() };
+  // Asked for, whether or not this hook's output gets through.
+  writeInjected(home, localId(harness, sid), inj);
   // A goal the cached feed says is held: its tools are blocked from the first call, so the start says so (cycle 11,
   // section 5), as `::align share` toward it does.
   messages.push(
@@ -520,6 +539,10 @@ function dueExpectationNote(home: string, ws: string, goalId: string): string | 
 
 // ---------- SessionStart ----------
 export function sessionStartUncounted(home: string, harness: Harness, input: HookInput, env: NodeJS.ProcessEnv): HookOutput {
+  return telling(() => sessionStartOutput(home, harness, input, env));
+}
+
+function sessionStartOutput(home: string, harness: Harness, input: HookInput, env: NodeJS.ProcessEnv): HookOutput {
   const sid = input.session_id;
   if (!sid) return null;
   const source = input.source || "startup";
@@ -624,7 +647,7 @@ export function sessionStartUncounted(home: string, harness: Harness, input: Hoo
     if (again.length) context = [context, ...again].filter(Boolean).join("\n");
   }
   const notices = takeNotices(hot, inj, () => blockingHolds(home, lid, cwd), () => stoppedNow(home, lid));
-  const spending = !inj.opened_epoch && (source === "startup" || source === "resume") ? claimBudgetNotes(home, lid, hot) : { context: [], messages: [] };
+  const spending = !inj.opened_epoch && (source === "startup" || source === "resume") ? tellBudget(home, lid, hot) : { context: [], messages: [] };
   if (spending.context.length) context = [context, ...spending.context].filter(Boolean).join("\n");
   messages.push(...spending.messages);
   if (notices) messages.push(notices);
@@ -641,11 +664,19 @@ export function sessionStartUncounted(home: string, harness: Harness, input: Hoo
     if (hot) writeInjected(home, lid, inj);
     return null;
   }
-  writeInjected(home, lid, inj);
+  whenTold(() => writeInjected(home, lid, inj));
   const out: Record<string, unknown> = {};
   if (context) out.hookSpecificOutput = { hookEventName: "SessionStart", additionalContext: context };
   if (messages.length) out.systemMessage = messages.join("\n");
   return out;
+}
+
+/** The spending notes due now, claimed (never told again) once they are told. */
+function tellBudget(home: string, lid: string, hot: HotState | null): { context: string[]; messages: string[] } {
+  const now = Date.now();
+  const due = { context: budgetNotes(home, lid, hot, now, "context", false), messages: budgetNotes(home, lid, hot, now, "message", false) };
+  if (due.context.length || due.messages.length) whenTold(() => claimBudgetNotes(home, lid, hot, now));
+  return due;
 }
 
 /** The session's one steering line (fresh starts only; never while the session is stopped or held), queued for the
@@ -657,11 +688,7 @@ function steerOnce(home: string, lid: string, source: string, ws: string, goalId
   if (!pick) return null;
   const at = new Date().toISOString();
   inj.steering_at = at;
-  try {
-    queueSteering(home, { local_id: lid, workspace_id: ws, goal_id: pick.goal_id, suggested_goal_id: pick.suggested_goal_id, share: pick.share, target: pick.target, at });
-  } catch {
-    /* counting is best effort; the line still shows */
-  }
+  whenTold(() => queueSteering(home, { local_id: lid, workspace_id: ws, goal_id: pick.goal_id, suggested_goal_id: pick.suggested_goal_id, share: pick.share, target: pick.target, at }));
   return pick.text;
 }
 
@@ -680,8 +707,6 @@ function cardFor(home: string, lid: string, goalId: string, inj: InjectedState, 
 }
 
 /** Notes for parents and dependencies whose version changed since this session last had them in context. */
-const measuresOf = (c: NonNullable<HotState["context_goals"]>[number]) => (Array.isArray(c.goal.measures) ? c.goal.measures : []).map(measureKey).slice(0, 10);
-
 function contextNotes(inj: InjectedState, ctx: HotState["context_goals"]): string[] {
   const seen = inj.context_seen || {};
   const before = inj.context_measures || {};
@@ -689,13 +714,13 @@ function contextNotes(inj: InjectedState, ctx: HotState["context_goals"]): strin
   for (const c of ctx || []) {
     if (seen[c.goal.id] === undefined) {
       seen[c.goal.id] = c.goal.version; // first sight comes with the envelope or the bound note
-      before[c.goal.id] = measuresOf(c);
+      before[c.goal.id] = measuresSeen(c.goal);
       continue;
     }
     if (seen[c.goal.id] !== c.goal.version) {
       out.push(renderContextDelta(c, before[c.goal.id]));
       seen[c.goal.id] = c.goal.version;
-      before[c.goal.id] = measuresOf(c);
+      before[c.goal.id] = measuresSeen(c.goal);
     }
   }
   inj.context_seen = seen;
@@ -708,7 +733,7 @@ function markContext(inj: InjectedState, ctx: HotState["context_goals"]): void {
   inj.context_measures = { ...(inj.context_measures || {}) };
   for (const c of ctx || []) {
     inj.context_seen[c.goal.id] = c.goal.version;
-    inj.context_measures[c.goal.id] = measuresOf(c);
+    inj.context_measures[c.goal.id] = measuresSeen(c.goal);
   }
 }
 
@@ -808,6 +833,14 @@ function noteBlockTold(home: string, lid: string, block: { stop?: boolean; goals
 }
 
 export function userPromptSubmitUncounted(home: string, harness: Harness, input: HookInput): HookOutput {
+  return telling(() => promptOutput(home, harness, input));
+}
+
+/** The coding app puts a prompt hook's context in front of the model. Where it does not (Cursor), the prompt only opens
+ *  the turn, nothing counts as told there, and `postToolContext` tells the model. */
+const promptCarriesContext = (harness: Harness): boolean => HOT_ADAPTERS[harness]?.capabilities.promptContextInject !== false;
+
+function promptOutput(home: string, harness: Harness, input: HookInput): HookOutput {
   const sid = input.session_id;
   if (!sid) return null;
   const prompt = typeof input.prompt === "string" ? input.prompt : "";
@@ -821,6 +854,7 @@ export function userPromptSubmitUncounted(home: string, harness: Harness, input:
   const hot = readHot(home, lid);
   if (!hot || !hot.share) {
     rememberTurn(home, lid, { root: rootTurn, at: ts, transcript: input.transcript_path || null, cwd: input.cwd || null, binding: null });
+    if (!promptCarriesContext(harness)) return null;
     // A session whose share failed (or ended) still hears the sync's notices at its next prompt (N5); and one a folder
     // rule is sharing that saw the cached feed's hold, that the hold is gone (C9-3).
     const inj = readInjected(home, lid);
@@ -830,56 +864,40 @@ export function userPromptSubmitUncounted(home: string, harness: Harness, input:
     const suggestion = takeGoalSuggestion(home, lid, cwd, () => feedFor(home, hot, cwd), null, "initial");
     const system = [notices, ...lifted.notices, suggestion].filter(Boolean).join("\n") || null;
     if (!system && !lifted.context.length) return null;
-    writeInjected(home, lid, inj);
+    whenTold(() => writeInjected(home, lid, inj));
     const out: Record<string, unknown> = {};
     if (lifted.context.length) out.hookSpecificOutput = { hookEventName: "UserPromptSubmit", additionalContext: lifted.context.join("\n") };
     if (system) out.systemMessage = system;
     return out;
   }
   const inj = readInjected(home, lid);
-  let goal: GoalSnapshot | null = hot.goal;
-  const applied: (string | null)[] = [];
-  const pending = nextBinding(hot, inj);
-  // A suspended share takes a new binding too: `::align bind <goal>` is how its user resumes uploading (sync turns
-  // the share back to shared when the epoch opens).
-  // The epoch this hook opened at an earlier prompt that the sync has not recorded yet: its goal, not the hot file's
-  // older one, is the session's goal until then.
-  // Dropped once the sync has it, once the share is no longer live (the sync drops the epoch then), or after 10 minutes.
-  const opened = inj.opened_epoch;
-  if (opened && ((hot.epochs_seen || []).includes(opened.epoch_id) || (hot.share.state !== "shared" && hot.share.state !== "suspended") || Date.now() - Date.parse(opened.at) > 10 * 60_000)) delete inj.opened_epoch;
-  else if (opened && (hot.share.state === "shared" || opened.resumed)) goal = opened.goal;
-  if ((hot.share.state === "shared" || hot.share.state === "suspended") && pending) {
-    if (inj.consumed_binding !== pending.id) {
-      const epochId = randomId("ep_");
-      if (pending.goal || !pending.goal_id) inj.opened_epoch = { epoch_id: epochId, goal: pending.goal, origin: pending.origin, at: ts, ...(hot.share.state === "suspended" ? { resumed: true } : {}) };
-      else delete inj.opened_epoch;
-      spoolWrite(home, {
-        type: "epoch_open",
-        harness,
-        native_id: sid,
-        local_id: lid,
-        epoch_id: epochId,
-        goal_id: pending.goal_id,
-        starts_at: ts,
-        root_turn: rootTurn,
-        cause: pending.cause,
-        origin: pending.origin ?? null,
-        pending_id: pending.id,
-        directive_id: pending.directive_id,
-        ts,
-      });
-      inj.consumed_binding = pending.id;
-      if (inj.local_binding?.id === pending.id) delete inj.local_binding;
-    }
-    if (pending.goal || !pending.goal_id) {
-      goal = pending.goal;
-      applied.push(pending.directive_id);
-    }
-  }
-  // Paused, and this prompt (or one before it the sync has not recorded yet) applied the goal its person picked: the
-  // session is on that goal from this turn, so the model hears it now and never reads as unbound meanwhile.
-  const resuming = hot.share.state === "suspended" && ((!!pending && (!!pending.goal || !pending.goal_id)) || !!inj.opened_epoch?.resumed);
-  const shareState = resuming ? "shared" : hot.share.state;
+  let opens = false;
+  const now = goalNow(hot, inj, (pending) => {
+    const epochId = randomId("ep_");
+    if (pending.goal || !pending.goal_id) inj.opened_epoch = { epoch_id: epochId, goal: pending.goal, origin: pending.origin, at: ts, ...(hot.share!.state === "suspended" ? { resumed: true } : {}) };
+    else delete inj.opened_epoch;
+    spoolWrite(home, {
+      type: "epoch_open",
+      harness,
+      native_id: sid,
+      local_id: lid,
+      epoch_id: epochId,
+      goal_id: pending.goal_id,
+      starts_at: ts,
+      root_turn: rootTurn,
+      cause: pending.cause,
+      origin: pending.origin ?? null,
+      pending_id: pending.id,
+      directive_id: pending.directive_id,
+      ts,
+    });
+    inj.consumed_binding = pending.id;
+    if (inj.local_binding?.id === pending.id) delete inj.local_binding;
+    opens = true;
+  });
+  // The turn runs toward this goal whether or not this hook's output gets through, so its epoch is never opened twice.
+  if (opens) writeInjected(home, lid, inj);
+  const { goal, shareState } = now;
   if (input.transcript_path || (shareState === "shared" && goal?.limits?.length)) {
     const epoch = inj.opened_epoch?.epoch_id ?? hot.binding?.epoch_id;
     const binding = shareState === "shared" && goal && epoch ? {
@@ -891,6 +909,65 @@ export function userPromptSubmitUncounted(home: string, harness: Harness, input:
     } : null;
     rememberTurn(home, lid, { root: rootTurn, at: ts, transcript: input.transcript_path || null, cwd: input.cwd || hot.cwd, binding });
   }
+  if (!promptCarriesContext(harness)) return null;
+  const { context, notices } = turnContext(home, lid, hot, inj, now, input.cwd || hot.cwd, true);
+  whenTold(() => writeInjected(home, lid, inj));
+  const messages = notices.join("\n");
+  if (!context && !messages) return null;
+  const out: Record<string, unknown> = {};
+  if (context) out.hookSpecificOutput = { hookEventName: "UserPromptSubmit", additionalContext: context };
+  if (messages) out.systemMessage = messages;
+  return out;
+}
+
+/** The goal the session counts toward in this turn. */
+interface GoalNow {
+  goal: GoalSnapshot | null;
+  shareState: ShareState;
+  /** Directives this goal carries out. */
+  applied: (string | null)[];
+  /** A binding waits (or was just opened): no move is suggested meanwhile. */
+  pending: boolean;
+}
+
+/**
+ * The goal the session counts toward: the hot file's, or the one of the binding its turn opened. `open` opens the epoch
+ * of a binding that waits for a prompt; without it (inside a turn) such a binding goes on waiting.
+ */
+function goalNow(hot: HotState, inj: InjectedState, open: ((pending: NonNullable<HotState["pending_binding"]>) => void) | null): GoalNow {
+  const share = hot.share!;
+  let goal: GoalSnapshot | null = hot.goal;
+  const applied: (string | null)[] = [];
+  // The epoch this hook opened at an earlier prompt that the sync has not recorded yet: its goal, not the hot file's
+  // older one, is the session's goal until then.
+  // Dropped once the sync has it, once the share is no longer live (the sync drops the epoch then), or after 10 minutes.
+  const opened = inj.opened_epoch;
+  if (opened && ((hot.epochs_seen || []).includes(opened.epoch_id) || (share.state !== "shared" && share.state !== "suspended") || Date.now() - Date.parse(opened.at) > 10 * 60_000)) delete inj.opened_epoch;
+  else if (opened && (share.state === "shared" || opened.resumed)) goal = opened.goal;
+  // A suspended share takes a new binding too: `::align bind <goal>` is how its user resumes uploading (sync turns
+  // the share back to shared when the epoch opens).
+  const pending = share.state === "shared" || share.state === "suspended" ? nextBinding(hot, inj) : null;
+  if (pending && open && inj.consumed_binding !== pending.id) open(pending);
+  const moved = !!pending && inj.consumed_binding === pending.id && (!!pending.goal || !pending.goal_id);
+  if (moved) {
+    goal = pending.goal;
+    applied.push(pending.directive_id);
+  }
+  // Paused, and this prompt (or one before it the sync has not recorded yet) applied the goal its person picked: the
+  // session is on that goal from this turn, so the model hears it now and never reads as unbound meanwhile.
+  const resuming = share.state === "suspended" && (moved || !!inj.opened_epoch?.resumed);
+  return { goal, shareState: resuming ? "shared" : share.state, applied, pending: !!pending };
+}
+
+/**
+ * What the model is told of what changed since its context was last given, recorded in `inj` (which the caller saves
+ * once it is told). With `person`, also what the session's person is told: their notices, and requests, which the model
+ * hears only together with the person.
+ */
+function turnContext(home: string, lid: string, hot: HotState, inj: InjectedState, now: GoalNow, cwd: string | null, person: boolean): { context: string | null; notices: string[] } {
+  const share = hot.share!;
+  const { shareState, applied } = now;
+  let goal = now.goal;
   let kind: DeltaKind | null = null;
   if (shareState === "shared") {
     if (!goal) kind = inj.goal_id ? "unbound" : null;
@@ -904,14 +981,14 @@ export function userPromptSubmitUncounted(home: string, harness: Harness, input:
   // never told the session stopped counting, so it is told it counts again, with the goal in full (cycles 6, 7).
   if (kind !== "unbound" && sharedAgain(inj, hot, goal)) kind = "bound";
   // Whatever is told now is told about this share.
-  if (kind && shareState === "shared" && hot.share.since) inj.share_since = hot.share.since;
+  if (kind && shareState === "shared" && share.since) inj.share_since = share.since;
   let context: string | null = null;
   if (kind) {
     // A newly bound goal comes with all its limits, as the envelope words them; a version whose limits changed names
     // the first change in the note, and when it adds more than one, all its limits follow it too: a running session
     // gets the envelope again only at startup, clear or compact (E2E acycle2 A2-cross-3).
     const limits = goal && kind === "updated" ? limitChange(goal, inj.limits_seen) : null;
-    context = renderDelta(kind, goal, limits);
+    context = renderDelta(kind, goal, limits, measuresBefore(inj, goal));
     const all = goal && (kind === "bound" || (limits?.added.length ?? 0) > 1) ? boundLimits(goal) : null;
     if (all) context = `${context}\n${all}`;
     // Moved to another goal while a hold on the old one still blocks the tools: the model hears that too, as the user
@@ -924,7 +1001,7 @@ export function userPromptSubmitUncounted(home: string, harness: Harness, input:
         holdsTold(inj, kept.map((x) => x.goal_id), kept.map((x) => x.goal_title));
       }
     }
-    const ended = followedAsksEnded(home, hot.share.workspace_id, inj, kind === "unbound" ? null : goal);
+    const ended = followedAsksEnded(home, share.workspace_id, inj, kind === "unbound" ? null : goal);
     if (ended) context = `${context}\n${ended}`;
     markInjected(inj, kind === "unbound" ? null : goal, shareState);
   }
@@ -933,44 +1010,38 @@ export function userPromptSubmitUncounted(home: string, harness: Harness, input:
     // still has the goal before a move made in this session); later parent or dependency versions as short notes.
     let notes: string[] = [];
     if (kind === "bound") {
-      const related = goal.id === hot.goal?.id ? hot.context_goals || [] : contextGoals(home, hot.share.workspace_id, goal.id);
+      const related = goal.id === hot.goal?.id ? hot.context_goals || [] : contextGoals(home, share.workspace_id, goal.id);
       markContext(inj, related);
       const line = boundContextNote(related);
       if (line) notes = [line];
     } else if (goal.id === hot.goal?.id) notes = contextNotes(inj, hot.context_goals);
-    const asks = asksNote(home, hot.share.workspace_id, goal.id, inj);
+    const asks = asksNote(home, share.workspace_id, goal.id, inj);
     // Which session changed a file this one read or edited: told now, whatever the card's throttle (A1-local-3).
-    const changed = changeNotes(home, lid, goal.id, input.cwd || hot.cwd);
-    const card = cardFor(home, lid, goal.id, inj, input.cwd || hot.cwd, hot.share.workspace_id);
+    const changed = changeNotes(home, lid, goal.id, cwd);
+    const card = cardFor(home, lid, goal.id, inj, cwd, share.workspace_id);
     const parts = [context, ...notes, asks, ...changed, card].filter((x): x is string => !!x);
     context = parts.length ? parts.join("\n") : null;
   }
   if (kind || sameAsInjected(inj, goal, shareState)) {
     reportApplied(home, lid, inj, [...hot.pending_directives, ...applied]);
   }
-  const req = requestParts(hot, inj, shareState === "shared" && goal ? goal.id : null);
+  const req = person ? requestParts(hot, inj, shareState === "shared" && goal ? goal.id : null) : { context: [], notices: [] };
   if (req.context.length) context = [context, ...req.context].filter(Boolean).join("\n");
   const released = releaseLines(hot, inj);
   if (released.length) context = [context, ...released].filter(Boolean).join("\n");
-  const lifted = liftedHolds(home, lid, inj, input.cwd || hot.cwd);
+  const lifted = liftedHolds(home, lid, inj, cwd);
   if (lifted.context.length) context = [context, ...lifted.context].filter(Boolean).join("\n");
-  const held = blockingHolds(home, lid, input.cwd || hot.cwd);
+  const held = blockingHolds(home, lid, cwd);
   const resumed = resumeLine(hot, inj, held);
   if (resumed) context = [context, resumed].filter(Boolean).join("\n");
-  const cwd = input.cwd || hot.cwd;
-  const suggestion = shareState === "shared" && goal && !pending
-    ? takeGoalSuggestion(home, lid, cwd, () => feedFor(home, hot, cwd), goal.id, "move") : null;
-  const notices = [suggestion, takeNotices(hot, inj, () => held, () => stoppedNow(home, lid)), ...req.notices, ...lifted.notices, takeAnalysisNotice(home, lid, inj, DRIFT_PER_PROMPT, DRIFT_PER_LIMIT) || takeDrift(home, lid, hot, inj)].filter(Boolean).join("\n") || null;
   // A just-opened spending period waits for the server's captured attribution before any threshold can be claimed.
-  const spending = inj.opened_epoch ? { context: [], messages: [] } : claimBudgetNotes(home, lid, hot);
+  const spending = inj.opened_epoch ? { context: [], messages: [] } : tellBudget(home, lid, hot);
   if (spending.context.length) context = [context, ...spending.context].filter(Boolean).join("\n");
-  writeInjected(home, lid, inj);
-  const messages = [notices, ...spending.messages].filter(Boolean).join("\n");
-  if (!context && !messages) return null;
-  const out: Record<string, unknown> = {};
-  if (context) out.hookSpecificOutput = { hookEventName: "UserPromptSubmit", additionalContext: context };
-  if (messages) out.systemMessage = messages;
-  return out;
+  if (!person) return { context, notices: [] };
+  const suggestion = shareState === "shared" && goal && !now.pending
+    ? takeGoalSuggestion(home, lid, cwd, () => feedFor(home, hot, cwd), goal.id, "move") : null;
+  const notices = [suggestion, takeNotices(hot, inj, () => held, () => stoppedNow(home, lid)), ...req.notices, ...lifted.notices, takeAnalysisNotice(home, lid, inj, DRIFT_PER_PROMPT, DRIFT_PER_LIMIT) || takeDrift(home, lid, hot, inj), ...spending.messages];
+  return { context, notices: notices.filter((x): x is string => !!x) };
 }
 
 // ---------- Stop ----------
@@ -1142,18 +1213,23 @@ export interface ToolHookOpts {
  * independent; a tool runs only when neither blocks it. Otherwise, deliver a pending goal change.
  */
 export function preToolUseUncounted(home: string, harness: Harness, input: HookInput, opts: ToolHookOpts = {}): HookOutput {
+  return telling(() => preToolOutput(home, harness, input, opts));
+}
+
+function preToolOutput(home: string, harness: Harness, input: HookInput, opts: ToolHookOpts): HookOutput {
   const sid = input.session_id;
   if (!sid) return anyLatch(home) ? denyOutput() : null;
   const lid = localId(harness, sid);
   const blocked = latchDenyUncounted(home, harness, input);
   if (blocked) return blocked;
-  const sib = siblingEdits(home, harness, lid, input, opts);
+  // A coding app whose tool hook carries no context (Antigravity, Cursor, Gemini CLI) is told nothing here: its changes
+  // wait for the next place that does, Cursor's PostToolUse or the next prompt.
+  const canInjectMidTurn = HOT_ADAPTERS[harness]?.capabilities.midTurnContextInject !== false;
+  const sib = siblingEdits(home, harness, lid, input, opts, canInjectMidTurn);
   if (sib.held) return sib.held;
   // Context from a subagent's tool call reaches only that subagent, so the delta waits for the main agent.
-  // Harnesses without mid-turn tool context injection (Antigravity, Cursor, Gemini CLI) defer deltas to the next prompt boundary.
-  const canInjectMidTurn = HOT_ADAPTERS[harness]?.capabilities.midTurnContextInject !== false;
   const delta = input.agent_id || !canInjectMidTurn ? null : midTurnDelta(home, lid, harness);
-  if (!sib.note || !canInjectMidTurn) return delta;
+  if (!sib.note) return delta;
   const prev = (delta?.hookSpecificOutput as { additionalContext?: string } | undefined)?.additionalContext;
   return { ...delta, hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: prev ? `${prev}\n${sib.note}` : sib.note } };
 }
@@ -1196,7 +1272,7 @@ function feedHoldDeny(home: string, lid: string, cwd: string | null, record = tr
  * prompt (A1-local-6); a session a folder rule shared at its start counts from its first call, before any sync pass
  * makes its share (A2-local-7). Each edit and commit carries what will show that its own call made it (A2-local-1, 5).
  */
-function siblingEdits(home: string, harness: Harness, lid: string, input: HookInput, opts: ToolHookOpts): { held?: HookOutput; note?: string } {
+function siblingEdits(home: string, harness: Harness, lid: string, input: HookInput, opts: ToolHookOpts, tells: boolean): { held?: HookOutput; note?: string } {
   const hot = activityHot(home, lid, readHot(home, lid));
   if (hot?.share?.state !== "shared") {
     // Not shared: nothing is recorded, only a local mark that it works in this repo, so the git pass credits its
@@ -1222,7 +1298,7 @@ function siblingEdits(home: string, harness: Harness, lid: string, input: HookIn
     const reason = collisionsReason(hits.map((h) => ({ harness: h.sib.hot.harness, id: h.sib.hot.native_session_id, file: display(h.file, cwd), minutesAgo: Math.floor((Date.now() - Date.parse(h.at)) / 60_000) })));
     return { held: { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } } };
   }
-  const changed = input.agent_id ? [] : changeNotes(home, lid, goalId, cwd);
+  const changed = input.agent_id || !tells ? [] : changeNotes(home, lid, goalId, cwd);
   // Files written through the shell count as edits for the team (never held: one command can't be partly denied).
   const shell = shellWrites(input.tool_name, input.tool_input, cwd).filter((p) => !files.includes(p));
   // The tool call's id, so its PostToolUse hook (or, without one, its evidence) can confirm it ran (A1-local-1).
@@ -1245,8 +1321,8 @@ function siblingEdits(home: string, harness: Harness, lid: string, input: HookIn
     acts.push({ t: "commit", at, s: subject, g, ...captured, ...u, ...(post && id ? { c: 1 as const } : {}), ...(cwd ? { d: cwd, ...(mark !== null ? { rl: mark } : {}) } : {}), ...ag });
   }
   // Another person (or a claim) on this file: one note, never a hold, since nothing local gets overwritten.
-  const cross = crossOverlap(home, lid, hot.share.workspace_id, goalId, [...files, ...shell], cwd);
-  if (cross) acts.push({ t: "noted", at, ref: cross.ref });
+  const cross = tells ? crossOverlap(home, lid, hot.share.workspace_id, goalId, [...files, ...shell], cwd) : null;
+  if (cross) whenTold(() => record(home, lid, [{ t: "noted", at, ref: cross.ref }]));
   record(home, lid, acts);
   const notes = [...changed, ...(cross ? [crossNote(cross.who, cross.file, cross.minutes, { goal: cross.goal, claimUntil: cross.claimUntil, task: cross.task, remote: cross.remote })] : [])];
   return notes.length ? { note: notes.join("\n") } : {};
@@ -1293,7 +1369,7 @@ function changeNotes(home: string, lid: string, goalId: string, cwd: string | nu
   const hits = siblingChanges(home, lid, goalId);
   if (!hits.length) return [];
   const at = new Date().toISOString();
-  record(home, lid, hits.map((h): Act => ({ t: "noted", at, p: h.file, ref: `chg:${h.sib.lid}@${h.at}` })));
+  whenTold(() => record(home, lid, hits.map((h): Act => ({ t: "noted", at, p: h.file, ref: `chg:${h.sib.lid}@${h.at}` }))));
   return hits.slice(0, 3).map((h) => siblingChangeNote(h.sib.hot.harness, h.sib.hot.native_session_id, display(h.file, cwd), Math.floor((Date.now() - Date.parse(h.at)) / 60_000)));
 }
 
@@ -1392,6 +1468,14 @@ function claimDelta(home: string, lid: string): (() => void) | null {
   return null;
 }
 
+/** This hook is the one that tells the session's changes: it holds the lock until its output is out (or was replaced,
+ *  so the next hook tells them). */
+function deltaTurn(home: string, lid: string): boolean {
+  const release = claimDelta(home, lid);
+  if (release) whenSettled(release);
+  return !!release;
+}
+
 function contextChanged(hot: HotState, inj: InjectedState): boolean {
   const seen = inj.context_seen || {};
   return (hot.context_goals || []).some((c) => seen[c.goal.id] !== undefined && seen[c.goal.id] !== c.goal.version);
@@ -1405,27 +1489,53 @@ function midTurnDelta(home: string, lid: string, harness: Harness): HookOutput {
   const userVisibleToolNotice = HOT_ADAPTERS[harness]?.capabilities.userVisibleToolNotice === true;
   const messageDue = userVisibleToolNotice && (!pre.opened_epoch || pre.opened_epoch.epoch_id === hot.binding?.epoch_id) && budgetNotes(home, lid, hot, Date.now(), "message", false).length > 0;
   if (!own && !messageDue && !(hot.share.state === "shared" && contextChanged(hot, pre))) return null;
-  const release = claimDelta(home, lid);
-  if (!release) return null;
-  try {
-    const inj = readInjected(home, lid); // re-read under the lock: another hook may have just delivered it
-    const kind = deltaKind(hot, inj);
-    const parts: string[] = [];
-    if (kind) {
-      const goal = kind === "unbound" ? null : hot.goal;
-      parts.push(renderDelta(kind, goal, goal ? limitChange(goal, inj.limits_seen) : null));
-      markInjected(inj, goal, hot.share.state);
-      reportApplied(home, lid, inj, hot.pending_directives);
-    }
-    if (hot.share.state === "shared") parts.push(...contextNotes(inj, hot.context_goals));
-    const spending = userVisibleToolNotice && (!inj.opened_epoch || inj.opened_epoch.epoch_id === hot.binding?.epoch_id) ? budgetNotes(home, lid, hot, Date.now(), "message") : [];
-    if (!parts.length && !spending.length) return null;
-    if (parts.length) writeInjected(home, lid, inj);
-    return { ...(parts.length ? { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: parts.join("\n") } } : {}),
-      ...(spending.length ? { systemMessage: spending.join("\n") } : {}) };
-  } finally {
-    release();
-  }
+  if (!deltaTurn(home, lid)) return null;
+  const inj = readInjected(home, lid); // re-read under the lock: another hook may have just delivered it
+  const kind = deltaKind(hot, inj);
+  const goal = kind === "unbound" ? null : hot.goal;
+  const tell = (to: InjectedState): string[] => {
+    const own = kind ? [renderDelta(kind, goal, goal ? limitChange(goal, to.limits_seen) : null, measuresBefore(to, goal))] : [];
+    if (kind) markInjected(to, goal, hot.share!.state);
+    return hot.share!.state === "shared" ? [...own, ...contextNotes(to, hot.context_goals)] : own;
+  };
+  const parts = tell(inj);
+  const spending = userVisibleToolNotice && (!inj.opened_epoch || inj.opened_epoch.epoch_id === hot.binding?.epoch_id) ? budgetNotes(home, lid, hot, Date.now(), "message", false) : [];
+  if (!parts.length && !spending.length) return null;
+  if (parts.length) whenTold(() => {
+    // Marked in the file as it is by now: a deny of a parallel tool call may have written it meanwhile.
+    const latest = readInjected(home, lid);
+    tell(latest);
+    if (kind) reportApplied(home, lid, latest, hot.pending_directives);
+    writeInjected(home, lid, latest);
+  });
+  if (spending.length) whenTold(() => budgetNotes(home, lid, hot, Date.now(), "message"), "message");
+  return { ...(parts.length ? { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: parts.join("\n") } } : {}),
+    ...(spending.length ? { systemMessage: spending.join("\n") } : {}) };
+}
+
+/**
+ * Cursor puts context in front of the model at session start and after a tool call, not at a prompt. So after each tool
+ * call of the main agent, the model hears what its last prompt could not tell it, once. The person's notices and
+ * requests have no place in Cursor and stay untold here (`align status` and the web show them).
+ */
+export function postToolContextUncounted(home: string, harness: Harness, input: HookInput): HookOutput {
+  return telling(() => postToolOutput(home, harness, input));
+}
+
+function postToolOutput(home: string, harness: Harness, input: HookInput): HookOutput {
+  const sid = input.session_id;
+  if (!sid || input.agent_id || HOT_ADAPTERS[harness]?.capabilities.postToolContextInject !== true) return null;
+  const lid = localId(harness, sid);
+  const hot = readHot(home, lid);
+  if (!deltaTurn(home, lid)) return null;
+  const inj = readInjected(home, lid);
+  const before = JSON.stringify(inj);
+  const cwd = input.cwd || hot?.cwd || null;
+  const context = hot?.share
+    ? turnContext(home, lid, hot, inj, goalNow(hot, inj, null), cwd, false).context
+    : liftedHolds(home, lid, inj, cwd).context.join("\n");
+  if (JSON.stringify(inj) !== before) whenTold(() => writeInjected(home, lid, inj));
+  return context ? { hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: context } } : null;
 }
 
 /** After a crash or the deadline in PreToolUse: deny when this session's stop latch or goal hold exists or can't be
@@ -1454,7 +1564,12 @@ export function anyLatch(home: string): boolean {
 
 // Account only after the uncounted handler has decided its complete return. No shared hook state is read or saved here.
 export function recordStandaloneOutput(home: string, harness: Harness, sid: string | null | undefined, out: HookOutput, event: "SessionStart" | "UserPromptSubmit" | "PreToolUse"): HookOutput {
-  if (sid && out) countOutput(home, localId(harness, sid), out, event);
+  if (!sid || !out) return out;
+  const count = () => countOutput(home, localId(harness, sid), out, event);
+  const specific = out.hookSpecificOutput as { permissionDecision?: string } | undefined;
+  // A deny or a block is never replaced; anything else counts once it is out.
+  if (out.decision === "block" || specific?.permissionDecision === "deny") count();
+  else whenTold(count, specific ? "context" : "message");
   return out;
 }
 
@@ -1468,6 +1583,10 @@ export function userPromptSubmit(home: string, harness: Harness, input: HookInpu
 
 export function preToolUse(home: string, harness: Harness, input: HookInput, opts: ToolHookOpts = {}): HookOutput {
   return recordStandaloneOutput(home, harness, input.session_id, preToolUseUncounted(home, harness, input, opts), "PreToolUse");
+}
+
+export function postToolContext(home: string, harness: Harness, input: HookInput): HookOutput {
+  return recordStandaloneOutput(home, harness, input.session_id, postToolContextUncounted(home, harness, input), "PreToolUse");
 }
 
 export function latchDeny(home: string, harness: Harness, input: HookInput): HookOutput {

@@ -6,7 +6,8 @@ import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { SteerError } from "../engine/mailbox.ts";
 import { VERSION } from "../version.ts";
-import { pendingFooter, TOOL_MAP, type ToolCtx } from "./tools.ts";
+import { envelopeResult, openIdArguments } from "../untrusted.ts";
+import { pendingFooter, TOOL_MAP, type IngestNote, type ToolCtx } from "./tools.ts";
 import { LISTED, SUPERVISOR_TOOL_NAMES, WORKER_TOOL_NAMES } from "./listed.ts";
 import { v3EnabledAt } from "../v3/config.ts";
 import { v3Instructions } from "../v3/gate.ts";
@@ -64,6 +65,12 @@ async function v3Catalog(role: Role, home: string | null): Promise<V3Catalog | n
   return import("../v3/tools.ts");
 }
 
+/** What the installed service says of align_project: agents read the projects there, and the person changes them. */
+const PROJECT_LIST_ONLY = {
+  description: "Projects: list, with the workstreams no project claims yet. The person changes projects with `align supervise project`.",
+  inputSchema: { type: "object", properties: { action: { enum: ["list"] } }, required: ["action"] },
+} as (typeof LISTED)[string];
+
 const ctxHarness = new WeakMap<ToolCtx, string>();
 /** The harness id sent in `x-align-harness` for this tool call, when present. */
 export function headerHarnessFor(ctx: ToolCtx): string | null {
@@ -81,11 +88,15 @@ export async function callTool(ctx: ToolCtx, name: string, args: unknown, role: 
   const v3 = await v3Catalog(role, ctx.home);
   const tool = TOOL_MAP.get(name) ?? v3?.V3_TOOL_MAP.get(name);
   if (!tool || !(toolsFor(role).includes(name) || v3?.V3_TOOL_MAP.has(name))) return { content: [{ type: "text", text: `unknown tool "${name}"${tool ? ` on the ${role} endpoint` : ""}` }], isError: true };
-  const a = args ?? {};
+  const ours = TOOL_MAP.has(name);
+  const a = ours ? openIdArguments(args ?? {}) : (args ?? {});
   const errs = validate(tool.inputSchema, a, "arguments");
   if (errs.length) return { content: [{ type: "text", text: JSON.stringify({ error: "invalid_arguments", details: errs.slice(0, 10) }) }], isError: true };
   try {
-    const result = (await tool.handler(ctx, a)) as Record<string, unknown>;
+    const answer = (await tool.handler(ctx, a)) as Record<string, unknown>;
+    // A supervising model reads this result. A worker's result carries its supervisor's words, which it must follow, and
+    // a person's terminal command gets its own rules back. The v3 tools envelope what they pass on themselves.
+    const result = ours && role === "supervisor" && !ctx.localTerminal ? envelopeResult(answer) : answer;
     // Pending supervisor messages ride along only on the worker surface (supervisors never pay for them).
     const footer = role === "worker" && name !== "align_checkin" ? pendingFooter(ctx) : null;
     const withFooter = footer ? { ...result, _pending_steer: footer } : result;
@@ -99,7 +110,7 @@ export async function callTool(ctx: ToolCtx, name: string, args: unknown, role: 
 }
 
 export async function handleRpc(db: Db, home: string | null, mcpSession: string | null, req: RpcRequest, now = Date.now(), role: Role = "supervisor", wake: WakeDeps | null = null, observeOnly = false,
-  sessionCwd: string | null = null, harness: string | null = null): Promise<{ response: unknown | null; newSession?: string }> {
+  sessionCwd: string | null = null, harness: string | null = null, ingestNote: IngestNote | null = null): Promise<{ response: unknown | null; newSession?: string }> {
   if (!req || req.jsonrpc !== "2.0" || typeof req.method !== "string") return { response: rpcError((req as any)?.id, -32600, "invalid request") };
   const isNotification = req.id === undefined;
   if (isNotification) return { response: null };
@@ -128,7 +139,7 @@ export async function handleRpc(db: Db, home: string | null, mcpSession: string 
       return { response: { jsonrpc: "2.0", id: req.id, result: {} } };
     case "tools/list": {
       const v3 = await v3Catalog(role, home);
-      const tools = toolsFor(role, observeOnly).map((n) => ({ name: n, ...LISTED[n] }));
+      const tools = toolsFor(role, observeOnly).map((n) => ({ name: n, ...(observeOnly && n === "align_project" ? PROJECT_LIST_ONLY : LISTED[n]) }));
       if (v3) for (const n of v3.v3ToolNames(home)) tools.push({ name: n, ...v3.v3Listed(n, sessionCwd !== null) });
       return { response: { jsonrpc: "2.0", id: req.id, result: { tools } } };
     }
@@ -136,11 +147,13 @@ export async function handleRpc(db: Db, home: string | null, mcpSession: string 
       const name = req.params?.name;
       if (typeof name !== "string") return { response: rpcError(req.id, -32602, "params.name is required") };
       const live = observeOnly && !toolsFor(role, true).includes(name) ? await v3Catalog(role, home) : null;
-      if (observeOnly && !live?.V3_TOOL_MAP.has(name) && (!toolsFor(role, true).includes(name) || (name === "align_project" && req.params?.arguments?.action === "auto"))) {
-        return { response: { jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: "This tool action is unavailable in observation mode." }], isError: true } } };
+      const changesProjects = name === "align_project" && req.params?.arguments?.action !== "list";
+      if (observeOnly && !live?.V3_TOOL_MAP.has(name) && (!toolsFor(role, true).includes(name) || changesProjects)) {
+        const text = "This tool action is unavailable in observation mode." + (changesProjects ? " The person at this computer can change projects with `align supervise project`." : "");
+        return { response: { jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text }], isError: true } } };
       }
       if (mcpSession) db.prepare("UPDATE mcp_clients SET last_seen_at = ? WHERE mcp_session_id = ?").run(now, mcpSession);
-      const toolCtx: ToolCtx = { db, home, mcp_session_id: mcpSession, now, wake, session_cwd: sessionCwd };
+      const toolCtx: ToolCtx = { db, home, mcp_session_id: mcpSession, now, wake, session_cwd: sessionCwd, ingestNote };
       if (harness) ctxHarness.set(toolCtx, harness);
       return { response: { jsonrpc: "2.0", id: req.id, result: await callTool(toolCtx, name, req.params?.arguments, role) } };
     }
@@ -163,7 +176,8 @@ export function sessionFolder(header: string | string[] | undefined): string | n
   }
 }
 
-export async function handleMcp(db: Db, home: string | null, req: http.IncomingMessage, res: http.ServerResponse, url?: URL, wake: WakeDeps | null = null, observeOnly = false): Promise<void> {
+export async function handleMcp(db: Db, home: string | null, req: http.IncomingMessage, res: http.ServerResponse, url?: URL, wake: WakeDeps | null = null, observeOnly = false,
+  ingestNote: IngestNote | null = null): Promise<void> {
   // POST /mcp serves supervisor tools; POST /mcp?role=worker serves the worker-only check-in tools.
   const role: Role = url?.searchParams.get("role") === "worker" ? "worker" : "supervisor";
   if (!allowedOrigin(req.headers.origin as string | undefined)) {
@@ -212,7 +226,7 @@ export async function handleMcp(db: Db, home: string | null, req: http.IncomingM
   const responses: unknown[] = [];
   let newSession: string | undefined;
   for (const r of reqs) {
-    const out = await handleRpc(db, home, sid ?? newSession ?? null, r, Date.now(), role, wake, observeOnly, sessionCwd, harness);
+    const out = await handleRpc(db, home, sid ?? newSession ?? null, r, Date.now(), role, wake, observeOnly, sessionCwd, harness, ingestNote);
     if (out.newSession) newSession = out.newSession;
     if (out.response) responses.push(out.response);
   }

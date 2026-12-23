@@ -413,6 +413,59 @@ test("worktree-preview uses SAFE_WORKTREE_GIT_FLAGS, blocks repo hooks, and prun
   assert.equal(fs.existsSync(fresh), true);
 });
 
+test("previewing a change and clearing stale previews never touch git's record of another worktree", () => {
+  const home = fs.mkdtempSync(path.join(scratch, "wt-other-home-"));
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  // The person's own worktree: a detached commit and a staged file, in a folder that goes missing for a while.
+  const drive = path.join(fs.mkdtempSync(path.join(scratch, "wt-other-")), "drive");
+  fs.mkdirSync(drive);
+  const own = path.join(drive, "feature");
+  repo.git("worktree", "add", "-q", "--detach", own);
+  const inOwn = (...args: string[]): string => execFileSync("git", ["-C", own, ...args], { env: process.env, encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(own, "src", "app.ts"), "export const a = 2;\n");
+  inOwn("commit", "-qam", "Detached work");
+  const detached = inOwn("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(own, "staged.ts"), "export const staged = true;\n");
+  inOwn("add", "staged.ts");
+  const status = inOwn("status", "--short");
+  const records = path.join(repo.root, ".git", "worktrees");
+  const recorded = fs.readdirSync(records);
+
+  const changes = [{ path: "src/app.ts", before: Buffer.from(APP), after: Buffer.from(FIXED), exec: false }];
+  const branch = landAsBranch({
+    repoRoot: repo.root, baseCommit: repo.git("rev-parse", "HEAD"), overlay: [], changes, slug: "wt-other",
+    subject: "Verify", tmpDir: path.join(home, "tmp"),
+  });
+  const intact = (when: string): void => {
+    assert.deepEqual(fs.readdirSync(records), recorded, `${when}: only the person's own record is left`);
+    fs.renameSync(`${drive}-unplugged`, drive);
+    assert.equal(inOwn("rev-parse", "HEAD"), detached, `${when}: the detached commit is still checked out`);
+    assert.equal(inOwn("status", "--short"), status, `${when}: the staged file is still staged`);
+    fs.renameSync(drive, `${drive}-unplugged`);
+  };
+  fs.renameSync(drive, `${drive}-unplugged`);
+
+  assert.equal(previewDraftBranch({ repoRoot: repo.root, home, branch, changes }).verified, true);
+  intact("after a preview");
+
+  // Git refuses to remove a worktree whose own pointer is damaged. Its record is still removed, and no other.
+  previewDraftBranch({ repoRoot: repo.root, home, branch, changes, onMounted: dir => fs.writeFileSync(path.join(dir, ".git"), "damaged\n") });
+  assert.deepEqual(fs.readdirSync(path.join(home, "worktrees")), []);
+  intact("after git could not remove the preview");
+
+  // A preview left behind by a process that was killed.
+  const stale = path.join(fs.realpathSync(home), "worktrees", "wt_0123456789abcdef");
+  repo.git("worktree", "add", "-q", "--detach", "--no-checkout", stale);
+  // A stale folder that points at the person's record is not taken as owning it.
+  const posing = path.join(home, "worktrees", "wt_fedcba9876543210");
+  fs.mkdirSync(posing);
+  fs.writeFileSync(path.join(posing, ".git"), `gitdir: ${path.join(records, recorded[0]!)}\n`);
+  assert.equal(fs.readdirSync(records).length, recorded.length + 1);
+  assert.equal(pruneStaleWorktrees(home, 0), 2);
+  assert.deepEqual(fs.readdirSync(path.join(home, "worktrees")), []);
+  intact("after stale previews were cleared");
+});
+
 test("Tier 2 (localRunner) automatically upgrades and persists execution_tier='sealed_container' in v3_transfers", async () => {
   const s = await makeStack(scratch, { localRunner: true });
   const repo = syntheticRepo(scratch, { "src/app.ts": APP });

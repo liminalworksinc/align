@@ -53,7 +53,7 @@ export interface TtySoftwareHelperOptions {
   readonly keyPath: string;
   /** Clock function (defaults to Date.now). */
   readonly now?: () => number;
-  /** Environment checked by agentMayRead (defaults to process.env). */
+  /** Environment checked for a coding agent's marks (defaults to process.env). */
   readonly env?: NodeJS.ProcessEnv;
   /** Injectable TTY opener for deterministic tests. Production opens /dev/tty directly (never stdin). */
   readonly openTty?: TtyOpener;
@@ -63,7 +63,10 @@ export interface TtySoftwareHelperOptions {
   readonly allowUnencrypted?: boolean;
   /** Optional passphrase provider (e.g. OS keyring lookup) invoked instead of prompting on TTY. */
   readonly passphraseProvider?: (mode: "enroll" | "unlock") => Promise<string | null> | string | null;
-  /** Optional daemon handoff handler when no /dev/tty is available (e.g. headless MCP call waiting on `align approve`). */
+  /**
+   * Asked when there is no terminal to ask in: the background service waits here for `align approve` (see
+   * approval-handoff.ts). Null when it cannot ask either.
+   */
   readonly onHeadless?: (challenge: Challenge, mode: "enroll" | "decide") => Promise<EnrollOutcome | HelperOutcome | null>;
 }
 
@@ -484,6 +487,8 @@ export function signSoftwareDecision(
     challenge_id: challenge.id,
     nonce: challenge.nonce,
     statement_sha256: challenge.statementSha256,
+    // The exact content may have reached this terminal through a file. The service compares it with what it issued.
+    ...(challenge.detail === undefined ? {} : { detail_sha256: sha256Hex(challenge.detail) }),
     decision,
     device_id: deviceId,
     policy_rev: challenge.policyRev,
@@ -495,9 +500,9 @@ export function signSoftwareDecision(
   return Object.freeze({ payload, signature: sig.toString("base64") });
 }
 
-/** User-facing guidance when a headless background daemon on Linux/SSH cannot open /dev/tty directly. */
-export function headlessHandoffMessage(challengeId: string, passkeyUrl?: string): string {
-  const base = `Approval needed (${challengeId}). Run 'align approve' in your terminal`;
+/** What the person is told when the background service on Linux or over SSH has no terminal to ask in. */
+export function headlessHandoffMessage(id: string, passkeyUrl?: string): string {
+  const base = `Approval needed. Run \`align approve ${id}\` in your own terminal on the machine Align runs on, within two minutes`;
   return passkeyUrl ? `${base} or open ${passkeyUrl} to approve with a passkey.` : `${base}.`;
 }
 
@@ -663,9 +668,10 @@ export function ttySoftwareHelper(options: TtySoftwareHelperOptions): HelperPort
 
       const prompt = await runInteractive(challenge, "decide");
       if (prompt.status !== "approved") {
-        if (prompt.status === "unavailable" && options.onHeadless) {
+        // Only a request that was never shown goes to another terminal, and what is answered there is the answer.
+        if (prompt.status === "unavailable" && !prompt.window && options.onHeadless && challengeValid(challenge)) {
           const delegated = await options.onHeadless(challenge, "decide");
-          if (delegated && "status" in delegated && delegated.status === "decided") return delegated as HelperOutcome;
+          if (delegated && delegated.status !== "enrolled") return delegated;
         }
         return { status: prompt.status, ...(prompt.window ? { window: prompt.window } : {}) };
       }

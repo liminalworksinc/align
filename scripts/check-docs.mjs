@@ -4,6 +4,7 @@
 // 2. Verifies zero leaked local user paths or file-scheme URLs in README.md, AGENTS.md, CLAUDE.md, SECURITY.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, all docs/, and specs/.
 // 3. Verifies removed scaffolding directories (components/, .literate/, flavors/, skills/) are absent.
 // 4. Verifies README drift guards across README.md and all docs/i18n/README.*.md files (zero em dashes, no premature api.star-history.com chart, consistent Quick Start cd ~/.align-app / npm run quickstart / align CLI commands).
+// 5. Verifies every translation's Quick Start runs exactly the commands README.md does, and that no user document shows an `align ask` form the CLI does not take.
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
@@ -172,6 +173,35 @@ for (const file of readmeFiles) {
   }
   if (!raw.includes("align login")) {
     failures.push(`${relFile}: missing \`align login\` command in Quick Start`);
+  }
+}
+
+// 5. The commands in each translation's Quick Start are README.md's: same commands, same order. Comments may differ.
+function quickStartCommands(md) {
+  const section = /^(?:## Quick Start|<a id="quick-start"><\/a>)$([\s\S]*?)^---$/m.exec(md)?.[1] ?? "";
+  return [...section.matchAll(/^```sh\n([\s\S]*?)^```$/gm)]
+    .flatMap((block) => block[1].split("\n"))
+    .map((line) => line.replace(/(?:^|\s+)#.*$/, "").trim())
+    .filter(Boolean);
+}
+const [englishReadme, ...translations] = readmeFiles;
+const wanted = quickStartCommands(readFileSync(englishReadme, "utf8"));
+for (const need of ["scripts/install.sh | bash", "--app-only", "align login", "align install", "align share --dir"]) {
+  if (!wanted.some((command) => command.includes(need))) failures.push(`README.md: Quick Start has no \`${need}\` command`);
+}
+for (const file of translations) {
+  const got = quickStartCommands(readFileSync(file, "utf8"));
+  const at = wanted.findIndex((command, i) => command !== got[i]);
+  if (at !== -1 || got.length !== wanted.length) {
+    const i = at === -1 ? wanted.length : at;
+    failures.push(`${path.relative(ROOT, file)}: Quick Start command ${i + 1} is \`${got[i] ?? "missing"}\`, README.md has \`${wanted[i] ?? "none"}\``);
+  }
+}
+// `align ask <email> [--files <path>...] <summary>`: a folder or prompt after the email would be read as the summary.
+for (const file of activeDocFiles.filter((f) => !specFiles.includes(f))) {
+  const raw = readFileSync(file, "utf8");
+  for (const match of raw.matchAll(/align ask <email> <(?:cwd|dir|prompt)>/g)) {
+    failures.push(`${path.relative(ROOT, file)}:${lineNumberAt(raw, match.index)}: \`${match[0]}\` is not a form the CLI takes; see \`align ask --help\``);
   }
 }
 

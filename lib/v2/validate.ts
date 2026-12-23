@@ -88,9 +88,12 @@ export function optOneOf<T extends string>(b: Body, k: string, allowed: readonly
   return oneOf(b, k, allowed);
 }
 
-export function nonNegInt(b: Body, k: string): number {
+/** A whole number from 0. A number that is later added up takes `max`, the most one such value can really be, so that no
+ *  client can push a total past what a JavaScript number holds. */
+export function nonNegInt(b: Body, k: string, max = Number.MAX_SAFE_INTEGER): number {
   const v = b[k];
-  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) throw badRequest(`${k} must be a non-negative integer`);
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 0) throw badRequest(`${k} must be a non-negative integer`);
+  if (v > max) throw badRequest(`${k} is too large (at most ${max})`);
   return v;
 }
 
@@ -116,9 +119,9 @@ export function assertRevisionReached(what: "request" | "proposal", sent: number
     throw badRequest(`This ${what} has no revision ${sent}: it is at revision ${current}, so nothing was recorded. Read it again and decide again.`, "unknown_revision");
 }
 
-export function optInt(b: Body, k: string): number | null {
+export function optInt(b: Body, k: string, max?: number): number | null {
   if (b[k] === undefined || b[k] === null) return null;
-  return nonNegInt(b, k);
+  return nonNegInt(b, k, max);
 }
 
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;

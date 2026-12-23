@@ -1,7 +1,7 @@
 // Team activity inside the normal sync pass (no extra process): upload what this machine's shared sessions recorded in
 // activity/<lid>.jsonl, and cache other machines' activity for the hooks. Repo-relative paths, commit subjects and
-// task labels go up only with the user's "share work signals" consent; without it only keyed hashes do, which still
-// let two sessions see they touched the same file. docs/v2/WIRE.md "Activity".
+// task labels go up only with the user's "share work signals" consent; without it only hashes do (plain SHA-256 with no
+// secret, so a guessed path can be checked against them), which let two sessions see they touched the same file. docs/v2/WIRE.md "Activity".
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";

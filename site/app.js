@@ -103,17 +103,17 @@
   const INSTALL_OPTIONS = {
     homebrew: {
       command: "brew install liminalworksinc/tap/align",
-      note: "macOS Homebrew tap: installs the zero-dependency align CLI and universal Touch ID confirm helper.",
+      note: "macOS Homebrew tap: installs the zero-dependency align CLI and universal Touch ID confirm helper. For the local web app too, run the installer with --app-only.",
     },
     cli: {
       command:
         "curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --cli-only",
-      note: "macOS / Linux (Node.js 24+): installs only the align CLI and hooks without cloning the local web studio.",
+      note: "macOS / Linux (Node.js 24+): installs only the align CLI, without cloning the local web studio. Add the hooks with align install.",
     },
     studio: {
       command:
         "curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash",
-      note: "Full local studio: installs the align CLI plus the local SQLite web studio at http://127.0.0.1:3100.",
+      note: "Full local studio: installs the align CLI plus the local SQLite web studio. Start it with npm run quickstart in ~/.align-app.",
     },
   };
 

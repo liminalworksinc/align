@@ -94,7 +94,7 @@ export async function cmdSessions(ctx: Ctx, argv: string[]): Promise<void> {
   for (const r of rows) {
     const t = r.usage.reduce((a, u) => ({ i: a.i + u.input, o: a.o + u.output, r: a.r + u.cache_read, w: a.w + u.cache_write, e: a.e + u.est, n: a.n + u.unpriced }), { i: 0, o: 0, r: 0, w: 0, e: 0, n: 0 });
     const basis = r.usage.map((u) => u.basis).join(",") || "-";
-    const est = r.usage.length ? `${fmtUsd(t.e)}${t.n ? ` +${t.n} unpriced` : ""}` : "-";
+    const est = r.usage.length ? t.n && !t.e ? `${t.n} unpriced` : `${fmtUsd(t.e)}${t.n ? ` +${t.n} unpriced` : ""}` : "-";
     out(
       `${pad(r.local_id.slice(0, 8), 10)} ${pad(r.harness, 11)} ${pad(r.repo, 18)} ${pad(shortTime(r.started_at), 16)} ${pad(shortTime(r.last_active), 16)} ${pad(`${fmtTokens(t.i)}/${fmtTokens(t.o)}/${fmtTokens(t.r)}/${fmtTokens(t.w)}`, 28)} ${pad(basis, 22)} ${pad(est, 20)} ${r.shared}`,
     );

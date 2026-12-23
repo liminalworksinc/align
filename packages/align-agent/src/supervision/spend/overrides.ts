@@ -43,6 +43,6 @@ export function loadPriceOverrides(db: Db | null, file: string, prev?: OverrideS
  * (a thinking-level variant such as gemini-4-neon-xhigh of a priced base model).
  */
 function pricedUnknownModels(db: Db, models: string[]): string[] {
-  const stored = (db.prepare("SELECT DISTINCT model FROM spend_events WHERE pricing_basis = 'unpriced' AND unpriced_reason = 'unknown_model'").all() as { model: string }[]).map((r) => r.model);
+  const stored = (db.prepare("SELECT DISTINCT model FROM spend_events WHERE pricing_basis = 'unpriced' AND unpriced_reason IN ('unknown_model','long_context_unmodeled')").all() as { model: string }[]).map((r) => r.model);
   return [...new Set([...models, ...stored.filter((m) => priceRow(m))])];
 }

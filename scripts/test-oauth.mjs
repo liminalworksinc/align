@@ -7,6 +7,7 @@
 //                   devices from the local phase carry over (same database, same BETTER_AUTH_SECRET), since hosted
 //                   sign-in is an emailed code, Google or GitHub, none of which a test run can complete.
 //   phase "rotate": hosted again with a new ALIGN_SECRET: every connected app ends.
+//   phase "proxy":  hosted behind a proxy that names the client in x-real-ip (ALIGN_TRUSTED_IP_HEADER): the OAuth limits.
 // The test reads and edits the v2 database directly where a host admin could (an old sign-in, a 7-day-old grant),
 // because those can't be reached over HTTP in a test run. Removals, leaving and workspace deletion use the v2 routes.
 // Usage: node scripts/test-oauth.mjs <port> [--no-build]   (from a worktree root; refuses 3100 and the main checkout)
@@ -68,13 +69,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- HTTP: node:http, so Host, Origin and Fly-Client-IP are exactly what a test says ----
 let HOSTED = false;
+/** The header this phase's proxy sets with the client address (ALIGN_TRUSTED_IP_HEADER). */
+let ipHeader = "fly-client-ip";
 let ipSeq = 0;
 /** A fresh client address per hosted request, so the per-client limits only bite where a check means them to. */
 const nextIp = () => `198.51.100.${10 + (ipSeq++ % 200)}`;
 function req(method, p, { body, form, raw, headers = {}, cookie, host } = {}) {
   return new Promise((resolve, reject) => {
     let data;
-    const h = { host: host ?? (HOSTED ? HOSTED_HOST : `127.0.0.1:${PORT}`), ...(HOSTED ? { "x-forwarded-proto": "https", "fly-client-ip": nextIp() } : {}) };
+    const h = { host: host ?? (HOSTED ? HOSTED_HOST : `127.0.0.1:${PORT}`), ...(HOSTED ? { "x-forwarded-proto": "https", [ipHeader]: nextIp() } : {}) };
     if (body !== undefined) {
       data = JSON.stringify(body);
       h["content-type"] = "application/json";
@@ -1702,6 +1705,30 @@ async function rotation(env) {
   await stop();
 }
 
+/** Hosted behind a proxy that names the client in another header (ALIGN_TRUSTED_IP_HEADER): every OAuth limit counts by
+ *  that one, and a client's own Fly-Client-IP is only a header it made up. */
+async function otherProxy(env) {
+  phaseName = "proxy";
+  HOSTED = true;
+  ipHeader = "x-real-ip";
+  await start({ ...env, ALIGN_TRUSTED_IP_HEADER: "x-real-ip" });
+  const { challenge } = pkce();
+  const params = authParams(S.clientId, challenge);
+  let made = 0;
+  const from = (ip) => ({ "x-real-ip": ip, "fly-client-ip": `203.0.113.${++made % 250}` });
+  const register = (headers) => req("POST", "/oauth/register", { body: { client_name: "Proxy app", redirect_uris: [REDIRECT] }, headers });
+  const deny = (headers) => req("POST", "/api/oauth/approve", { body: { params, decision: "deny" }, headers: { ...site(), ...headers } });
+  const view = (headers) => page(params, { headers });
+  const limited = (r) => r.status === 429 || plain(r.text).includes("Too many requests from this network");
+  for (const [what, send, max] of [["registration", register, 20], ["approve", deny, 30], ["the consent page", view, 30]]) {
+    const same = [];
+    for (let i = 0; i <= max; i++) same.push(limited(await send(from("198.18.0.1"))));
+    const another = limited(await send({ "x-real-ip": "198.18.0.2" }));
+    check(`${what}: limited after ${max} by the configured proxy header, whatever Fly-Client-IP the client sends, and only for that client`, same.indexOf(true) === max && !another, `first limited: ${same.indexOf(true)}; another client limited: ${another}`);
+  }
+  await stop();
+}
+
 // ---- run ----
 if (BUILD) {
   console.log("building…");
@@ -1734,6 +1761,7 @@ try {
   };
   await hosted(hostedEnv);
   await rotation(hostedEnv);
+  await otherProxy(hostedEnv);
 } catch (e) {
   fail++;
   console.log(`FAIL  [${phaseName}] stopped: ${e.stack ?? e.message}`);

@@ -2,16 +2,42 @@
 # and attests provenance for every release artifact. It never creates a release or tag and never publishes a package:
 # the founder downloads the bundle, verifies attestations (`gh attestation verify`), creates the immutable GitHub
 # Release by hand, and publishes to npm / Homebrew tap. Run from the Actions tab on refs/heads/main.
+#
+# It builds nothing until app-tests is green on this exact commit of main (the require-green-main job): on 2026-12-19 a
+# release was published four minutes before the tests of its commit had finished.
 name: agent-release
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  build-tarball:
+  require-green-main:
     # Attested from main only: `gh attestation verify --source-ref refs/heads/main` rejects anything else.
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: app-tests passed on this exact commit of main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          # The run of the push to main, not a pull request's run. No run, a run still going and any other result all refuse.
+          result="$(gh api "repos/$REPO/actions/workflows/app-tests.yml/runs?head_sha=$SHA&branch=main&event=push&per_page=1" \
+            --jq '.workflow_runs[0] | if . == null then "no run" elif .status != "completed" then .status else .conclusion end')"
+          echo "app-tests on $SHA: ${result:-no answer}"
+          if [ "$result" != "success" ]; then
+            echo "::error::app-tests is not green on $SHA (${result:-no answer}). Wait for it or fix it, then run agent-release again. Nothing was built."
+            exit 1
+          fi
+
+  build-tarball:
+    needs: require-green-main
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       id-token: write
@@ -69,6 +95,7 @@ jobs:
           if-no-files-found: error
 
   build-macos-helper:
+    needs: require-green-main
     if: github.ref == 'refs/heads/main'
     runs-on: macos-15
     permissions:
@@ -124,7 +151,7 @@ jobs:
   release-bundle:
     if: github.ref == 'refs/heads/main'
     needs: [build-tarball, build-macos-helper]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       id-token: write
@@ -162,7 +189,10 @@ jobs:
             -e "s|REPLACE_WITH_HELPER_SHA256|${HELPER_SHA}|g" \
             "$GITHUB_WORKSPACE/packaging/homebrew/align.rb" > "$RUNNER_TEMP/bundle/align.rb"
           grep -q "agent-v${VERSION}" "$RUNNER_TEMP/bundle/align.rb"
-          ! grep -q "REPLACE_WITH_" "$RUNNER_TEMP/bundle/align.rb"
+          if grep "REPLACE_WITH_" "$RUNNER_TEMP/bundle/align.rb"; then
+            echo "::error::The Homebrew formula still has a placeholder checksum."
+            exit 1
+          fi
           {
             echo "### align CLI ${VERSION} release bundle"
             echo "Release tag: \`agent-v${VERSION}\`"
@@ -175,8 +205,15 @@ jobs:
             echo "#### Next steps (founder verification)"
             echo "1. Verify attestations: \`gh attestation verify ${TARBALL_FILE} --repo liminalworksinc/align --source-ref refs/heads/main\`"
             echo "2. Verify helper attestation: \`gh attestation verify ${HELPER_FILE} --repo liminalworksinc/align --source-ref refs/heads/main\`"
-            echo "3. Upload \`${TARBALL_FILE}\`, \`${HELPER_FILE}\`, and \`checksums.txt\` to immutable GitHub Release \`agent-v${VERSION}\`."
-            echo "4. Update \`AGENT_RELEASE\` in \`lib/paste-lines.ts\`, the pinned release version and checksums in \`scripts/install.sh\`, and the release checks in \`scripts/test-paste-lines.mjs\`, then commit rendered \`align.rb\` to \`liminalworksinc/homebrew-tap\`."
+            echo "3. Create immutable GitHub Release \`agent-v${VERSION}\` with its tag on commit \`${GITHUB_SHA}\`, and upload \`${TARBALL_FILE}\`, \`${HELPER_FILE}\`, and \`checksums.txt\` to it."
+            echo "4. In one PR, set every pin below: \`scripts/install.sh\` (all four, the commit included: the default install clones that tag and refuses any other commit), \`AGENT_RELEASE\` and the commit in its comment in \`lib/paste-lines.ts\`, and the release checks in \`scripts/test-paste-lines.mjs\`. \`scripts/test-install.sh\` fails when they disagree. Then commit rendered \`align.rb\` to \`liminalworksinc/homebrew-tap\`."
+            echo ""
+            echo '```sh'
+            echo "PINNED_RELEASE_VERSION=\"${VERSION}\""
+            echo "PINNED_RELEASE_COMMIT=\"${GITHUB_SHA}\""
+            echo "PINNED_TARBALL_SHA256=\"${TARBALL_SHA}\""
+            echo "PINNED_HELPER_SHA256=\"${HELPER_SHA}\""
+            echo '```'
             echo ""
             echo '```ts'
             echo "export const AGENT_RELEASE = { version: \"${VERSION}\", sha256: \"${TARBALL_SHA}\" } as const;"

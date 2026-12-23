@@ -74,7 +74,7 @@ Coding agent bergerak cepat, dan rencana berubah lebih cepat lagi. Tanpa lapisan
 <table>
   <tr>
     <td><b>Tujuan berversi &amp; proposal</b></td>
-    <td>Tetapkan tujuan perusahaan dan tim dengan pemilik, ukuran, dan batasan yang jelas (<code>must</code>, <code>must not</code>, <code>out of scope</code>). Siapa pun dapat mengusulkan perubahan di <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>), hanya kelompok penyetuju yang memutuskan (HTTP 403 bagi lainnya), dan <b>menyetujui bukan berarti meluncurkan</b>: sesi yang terhubung tetap di versi saat ini sampai seorang penyetuju meluncurkan pembaruan.</td>
+    <td>Tetapkan tujuan perusahaan dan tim dengan pemilik, ukuran, dan batasan yang jelas (<code>must</code>, <code>must not</code>, <code>out of scope</code>). Siapa pun dapat mengusulkan perubahan di <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>), hanya kelompok penyetuju yang memutuskan (HTTP 403 bagi lainnya), dan <b>menyetujui bukan berarti meluncurkan</b>: sesi yang terhubung tetap di versi saat ini sampai seorang penyetuju meluncurkan pembaruan. Pemilik tujuan juga dapat menyimpan versi baru secara langsung tanpa usulan, dan sesi tujuan itu menerimanya pada giliran berikutnya.</td>
   </tr>
   <tr>
     <td><b>Hook langsung di 5 coding harness</b></td>
@@ -98,7 +98,7 @@ Coding agent bergerak cepat, dan rencana berubah lebih cepat lagi. Tanpa lapisan
   </tr>
   <tr>
     <td><b>Local-first &amp; halaman kepercayaan bawaan</b></td>
-    <td>Berjalan secara lokal di <code>127.0.0.1:3100</code> dengan satu berkas SQLite dan nol dependensi eksternal (Teammate Inbox aktif sejak awal), atau di-self-host dalam mode terkelola (<code>HOSTED=1</code>) dengan Turnstile, passkey, Google/GitHub OAuth, kode email, retensi otomatis, serta halaman langsung <code>/privacy</code> dan <code>/trust</code> yang dibangun dari <code>docs/trust/</code>.</td>
+    <td>Berjalan secara lokal di <code>127.0.0.1:3100</code> dengan satu berkas SQLite dan tanpa akun atau basis data eksternal (Teammate Inbox aktif sejak awal), atau di-self-host dalam mode terkelola (<code>HOSTED=1</code>) dengan Turnstile, passkey, Google/GitHub OAuth, kode email, retensi otomatis, serta halaman langsung <code>/privacy</code> dan <code>/trust</code> yang dibangun dari <code>docs/trust/</code>.</td>
   </tr>
 </table>
 
@@ -120,7 +120,7 @@ flowchart LR
 ```
 
 1. **Manusia memutuskan di aplikasi web.** Tujuan menyimpan versi yang tidak dapat diubah, ukuran, batasan, dan porsi target. Penyetuju memutuskan proposal dan memilih kapan meluncurkannya ke sesi yang sedang berjalan.
-2. **Hook lokal menjaga sesi tetap sinkron.** Hook luring di Claude Code, Codex, Antigravity, Cursor, dan Gemini CLI hanya membaca berkas lokal (tidak pernah mengakses jaringan), selesai dalam 300 ms, dan memicu satu putaran singkat `align sync` di latar belakang. Kunci penghentian dan penahanan tujuan langsung berlaku secara fail-closed.
+2. **Hook lokal menjaga sesi tetap sinkron.** Hook luring di Claude Code, Codex, Antigravity, Cursor, dan Gemini CLI hanya membaca berkas lokal (tidak pernah mengakses jaringan), selesai dalam 300 ms, dan memicu satu putaran singkat `align sync` di latar belakang. Penghentian dan penahanan tujuan memblokir (fail-closed) setelah sinkronisasi membawanya ke komputer; panggilan alat tepat sebelum itu masih berjalan.
 3. **Tindakan lokal yang sensitif tetap terjaga.** Tinjauan BYOK langsung (Anthropic, OpenAI, atau endpoint lokal), suntingan sandbox tanpa Docker atau dalam kontainer tertutup, serta serah terima rekan tim `/app/h/<token>` memerlukan persetujuan manusia (macOS Touch ID atau Linux/SSH Ed25519 TTY; passkey WebAuthn digunakan untuk masuk peramban), mencatat tanda terima lokal lengkap (`align sent --share-card`), dan dapat dibatalkan dengan bersih.
 
 ---
@@ -128,11 +128,17 @@ flowchart LR
 <a id="quick-start"></a>
 ## Mulai Cepat
 
-Memerlukan **Node.js 24 atau lebih baru**. Pasang `align` CLI dalam satu baris, lalu jalankan Align secara lokal dalam 30 detik tanpa akun eksternal:
+Memerlukan **Node.js 24 atau lebih baru** dan git. Semuanya berjalan di komputer Anda dan tidak memerlukan akun eksternal. Saat pertama dijalankan, paket diunduh dan perlu beberapa menit. Penginstal mengambil versi rilis terbaru yang diverifikasi dengan id commit-nya; jalankan lagi untuk memperbaruinya.
 
 ```sh
-# Pemasangan cepat align CLI satu baris (macOS / Linux, Node.js 24+)
+# macOS atau Linux: align CLI dan aplikasi web lokal, di ~/.align-app
 curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
+# Atau di macOS: CLI dari Homebrew, lalu aplikasi web saja
+brew install liminalworksinc/tap/align
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --app-only
 ```
 
 ```sh
@@ -145,12 +151,24 @@ npm run quickstart    # memasang dependensi, menjalankan Align, dan membuka taut
 Saat pertama kali dijalankan, Align menyajikan pratinjau publik interaktif di `/` (tanpa perlu login), membuat akun **Local owner** (`owner@align.localhost`), dan mencetak tautan masuk sekali pakai di terminal Anda (juga disimpan ke `data/v2/sign-in.txt`). Buka tautan tersebut untuk membuat workspace atau menjelajahi workspace contoh bawaan **Northstar**.
 
 ```sh
-# 2. Pasangkan align CLI dengan server lokal Anda
+# 2. Di terminal lain, pasangkan align CLI dengan server lokal Anda
 align login --server http://127.0.0.1:3100   # setujui kode di /app/device
 align install                                # pasang hook untuk harness yang terdeteksi (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 
-# 3. Aktifkan tinjauan BYOK, sandbox tanpa Docker, persetujuan lintas OS, dan Teammate Inbox
-align on                                     # mendukung Anthropic, OpenAI, atau endpoint lokal kompatibel OpenAI
+# 3. Bagikan sesi baru sebuah folder ke satu tujuan. Sebelum itu, tidak ada yang sampai ke agen dan tidak ada data sesi yang dikirim
+cd ~/your-project
+align goals                                  # tujuan yang dapat Anda pilih
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # menampilkan apa yang akan dikirim
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # mengaktifkannya
+```
+
+Sekarang mulai sesi Claude Code atau Codex baru di folder itu: sesi dibuka dengan tujuan, ukuran, dan batasannya. Di Codex, buka dahulu `/hooks` dan percayai hook Align.
+
+```sh
+# 4. Opsional: tinjauan model, suntingan sandbox, persetujuan, dan Teammate Inbox. Meminta kunci API penyedia
+align on --provider anthropic                # atau openai (bawaan), atau openai-compatible dengan --base-url dan --model
+                                             # di Linux, tambahkan --allow-software-key
+align supervise up                           # layanan untuk tinjauan dan inbox itu; biarkan berjalan
 ```
 
 Untuk panduan lengkap (passkey, mengundang rekan tim, pengaturan MCP, dan penggunaan harian), lihat [docs/user/getting-started.md](../user/getting-started.md). Untuk variabel lingkungan, retensi, anggaran tim, pengujian, dan self-hosting (`HOSTED=1`), lihat [docs/OPERATIONS.md](../OPERATIONS.md).
@@ -166,11 +184,11 @@ Perintah tingkat atas untuk koordinasi lokal, privasi, anggaran, dan alur kerja 
 | `align status` | Ringkasan hanya-baca terpadu mencakup workspace terpasang, hook aktif, tinjauan, Teammate Inbox, dan layanan lokal (mendukung `--json`) |
 | `align doctor` | Memverifikasi penyimpanan status lokal, pemeriksaan hook harness, status kunci persetujuan, dan konektivitas daring opsional (`--fix`, `--online`) |
 | `align on` | Mengonfigurasi persetujuan lintas OS (macOS Touch ID atau Linux/SSH Ed25519 TTY), penyedia BYOK (Anthropic / OpenAI / lokal), sandbox tanpa Docker atau kontainer tertutup, dan Teammate Inbox |
-| `align ask <email> <cwd> <prompt>` | Mengirim permintaan tinjauan teredaksi atau `--change` ke rekan tim, atau membuat tautan undangan serah terima zero-bytes-at-rest `/app/h/<token>` |
-| `align sent` | Menampilkan setiap payload yang dikirim keluar dari komputer Anda (`align sent --show <sha256>` mencetak byte persisnya; `align sent --share-card` mencetak tanda terima keamanan PR Markdown tanpa kode) |
+| `align ask <email> --files <path> "<summary>"` | Mengirim permintaan tinjauan teredaksi atau `--change` ke rekan tim, atau membuat tautan undangan serah terima zero-bytes-at-rest `/app/h/<token>` |
+| `align sent` | Menampilkan tinjauan, suntingan, dan permintaan ke rekan tim yang dikirim keluar dari komputer Anda (`align sent --show <sha256>` mencetak byte persisnya; `align sent --share-card` mencetak tanda terima keamanan PR Markdown tanpa kode). Data sesi yang dibagikan tidak ada dalam daftar ini: `align sessions` menunjukkan sesi mana yang dibagikan |
 | `align undo` | Membatalkan suntingan sandbox terakhir yang diterapkan di repositori saat ini |
 | `align inbox` | Melihat tinjauan kode dan permintaan suntingan rekan tim yang masuk dan keluar (sama seperti `/app/inbox`) |
-| `align approve <id>` | Menyetujui permintaan rekan tim atau tantangan TTY headless yang tertunda (lihat juga `align decline`, `align withdraw`) |
+| `align approve <id>` | Menyetujui permintaan rekan tim (lihat juga `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Mendaratkan permintaan suntingan masuk dari rekan tim ke cabang draf baru tanpa menyentuh berkas kerja Anda |
 | `align permissions` | Melihat atau mencabut izin tersimpan untuk sebuah repositori atau rekan tim |
 | `align limit <dollars>` | Menetapkan batas pengeluaran harian Anda dalam USD |

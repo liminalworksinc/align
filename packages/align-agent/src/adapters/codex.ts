@@ -133,7 +133,6 @@ export const codexAdapter: HarnessAdapter = {
         hookStyle: "matcher_groups",
         stripHooks: true,
         createdByUs,
-        writtenSha256: edit?.written_sha256,
         preferredBackup: edit?.backup ?? prevCodex?.hooks_backup ?? null,
       });
       if (r.removedHooks > 0 || r.restoredBytes || r.deleted) {

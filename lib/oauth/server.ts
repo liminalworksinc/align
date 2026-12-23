@@ -1,8 +1,9 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { signPayload } from "../secret";
 import { config } from "../config";
 import { accessAudienceMatches, mcpAuthority, resourceIndicatorsMatch, SCOPE, supportedScopes } from "./mcp-authority.mts";
 import { ClientUnreachable, redirectAllowed, resolveClient, type OAuthClient } from "./clients";
+import { dropCode, findCode, putCode } from "./codes";
 import { createGrant, liveGrant, newGrantId, parseRefresh, removeGrant, rotateGrant } from "./grants";
 
 export { authServerMetadata, protectedResourceMetadata, MCP_PATH, PRM_PATH, SCOPE, EVIDENCE_SCOPE } from "./mcp-authority.mts";
@@ -14,8 +15,8 @@ export { authServerMetadata, protectedResourceMetadata, MCP_PATH, PRM_PATH, SCOP
 // default: the app only reads) and changes:evidence (opt-in: granted only when the authorization request asks for it,
 // and named on the consent page; it lets the app add agent-reported evidence links, lib/mcp/register.ts). A grant
 // records its scopes and a refresh never widens them. Access tokens are stateless, alm.<payload>.<HMAC>, 1 hour,
-// checked against the grant and the membership on every call so that "Disconnect", leaving and removal work at once. Codes live in memory for 60 s: a
-// restart drops them and the app simply asks again.
+// checked against the grant and the membership on every call so that "Disconnect", leaving and removal work at once. Codes live in memory for 60 s
+// (./codes.ts): a restart drops them and the app simply asks again.
 
 /** The scopes an authorization request asks for, as Align grants them: goals:read always, changes:evidence only when
  *  named. Unknown scopes are ignored (RFC 6749 section 3.3 lets a server grant less than asked). */
@@ -24,7 +25,6 @@ export function grantedScopes(asked: string | null | undefined): string[] {
   return supportedScopes().filter((s) => s === SCOPE || names.includes(s));
 }
 const ACCESS_TTL_S = 60 * 60;
-const CODE_TTL_MS = 60 * 1000;
 
 /** Request authority uses the existing Host allowlist; never use forwarded or request-URL hostnames. */
 export function authorityFromHost(host: string | null) {
@@ -130,30 +130,10 @@ export async function checkAuthorize(q: Record<string, string | undefined>, auth
 
 // ---- codes ----
 
-interface CodeEntry {
-  client_id: string;
-  client_name: string;
-  redirect_uri: string;
-  challenge: string;
-  resource: string;
-  ws: string;
-  user_id: string;
-  scopes: string[];
-  exp: number;
-  used: { grant: string } | null;
-}
-
-const g = globalThis as unknown as { __alignOAuthCodes?: Map<string, CodeEntry> };
-const codes = (g.__alignOAuthCodes ??= new Map());
-
 /** After the person approves: a single-use code for the app, bound to its client, redirect, PKCE challenge, resource,
  *  person and workspace. */
 export function issueCode(r: AuthorizeRequest, ws: string, userId: string): string {
-  const now = Date.now();
-  for (const [k, v] of codes) if (v.exp + CODE_TTL_MS < now) codes.delete(k); // kept a while past expiry to catch reuse
-  while (codes.size >= 1000) codes.delete(codes.keys().next().value!);
-  const code = randomBytes(32).toString("base64url");
-  codes.set(code, {
+  return putCode({
     client_id: r.client.client_id,
     client_name: r.client.client_name,
     redirect_uri: r.redirect_uri,
@@ -162,10 +142,7 @@ export function issueCode(r: AuthorizeRequest, ws: string, userId: string): stri
     ws,
     user_id: userId,
     scopes: r.scopes,
-    exp: now + CODE_TTL_MS,
-    used: null,
   });
-  return code;
 }
 
 // ---- token endpoint ----
@@ -196,12 +173,12 @@ export async function exchange(form: URLSearchParams, authority: ReturnType<type
   }
   if (type === "authorization_code") {
     const code = form.get("code") ?? "";
-    const entry = codes.get(code);
+    const entry = findCode(code);
     if (!entry) throw new TokenError("invalid_grant", "Unknown or expired code");
     if (entry.resource !== resource) throw new TokenError("invalid_target", "The code was issued for another resource");
     if (entry.used) {
       // A code presented twice was intercepted or replayed: revoke what the first use got (OAuth 2.1 section 4.1.3).
-      codes.delete(code);
+      dropCode(code);
       await removeGrant(entry.used.grant).catch(() => undefined);
       throw new TokenError("invalid_grant", "This code was already used");
     }
@@ -216,9 +193,10 @@ export async function exchange(form: URLSearchParams, authority: ReturnType<type
     const created = await createGrant(
       { ws: entry.ws, user_id: entry.user_id, client_id: entry.client_id, client_name: entry.client_name, redirect_host: new URL(entry.redirect_uri).host, scopes: entry.scopes },
       entry.used.grant,
+      () => !entry.ended,
     );
     // The workspace was deleted, or the person left or was removed, while the code was outstanding: it is worth nothing.
-    if (!created) throw new TokenError("invalid_grant", "You are no longer a member of this workspace");
+    if (!created) throw new TokenError("invalid_grant", entry.ended ? "This sign-in has ended. Connect Align again." : "You are no longer a member of this workspace");
     const { grant, refresh_token } = created;
     const scopes = grantedScopes(grant.scope);
     return {

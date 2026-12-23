@@ -8,7 +8,7 @@ import path from "node:path";
 import { ADAPTERS, ALL_ADAPTERS, resolveHarnessPaths } from "./adapters/registry.ts";
 import type { Ctx } from "./context.ts";
 import { tx } from "./db.ts";
-import { applyEvents } from "./ledger.ts";
+import { applyEvents, repriceRequests } from "./ledger.ts";
 import type { Harness } from "./shared/types.ts";
 import type { ParsedEvent } from "./spend/events.ts";
 
@@ -33,6 +33,19 @@ function hashPrefix(fd: number, len: number): string {
   const buf = Buffer.alloc(len);
   const n = len ? fs.readSync(fd, buf, 0, len, 0) : 0;
   return crypto.createHash("sha256").update(buf.subarray(0, n)).digest("hex");
+}
+
+/** The first newline at or after `from`, or -1. */
+function findNewline(fd: number, from: number, size: number): number {
+  const b = Buffer.alloc(1024 * 1024);
+  for (let pos = from; pos < size; ) {
+    const n = fs.readSync(fd, b, 0, b.length, pos);
+    if (n === 0) break;
+    const i = b.subarray(0, n).indexOf(0x0a);
+    if (i >= 0) return pos + i;
+    pos += n;
+  }
+  return -1;
 }
 
 export function discover(ctx: Ctx): { file: string; harness: Harness; format?: "jsonl" | "json_snapshot" | "sqlite_readonly" }[] {
@@ -111,9 +124,16 @@ export function tailFile(ctx: Ctx, file: string, harness: Harness): { bytes: num
     const len = Math.min(st.size - offset, CHUNK_MAX);
     const buf = Buffer.alloc(len);
     const n = len > 0 ? fs.readSync(fd, buf, 0, len, offset) : 0;
-    const text = buf.subarray(0, n);
-    const events: ParsedEvent[] = [];
-    let consumed = 0;
+    // One line longer than a whole read: skip it and count a gap, or metering of this file would stop here for good.
+    let skipped = 0;
+    if (n === CHUNK_MAX && !buf.includes(0x0a)) {
+      const next = findNewline(fd, offset + n, st.size);
+      if (next < 0) return { bytes: 0, rewrite, events: [] }; // still being written
+      skipped = next + 1 - offset;
+    }
+    const text = skipped ? Buffer.alloc(0) : buf.subarray(0, n);
+    const events: ParsedEvent[] = skipped ? [{ kind: "gap", reason: "oversized_line" }] : [];
+    let consumed = skipped;
     let start = 0;
     for (;;) {
       const nl = text.indexOf(0x0a, start);
@@ -124,7 +144,7 @@ export function tailFile(ctx: Ctx, file: string, harness: Harness): { bytes: num
       consumed = start;
     }
     // A complete JSON object without a trailing newline (writer finished or paused) is read but not consumed.
-    if (start < text.length && offset + n === st.size) {
+    if (!skipped && start < text.length && offset + n === st.size) {
       const tail = text.subarray(start).toString("utf8");
       try {
         JSON.parse(tail);
@@ -155,6 +175,7 @@ export function tailFile(ctx: Ctx, file: string, harness: Harness): { bytes: num
 
 /** One pass over all files; with budgetMs, keep passing until caught up or the budget runs out. */
 export function tailAll(ctx: Ctx, budgetMs = 0): TailResult {
+  repriceRequests(ctx);
   const res = tailPass(ctx);
   const until = Date.now() + budgetMs;
   let last = res.bytes;

@@ -46,10 +46,13 @@ function add(s: Sums, a: Pick<Agg, Num | "basis">) {
 
 export type SpendBy = "goal" | "team" | "session";
 
-/** The sums every spend query selects, per group (one usage row is one request). */
-const SUM_COLUMNS = `COUNT(*) AS requests, SUM(u.input) AS input, SUM(u.output) AS output, SUM(u.cache_read) AS cache_read,
-            SUM(u.cache_write_5m) AS cache_write_5m, SUM(u.cache_write_1h) AS cache_write_1h, SUM(u.cache_write_unsplit) AS cache_write_unsplit,
-            COALESCE(SUM(u.est_list_usd_micros), 0) AS est_list_usd_micros,
+/** The sums every spend query selects, per group (one usage row is one request). TOTAL adds in floating point: exact up
+ *  to 2^53 like any JavaScript number, and approximate past it, where SUM would give an integer that node:sqlite refuses
+ *  to return (or SQLite's own overflow error) and break every reader. An upload can't get near it (MAX_ROW_TOKENS in
+ *  lib/v2/sessions.ts); rows stored before that limit can. */
+const SUM_COLUMNS = `COUNT(*) AS requests, TOTAL(u.input) AS input, TOTAL(u.output) AS output, TOTAL(u.cache_read) AS cache_read,
+            TOTAL(u.cache_write_5m) AS cache_write_5m, TOTAL(u.cache_write_1h) AS cache_write_1h, TOTAL(u.cache_write_unsplit) AS cache_write_unsplit,
+            TOTAL(u.est_list_usd_micros) AS est_list_usd_micros,
             SUM(CASE WHEN u.est_list_usd_micros IS NULL THEN 1 ELSE 0 END) AS unpriced_requests`;
 
 export function spend(pp: PolicyPrincipal, by: SpendBy, from: string | null, to: string | null) {
@@ -71,9 +74,9 @@ export function spend(pp: PolicyPrincipal, by: SpendBy, from: string | null, to:
   );
   const rolled = all<Agg>(
     `SELECT NULLIF(goal_id, '') AS goal_id, '' AS session_key, '' AS session_owner, basis,
-            SUM(requests) AS requests, SUM(input) AS input, SUM(output) AS output, SUM(cache_read) AS cache_read,
-            SUM(cache_write_5m) AS cache_write_5m, SUM(cache_write_1h) AS cache_write_1h, SUM(cache_write_unsplit) AS cache_write_unsplit,
-            SUM(est_list_usd_micros) AS est_list_usd_micros, SUM(unpriced_requests) AS unpriced_requests
+            SUM(requests) AS requests, TOTAL(input) AS input, TOTAL(output) AS output, TOTAL(cache_read) AS cache_read,
+            TOTAL(cache_write_5m) AS cache_write_5m, TOTAL(cache_write_1h) AS cache_write_1h, TOTAL(cache_write_unsplit) AS cache_write_unsplit,
+            TOTAL(est_list_usd_micros) AS est_list_usd_micros, SUM(unpriced_requests) AS unpriced_requests
      FROM v2_spend_rollups
      WHERE ws_id = ? AND (? IS NULL OR day || 'T00:00:00.000Z' >= ?) AND (? IS NULL OR day || 'T00:00:00.000Z' < ?)
      GROUP BY goal_id, basis`,
@@ -165,7 +168,7 @@ export function noGoalTeamTotals(ws: string, from: string | null, to: string | n
      GROUP BY e.spend_team_id, u.basis`, ws, team, team, from, from, to, to,
   );
   const rolled = all<TeamAgg>(
-    `SELECT pod_id AS team_id, basis, ${NUMS.map((k) => `SUM(${k}) AS ${k}`).join(", ")}
+    `SELECT pod_id AS team_id, basis, ${NUMS.map((k) => `TOTAL(${k}) AS ${k}`).join(", ")}
      FROM v2_team_no_goal_rollups WHERE ws_id = ? AND (? IS NULL OR pod_id = ?)
        AND (? IS NULL OR day || 'T00:00:00.000Z' >= ?) AND (? IS NULL OR day || 'T00:00:00.000Z' < ?)
      GROUP BY pod_id, basis`, ws, team, team, from, from, to, to,
@@ -200,10 +203,10 @@ export function goalSpend(ws: string, goalId: string, from: string, to: string, 
     to,
   );
   const rollups = all<Agg & { model: string }>(
-    `SELECT model, basis, SUM(requests) AS requests, SUM(input) AS input, SUM(output) AS output,
-            SUM(cache_read) AS cache_read, SUM(cache_write_5m) AS cache_write_5m,
-            SUM(cache_write_1h) AS cache_write_1h, SUM(cache_write_unsplit) AS cache_write_unsplit,
-            SUM(est_list_usd_micros) AS est_list_usd_micros, SUM(unpriced_requests) AS unpriced_requests
+    `SELECT model, basis, SUM(requests) AS requests, TOTAL(input) AS input, TOTAL(output) AS output,
+            TOTAL(cache_read) AS cache_read, TOTAL(cache_write_5m) AS cache_write_5m,
+            TOTAL(cache_write_1h) AS cache_write_1h, TOTAL(cache_write_unsplit) AS cache_write_unsplit,
+            TOTAL(est_list_usd_micros) AS est_list_usd_micros, SUM(unpriced_requests) AS unpriced_requests
      FROM v2_spend_rollups
      WHERE ws_id = ? AND goal_id = ? AND day || 'T00:00:00.000Z' >= ? AND day || 'T00:00:00.000Z' < ?
        AND (? = 0 OR date(day, '+1 day') || 'T00:00:00.000Z' <= ?)

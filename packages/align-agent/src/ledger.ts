@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Ctx } from "./context.ts";
-import { bumpGap, kvGet, kvSet, nowIso, type Db } from "./db.ts";
+import { bumpGap, kvGet, kvSet, nowIso, tx, type Db } from "./db.ts";
 import { requestKey } from "./keys.ts";
 import { localId } from "./shared/layout.ts";
 import type { Harness } from "./shared/types.ts";
@@ -95,6 +95,8 @@ export function basisFor(ctx: Ctx, harness: Harness, lid: string): Basis {
     if (s && (s.api_key_env || s.cloud_env)) return "api_usd";
     return claudeOauth(ctx.paths.claudeJson) ? "subscription_included" : "api_usd";
   }
+  // Only Codex uses the Codex login. For the others only a provider key in the session's environment says how it is billed.
+  if (harness !== "codex") return s?.api_key_env || s?.cloud_env ? "api_usd" : "unknown";
   const mode = codexAuthMode(ctx.paths.codexHome);
   return mode === "chatgpt" ? "subscription_included" : mode === "apikey" ? "api_usd" : "unknown";
 }
@@ -171,7 +173,7 @@ export function upsertRequest(ctx: Ctx, ev: UsageEvent): UpsertResult {
 
 function writeRow(ctx: Ctx, key: string, lid: string, ev: UsageEvent, priorRoot: string | null, mode: "insert" | "replace"): void {
   const c = ev.counts;
-  const price = c ? priceRequest(ev.model, c, ev.total_input) : { est_list_usd_micros: null, unpriced: "invalid_counters" as const };
+  const price = c ? priceRequest(ev.model, c, ev.total_input, { ...(Number.isFinite(Date.parse(ev.ts ?? "")) ? { at: Date.parse(ev.ts!) } : {}), fast: ev.fast }) : { est_list_usd_micros: null, unpriced: "invalid_counters" as const };
   const basis = basisFor(ctx, ev.harness, lid);
   const now = nowIso();
   const vals = [
@@ -216,6 +218,32 @@ function writeRow(ctx: Ctx, key: string, lid: string, ev: UsageEvent, priorRoot:
       )
       .run(...vals, now, key);
   }
+}
+
+const REPRICED_WITH = "repriced_with_table";
+
+/**
+ * After a price table update, price the rows an earlier table did not know. Rows already uploaded stay as sent (the
+ * server keeps the first copy), and rows that had a price keep it with the table version that set it.
+ */
+export function repriceRequests(ctx: Ctx): number {
+  if (kvGet(ctx.db, REPRICED_WITH) === PRICE_TABLE_VERSION) return 0;
+  return tx(ctx.db, () => {
+    const rows = ctx.db
+      .prepare("SELECT request_key, ts, model, input, output, cache_read, cache_write_5m, cache_write_1h, cache_write_unsplit FROM requests WHERE uploaded=0 AND counts_valid=1 AND unpriced IN ('unknown_model','long_context_unmodeled')")
+      .all() as unknown as (ReqRow & { ts: string | null })[];
+    let n = 0;
+    for (const r of rows) {
+      const at = Date.parse(r.ts ?? "");
+      const { input, output, cache_read, cache_write_5m, cache_write_1h, cache_write_unsplit } = r;
+      const p = priceRequest(r.model, { input, output, cache_read, cache_write_5m, cache_write_1h, cache_write_unsplit }, undefined, Number.isFinite(at) ? { at } : {});
+      if (p.est_list_usd_micros === null) continue;
+      ctx.db.prepare("UPDATE requests SET est_list_usd_micros=?, unpriced=NULL, price_table_version=? WHERE request_key=?").run(p.est_list_usd_micros, PRICE_TABLE_VERSION, r.request_key);
+      n++;
+    }
+    kvSet(ctx.db, REPRICED_WITH, PRICE_TABLE_VERSION);
+    return n;
+  });
 }
 
 /** Hook spool root turns are authoritative (their time equals the epoch start the hook opened); others only fill gaps. */

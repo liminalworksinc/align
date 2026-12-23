@@ -4,7 +4,10 @@ import { stmt } from "../db/open.ts";
 import crypto from "node:crypto";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
-import { isGitPush } from "./commands.ts";
+import { gitPlace, ruledRepo, ruledRepoCovers, type GitPlace, type RuledRepo } from "../block-rules.ts";
+import { pathMatcher } from "./path-match.ts";
+import { pushHits, pushesOf } from "./push-target.ts";
+import { fileUses, shellCommands, shellPlaces, type FileUse, type ShellReading } from "./shell-actions.ts";
 
 export type Scope = "session" | "workstream" | "repo";
 export type Enforcement = "observe" | "block";
@@ -41,6 +44,10 @@ export interface CheckInput {
   kind: string;
   tool_name?: string | null;
   target?: string | null;
+  /** The folder the action runs in. Without it the session's own folder is used. */
+  cwd?: string | null;
+  /** The branch checked out there, for a folder that is not on this disk. */
+  git_branch?: string | null;
 }
 
 export interface GuardrailMatch {
@@ -145,14 +152,32 @@ export function listGuardrails(db: Db, f: { scope?: Scope; target_id?: string; i
   return stmt(db, sql).all(...args) as unknown as GuardrailRow[];
 }
 
-/** Active guardrails whose scope covers this session, workstream, or repo. */
+/** Active guardrails whose scope covers this session, workstream, or repo (also when `repo_root` is a linked worktree of it). */
 export function guardrailsInScope(db: Db, session_id: string, workstream_id: string, repo_root: string | null): GuardrailRow[] {
+  return candidates(db, session_id, workstream_id).filter(coversSessionIn(repo_root));
+}
+
+function coversSessionIn(repo_root: string | null): (g: GuardrailRow) => boolean {
+  const place = placeAt(repo_root);
+  return (g) => g.scope !== "repo" || g.target_id === repo_root || ruledRepoCovers(ruledRepo(g.target_id), place);
+}
+
+/** Rules on this session or workstream, and every repo rule. */
+function candidates(db: Db, session_id: string, workstream_id: string): GuardrailRow[] {
   return stmt(db,
       `SELECT * FROM guardrails WHERE active = 1 AND (
-         (scope = 'session' AND target_id = ?) OR (scope = 'workstream' AND target_id = ?) OR (scope = 'repo' AND target_id = ?))
+         (scope = 'session' AND target_id = ?) OR (scope = 'workstream' AND target_id = ?) OR scope = 'repo')
        ORDER BY created_at`,
     )
-    .all(session_id, workstream_id, repo_root ?? "\u0000") as unknown as GuardrailRow[];
+    .all(session_id, workstream_id) as unknown as GuardrailRow[];
+}
+
+function placeAt(folder: string | null | undefined): GitPlace | null {
+  try {
+    return folder ? gitPlace(folder) : null;
+  } catch {
+    return null; // a .git file that cannot be read
+  }
 }
 
 const regexCache = new Map<string, RegExp>();
@@ -170,47 +195,71 @@ function isCommandKind(kind: string): boolean {
   return kind === "shell" || kind === "git";
 }
 
-function pushTargets(cmd: string): { remote: string | null; branch: string | null } {
-  // `git push [opts] [remote] [refspec]`: first two non-flag args after "push".
-  const toks = cmd.split(/\s+/);
-  const i = toks.indexOf("push");
-  const args = toks.slice(i + 1).filter((t) => t && !t.startsWith("-"));
-  const ref = args[1] ?? null;
-  return { remote: args[0] ?? null, branch: ref ? ref.replace(/^\+/, "").split(":").pop() ?? null : null };
+const MAX_FILES = 2000;
+const TOO_LONG = "this command is too long or too deeply nested for Align to check";
+
+/** The reason a file action breaks a path rule, or null. `within` limits it to one repository's files. */
+function pathReason(spec: { globs: string[]; ops: string[] }, uses: readonly FileUse[], root: string | null, within: RuledRepo | null): string | null {
+  const wanted = uses.filter((u) => spec.ops.includes(u.op));
+  if (wanted.length > MAX_FILES && !within) return `it names more than ${MAX_FILES} files, too many for Align to check`;
+  const matcher = pathMatcher(spec.globs);
+  for (const use of wanted.slice(0, MAX_FILES)) {
+    const place = within && placeAt(use.path);
+    if (within && !ruledRepoCovers(within, place)) continue;
+    // A glob is relative to the repository: the ruled one, in the worktree the file is in.
+    const glob = matcher(use, place?.root ?? root);
+    if (glob) return `${use.op} of ${clip((use.pattern ?? use.path).replace(/[\uE000-\uE002]/g, "?"))} matches denied path glob "${glob}"`;
+  }
+  return null;
 }
 
-/** Does one rule match one event? Returns a human-readable reason, or null. */
-export function ruleMatches(g: GuardrailRow, ev: CheckInput): string | null {
+const clip = (s: string): string => (s.length > 300 ? s.slice(0, 297) + "..." : s);
+
+/** Commands of a tool call, read once for all rules. */
+function reading(ev: CheckInput): ShellReading | null {
+  return isCommandKind(ev.kind) && ev.target ? shellCommands(ev.target, ev.cwd ?? ev.repo_root) : null;
+}
+
+/**
+ * Does one rule match one event? Returns a human-readable reason, or null. With `within`, the session is outside the
+ * repository the rule names, and only what the event does inside that repository counts.
+ */
+export function ruleMatches(g: GuardrailRow, ev: CheckInput, within: RuledRepo | null = null): string | null {
   const spec = JSON.parse(g.rule_spec_json) as Record<string, any>;
   const target = ev.target ?? "";
   switch (g.rule_type) {
     case "deny_git_push": {
-      const push = (isCommandKind(ev.kind) && isGitPush(target)) || (ev.kind === "git" && /^push\b/.test(ev.tool_name ?? ""));
-      if (!push) return null;
-      const { remote, branch } = pushTargets(target);
-      if (spec.remotes?.length && !(remote && spec.remotes.includes(remote))) return null;
-      if (spec.branches?.length && !(branch && spec.branches.some((b: string) => path.matchesGlob(branch, b)))) return null;
-      return "git push is denied by guardrail";
+      const read = reading(ev);
+      if (read && !read.complete && !within && /\bpush\b/.test(target)) return `${PUSH_DENIED}: ${TOO_LONG}`;
+      // A tool that is itself a push has no command line: its target is the push's arguments.
+      const own = ev.kind === "git" && /^push\b/.test(ev.tool_name ?? "");
+      let pushes = pushesOf(read?.commands ?? [], ev.git_branch ?? null);
+      if (!pushes.length && own) pushes = pushesOf(shellCommands(`git push ${target}`, ev.cwd ?? ev.repo_root).commands, ev.git_branch ?? null);
+      for (const push of pushes) {
+        const why = within && !ruledRepoCovers(within, push.place) ? null : pushHits(push, spec);
+        if (why !== null) return why ? `${PUSH_DENIED}: ${why}` : PUSH_DENIED;
+      }
+      return null;
     }
     case "deny_cmd_pattern": {
-      if (!isCommandKind(ev.kind) || !target) return null;
+      if (!isCommandKind(ev.kind) || !target || (within && !actsIn(within, ev))) return null;
       const p = spec.pattern as string;
       const hit =
         spec.match === "regex" ? cachedRegex(p).test(target) : spec.match === "prefix" ? target.trimStart().startsWith(p) : target.toLowerCase().includes(p.toLowerCase());
       return hit ? `command matches denied pattern "${p}"` : null;
     }
     case "deny_path_glob": {
+      if (!target) return null;
+      const rule = spec as { globs: string[]; ops: string[] };
       const op = ev.kind === "file_edit" ? "edit" : ev.kind === "file_read" ? "read" : null;
-      if (!op || !spec.ops.includes(op) || !target) return null;
-      const candidates = [target];
-      if (ev.repo_root && path.isAbsolute(target)) {
-        const rel = path.relative(ev.repo_root, target);
-        if (rel && !rel.startsWith("..")) candidates.push(rel);
-      }
-      const glob = (spec.globs as string[]).find((gl) => candidates.some((c) => path.matchesGlob(c, gl)));
-      return glob ? `${op} of ${target} matches denied path glob "${glob}"` : null;
+      if (op) return pathReason(rule, [{ op, path: target, tree: false, pattern: null }], ev.repo_root, within);
+      const read = reading(ev);
+      if (!read) return null;
+      if (!read.complete && !within) return TOO_LONG;
+      return pathReason(rule, read.commands.flatMap(fileUses), ev.repo_root, within);
     }
     case "deny_harness_or_model": {
+      if (within && !actsIn(within, ev)) return null;
       if (spec.harnesses?.includes(ev.harness)) return `harness "${ev.harness}" is denied in this scope`;
       if (ev.model && spec.models?.includes(ev.model)) return `model "${ev.model}" is denied in this scope`;
       return null;
@@ -220,17 +269,31 @@ export function ruleMatches(g: GuardrailRow, ev: CheckInput): string | null {
   }
 }
 
-export function checkEvent(rules: GuardrailRow[], ev: CheckInput): CheckResult {
+const PUSH_DENIED = "git push is denied by guardrail";
+
+/** Does the event act on a folder or file of the ruled repository? */
+function actsIn(rule: RuledRepo, ev: CheckInput): boolean {
+  if (!ev.target) return false;
+  const places = isCommandKind(ev.kind) ? shellPlaces(ev.target, ev.cwd ?? ev.repo_root).places : ev.kind === "file_edit" || ev.kind === "file_read" ? [ev.target] : [];
+  return places.some((p) => path.isAbsolute(p) && ruledRepoCovers(rule, placeAt(p)));
+}
+
+/** `outside`: rules on repositories the session is not in. They hold for what the event does there. */
+export function checkEvent(rules: GuardrailRow[], ev: CheckInput, outside: GuardrailRow[] = []): CheckResult {
   const matches: GuardrailMatch[] = [];
   const notes: CheckResult["notes"] = [];
+  const check = (g: GuardrailRow, within: RuledRepo | null) => {
+    const reason = ruleMatches(g, ev, within);
+    if (reason) matches.push({ guardrail_id: g.guardrail_id, enforcement: g.enforcement, rule_type: g.rule_type, label: g.label, reason });
+  };
   for (const g of rules) {
     if (g.rule_type === "intent_note") {
       notes.push({ guardrail_id: g.guardrail_id, note: (JSON.parse(g.rule_spec_json) as { note: string }).note });
       continue;
     }
-    const reason = ruleMatches(g, ev);
-    if (reason) matches.push({ guardrail_id: g.guardrail_id, enforcement: g.enforcement, rule_type: g.rule_type, label: g.label, reason });
+    check(g, null);
   }
+  for (const g of outside) if (g.rule_type !== "intent_note") check(g, ruledRepo(g.target_id));
   const blocking = matches.filter((m) => m.enforcement === "block");
   return {
     decision: blocking.length ? "deny" : "allow",
@@ -241,7 +304,14 @@ export function checkEvent(rules: GuardrailRow[], ev: CheckInput): CheckResult {
 }
 
 export function checkGuardrails(db: Db, ev: CheckInput): CheckResult {
-  return checkEvent(guardrailsInScope(db, ev.session_id, ev.workstream_id, ev.repo_root), ev);
+  const all = candidates(db, ev.session_id, ev.workstream_id);
+  if (!all.length) return { decision: "allow", matches: [], notes: [], reason: null };
+  if (ev.cwd === undefined || ev.git_branch === undefined) {
+    const s = stmt(db, "SELECT cwd, git_branch FROM sessions WHERE session_id = ?").get(ev.session_id) as { cwd: string | null; git_branch: string | null } | undefined;
+    ev = { ...ev, cwd: ev.cwd ?? s?.cwd ?? null, git_branch: ev.git_branch ?? s?.git_branch ?? null };
+  }
+  const rules = all.filter(coversSessionIn(ev.repo_root));
+  return checkEvent(rules, ev, rules.length === all.length ? [] : all.filter((g) => !rules.includes(g)));
 }
 
 export function recordHits(db: Db, result: CheckResult, ev: CheckInput, event_id: number | null, ts: number, blockedByHook: boolean): void {

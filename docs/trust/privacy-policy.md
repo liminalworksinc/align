@@ -90,7 +90,7 @@ Our full retention schedule is published at [RETENTION.md](../RETENTION.md) and 
 - Claims expire at one hour and other activity at 24 hours.
 - Derived findings on a local server expire 30 days after the turn started.
 - Shared excerpts expire at the chosen time, up to seven days.
-- Teammate Inbox (`ALIGN_V3_RELAY=1`): `v3_handoffs` deliverable payloads (up to 256 KiB) stay at most 72 hours and are cleared immediately upon claim, denial, withdrawal, or expiry (expiring from hosted Fly volume snapshots within 7 days); closed/expired handoff metadata and revoked `v3_person_rules` stay 30 days past deadline/revocation; expired `v3_handoff_invites` and used approval records stay 7 days; closed/expired approval-key requests stay 1 day; active `v3_approval_keys` stay until revoked or account deletion.
+- Teammate Inbox (`ALIGN_V3_RELAY=1`): `v3_handoffs` deliverable payloads (up to 256 KiB) stay at most 72 hours and are cleared immediately upon claim, denial, withdrawal, or expiry (expiring from hosted Fly volume snapshots within 7 days); closed/expired handoff metadata and revoked `v3_person_rules` stay 30 days past deadline/revocation; expired `v3_handoff_invites` and used approval records stay 7 days; closed/expired approval-key requests stay 1 day; active `v3_approval_keys` stay until revoked or account deletion. The summary of a request is visible to the other person and the Align server before it is accepted, and stays with the request's record for up to 30 days after its deadline.
 - Workspace audit log: 1 year.
 - People who leave a workspace: shown as "Former member" there after 30 days.
 - A deleted workspace: restorable for 30 days, then deleted, and gone from our backups within 38 days.

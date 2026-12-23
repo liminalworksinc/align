@@ -63,6 +63,9 @@ npm run build
 # Markdown links and path hygiene (includes root docs and docs/i18n/)
 node scripts/check-docs.mjs
 
+# Every scripts/test-* file runs in both test-all.sh and CI: a new one must be added to both
+node scripts/check-gates.mjs
+
 # Full end-to-end test gate (default port 3600; also uses <port>+1, never port 3100)
 npm test
 # Or choose a specific port:
@@ -104,7 +107,7 @@ Place translated README files in `docs/i18n/` using BCP 47 / ISO locale tags:
    - Do not invent features, packages, or license claims that are not in the English README.
    - Do not use em dashes anywhere in translated files.
 3. **Validate links and hygiene**:
-   - Run `node scripts/check-docs.mjs` and confirm it passes with zero errors. The script recursively scans `docs/i18n/` for broken relative Markdown links and leaked local paths.
+   - Run `node scripts/check-docs.mjs` and confirm it passes with zero errors. The commands in a translation's Quick Start must be exactly the ones in `README.md`; translate only the comments. The script recursively scans `docs/i18n/` for broken relative Markdown links and leaked local paths.
 
 ## Submitting a pull request
 

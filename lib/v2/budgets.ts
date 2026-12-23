@@ -88,7 +88,7 @@ interface BurnSum { priced: number; unpriced: number; no_goal_priced: number; no
 /** Team spend aggregates, never any goal, person or session identifier. */
 function teamSums(ws: string, team: string, from: string, to: string): BurnSum {
   const live = get<BurnSum>(
-    `SELECT COALESCE(SUM(u.est_list_usd_micros), 0) AS priced,
+    `SELECT TOTAL(u.est_list_usd_micros) AS priced,
        COALESCE(SUM(u.est_list_usd_micros IS NULL), 0) AS unpriced,
        0 AS no_goal_priced, 0 AS no_goal_unpriced
      FROM v2_usage u JOIN v2_epochs e ON e.ws_id = u.ws_id AND e.session_key = u.session_key AND e.epoch_id = u.epoch_id
@@ -97,7 +97,7 @@ function teamSums(ws: string, team: string, from: string, to: string): BurnSum {
     ws, from, to, team,
   )!;
   const goalRoll = get<{ priced: number; unpriced: number }>(
-    `SELECT COALESCE(SUM(r.est_list_usd_micros), 0) AS priced, COALESCE(SUM(r.unpriced_requests), 0) AS unpriced
+    `SELECT TOTAL(r.est_list_usd_micros) AS priced, COALESCE(SUM(r.unpriced_requests), 0) AS unpriced
      FROM v2_spend_rollups r JOIN v2_goals g ON g.ws_id = r.ws_id AND g.id = r.goal_id
      WHERE r.ws_id = ? AND g.pod_id = ? AND r.day || 'T00:00:00.000Z' >= ? AND r.day || 'T00:00:00.000Z' < ?`, ws, team, from, to,
   )!;

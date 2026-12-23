@@ -78,6 +78,9 @@ Any recipient that processes data on Align's behalf must be approved, added to t
 In local mode the database stays in `data/v2/align.sqlite` on the person's own machine. Sign-in codes are printed on
 that machine, not emailed, and the bot check is off. The local server reaches the internet only to sign in with
 Google or GitHub, if the person configured them, and to read the client document of an AI app the person connects.
+Setting it up downloads npm packages, and its fonts from Google (`fonts.googleapis.com`, `fonts.gstatic.com`) when the
+pages are first built. The usage reports that Next.js, the framework, sends to its maker by default are turned off in
+every script Align ships after version 0.5.0; in 0.5.0 and earlier, set `NEXT_TELEMETRY_DISABLED=1` to turn them off. <!-- package.json; scripts/next.mjs; scripts/quickstart.mjs -->
 [LEGAL ENTITY] receives nothing from a local server. <!-- lib/v2/mail.ts; lib/v2/config.ts turnstile() is hosted only -->
 
 For local BYOK supervision (`align on`), the CLI sends user-approved, locally redacted requests directly from the

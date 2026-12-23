@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// align: up | install | doctor | brief | project | retention | compact | uninstall | mcp-stdio | version
+// align: up | stop | install | doctor | brief | project | retention | compact | uninstall | mcp-stdio | version
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,6 +14,7 @@ const USAGE = `usage: align supervise <command>
 
   up [--guardrails] [--steering] [--wake] [--proxy] [--otlp]
                              run the local supervisor in the foreground
+  stop                       stop it, in the foreground or as a background service; keeps the ledger and your rules
   install --dry-run          inspect the existing supervision install and ledger
   install --retire-legacy    save a recovery journal and retire a previous standalone installation
   install [--no-mcp] [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--start]
@@ -23,7 +24,7 @@ const USAGE = `usage: align supervise <command>
   doctor                     check Node, Align background service, the database, MCP and every installed hook
   brief [--window 2h|24h|7d|30d] [--group-by project|workstream|repo|harness] [--json]
                              what is going on: what changed since your last brief, attention items, one block per project
-  project list|assign|create|merge
+  project list|assign|create|merge|rename
                              see and correct which project each workstream belongs to (align supervise project for details)
   guardrail list|add|remove|check [json]
                              manage local rules from the terminal
@@ -74,6 +75,17 @@ export function supervisionEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return { ...env, ALIGN_HOME: directory };
 }
 
+/** Run one tool on the ledger as the person at this computer. Works while the service is stopped. */
+async function localTool(lay: ReturnType<typeof layout>, name: string, args: unknown) {
+  const [{ openDb }, { callTool }] = await Promise.all([import("./db/open.ts"), import("./mcp/server.ts")]);
+  const db = openDb(lay.db);
+  try {
+    return await callTool({ db, home: lay.home, mcp_session_id: null, now: Date.now(), wake: null, localTerminal: true }, name, args);
+  } finally {
+    db.close();
+  }
+}
+
 export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = process.env): Promise<number> {
   const [cmd, ...rest] = argv;
   if (!cmd || ["help", "--help", "-h"].includes(cmd) || rest.includes("--help")) {
@@ -119,6 +131,12 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
       process.stdout.write("Supervision registrations removed. The ledger stays in " + lay.home + "\n");
       return 0;
     }
+    case "stop": {
+      if (rest.length) throw new Error("Usage: align supervise stop");
+      const { stopSupervision } = await import("./install/stop.ts");
+      process.stdout.write((await stopSupervision(lay.home, env)).join("\n") + "\n");
+      return 0;
+    }
     case "rollback-legacy": {
       if (rest.length) throw new Error("Usage: align supervise rollback-legacy");
       const { restoreLegacyRegistrations } = await import("./install/upgrade.ts");
@@ -147,7 +165,14 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
     case "brief":
       return await briefCommand(rest, env, lay.socket);
     case "project":
-      return await projectCommand(rest, env, undefined, lay.socket);
+      // On the ledger itself, like guardrail and steer: agents reach the service's MCP endpoint, and it only lists projects.
+      return await projectCommand(rest, env, undefined, lay.socket, async (args) => {
+        if (args.action === "auto") throw new Error("Automatic classification is not available here: the local service makes no network calls. Projects are named after their repository.");
+        const result = await localTool(lay, "align_project", args);
+        const payload = JSON.parse(result.content[0].text);
+        if (result.isError) throw new Error(payload.message ?? payload.error);
+        return payload;
+      });
     case "wake": {
       const { wakeMessage } = await import("./wake-cli.ts");
       const receipt = await wakeMessage(lay.socket, rest);
@@ -180,19 +205,9 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
       }
       const args: unknown = JSON.parse(rest[guardrail ? 1 : 0] ?? "{}");
       if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("Arguments must be a JSON object.");
-      const [{ openDb }, { callTool }] = await Promise.all([import("./db/open.ts"), import("./mcp/server.ts")]);
-      const db = openDb(lay.db);
-      try {
-        const result = await callTool(
-          { db, home: lay.home, mcp_session_id: null, now: Date.now(), wake: null, localTerminal: true },
-          "align_" + cmd,
-          guardrail ? { ...args, action: rest[0] } : args,
-        );
-        (result.isError ? process.stderr : process.stdout).write(result.content[0].text + "\n");
-        return result.isError ? 1 : 0;
-      } finally {
-        db.close();
-      }
+      const result = await localTool(lay, "align_" + cmd, guardrail ? { ...args, action: rest[0] } : args);
+      (result.isError ? process.stderr : process.stdout).write(result.content[0].text + "\n");
+      return result.isError ? 1 : 0;
     }
     case "doctor": {
       const checks = await doctor({ env, socketPath: lay.socket });

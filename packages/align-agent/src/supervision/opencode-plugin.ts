@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { safeWakeUrl } from "./endpoint.ts";
-import { UNCHECKED_BLOCK_RULE, blockRuleMayApply } from "./block-rules.ts";
+import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, callPlaces } from "./block-rules.ts";
 import { localPauseReason } from "./pause.ts";
 import { gateArmed, recordedSupervisionHome } from "./v3/armed.ts";
 import { gateCall } from "./v3/gate-local.ts";
@@ -55,7 +55,7 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
   const gateHomes = supHome === HOME ? [supHome] : [supHome, HOME];
   const call = async (event: string, body: { session_id: string } & Record<string, unknown>, steering = false, gated = false): Promise<any | null> => {
     let isPaused = localPauseReason(supHome, body.session_id);
-    const mustCheck = event === "PreToolUse" && !isPaused && !gated && blockRuleMayApply(supHome, body.session_id, [directory]);
+    const mustCheck = event === "PreToolUse" && !isPaused && !gated && blockRuleMayApply(supHome, body.session_id, [directory, ...callPlaces(body.tool_name as string, body.tool_input, directory)]);
     let reply;
     try {
       reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), isPaused ? "pause" : gated ? "gate" : null, true, event === "PreToolUse", steering && !isPaused && !gated, mustCheck ? BLOCK_RULE_WAIT_MS : undefined);

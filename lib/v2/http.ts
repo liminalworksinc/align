@@ -5,6 +5,7 @@ import { clientNet } from "../ratelimit";
 import { getAuth, isRecentSignIn, reauthMessage } from "./auth";
 import { publicOrigin, trustedIpHeader } from "./config";
 import { deviceFromAccessToken, userById, type DevicePrincipal, type UserRef } from "./devices";
+import { buildCommit, safeError } from "./error-log";
 import { HttpError, V2Error, badRequest } from "./errors";
 import { ready } from "./init";
 import type { Body } from "./validate";
@@ -54,24 +55,12 @@ function safeRequestId(req?: Request): string {
   return raw && SAFE_REQ_ID_RE.test(raw) ? raw : randomUUID();
 }
 
-/** Hosted logs carry no secrets or PII: an error's message can quote a body or a token, so only safe metadata is kept. */
+/** Hosted logs carry no secrets or PII: an error's message can quote a body or a token, so it is never logged, only the
+ *  parts lib/v2/error-log.ts keeps (name, code, built file and line) with the request id, the route's shape and the build. */
 function logServerError(e: unknown, req?: Request) {
-  const err = e as { name?: unknown; code?: unknown; errcode?: unknown } | null;
-  const errorName = typeof err?.name === "string" ? err.name : "unknown";
-  const sqliteCode = typeof err?.errcode === "number"
-    ? err.errcode
-    : typeof err?.code === "string" && /^(?:SQLITE_|ERR_SQLITE)/.test(err.code)
-      ? err.code
-      : undefined;
-  const meta = {
-    requestId: safeRequestId(req),
-    method: req?.method,
-    route: safeRoutePath(req),
-    error: errorName,
-    ...(sqliteCode !== undefined ? { sqliteCode } : {}),
-  };
-  if (config().hosted) console.error("Server error:", JSON.stringify(meta));
-  else console.error("Server error:", JSON.stringify(meta), e);
+  const meta = JSON.stringify({ requestId: safeRequestId(req), method: req?.method, route: safeRoutePath(req), ...safeError(e), commit: buildCommit() });
+  if (config().hosted) console.error("Server error:", meta);
+  else console.error("Server error:", meta, e);
 }
 
 /** Wrap a v2 route: waits for the database, maps errors, logs safe structured diagnostics on 500s. */

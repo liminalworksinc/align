@@ -8,9 +8,11 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request replaces its older run. Every commit on main keeps its own run and result: the release
+# workflow asks for the result of one exact commit.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   ALIGN_ALLOW_MAIN_CHECKOUT: "1"
@@ -33,8 +35,8 @@ jobs:
             packages/align-agent/package-lock.json
       - name: Install shell prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zsh libdigest-sha-perl
+          bash scripts/retry.sh sudo apt-get update
+          bash scripts/retry.sh sudo apt-get install -y --no-install-recommends zsh libdigest-sha-perl
       - name: Install dependencies
         run: |
           npm ci
@@ -48,17 +50,29 @@ jobs:
           for f in scripts/*.mjs packages/align-connect/*.mjs; do
             node --check "$f"
           done
-          bash -n scripts/test-all.sh scripts/test-image.sh scripts/install.sh scripts/test-install.sh
+          for f in scripts/*.sh; do bash -n "$f"; done
       - name: Check docs links and path hygiene
         run: node scripts/check-docs.mjs
+      - name: Check that every test script runs here and in test-all.sh
+        run: node scripts/check-gates.mjs
       - name: Paste-lines shell matrix
         run: node scripts/test-paste-lines.mjs
+      - name: Decision inbox tests
+        run: node --test --test-reporter=tap scripts/test-decision-inbox.mjs
+      - name: Health check and error log tests
+        run: node --test --test-reporter=tap scripts/test-health.mjs
+      - name: Goal registry tests
+        run: node scripts/test-goal-registry.mjs
       - name: MCP authority tests
         run: node --test --test-reporter=tap scripts/test-mcp-authority.mjs
       - name: Admin operator tests
         run: node scripts/test-admin.mjs
       - name: Invite race tests
         run: node scripts/test-invite-races.mjs
+      - name: Access tests
+        run: node --test --test-reporter=tap scripts/test-access.mjs
+      - name: Server load tests
+        run: node scripts/test-server-load.mjs
       - name: Budget tests
         run: node scripts/test-budgets.mjs
       - name: Live relay schema tests
@@ -88,11 +102,15 @@ jobs:
           cache-dependency-path: packages/align-agent/package-lock.json
       - name: Install agent dependencies
         run: npm ci --prefix packages/align-agent
-      - name: Run align-agent test suite
-        run: npm --prefix packages/align-agent test
-      - name: Run macOS Touch ID confirm helper tests
+      # Before the suite, which tests the built helper (test/supervision/v3-helper-binary.test.ts) and skips those tests
+      # when it is missing. ALIGN_V3_HELPER_REQUIRED turns that skip into a failure.
+      - name: Build the macOS Touch ID confirm helper and run its self-test
         if: runner.os == 'macOS'
         run: npm --prefix packages/align-agent run test:confirm-helper
+      - name: Run align-agent test suite
+        env:
+          ALIGN_V3_HELPER_REQUIRED: ${{ runner.os == 'macOS' && '1' || '' }}
+        run: npm --prefix packages/align-agent test
 
   build-app:
     runs-on: ubuntu-24.04
@@ -140,8 +158,8 @@ jobs:
           cache-dependency-path: package-lock.json
       - name: Prepare test prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lsof procps openssl
+          bash scripts/retry.sh sudo apt-get update
+          bash scripts/retry.sh sudo apt-get install -y --no-install-recommends lsof procps openssl
           test -x "$CHROME_PATH"
           "$CHROME_PATH" --version
       - name: Install app dependencies
@@ -170,8 +188,8 @@ jobs:
             packages/align-agent/package-lock.json
       - name: Prepare test prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lsof procps openssl
+          bash scripts/retry.sh sudo apt-get update
+          bash scripts/retry.sh sudo apt-get install -y --no-install-recommends lsof procps openssl
       - name: Install dependencies and build agent
         run: |
           npm ci
@@ -207,8 +225,8 @@ jobs:
             packages/align-agent/package-lock.json
       - name: Prepare test prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lsof procps
+          bash scripts/retry.sh sudo apt-get update
+          bash scripts/retry.sh sudo apt-get install -y --no-install-recommends lsof procps
       - name: Install dependencies
         run: |
           npm ci
@@ -227,11 +245,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The build then uses the local copy, so a Docker Hub hiccup is retried here and a build failure is never retried.
+      - name: Fetch the base image
+        run: |
+          awk '$1 == "FROM" { print $2 }' Dockerfile | sort -u | while read -r image; do
+            bash scripts/retry.sh docker pull "$image"
+          done
       - name: Build and verify hosted Docker image
         run: bash scripts/test-image.sh 18080
 
+  # The one check to require for this workflow. It reports on every run: always() keeps it from being skipped, which
+  # GitHub counts as a pass, and a job that failed, was skipped or was cancelled fails it.
   app-tests:
-    needs: [static-and-unit, align-agent, test-v2, test-oauth-and-relay, test-agent-live, test-image]
+    needs: [static-and-unit, align-agent, build-app, test-v2, test-oauth-and-relay, test-agent-live, test-image]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -240,6 +266,7 @@ jobs:
         env:
           RES_STATIC: ${{ needs.static-and-unit.result }}
           RES_AGENT: ${{ needs.align-agent.result }}
+          RES_BUILD: ${{ needs.build-app.result }}
           RES_V2: ${{ needs.test-v2.result }}
           RES_OAUTH_RELAY: ${{ needs.test-oauth-and-relay.result }}
           RES_AGENT_LIVE: ${{ needs.test-agent-live.result }}
@@ -247,11 +274,12 @@ jobs:
         run: |
           echo "static-and-unit:      $RES_STATIC"
           echo "align-agent:          $RES_AGENT"
+          echo "build-app:            $RES_BUILD"
           echo "test-v2:              $RES_V2"
           echo "test-oauth-and-relay: $RES_OAUTH_RELAY"
           echo "test-agent-live:      $RES_AGENT_LIVE"
           echo "test-image:           $RES_IMAGE"
-          for r in "$RES_STATIC" "$RES_AGENT" "$RES_V2" "$RES_OAUTH_RELAY" "$RES_AGENT_LIVE" "$RES_IMAGE"; do
+          for r in "$RES_STATIC" "$RES_AGENT" "$RES_BUILD" "$RES_V2" "$RES_OAUTH_RELAY" "$RES_AGENT_LIVE" "$RES_IMAGE"; do
             if [ "$r" != "success" ]; then
               echo "::error::One or more required app-tests jobs did not succeed."
               exit 1

@@ -19,7 +19,13 @@ interface Invite {
   created_at: string;
   expires_at: string;
   accepted_at: string | null;
+  created_by: { id: string; name: string };
+  /** It can still be accepted. */
+  usable: boolean;
 }
+
+/** A waiting invite nobody can accept, though it has not expired: the person who made it may not invite any more. */
+const inviteStopped = (i: Invite) => !i.accepted_at && !i.usable && Date.parse(i.expires_at) > Date.now();
 
 const ROLE_LABEL: Record<WsRole, string> = { owner: "Owner", member: "Member", viewer: "Viewer" };
 
@@ -200,6 +206,11 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
   const d = useApi<WsDetail>(`/api/v2/workspaces/${ws}`);
   const owner = d.data?.role === "owner";
   const invites = useApi<{ invites: Invite[] }>(owner ? `/api/v2/workspaces/${ws}/invites` : null);
+  // A role change or a removal can end the invites that person made, so both lists are read again.
+  const reloadPeople = () => {
+    d.reload();
+    invites.reload();
+  };
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<WsRole>("member");
   const [inviteTeam, setInviteTeam] = useState("");
@@ -294,7 +305,7 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
                   </span>
                   {owner ? (
                     <span className="w-[132px]">
-                      <Select aria-label={`Role for ${m.name}`} value={m.role} onChange={(e) => void act.run(() => api(`/api/v2/workspaces/${ws}/members/${m.id}`, { body: { role: e.target.value } }), d.reload)}>
+                      <Select aria-label={`Role for ${m.name}`} value={m.role} onChange={(e) => void act.run(() => api(`/api/v2/workspaces/${ws}/members/${m.id}`, { body: { role: e.target.value } }), reloadPeople)}>
                         {(Object.keys(ROLE_LABEL) as WsRole[]).map((r) => (
                           <option key={r} value={r}>
                             {ROLE_LABEL[r]}
@@ -325,7 +336,7 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
                   {removing === m.id && (
                     <div className={REMOVE_PANEL} role="group" aria-label={`Remove ${m.name}`}>
                       <p className="mb-2 text-[15px] text-(--text-1)">
-                        Remove {m.name} from {wsName}? Their team places, device access and connected apps for this workspace end. Their goals, sessions and history stay, under their name for 30 days and then as &quot;Former member&quot;.
+                        Remove {m.name} from {wsName}? Their team places, device access and connected apps for this workspace end{m.role === "owner" ? ", and invites and CI reading credentials they created stop working" : ""}. Their goals, sessions and history stay, under their name for 30 days and then as &quot;Former member&quot;.
                       </p>
                       <label className="mb-3 flex min-h-[44px] items-center gap-2 text-[15px] text-(--text-1)">
                         <input type="checkbox" className="size-4 shrink-0 accent-(--accent-text)" checked={dropSessions} onChange={(e) => setDropSessions(e.target.checked)} />
@@ -338,7 +349,7 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
                           onClick={() =>
                             void act.run(() => api(`/api/v2/workspaces/${ws}/members/${m.id}${dropSessions ? "?delete_sessions=1" : ""}`, { method: "DELETE" }), () => {
                               setRemoving(null);
-                              d.reload();
+                              reloadPeople();
                             })
                           }
                         >
@@ -447,6 +458,11 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
                   </Btn>
                 </div>
               )}
+              {invites.data?.invites.some(inviteStopped) && (
+                <p className="mt-4 text-[14px] text-(--text-2)">
+                  An invite marked &ldquo;no longer works&rdquo; was made by someone who can&apos;t invite people to this workspace now. Withdraw it and create a new one if the person should still join.
+                </p>
+              )}
               {invites.data && invites.data.invites.length > 0 && (
                 <ul aria-label="Invites" className="mt-4 divide-y divide-(--line) border-t border-(--line) text-[14px] text-(--text-2)">
                   {/* LIM-2472 defect 1: the row wraps (the email takes a whole line on a phone), so nothing is squeezed to a
@@ -463,7 +479,8 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
                           </Pill>
                         )}
                       </span>{" "}
-                      <span className="text-(--text-3)">{i.accepted_at ? `joined ${when(i.accepted_at)}` : `expires ${when(i.expires_at)}`}</span>
+                      <span className="text-(--text-3)">{i.accepted_at ? `joined ${when(i.accepted_at)}` : inviteStopped(i) ? "no longer works" : `expires ${when(i.expires_at)}`}</span>{" "}
+                      <span className="text-(--text-3)">made by {i.created_by.id === me.id ? "you" : i.created_by.name}</span>
                       {!i.accepted_at && (
                         <button type="button" className={TEXT_DANGER} onClick={() => void act.run(() => api(`/api/v2/workspaces/${ws}/invites/${i.id}`, { method: "DELETE" }), invites.reload)}>
                           Withdraw

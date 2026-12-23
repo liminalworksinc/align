@@ -233,8 +233,11 @@ export async function installUnified(home: string, env: NodeJS.ProcessEnv, dist:
   if (regular(statePath(home))) throw new Error("Supervision is already installed. Remove it before installing a new build.");
   const p = harnessPaths(env);
   const found = detectHarnesses(p);
+  // The service, the MCP entries and the hooks all name this Node, so it must outlive an upgrade of Node.
+  const { stableNodePath } = await import("../../commands/common.ts");
+  const node = path.resolve(stableNodePath(env));
   const next: ManagedInstall = {
-    schema: 1, home, node: process.execPath, cli: installedCli(home),
+    schema: 1, home, node, cli: installedCli(home),
     claude: opts.mcp && found.claude, codex: opts.mcp && found.codex,
     antigravity: found.antigravity, antigravityMcp: opts.mcp && found.antigravity,
     cursorMcp: opts.mcp && found.cursor,
@@ -455,7 +458,7 @@ export async function uninstallUnified(home: string, env: NodeJS.ProcessEnv): Pr
   const p = harnessPaths(env);
   const manifest = statePath(home);
   const record = readManagedInstall(home);
-  if (await isListening(layout(home).socket)) throw new Error("Stop supervision before removing it.");
+  if (await isListening(layout(home).socket)) throw new Error("Stop supervision before removing it: run `align supervise stop`, then uninstall again.");
   if (!record) {
     // A service that was only run in the foreground has nothing installed, but its block rules hold while it is stopped.
     removeBlockRecord(home);

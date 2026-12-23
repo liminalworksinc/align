@@ -370,25 +370,30 @@ export function happened(a: Act, v: Verdicts, confirmed: boolean, lazy: Lazy | n
   return changedSince(a); // a line an older build wrote
 }
 
+/** One listing of the activity folder, reused for the rest of a hook, which lives under a second and asks several times. */
+let listing: { home: string; files: { lid: string; at: number }[] } | null = null;
+let keepListing = false;
+export function listActivityOnce(): void {
+  keepListing = true;
+}
+
 /** Shared sessions' activity files on this machine changed in the last 6 hours, by local id. */
 export function activityLids(home: string, maxAgeMs = 6 * 3_600_000): string[] {
-  const dir = layout.activityDir(home);
-  let names: string[] = [];
-  try {
-    names = fs.readdirSync(dir).filter((n) => n.endsWith(".jsonl"));
-  } catch {
-    return [];
+  let files = keepListing && listing?.home === home ? listing.files : null;
+  if (!files) {
+    const dir = layout.activityDir(home);
+    try {
+      files = fs.readdirSync(dir).filter((n) => n.endsWith(".jsonl")).map((n) => ({
+        lid: n.slice(0, -".jsonl".length),
+        at: fs.statSync(path.join(dir, n), { throwIfNoEntry: false })?.mtimeMs ?? 0,
+      }));
+    } catch {
+      return [];
+    }
+    if (keepListing) listing = { home, files };
   }
   const now = Date.now();
-  const out: string[] = [];
-  for (const n of names) {
-    try {
-      if (now - fs.statSync(path.join(dir, n)).mtimeMs < maxAgeMs) out.push(n.slice(0, -".jsonl".length));
-    } catch {
-      /* gone */
-    }
-  }
-  return out;
+  return files.filter((f) => now - f.at < maxAgeMs).map((f) => f.lid);
 }
 
 /**

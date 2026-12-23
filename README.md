@@ -78,7 +78,7 @@ Coding agents move fast, and plans change faster. Without a shared control layer
 <table>
   <tr>
     <td><b>Versioned goals &amp; proposals</b></td>
-    <td>Define company and team goals with clear owners, measures, and limits (<code>must</code>, <code>must not</code>, <code>out of scope</code>). Anyone can propose changes on <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>), only the approval set decides (HTTP 403 for everyone else), and <b>approving is not launching</b>: connected sessions stay on the current version until an approver launches the update.</td>
+    <td>Define company and team goals with clear owners, measures, and limits (<code>must</code>, <code>must not</code>, <code>out of scope</code>). Anyone can propose changes on <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>), only the approval set decides (HTTP 403 for everyone else), and <b>approving is not launching</b>: connected sessions stay on the current version until an approver launches the update. The owner of a goal can also save a new version directly, without a proposal, and its sessions get it at their next turn.</td>
   </tr>
   <tr>
     <td><b>Live hooks across 5 coding harnesses</b></td>
@@ -102,7 +102,7 @@ Coding agents move fast, and plans change faster. Without a shared control layer
   </tr>
   <tr>
     <td><b>Local-first &amp; built-in trust pages</b></td>
-    <td>Runs locally on <code>127.0.0.1:3100</code> with a single SQLite file and zero external dependencies (Teammate Inbox enabled out of the box), or self-hosted in hosted mode (<code>HOSTED=1</code>) with Turnstile, passkeys, Google/GitHub OAuth, email codes, automated retention, and live <code>/privacy</code> and <code>/trust</code> pages built from <code>docs/trust/</code>.</td>
+    <td>Runs locally on <code>127.0.0.1:3100</code> with a single SQLite file and no outside account or database (Teammate Inbox enabled out of the box), or self-hosted in hosted mode (<code>HOSTED=1</code>) with Turnstile, passkeys, Google/GitHub OAuth, email codes, automated retention, and live <code>/privacy</code> and <code>/trust</code> pages built from <code>docs/trust/</code>.</td>
   </tr>
 </table>
 
@@ -123,21 +123,24 @@ flowchart LR
 ```
 
 1. **People decide in the web app.** Goals carry immutable versions, measures, limits, and target shares. Approvers decide proposals and choose when to launch them to running sessions.
-2. **Local hooks keep sessions in sync.** Offline hooks across Claude Code, Codex, Antigravity, Cursor, and Gemini CLI read only local files (never the network), exit within 300 ms, and trigger a short one-pass `align sync` in the background. Stop latches and goal holds fail closed immediately.
+2. **Local hooks keep sessions in sync.** Offline hooks across Claude Code, Codex, Antigravity, Cursor, and Gemini CLI read only local files (never the network), exit within 300 ms, and trigger a short one-pass `align sync` in the background. Stops and goal holds fail closed once a sync has brought them to the computer, so a tool call just before that still runs.
 3. **Sensitive local actions stay gated.** Direct BYOK reviews (Anthropic, OpenAI, or local endpoints), zero-Docker or sealed-container sandbox edits, and `/app/h/<token>` teammate handoffs require human approval (macOS Touch ID or Linux/SSH Ed25519 TTY; WebAuthn passkeys are used for browser sign-in), record full local receipts (`align sent --share-card`), and undo cleanly.
 
 ---
 
 ## Quick Start
 
-Requires **Node.js 24 or later**. Install the `align` CLI in one line, then start Align locally in 30 seconds with zero external accounts:
+Requires **Node.js 24 or later** and git. Everything runs on your computer and needs no outside account. The first run downloads packages and takes a few minutes. The installer checks out the latest released version, verified by its commit id, and running it again updates it.
 
 ```sh
-# Homebrew (macOS, includes universal Touch ID confirm helper)
-brew install liminalworksinc/tap/align
-
-# Or one-line installer (macOS / Linux, Node.js 24+)
+# macOS or Linux: the align CLI and the local web app, in ~/.align-app
 curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
+# Or on macOS: the CLI from Homebrew, then only the web app
+brew install liminalworksinc/tap/align
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --app-only
 ```
 
 ```sh
@@ -150,12 +153,24 @@ npm run quickstart    # installs deps, starts Align, and opens the prefilled sig
 On first start, Align serves the interactive public preview at `/` (zero login required), creates a **Local owner** account (`owner@align.localhost`), and prints a one-time sign-in link in your terminal (also saved to `data/v2/sign-in.txt`). Open it to create a workspace or explore the built-in **Northstar** sample workspace.
 
 ```sh
-# 2. Pair the align CLI with your local server
+# 2. In another terminal, pair the align CLI with your local server
 align login --server http://127.0.0.1:3100   # approve the code at /app/device
 align install                                # install hooks for detected harnesses (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 
-# 3. Turn on BYOK reviews, zero-Docker sandbox, cross-OS approval, and Teammate Inbox
-align on                                     # supports Anthropic, OpenAI, or local OpenAI-compatible endpoints
+# 3. Share a folder's new sessions toward a goal. Until you do, nothing reaches your agent and no session data is sent
+cd ~/your-project
+align goals                                  # the goals you can choose
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # prints what will be sent
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # turns it on
+```
+
+Now start a new Claude Code or Codex session in that folder: it opens with the goal, its measures and its limits. In Codex, first open `/hooks` and trust the Align hooks.
+
+```sh
+# 4. Optional: model reviews, sandbox edits, approval and Teammate Inbox. Asks for the provider's API key
+align on --provider anthropic                # or openai (the default), or openai-compatible with --base-url and --model
+                                             # on Linux, add --allow-software-key
+align supervise up                           # the service those reviews and the inbox use; leave it running
 ```
 
 For the full walkthrough (passkeys, inviting teammates, MCP setup, and daily usage), see [docs/user/getting-started.md](docs/user/getting-started.md). For environment variables, retention, team budgets, tests, and self-hosting (`HOSTED=1`), see [docs/OPERATIONS.md](docs/OPERATIONS.md).
@@ -172,11 +187,11 @@ Top-level commands for local coordination, privacy, budgets, and teammate workfl
 | `align doctor` | Verify local state stores, harness hook probes, approval key status, and optional online connectivity (`--fix`, `--online`) |
 | `align audit` | Read your own recent coding sessions on this machine and print what you keep repeating and where you may have corrected the agent, with one change to try (`--last <n>`, `--days <n>`, `--show-text`, `--json`). `--since <date>` compares the days before and after a change you made. Nothing is sent or written |
 | `align on` | Configure cross-OS approval (macOS Touch ID or Linux/SSH Ed25519 TTY), BYOK provider (Anthropic / OpenAI / local), zero-Docker or sealed-container sandbox, and Teammate Inbox |
-| `align ask <email> <cwd> <prompt>` | Send a redacted review or `--change` request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link. You approve each one in the Align window first |
-| `align sent` | List every payload sent off your computer (`align sent --show <sha256>` prints exact bytes; `align sent --share-card` prints a zero-code Markdown PR safety receipt) |
+| `align ask <email> --files <path> "<summary>"` | Send a redacted review or `--change` request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link. You approve each one in the Align window first |
+| `align sent` | List the reviews, edits and teammate requests sent off your computer (`align sent --show <sha256>` prints exact bytes; `align sent --share-card` prints a zero-code Markdown PR safety receipt). Data from shared sessions is not in this list: `align sessions` shows which are shared |
 | `align undo` | Reverse the most recent sandbox edit applied in the current repository |
 | `align inbox` | View incoming and outgoing teammate code reviews and edit requests (mirrors `/app/inbox`) |
-| `align approve <id>` | Approve a teammate request or pending headless TTY challenge (see also `align decline`, `align withdraw`) |
+| `align approve [<id>]` | Answer a teammate request (`rq_...`), or, after 0.5.0, sign an approval a coding app is waiting for on Linux or over SSH (`ap_...`) in your own terminal; without an id, list the ones waiting (see also `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Land a teammate's incoming edit requests on a new draft branch without touching your working files |
 | `align permissions` | List or revoke saved permissions for a repository or teammate |
 | `align limit <dollars>` | Set your daily spending limit in USD |

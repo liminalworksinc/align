@@ -49,13 +49,32 @@ export function detectorConfig(env: NodeJS.ProcessEnv = process.env): DetectorCo
 
 const LIVE = "('active','waiting_for_input','paused','idle')";
 
-export function waitingForInput(db: Db, f: Filter | undefined, cfg: DetectorConfig): Attention[] {
+/** 72 hours: a question asked before a weekend is still current after it. */
+export const QUIET_QUESTION_MS = 72 * 60 * MIN;
+
+/**
+ * Whether an open escalation is quiet: asked over 72 hours ago, by a session that has done nothing since, and not
+ * reported blocked by the last `claude agents` probes. Age never closes a question, because no event tells a session
+ * that ended from one still waiting. A quiet one stays listed, at low severity and after all current ones, and is
+ * counted apart from what waits on the person.
+ */
+export function quietQuestion(now: number): { sql: string; args: number[] } {
+  return {
+    sql: `(escalations.created_at < ? AND NOT EXISTS (SELECT 1 FROM sessions qs WHERE qs.session_id = escalations.session_id AND qs.last_active_at >= ?)
+      AND NOT EXISTS (SELECT 1 FROM agent_blocked qb WHERE qb.session_id = escalations.session_id AND qb.seen_at >= ?))`,
+    args: [now - QUIET_QUESTION_MS, now - QUIET_QUESTION_MS, now - BLOCKED_FRESH_MS],
+  };
+}
+
+export function waitingForInput(db: Db, f: Filter | undefined, cfg: DetectorConfig, now = Date.now()): Attention[] {
   const w = filterSql(f, "", ["repo_root"]);
-  const rows = stmt(db, `SELECT * FROM escalations WHERE status = 'open'${w.sql} ORDER BY created_at DESC LIMIT ?`)
-    .all(...w.args, cfg.per_detector_limit) as any[];
+  const quiet = quietQuestion(now);
+  const rows = stmt(db, `SELECT *, ${quiet.sql} AS quiet, (SELECT last_active_at FROM sessions s WHERE s.session_id = escalations.session_id) AS last_active_at
+      FROM escalations WHERE status = 'open'${w.sql} ORDER BY quiet, created_at DESC LIMIT ?`)
+    .all(...quiet.args, ...w.args, cfg.per_detector_limit) as any[];
   return rows.map((r) => ({
     type: "waiting_for_input",
-    severity: "high",
+    severity: r.quiet ? "low" : "high",
     ts: iso(r.created_at),
     session_id: r.session_id,
     workstream_id: r.workstream_id,
@@ -65,6 +84,9 @@ export function waitingForInput(db: Db, f: Filter | undefined, cfg: DetectorConf
       harness: r.harness,
       question: untrusted(`escalation:${r.escalation_id}`, String(r.question_text).slice(0, 600)),
       options: r.options_json ? (JSON.parse(r.options_json) as unknown[]).slice(0, 6) : [],
+      ...(r.quiet
+        ? { quiet_days: Math.floor((now - Math.max(r.created_at, r.last_active_at ?? 0)) / 86_400_000), hint: "never answered, and the session has been silent since; it may have ended. Open the session to answer it" }
+        : {}),
     },
   }));
 }
@@ -386,7 +408,7 @@ export function promoteToAsset(db: Db, now: number, cfg: DetectorConfig, f?: Fil
 
 export function allAttention(db: Db, win: ResolvedWindow, f: Filter | undefined, now: number, cfg = detectorConfig()): Attention[] {
   const items = [
-    ...waitingForInput(db, f, cfg),
+    ...waitingForInput(db, f, cfg, now),
     ...blockedSessions(db, now, f, cfg),
     ...guardrailViolations(db, win, f, cfg),
     ...spinLoops(db, win, f, cfg),

@@ -10,6 +10,33 @@
 
 ## Unreleased
 
+- Costs: agents that a Claude Code workflow starts are counted, under the session that started them. Antigravity's command line and editor logs are read as well as the app's.
+- Costs: a log folder that does not answer no longer stops the reading of every other log. When reading has stopped, a folder is stuck, a file can't be read or older history is still loading, `align supervise doctor`, `align brief` and the spend answers for agents say that costs are missing.
+- Costs: the local price table covers the newer models, fast mode, dated model names, price changes by date and OpenAI's higher prices for long requests. Requests stored without a price are priced again; ones already priced keep their price, and earlier fast mode requests get the normal price, because their speed was not recorded. A Claude Code request seen by both the local proxy and the session log is counted once.
+- Align no longer removes git's record of your own worktrees when their folder is missing.
+- Block rules on `git push` recognize pushes inside wrappers, compound commands, substitutions and `bash -c`, and no longer trigger on quoted text or heredoc bodies. Push rules that name branches or remotes check every ref, and block a push whose target can't be read. Path rules cover dot files, case-insensitive volumes, and files read or changed by shell commands. Repository rules cover linked worktrees and commands run from other folders.
+- Setting a block rule while guardrails are off says that nothing enforces it.
+- Approve on Linux or over SSH with `align approve <id>` in your own terminal. Closing an approval window leaves the request waiting; `align decline <id>` declines it.
+- More secret forms are redacted and more credential files are never sent. Changes to coding-app settings that run commands are left out of shared changes. A request without a summary no longer reveals its first line.
+- Software-key enrollment no longer describes a Touch ID key.
+- Repositories with the same folder name no longer share cost, status, rules or steering. Existing rows and rules keep their name.
+- Text written by agents is always marked as data in local MCP results. Agents can no longer change projects through the installed service; `align supervise project` still can.
+- Questions from sessions silent for 72 hours no longer count as waiting. Claude Code permission prompts now appear as questions: run `align install` once after upgrading.
+- Added `align supervise stop`. The service survives a Node upgrade when `node` is on `PATH`.
+- Invites and CI reading credentials stop working when the owner who made them leaves, is removed, is demoted or deletes their account. The People and Apps pages show who made each one.
+- Signing out everywhere also ends device pairings and app connections that were approved but not finished. Only the sign-in routes Align uses are served.
+- Display names from sign-in providers are kept to one line of 80 characters; stored names are cleaned when the server starts. Directives no longer include ids of goals the reader can't see. OAuth rate limits follow `ALIGN_TRUSTED_IP_HEADER`.
+- A write in a workspace with thousands of shared sessions no longer stalls the server while live pages update.
+- Impossible token counts are refused, and usage dated in the future counts when it arrives; existing bad rows no longer break spend pages or retention. A member made a viewer can no longer add usage or spending periods from a paired device.
+- An alignment can't be approved toward a goal dropped while the request was being saved.
+- Retention no longer deletes up to 3 days early at month ends. Sample workspaces stay out of the operator report.
+- The session list takes `?limit` and returns totals; the Sessions page shows the newest 200 with Show more.
+- Block rules on `git push` also read commands given to `trap`, `watch` and `parallel`. Path rules also cover `tar`, `zip`, `curl` uploads, `--env-file`, links, and file contents shown by git.
+- Goal changes count as applied only when the coding app receives them. Updates to running sessions include measure targets. Cursor and Antigravity hooks follow their documented formats: in Cursor, goal changes and steering messages arrive after the next tool call.
+- Uninstall takes out only Align's own entries and keeps your settings, symbolic links and file modes. Edit hooks stay fast with thousands of old sessions. A stuck sync lock is taken over and shown by `align doctor`. `align-connect` keeps your sign-in through network and server errors.
+- The installer installs the released version, verified by commit id; `--branch main` follows main, and `--app-only` adds the web app to a Homebrew CLI. An install whose web app had run can be updated again.
+- `/api/v2/health` reports the build's commit and fails when the database can't be written. The routing check, `?for=routing`, keeps the site serving reads in that case. Hosted error logs say where an error was thrown, without its message. The image runs Node 24, and Next.js usage reports are off.
+- Quick start includes sharing a folder toward a goal. A release requires passing app tests on its commit.
 - Home now offers a read-only decision brief. Review due outcomes, your next three priorities and held launches with links to the original records. The inbox flags conflicting records and incomplete reads.
 - Added a read-only goal registry snapshot, `GET /api/v2/workspaces/:ws/goal-registry`, off unless `ALIGN_GOAL_REGISTRY=1`. It lists the goals the caller may read, each with a digest of exactly what that caller sees, so another tool can keep a copy and tell when it is out of date. See `docs/v2/GOAL-REGISTRY.md`.
 

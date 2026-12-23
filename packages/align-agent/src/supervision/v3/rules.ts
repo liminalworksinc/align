@@ -94,10 +94,12 @@ export function currentEnrollment(db: V3Db): Enrollment | null {
  * and then nothing was changed.
  */
 export async function enroll(db: V3Db, cfg: V3Config, helper: HelperPort): Promise<Enrollment | RefusalCode> {
+  const helperAssurance = (helper as { readonly assurance?: unknown }).assurance;
+  const expectedAssurance = isApprovalAssurance(helperAssurance) ? helperAssurance : undefined;
   let challenge: Challenge;
   try {
     challenge = createChallenge(db, cfg, {
-      kind: "enroll", statement: enrollStatement(), choices: ["always"], scope: { what: enrollScope(), item: null },
+      kind: "enroll", statement: enrollStatement(expectedAssurance), choices: ["always"], scope: { what: enrollScope(), item: null },
     });
   } catch {
     return "decision_invalid";
@@ -123,8 +125,6 @@ export async function enroll(db: V3Db, cfg: V3Config, helper: HelperPort): Promi
     voidRefused(db, challenge, now);
     return "decision_invalid";
   }
-  const helperAssurance = (helper as { readonly assurance?: unknown }).assurance;
-  const expectedAssurance = isApprovalAssurance(helperAssurance) ? helperAssurance : undefined;
   if (expectedAssurance && !isAssuranceCompatible(keyAlg, expectedAssurance)) {
     voidRefused(db, challenge, now);
     return "decision_invalid";
@@ -250,6 +250,12 @@ function acceptWith<T>(
       if (payload.kind !== challenge.kind || payload.challenge_id !== challenge.id || payload.nonce !== challenge.nonce ||
           payload.statement_sha256 !== challenge.statementSha256 || payload.policy_rev !== challenge.policyRev ||
           payload.device_id !== target.deviceId || !challenge.choices.includes(payload.decision)) {
+        return "decision_invalid";
+      }
+      // A software key says which exact content it was shown with, because that text may have come through a file
+      // another program of this user can write. It must be the content this challenge was issued with.
+      if (payload.v === 2 && payload.assurance === "software-key" &&
+          payload.detail_sha256 !== (challenge.detail === undefined ? undefined : sha256Hex(challenge.detail))) {
         return "decision_invalid";
       }
       // The stored row is the challenge that was issued. The object passed in must still be that challenge.

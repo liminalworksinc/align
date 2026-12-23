@@ -124,8 +124,38 @@ interface Refused {
   index: number;
 }
 
+/** How many sessions each list shows at first, and how many more each press of Show more adds. */
+const PAGE = 200;
+interface SessionLists {
+  mine: MySessionView[];
+  mine_total: number;
+  all: AnySessionView[] | null;
+  all_total: number | null;
+}
+
+/** Under a list that shows only its newest sessions: how many there are, and more of them. */
+function ShowMore({ shown, total, busy, onMore }: { shown: number; total: number; busy: boolean; onMore: () => void }) {
+  if (total <= shown) return null;
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-3">
+      <p className="text-[14px] text-(--text-2)" data-list-cut>
+        Showing the newest {num(shown)} of {count(total, "session", undefined, num)}.
+      </p>
+      <Btn kind="secondary" disabled={busy} onClick={onMore}>
+        Show more
+      </Btn>
+    </div>
+  );
+}
+
 export default function Sessions({ me, ws }: { me: Me; ws: string }) {
-  const d = useApi<{ mine: MySessionView[]; all: AnySessionView[] | null }>(`/api/v2/workspaces/${ws}/sessions`);
+  const [limit, setLimit] = useState(PAGE);
+  const d = useApi<SessionLists>(`/api/v2/workspaces/${ws}/sessions?limit=${limit}`);
+  // The lists stay on the page while a longer one is read.
+  const [last, setLast] = useState<{ ws: string; lists: SessionLists } | null>(null);
+  if (d.data && d.data !== last?.lists) setLast({ ws, lists: d.data });
+  const lists = d.data ?? (last?.ws === ws ? last.lists : null);
+  const more = () => setLimit((n) => n + PAGE);
   // Live (LIM-2503): read again when this person's view of it moves (a stop, a resume, a decision in another window).
   useLiveReload(ws, ["sessions", "presence"], d.reload);
   const holds = useApi<{ holds: { goal: { id: string; title: string }; held_by: { id: string; name: string }; reason: string | null; held_at: string }[] }>(`/api/v2/workspaces/${ws}/holds`);
@@ -158,7 +188,7 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
     }, d.reload);
   /** The owner's list, with a refused session that has left it kept where it was, shown with its refusal. */
   const everyone = (() => {
-    const list = d.data?.all ?? null;
+    const list = lists?.all ?? null;
     if (!list || !refused?.row || list.some((s) => s.session_key === refused.key)) return list;
     const at = Math.min(refused.index, list.length);
     return [...list.slice(0, at), refused.row, ...list.slice(at)];
@@ -183,18 +213,18 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
       {holds.data?.holds.map((h) => (
         <HoldBanner key={h.goal.id} hold={h} goalTitle={h.goal.title} me={me.id} />
       ))}
-      {d.loading && <Loading />}
+      {d.loading && !lists && <Loading />}
       <Err>{d.error ?? act.error}</Err>
       {alreadyDeleted && <Note>That session&apos;s shared history was already deleted, in another tab or window or from its machine, so it is no longer listed.</Note>}
       <div data-surface="sessions" className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
       <Panel eyebrow="Your machine" title="Yours">
-        {d.data?.mine.length === 0 && (
+        {lists?.mine.length === 0 && (
           <Note>
             You have not shared a session in this workspace. To share one, pair your machine with the align CLI (<Link href="/app/devices" className="text-(--accent-text) underline">Devices</Link>), then run ::align share in a Claude Code, Codex, Antigravity, Cursor, or Gemini CLI session.
           </Note>
         )}
         <ul className="divide-y divide-(--line)">
-          {d.data?.mine.map((s) => {
+          {lists?.mine.map((s) => {
             const h = resolveSessionHonesty(s);
             return (
             <li key={s.session_key} className="py-3">
@@ -325,6 +355,7 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
             );
           })}
         </ul>
+        {lists && <ShowMore shown={lists.mine.length} total={lists.mine_total} busy={d.loading} onMore={more} />}
       </Panel>
       {everyone && (
         <Panel eyebrow="Workspace owners" title="Everyone's shared sessions (workspace owners)">
@@ -370,6 +401,7 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
               );
             })}
           </ul>
+          {lists?.all && <ShowMore shown={lists.all.length} total={lists.all_total ?? 0} busy={d.loading} onMore={more} />}
         </Panel>
       )}
       </div>

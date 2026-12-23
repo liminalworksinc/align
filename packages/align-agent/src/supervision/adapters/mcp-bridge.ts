@@ -4,6 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { handleMcp } from "../mcp/server.ts";
+import type { IngestNote } from "../mcp/tools.ts";
 
 export interface AdapterBridge {
   port: number;
@@ -37,7 +38,7 @@ function privateConfig(file: string): boolean {
 }
 
 /** Expose only the restricted MCP endpoint to local HTTP-only adapter clients. */
-export async function listenAdapterBridge(db: Db, home: string, bridge: AdapterBridge): Promise<http.Server> {
+export async function listenAdapterBridge(db: Db, home: string, bridge: AdapterBridge, ingestNote: IngestNote | null = null): Promise<http.Server> {
   const expected = Buffer.from(bridgePath(bridge));
   const host = "127.0.0.1:" + bridge.port;
   const server = http.createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, async (req, res) => {
@@ -52,7 +53,7 @@ export async function listenAdapterBridge(db: Db, home: string, bridge: AdapterB
         res.writeHead(403).end();
         return;
       }
-      await handleMcp(db, home, req, res, undefined, null, true);
+      await handleMcp(db, home, req, res, undefined, null, true, ingestNote);
     } catch {
       if (!res.headersSent) res.writeHead(500);
       res.end();

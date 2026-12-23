@@ -5,6 +5,7 @@ import { notFound } from "../v2/errors";
 import { nowIso } from "../v2/ids";
 import type { PolicyPrincipal } from "../v2/policy";
 import { pinClient } from "./clients";
+import { endCodesOf } from "./codes";
 
 // Connected AI apps, one grant per app sign-in, in the v2 database (v2_oauth_grants). A grant belongs to one person in
 // one workspace: it reads as that person (lib/mcp/register.ts) and ends when their membership does (lib/v2/lifecycle.ts
@@ -81,10 +82,12 @@ export const newGrantId = () => `gr_${randomBytes(12).toString("base64url")}`;
 /** The scopes a grant holds, or null if there is no such grant. */
 export const grantScope = (ws: string, id: string) => get<{ scope: string }>("SELECT scope FROM v2_oauth_grants WHERE id = ? AND ws_id = ?", id, ws)?.scope ?? null;
 
-/** Create the grant when a code is exchanged. Null when the person is no longer a member (or the workspace is gone). */
+/** Create the grant when a code is exchanged. Null when the person is no longer a member (or the workspace is gone), or
+ *  `codeStands` says, inside the transaction, that the code was ended while the exchange waited for it. */
 export async function createGrant(
   a: { ws: string; user_id: string; client_id: string; client_name: string; redirect_host: string; scopes: string[] },
   id = newGrantId(),
+  codeStands: () => boolean = () => true,
 ): Promise<{ grant: Grant; refresh_token: string } | null> {
   const secret = randomBytes(32).toString("base64url");
   const now = Date.now();
@@ -105,7 +108,7 @@ export async function createGrant(
     scope: a.scopes.join(" "),
   };
   const ok = await tx(() => {
-    if (!isMember(a.ws, a.user_id)) return false;
+    if (!codeStands() || !isMember(a.ws, a.user_id)) return false;
     // Connecting the same app as the same person again replaces the earlier connection: the app has dropped that
     // refresh token, and the workspace shouldn't list one app twice. Grants made under an older ALIGN_SECRET go too.
     run("DELETE FROM v2_oauth_grants WHERE ws_id = ? AND user_id = ? AND (client_id = ? OR kid <> ?)", a.ws, a.user_id, a.client_id, grant.kid);
@@ -170,15 +173,18 @@ export async function removeGrant(id: string): Promise<void> {
   await tx(() => run("DELETE FROM v2_oauth_grants WHERE id = ?", id));
 }
 
-/** Revoke every grant of this person in this workspace. Synchronous, so member removal (lib/v2/lifecycle.ts) calls it
- *  inside its own tx(). */
+/** Revoke every grant of this person in this workspace, and the codes that would become one. Synchronous, so member
+ *  removal (lib/v2/lifecycle.ts) calls it inside its own tx(). */
 export function revokeGrantsFor(wsId: string, userId: string): number {
+  endCodesOf(userId, wsId);
   return run("DELETE FROM v2_oauth_grants WHERE ws_id = ? AND user_id = ?", wsId, userId);
 }
 
-/** Disconnect every app this person connected, in every workspace, inside the caller's tx() (signing out everywhere).
+/** Disconnect every app this person connected, in every workspace, inside the caller's tx() (signing out everywhere),
+ *  and end the codes of apps they just approved, which would otherwise connect a moment later.
  *  Each is audited as oauth.app_revoked in its workspace, with the person as actor. How many. */
 export function revokeGrantsOfPerson(userId: string, at: string): number {
+  endCodesOf(userId);
   const kid = grantKid();
   const now = Date.now();
   let live = 0;

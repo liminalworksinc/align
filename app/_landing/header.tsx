@@ -119,7 +119,8 @@ export async function LandingHeroActions() {
         <p className="max-w-prose text-[13px] text-(--text-3)">
           Running locally on this machine: use{" "}
           <code className="rounded-[6px] border border-(--line) bg-(--bg-inset) px-1.5 py-0.5 font-mono text-[12px] text-(--text-2)">npm run sign-in-link</code>{" "}
-          to print a 1-click sign-in link, or click <strong className="font-medium text-(--text-2)">Fill local owner</strong> on the sign-in page.
+          for a fresh sign-in link (it appears in the server&apos;s terminal and in{" "}
+          <code className="rounded-[6px] border border-(--line) bg-(--bg-inset) px-1.5 py-0.5 font-mono text-[12px] text-(--text-2)">data/v2/sign-in.txt</code>), or click <strong className="font-medium text-(--text-2)">Fill local owner</strong> on the sign-in page.
         </p>
       )}
     </div>

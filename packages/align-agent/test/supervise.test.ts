@@ -17,7 +17,7 @@ import { layout, localId } from "../src/shared/layout.ts";
 
 const exec = promisify(execFile);
 
-test("the packaged project command fails when the supervisor rejects a request", async (t) => {
+test("a packaged command fails when the supervisor rejects a request", async (t) => {
   const fixtures = [
     { phase: "initialize", status: 403, reply: "", message: /HTTP 403/ },
     { phase: "initialize", status: 200, reply: '{"jsonrpc":"2.0","id":1,"result":{}}', message: /did not open an MCP session/ },
@@ -56,7 +56,7 @@ test("the packaged project command fails when the supervisor rejects a request",
       });
       const env = { ...process.env, HOME: home, ALIGN_HOME: path.join(home, ".align"), ALIGN_SUPERVISION_HOME: supervision };
       await assert.rejects(
-        exec(process.execPath, ["dist/cli.js", "supervise", "project", "assign", "fixture@main", "fixture"], { env, timeout: 5000 }),
+        exec(process.execPath, ["dist/cli.js", "supervise", "brief"], { env, timeout: 5000 }),
         (error: unknown) => {
           const failure = error as { code: number; stderr: string; stdout: string };
           assert.equal(failure.code, 1);
@@ -581,6 +581,34 @@ test("explicit terminal wake respects private delivery, holds, and races with ot
     assert.equal(posts.length, 1);
   } finally {
     waitResult.resolve(ok);
+    await daemon.close();
+  }
+});
+
+test("a Claude Code permission prompt reaches the brief, and the project command edits the ledger the service refuses to", async (t) => {
+  const home = fs.mkdtempSync("/tmp/align-perm-");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const local = path.join(home, ".align-local");
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, ALIGN_HOME: path.join(home, ".align"), ALIGN_SUPERVISION_HOME: local, ALIGN_NO_AUTOSTART: "1", CLAUDE_CONFIG_DIR: path.join(home, "claude") };
+  fs.mkdirSync(layout.latchDir(env.ALIGN_HOME!), { recursive: true });
+  const cli = (...args: string[]) => exec(process.execPath, ["dist/cli.js", "supervise", ...args], { env, timeout: 10_000 });
+  const daemon = await startDaemon({ home: local, env, workers: false, privateSocket: true, wake: null });
+  try {
+    const out = await runWithInput(["dist/hook.js", "claude", "Notification"],
+      { session_id: "perm-1", cwd: home, hook_event_name: "Notification", notification_type: "permission_prompt", message: "Claude needs your permission to use Bash" }, env);
+    assert.equal(out, "", "a notification hook adds nothing to the session");
+    const open = () => daemon.ctx.db.prepare("SELECT kind FROM escalations WHERE status = 'open'").all().map((r) => (r as { kind: string }).kind);
+    for (let i = 0; i < 40 && !open().length; i++) await delay(50);
+    assert.deepEqual(open(), ["permission_block"]);
+    assert.match((await cli("brief")).stdout, /HIGH {2}waiting_for_input .*"Claude needs your permission to use Bash"/);
+
+    await cli("project", "create", "shop", "--label", "Shop", "--description", "The shop");
+    await cli("project", "rename", "shop", "--label", "New shop");
+    assert.match((await cli("project", "list")).stdout, /^shop {2}New shop /m);
+    await assert.rejects(cli("project", "auto", "on"), /not available/);
+    const { stdout } = await cli("guardrail", "add", '{"scope":"session","target_id":"perm-1","enforcement":"block","rule_type":"deny_git_push"}');
+    assert.equal(JSON.parse(stdout).enforced, false);
+  } finally {
     await daemon.close();
   }
 });

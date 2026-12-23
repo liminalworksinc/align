@@ -18,6 +18,13 @@ const STATES = "Verify that the tests pass before you say done.";
 const PLAIN = "start work on the parser";
 const FOLDER = "quiet-harbor";
 
+/** A fixed-offset time zone where it is about noon now, for this file and the CLI it starts. "Today" is read again at
+ *  each step of a test, here and in the CLI, so a run that crossed midnight saw two different days (it failed on both
+ *  systems in CI at 00:00 UTC). In this zone midnight is about 12 hours away. */
+const ZONE = (() => { const east = 12 - new Date().getUTCHours(); return `Etc/GMT${east > 0 ? "-" : "+"}${Math.abs(east)}`; })();
+process.env.TZ = ZONE;
+const midday = () => makeEnv({ TZ: ZONE });
+
 /** Local noon, `n` days from today: clear of midnight in any time zone. */
 const noon = (n: number) => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n, 12).getTime(); };
 const ymd = (t: number) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
@@ -34,13 +41,26 @@ const on = (d: number) => new Date(2026, 5, d, 12).getTime();
 /** A session last used the day before the earlier period, so the logs cover it. It is in neither period. */
 const covering = () => session(turn(on(4), PLAIN));
 
+test("this file runs hours away from midnight, and its CLI runs see the same day", () => {
+  const hour = new Date().getHours();
+  assert.ok(hour >= 11 && hour <= 13, `local hour ${hour} in ${ZONE}`);
+  const t = midday();
+  try {
+    const child = spawnSync(process.execPath, ["-p", "new Date().getTimezoneOffset()"], { env: t.env, encoding: "utf8" });
+    assert.equal(Number(child.stdout), new Date().getTimezoneOffset());
+  } finally { t.cleanup(); }
+});
+
 test("dates: only real calendar dates; whole finished days; the day of the change is in neither period", () => {
   assert.equal(parseDay("2026-06-15")?.getTime(), CHANGE.getTime());
   for (const bad of ["2026-02-30", "2026-13-01", "15-06-2026", "2026-6-5", "yesterday", "", "2026-06-15T10:00"]) assert.equal(parseDay(bad), null, bad);
   assert.equal(fullDaysSince(CHANGE, on(15)), -1);
   assert.equal(fullDaysSince(CHANGE, on(16)), 0);
   assert.equal(fullDaysSince(CHANGE, on(17)), 1);
-  assert.equal(fullDaysSince(new Date(2026, 2, 1), new Date(2026, 3, 1, 12).getTime()), 30, "a clock change in between does not lose a day");
+  process.env.TZ = "America/New_York";
+  try {
+    assert.equal(fullDaysSince(new Date(2026, 2, 1), new Date(2026, 3, 1, 12).getTime()), 30, "a clock change in between does not lose a day");
+  } finally { process.env.TZ = ZONE; }
   assert.equal(P.before.to, CHANGE.getTime());
   assert.equal(P.after.from, new Date(2026, 5, 16).getTime());
   assert.equal(P.before.from, new Date(2026, 5, 5).getTime());
@@ -167,7 +187,7 @@ const snapshot = (dir: string): string[] => fs.readdirSync(dir, { recursive: tru
 }).sort();
 
 test("--since prints both periods, the result and its limits; writes nothing and shows none of the person's words", async () => {
-  const t = makeEnv();
+  const t = midday();
   try {
     seed(t);
     const before = snapshot(t.root);
@@ -192,7 +212,7 @@ test("--since prints both periods, the result and its limits; writes nothing and
 });
 
 test("--since --json: counts, dates and fixed words only", async () => {
-  const t = makeEnv();
+  const t = midday();
   try {
     seed(t);
     const r = await runCli(t, ["audit", "--since", SINCE(), "--json"]);
@@ -210,7 +230,7 @@ test("--since --json: counts, dates and fixed words only", async () => {
 });
 
 test("--since says so when the logs do not reach back, and when there are no logs at all", async () => {
-  const t = makeEnv();
+  const t = midday();
   try {
     const none = await runCli(t, ["audit", "--since", SINCE()]);
     assert.equal(none.code, 0, none.stderr);
@@ -225,7 +245,7 @@ test("--since says so when the logs do not reach back, and when there are no log
 });
 
 test("--since usage errors exit 2 and print no result", async () => {
-  const t = makeEnv();
+  const t = midday();
   try {
     const ok = SINCE();
     for (const args of [["--since", "soon"], ["--since", "2026-02-30"], ["--since", ymd(noon(0))], ["--since", ymd(noon(-1))], ["--since", ymd(noon(3))], ["--since", ok, "--last", "5"], ["--since", ok, "--show-text"], ["--since", ok, "--days", "6"], ["--since", ok, "--days", "0"], ["--since", ok, "--rule", "be nice"], ["--rule", VERIFY]]) {
@@ -239,7 +259,7 @@ test("--since usage errors exit 2 and print no result", async () => {
 });
 
 test("--since runs with network and child-process modules blocked", () => {
-  const t = makeEnv();
+  const t = midday();
   try {
     seed(t);
     const script = `

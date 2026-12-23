@@ -8,6 +8,12 @@ import { attributeSpendToSpan } from "../engine/compactor.ts";
 import { detectorConfig } from "../engine/detectors.ts";
 import { bumpSpend } from "../engine/rollup.ts";
 
+/** Ends the source of a fast mode request, so a later repricing uses the fast mode price. */
+export const FAST_SOURCE = ":fast";
+/** The proxy's row for a Claude Code request, until the session log's row replaces it: the log names the session, its
+ *  folder and whether a subagent made the request, which the proxy often can't see. */
+export const proxyGroup = (requestId: string) => `proxy:claude-code:${requestId}`;
+
 export type PricingBasis = "metered" | "estimated" | "unpriced";
 
 export interface SpendInput {
@@ -30,6 +36,8 @@ export interface SpendInput {
   /** A charge the harness or provider reported directly, in micro-USD. Makes the row `metered`. */
   metered_cost_micros?: number | null;
   source?: string;
+  /** The provider served it in fast mode. */
+  fast?: boolean;
   /** Rows sharing a group can be retracted together (Codex token_count rows once token_usage_record appears). */
   retract_group?: string | null;
   /** The source's counters were missing or invalid: record the row unpriced with this reason, whatever the model. */
@@ -58,7 +66,7 @@ export function priceSpend(s: SpendInput): { cost_micros: number | null; pricing
     cache_write_1h: s.cache_write_1h ?? 0,
     cache_write_unsplit: s.cache_write_unsplit ?? 0,
   };
-  const r = priceRequest(s.model, counts, s.total_input_for_long_context);
+  const r = priceRequest(s.model, counts, s.total_input_for_long_context, { at: s.ts, fast: s.fast });
   if (r.est_list_usd_micros == null) return { cost_micros: null, pricing_basis: "unpriced", unpriced_reason: r.unpriced ?? "unknown_model" };
   return { cost_micros: r.est_list_usd_micros, pricing_basis: "estimated", unpriced_reason: null, table_version: r.table_version };
 }
@@ -155,6 +163,7 @@ export function repriceUnknown(db: Db, models: string[]): number {
         request_key: r.request_key, ts: r.ts, harness: r.harness, provider: r.provider, model: r.model,
         input_tokens: r.input_tokens, output_tokens: r.output_tokens, cache_read_tokens: r.cache_read_tokens,
         cache_write_5m: r.cache_write_5m, cache_write_1h: r.cache_write_1h, cache_write_unsplit: r.cache_write_unsplit,
+        fast: String(r.source ?? "").endsWith(FAST_SOURCE),
       });
       if (p.pricing_basis === "unpriced") {
         if (p.unpriced_reason !== r.unpriced_reason) stmt(db, "UPDATE spend_events SET unpriced_reason = ? WHERE request_key = ?").run(p.unpriced_reason, r.request_key);

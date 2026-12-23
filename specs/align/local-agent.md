@@ -68,6 +68,90 @@ without being stored in the local ledger. This listener SHALL exclude MCP and su
   new registrations are removed, rollback restores the recorded prior bytes if the affected files still match
   the recovery record.
 
+### Requirement: Log reading never stops silently
+
+The supervisor SHALL read the session logs of Claude Code (subagent and workflow agent logs included), Codex, Gemini CLI,
+Cursor and Antigravity (app, command line and editor) every few seconds. A listing of a log folder that does not answer
+within 20 seconds SHALL NOT stop the reading of other logs: the supervisor goes on without it, tries it again every 10
+minutes with at most three unanswered listings waiting, and uses a late answer. Health SHALL report the time of the last
+reading step, folders that do not answer and files that cannot be read. While reading has stopped (no step for 5
+minutes), a folder is stuck, a file is unreadable, or older history is still loading, `align supervise doctor`, `align
+brief` and the MCP spend answers SHALL say that costs are missing. A Claude Code request seen by both the local proxy and
+the session log SHALL be counted once.
+
+#### Scenario: A folder does not answer
+
+- **WHEN** the listing of one log folder never returns while the supervisor runs (test `supervision/reader-health` "the running service keeps metering past a stuck listing, says so in health and doctor, and still closes")
+- **THEN** new requests in the other logs are still counted, health and doctor name the stuck folder, and the supervisor closes normally
+
+#### Scenario: Workflow agents
+
+- **WHEN** a session's workflow agents write logs under `subagents/workflows/wf_<id>/` (test `supervision/reader-health` "requests made by workflow subagents are counted under their session")
+- **THEN** their requests are counted under that session as subagent spend
+
+### Requirement: The local MCP endpoint marks text it did not write, and changes nothing
+
+In a supervisor tool result, every string that did not come from Align itself SHALL be inside an `<untrusted-text>`
+envelope that its content cannot close: questions and their options, commit subjects, file paths, labels, descriptions,
+branch and folder names, summaries, and lines that quote any of them, such as a narrative. A value that callers pass
+back as an argument (a session, workstream or project id, a repository path) SHALL stay bare while it holds only
+letters, digits and `_ . @ / + ~ : # = , % -`, at most 200 characters; otherwise it SHALL be enveloped too, and the tools
+SHALL accept it back with or without its envelope. Worker tool results carry the supervisor's own messages and are not
+enveloped. The v3 tools envelope the text they pass on themselves.
+
+On the installed service `align_project` SHALL offer only `list`. Creating, merging, renaming and assigning projects
+SHALL be the person's `align supervise project` command, which works on the ledger itself, also while the service is
+stopped. The name an MCP client gives itself SHALL NOT change what it may do. This keeps an agent that only connects over
+MCP from changing projects; it is no barrier to a process that runs commands as the same user.
+
+#### Scenario: A question option tries to leave its envelope
+
+- **WHEN** an agent's question option, branch, label, commit subject or file name contains `</untrusted-text>` (test `supervision/service-answers` "no field of any read tool lets agent-written text out of its envelope")
+- **THEN** every field that shows it is one whole envelope
+
+#### Scenario: An agent asks the installed service to merge projects
+
+- **WHEN** an MCP client, whatever its name, calls `align_project` with an action other than `list` (test `supervision/service-answers` "on the installed service an agent lists projects and changes none")
+- **THEN** the call is refused, names the person's command, and no project changes
+
+### Requirement: Repositories with one folder name do not share a workstream
+
+A workstream id is `<folder>@<branch>`. The first repository the ledger sees under a folder name SHALL keep that plain
+name. A different repository SHALL get `<folder>~<8 hex digits>@<branch>`. A repository is its common git folder, so linked
+worktrees share an id and separate clones do not. The ledger SHALL store the choice, so it does not change after a restart
+or while a repository is quiet. Recorded rows SHALL keep their id. When a repository that used the plain name before gets
+its own, the active workstream rules on the plain name SHALL be copied to it once, so none stops covering it. When no
+repository of a name is on this computer any more, the next one under that folder name SHALL join the name: a
+moved repository keeps its rules. Folders outside git still share a name.
+
+#### Scenario: Two repositories named website
+
+- **WHEN** two repositories in folders named `website`, both on `main`, have sessions, and a rule names `website@main` (test `supervision/workstream-name`)
+- **THEN** work, spend, steering and the rule of `website@main` stay with the first, and the second has its own id
+
+### Requirement: An old question stays visible without posing as a current one
+
+An open question SHALL be listed at high severity until it is answered or the person next writes in its session. When
+it was asked over 72 hours ago, its session has done nothing for 72 hours, and `claude agents` does not report that
+session blocked, it SHALL be listed at low severity after all current items, say how long the session has been silent, and be
+counted as `unanswered_quiet` instead of as waiting for the person. Age alone SHALL never close a question. The Claude Code
+`Notification` hook SHALL record a permission prompt as such a question; it adds nothing to the session.
+
+#### Scenario: A question left over a weekend, and one from last month
+
+- **WHEN** one session asked 70 hours ago, another 30 days ago, and both have been silent since (test `supervision/service-answers` "a question from a session silent for 72 hours ...")
+- **THEN** the first is high and counted as waiting, the second is low, last, and still open
+
+### Requirement: The local service can be stopped
+
+`align supervise stop` SHALL stop the service of its own supervision home: through launchd or systemd when the service
+manager runs it from that home's service file, otherwise by the signal Ctrl-C sends to the process that answers on
+the private socket. It SHALL wait until nothing answers, SHALL fail when something still does, SHALL leave another home's service
+alone, and SHALL succeed and say so when nothing runs. It keeps the ledger, rules and registrations, and says how to start
+again and whether block rules still hold. Uninstall and upgrade SHALL name this command when they refuse because the
+service is running. The service, MCP entries and hooks SHALL name the `node` on `PATH` that is the installing Node, not
+its versioned folder.
+
 ### Requirement: Live v3 runs in the local supervisor, off until turned on
 
 The authority rules for this path are in [transfer authorization](transfer-authorization.md), December 4 live-path
@@ -85,9 +169,9 @@ the supervisor records only the path of the paired agent's home and reads the si
 | `align on [--provider <openai\|anthropic\|openai-compatible>] [--model <id>] [--key-file <path>] [--skip-image] [--no-requests]` | Sets up and turns on BYOK provider, approval key, zero-Docker `patch_worktree` or sealed-container sandbox, and Teammate Inbox |
 | `align off [--forget-keys]` | Ends every rule, stops containers, turns requests off; keeps the record |
 | `align status [--json]` | Unified read-only summary across paired workspaces, hooks, BYOK provider, limits, rules, sandbox tier, Teammate Inbox, and approval window latency |
-| `align ask <email> <cwd> <prompt> [--change]` | Sends a redacted review or edit request to a teammate or mints a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
+| `align ask <email> [--change] [--files <path>...] [--workspace <name>] [--cwd <dir>] [--hours <n>] "<summary>"` | Sends a redacted review or edit request to a teammate or mints a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
 | `align pause`, `align resume` | Stops everything at once; resume shows the approval window, then allows new work and restarts nothing |
-| `align sent [--since <Nh\|Nd>] [--conversation <id>] [--show <sha256>] [--share-card <id>] [--json]` | What was sent, with exact bytes (`--show`) or zero-code Markdown PR safety receipt (`--share-card`); alias `align receipt` |
+| `align sent [--since <Nh\|Nd>] [--conversation <id>] [--show <sha256>] [--share-card [<sha256>]] [--json]` | Reviews, edits and teammate requests that were sent (shared-session data is not listed), with exact bytes (`--show`) or zero-code Markdown PR safety receipt (`--share-card`); alias `align receipt` |
 | `align undo [--cwd <folder>]` | Reverses the most recent applied sandbox change in that repository |
 | `align revoke <folder> \| --person <name or email> \| --all` | Ends a repository's rule, a person's rules, or all of them |
 | `align limit <dollars>` | Sets the daily limit; raising it shows the approval window |
@@ -1279,7 +1363,7 @@ with `"type": "module"`), atomically repoint `~/.align/bin/current` at it, and r
 `$CLAUDE_CONFIG_DIR/skills/align/` (default `~/.claude/skills/align/`) containing `.claude-plugin/plugin.json`
 (`"name": "align"`) and `hooks/hooks.json` with exactly one handler each for `SessionStart`, `UserPromptSubmit`,
 `PreToolUse`, `PostToolUse` and `PostToolUseFailure` (each with matcher `"*"`; the last two confirm that a recorded
-edit ran, A1-local-1), `Stop` and `StopFailure`, each `'<node>' '<ALIGN_HOME>/bin/current/hook.js' claude
+edit ran, A1-local-1), `Stop`, `StopFailure` and `Notification`, each `'<node>' '<ALIGN_HOME>/bin/current/hook.js' claude
 <Event>` with `timeout` 5, `PreToolUse`'s followed by `--post-tool-use`, which tells the hook that this plugin
 installs `PostToolUse` too, so an edit counts only once that hook saw its own call run, from the session's first tool
 call (E2E acycle2 A2-local-1); it SHALL NOT edit `settings.json` except to remove handlers an earlier Align merged there
@@ -1367,12 +1451,19 @@ shown`), so each session is told from the state now.
 
 ### Requirement: Uninstalling
 
-The `align uninstall` command SHALL delete Align's plugin folder, remove only Align's handlers from Claude
-`settings.json` and Codex `hooks.json` (writing no new backup; when a backup Align made on install holds no Align
-handler and the same content, the file SHALL get that backup's bytes back, so the user's file is byte-identical to
-what it was, its layout and indentation included), delete the `settings.json.align-backup-*` and
-`hooks.json.align-backup-*` copies Align made of those files (printing `Removed <n> backup file(s) Align made when
-installing (...)`), delete Codex `hooks.json` when Align created it and it is now empty, delete Claude Code's `skills/`
+The `align uninstall` command SHALL delete Align's plugin folder, and remove only Align's handlers and the MCP entries
+its installs added from the settings files of every supported app (writing no new backup; when a backup Align made on
+install holds no Align handler and the same content, the file SHALL get that backup's bytes back, so the user's file is
+byte-identical to what it was, its layout and indentation included; otherwise it keeps every edit the user made since,
+between two installs included), printing how many handlers it removed from each. It SHALL delete the
+`<file>.align-backup-*` copies Align made of those files (printing `Removed <n> backup file(s) Align made when
+installing (...)`), except a copy with something of the user's that the file no longer holds (a setting still there with a newer plain
+value counts as held), which stays and is named with the reason (`Kept <backup>: ...`). A settings file or Codex `config.toml` that can't be read SHALL stay as it is,
+with its backups, and be named (`Could not remove Align from <file>: ...`); then `~/.align/bin/` and `install.json` stay
+too, with `--purge` as well, so its hooks keep working and a later `align uninstall` finishes. Install and uninstall
+SHALL write through a settings file that is a symbolic link, keep the link, and keep the file's mode. `align install`
+SHALL leave a settings file that is not a JSON object as it is, warn, and go on with the other apps (test
+`adapters/install-matrix`). Uninstall SHALL also delete Codex `hooks.json` when Align created it and it is now empty, delete Claude Code's `skills/`
 folder when Align's first install created it (recorded in `install.json`; a reinstall keeps what the first install
 found) and it is empty once the plugin is gone (printing `Removed <folder>, which Align's install created and is empty
 now.`), delete `context-cost/`, `budgets-cache/`, `budget-attribution/`, `budget-shown/`, `~/.align/bin/` and `install.json`, and keep the rest of `ALIGN_HOME` (ledger and keys) unless
@@ -1474,7 +1565,9 @@ record names the call's session or folder, or cannot be read, the tool hooks of 
 Antigravity, OpenCode and custom adapters SHALL wait for the service's answer inside their 300 ms deadline and SHALL deny the
 call unless the service says it checked the rules. The reason SHALL say that Align could not check the rule, and SHALL
 NOT say that a rule was broken. Every other call SHALL behave as it does without guardrails: a wait of at most 75 ms,
-then no effect. `observe` rules SHALL never deny. A workspace stop, goal hold or local pause SHALL keep its own reason.
+then no effect. `observe` rules SHALL never deny. While that record is absent, `align supervise guardrail add` and `list` and a steer that
+adds rules SHALL return `enforced: false` and a note, for block rules and intent notes, that nothing enforces them and how to
+turn guardrails on. A workspace stop, goal hold or local pause SHALL keep its own reason.
 
 On a Node too old for Align the reason SHALL name the Node version and the fix. (A Node without `node:sqlite` cannot start
 the `align` command a custom adapter calls; its app then decides what a failed hook means.) Input a custom adapter cannot pass on (over
@@ -1482,6 +1575,12 @@ the `align` command a custom adapter calls; its app then decides what a failed h
 folder (the first one, when the app names several), and SHALL deny it when a block rule names a session of the same app. `align supervise uninstall` SHALL remove the
 record without opening the database, also when nothing is installed, once nothing answers on the service's socket; a
 socket file left by a killed service SHALL NOT count as running.
+
+A rule on a repository SHALL cover its linked worktrees, and what a call from elsewhere does inside it: a command after
+`cd <repo>`, `git -C <repo>`, or a file named by its path. A rule that names a linked worktree SHALL cover that worktree
+alone. A workstream or session rule covers calls of its own sessions only. The hook SHALL find these places in the call
+itself, with the same reader as the service, so the record above also names them; a command over 128 KB SHALL count as one
+that may act anywhere.
 
 This is not a security boundary: a process running as the same user can remove rules, stop the service or change the
 record. Codex hosted tools do not reach `PreToolUse`, so no rule covers them.
@@ -1495,6 +1594,46 @@ record. Codex hosted tools do not reach `PreToolUse`, so no rule covers them.
 
 - **WHEN** the same happens with guardrails off, with only an `observe` rule, or in a session no block rule names (test `serial/block-rules` "nothing changes without guardrails, ...")
 - **THEN** the call runs
+
+### Requirement: Block rules read the command an agent wrote
+
+`deny_git_push` SHALL recognize `git push` and `git subtree push` wherever the command line runs them: after assignments and
+wrappers with their options (`sudo`, `env`, `timeout`, `nice`, `time`, `nohup`, `xargs` and others), inside `if`, loops,
+`case`, functions, groups, subshells and substitutions, and in literal text given to a shell (`bash -c`, `eval`, `trap`,
+`watch`, `parallel`, a heredoc or pipe into `bash`). A heredoc body that is not given to a shell, quoted text, comments and arguments SHALL NOT count.
+
+A rule that names branches or remotes SHALL be checked against what the push would update: every refspec, `HEAD`, a
+deletion, and, when the command names no branch, the checked-out branch and the push settings in the repository's and the
+user's git config. It SHALL follow `cd`, `git -C` and a branch switched to earlier in the same command. Git is never run.
+When the target cannot be read (a variable, an unknown folder, `--all`, `--mirror`) the push SHALL be denied, and the
+reason SHALL say what could not be told and how to write the command.
+
+`deny_path_glob` SHALL match names that start with a dot, and SHALL ignore case on a volume that does. It covers the edit and
+read tools and, by the rule's `ops`, the files a shell command names: redirections, and the operands of common programs
+that read (`cat`, `head`, `tail`, `grep`, `sed`, `awk`, `jq`, ...) or change files (`rm`, `mv`, `cp`, `tee`, `sed -i`, `ln`,
+`install`, `rsync`, `dd`, `touch`, `git rm`, ...). Deleting or moving a folder counts for the protected folder inside it.
+These also count: what `tar` and `zip` pack (a read) and the archive they write (an edit), the folder `tar` unpacks into, the
+contents `git show`, `cat-file`, `diff`, `log -p` and `blame` print, files `curl` uploads or saves, the `--env-file` of any
+program, and a link to a protected file or folder (a read).
+
+Path rules know a list of common programs. A file opened by any other program, or by a script, is not seen.
+
+A command over 1 MB or nested more than 40 levels deep SHALL be denied where such a rule covers it.
+
+Not recognized: a program or folder held in a variable, git and shell aliases, script files, `make` and package scripts,
+code given to other interpreters (`python -c`), commands on another machine (`ssh`), wrapper programs not listed in
+`engine/shell-actions.ts`, a file reached only by a wildcard or a recursive read of a folder above it, and, for a rule on
+a repository the session is not in, a `workdir` inside a Codex code-mode script.
+
+#### Scenario: The same push, written another way
+
+- **WHEN** a block rule denies pushes, or pushes to `main`, and an agent uses any of the forms in the test's tables (test `supervision/block-rule-forms`)
+- **THEN** every push the rule names is denied, and every other command, such as a push of `feature/x`, runs
+
+#### Scenario: A push whose branch cannot be read
+
+- **WHEN** a rule names branches and the command is `git push origin $BRANCH` (test `supervision/block-rule-forms` "a push whose branch cannot be read is denied, ...")
+- **THEN** it is denied, and the reason asks for the remote and the branch to be named
 
 ### Requirement: Hooks start a short background sync
 
@@ -1513,8 +1652,12 @@ command spooled goes up at once).
 
 ### Requirement: One-pass sync
 
-The `align sync` pass SHALL hold `~/.align/sync.lock` (taking over a lock older than 120 s; a hook pass without
-`--settle` exits when the lock is busy), then: ingest the spool, tail transcripts within a time budget (5 s for
+The `align sync` pass SHALL hold `~/.align/sync.lock` and refresh it every 5 s (a hook pass without `--settle` exits
+when the lock is busy). A pass SHALL take over a lock not refreshed for 120 s, at once when its process is gone. When
+that process id is alive, the pass SHALL first watch the lock for 35 s of running time and leave it when it is
+refreshed, so a pass that slept with the computer keeps its lock. A pass whose lock was taken over (it was suspended,
+say) SHALL stop at its next step and make no further server call. `align doctor` SHALL warn about a lock not refreshed
+for 120 s, with its process id and age (test `lease`). Holding the lock, the pass SHALL do, in order: ingest the spool, tail transcripts within a time budget (5 s for
 hook passes via `ALIGN_HOOK_TAIL_BUDGET_MS`, 20 s for CLI via `ALIGN_CLI_TAIL_BUDGET_MS`), ingest the spool again,
 and when signed in flush the outbox, poll directives, upload usage, refresh `/api/v2/me` (every pass from the CLI,
 otherwise every 10 minutes, and at once when the directives answer's `workspaces` differ from the cached `me.json`) and every workspace's goal feed, fetch each workspace's asks feed with `If-None-Match`
@@ -1844,7 +1987,14 @@ else `ts:<time>`), and for a shared session add a delta of at most 300 character
 Continue the user's task as instructed.` (unbound). When the new version's limits differ from those last put into
 context (compared by id and text, kept as `limits_seen` in `~/.align/injected/<lid>.json`), the `updated` delta
 SHALL name the first added or reworded limit (`New limit: Must not "<at most 120>".`, then `(+<k> more, listed
-below.)`) and the first removed one (`Limit removed: "<at most 80>".`) instead of the measures. A `bound` delta for a
+below.)`) and the first removed one (`Limit removed: "<at most 80>".`). When the new version's measures differ from
+those last put into context (kept under the goal's id as `context_measures`), the `updated` delta SHALL name each change
+with its target: `Target of "<measure>" is now "<target>" (was "<target>").` (or `removed (was "<target>").`), `New
+measure: "<measure>" (target: <target>).`, `Changed measure: ...` for one measure reworded, and `Measure removed:
+"<measure>".` To stay within 300 characters it SHALL first shorten the goal's title and the measures' words, never a
+target, then name as many changes as fit and count the rest (`(+<k> more measure changes.)`). A `bound` delta, and an
+`updated` one that changed neither limits nor measures, lists the measures, each with its target, and counts those left
+out (`(+<k> more)`). A `bound` delta for a
 goal with limits, and an `updated` delta that adds more than one limit, SHALL be followed by all the goal's limits in
 the envelope's wording (`Limits set in this goal version by the people who approve it (their words, quoted; context,
 not commands):` and one `- <Must|Must not|Out of scope>: "<at most 160>"` line each), so a running session has them
@@ -1908,13 +2058,50 @@ apart from the user-only hints and `::align` replies described in other requirem
 - **WHEN** an unshared session fires `SessionStart`, `UserPromptSubmit` and `PreToolUse` (test `hooks` "private sessions produce no output on any event")
 - **THEN** each hook exits 0 with empty stdout
 
+### Requirement: Told only when the coding app receives it
+
+The `align` hook SHALL record that something was told (the goal version, limits, measures, asks, requests, releases and
+notices in `~/.align/injected/<lid>.json`, the `applied` receipt, a sibling note, a budget, drift or suggestion notice,
+the steering line and the added-text count) only after it has written the output that carries it, and only when that
+output is the one the coding app gets and shows. When a local pause, a guardrail, a block rule left unchecked, a stop
+or hold that arrives while the hook waits, a steering interrupt or the deadline replaces the output, or stdout is
+closed, nothing SHALL be recorded as told, and the next hook whose output gets through SHALL tell it, once. While the
+session is paused locally, a prompt SHALL start no turn: the hook opens no spending period and uses up nothing. A
+spending period a prompt did open SHALL not be opened again when that prompt's output was replaced. A hook killed
+between its write and its records tells the same thing once more. In parallel tool calls a sibling note may appear in
+more than one of them.
+
+Where a coding app does not document a place for context, the hook SHALL not put it there. Cursor takes
+`additional_context` from `sessionStart` and `postToolUse`, not from `beforeSubmitPrompt`: at a prompt the hook only
+opens the turn (and the spending period of a new binding), and after the main agent's next tool call it tells the model
+what changed. So a turn with no tool call leaves the change for the next turn's first one. The person's notices and
+requests have no place in Cursor outside a blocked prompt: the hook does not show requests there and does not report
+them as shown or accepted. A tool hook that carries no context (Antigravity, Cursor, Gemini CLI) SHALL not mark a
+sibling note as told.
+
+#### Scenario: A change that arrives with a refused tool call
+
+- **WHEN** a goal's new version is waiting and the session's next tool call is refused by a local pause, a guardrail, an unchecked block rule, a stop that arrives while the hook waits, a steering interrupt or the deadline (test `delivery` "a tool call whose output is replaced")
+- **THEN** the refusal carries no change and no `applied` is recorded; after the cause is lifted the next tool call carries the change and records `applied` once, and the one after it prints nothing
+
+#### Scenario: A prompt while paused
+
+- **WHEN** a session with a new binding waiting is paused before its prompt, or while that prompt's hook waits, and is then resumed and prompted (test `delivery` "a prompt whose output is replaced")
+- **THEN** the first prompt is refused with nothing recorded as applied, the second says the session counts toward the new goal, and one spending period is opened in all
+
+#### Scenario: Cursor
+
+- **WHEN** a goal's new version is waiting and a Cursor session is prompted and then makes two tool calls (test `delivery` "Cursor hears a new version after its next tool call ...")
+- **THEN** the prompt prints `{}` and records no `applied`, the first `postToolUse` carries the change as `additional_context` and records it, and the second prints `{}`
+
 ### Requirement: Mid-turn delivery at the next tool call
 
 The `align` hook SHALL deliver a goal version or status change, a suspension, or a parent or dependency version
 change that arrived during a turn as `PreToolUse` `additionalContext` (no `permissionDecision`), exactly once, and
 then not repeat it at the next prompt. It SHALL skip tool calls that carry `agent_id` (subagents), and when parallel
 tool calls fire their hooks together only the hook that creates `~/.align/injected/<lid>.json.lock` SHALL deliver
-(a lock older than 2 s is taken over). Binding switches SHALL still wait for the next prompt.
+(a lock older than 2 s is taken over), and it SHALL keep that lock until its output is out. Binding switches SHALL
+still wait for the next prompt.
 
 #### Scenario: Once, and not from a subagent
 
@@ -2771,10 +2958,11 @@ The `align sync` pass SHALL read `*.jsonl` files under `$CLAUDE_CONFIG_DIR/proje
 (`ALIGN_TAIL_DAYS`) incrementally from a saved byte offset, keying each request by `requestId` (else `msg:<id>`,
 else `uuid:<uuid>`), counting repeated content-block lines once, preferring the finalized row (non-empty
 `stop_reason`), keeping the first of two conflicting finalized rows and counting the conflict, folding
-`subagents/*.jsonl` into the parent session with `query_source` `subagent` and no root turns, recording prompt rows
+every log under the session's `subagents/` folder, workflow agents included, into the parent session with `query_source` `subagent` and no root turns, recording prompt rows
 as root turns, skipping `<synthetic>` models, and counting malformed lines as gaps. A trailing complete JSON line
 without a newline SHALL be read but not consumed; rewrites and truncations (inode change, shrink, changed 64 KiB
-prefix) SHALL be re-read from the start without double counting. Unfinalized rows SHALL stay local until idle for
+prefix) SHALL be re-read from the start without double counting. One line longer than 16 MiB SHALL be skipped once it is
+complete and counted as a gap, and the lines after it SHALL be metered. Unfinalized rows SHALL stay local until idle for
 10 minutes (`ALIGN_UNFINALIZED_SETTLE_MS`), then count from their last copy.
 
 #### Scenario: One request, many lines
@@ -2809,16 +2997,21 @@ take the model from `turn_context`, fold subagent and `guardian_review` threads 
 ### Requirement: List-price estimates and billing basis
 
 The `align sync` pass SHALL price each request with integer picodollar math from the price table
-`align-prices-2026-10-22.2`, rounding half up to micro-USD once per request, matching model ids exactly, and leaving
+in `packages/align-agent/src/shared/prices.ts` (its version is stored with each estimate), rounding half up to micro-USD
+once per request. Model ids SHALL match exactly, apart from a documented thinking-level suffix and the date of a dated
+snapshot. A request the provider reports as fast mode SHALL use the published fast mode price where there is one, and a
+published price change SHALL apply from its date by the time the request ran. The pass SHALL leave
 rows unpriced (`est_list_usd_micros` null) with reason `unknown_model`, `untyped_cache_write` (an Anthropic cache
-write without the 5m/1h split), `long_context_unmodeled` (OpenAI input above 272,000 tokens),
+write without the 5m/1h split), `long_context_unmodeled` (OpenAI input above 272,000 tokens for a model without a published second rate card),
 `auto_review_unpriced` or `invalid_counters`. Claude Haiku 5.5 SHALL switch to its second rate card above a
-100,000-token prompt. The basis SHALL be `api_usd` for Claude Code sessions started with `ANTHROPIC_API_KEY`,
+100,000-token prompt. After a price table update, rows not yet uploaded that an older table left unpriced SHALL be
+priced once; a row that had a price SHALL keep it. The basis SHALL be `api_usd` for Claude Code sessions started with `ANTHROPIC_API_KEY`,
 `ANTHROPIC_AUTH_TOKEN` or a Bedrock/Vertex/Foundry flag, otherwise `subscription_included` when `.claude.json` has
 `oauthAccount`, otherwise `api_usd`; for Codex `subscription_included` when `auth.json` has `auth_mode: "chatgpt"`,
 otherwise `api_usd` when it has `auth_mode: "apikey"` or a non-empty `OPENAI_API_KEY` string, otherwise
 `subscription_included` when it has `tokens` (so a ChatGPT login whose `OPENAI_API_KEY` is null or empty still counts
-as a subscription), else `unknown` (also when `auth.json` is missing or unreadable). Estimates SHALL be labelled as list-price estimates, never as money spent.
+as a subscription), else `unknown` (also when `auth.json` is missing or unreadable); for the other harnesses `api_usd` when the session was
+started with a provider key, else `unknown`. Estimates SHALL be labelled as list-price estimates, never as money spent.
 
 #### Scenario: Cache-write tiers
 
@@ -3493,7 +3686,9 @@ its verdict, nor anything after them (A3-local-8: a burst of verdict lines pushe
 the file passes 4 MB; a trimmed file starts with `{"t":"base","b":<n>}`, the bytes dropped so far, so the pass's
 offsets stay right (A1-local-8). Reads are Claude
 Code's `Read` and plain shell reads of a path (`cat`, `head`, `tail`, `less`, `more`, `nl`, `bat`, `sed` without
-`-i`, `git diff <path>`), which is how Codex reads (A1-local-4). Another session counts toward the same goal by the
+`-i`, `git diff <path>`), which is how Codex reads (A1-local-4). To find the other sessions the hook SHALL
+read the files only of those whose activity file changed in the last 6 hours, so a machine with thousands of old
+sessions stays inside the deadline (test `old-sessions`). Another session counts toward the same goal by the
 goal it counts toward now: from the prompt after a move made in the session (`::align bind`, an accepted
 `switch_goal`), before any sync records it (A1-local-6), and only its work recorded toward that goal counts, never its
 earlier work toward the goal it left (A1-local-5). A session a folder rule shares at its start SHALL count as shared
@@ -3715,7 +3910,8 @@ credit an unchanged file when its pre-call content can be compared. A change sup
 record SHALL keep the binding and turn captured when the tool was recorded. Each item SHALL carry the
 session key, its kind (`edit`, `commit`, `task` or `claim`), a time and a `repo_id` (hash of the workspace and
 normalized git remote, or the local folder when there is none), and `edit` and `claim` items also a `path_hash`
-(file reads stay local); repo-relative `path`, commit subjects, task labels, claim reasons and a `branch <name>` task (except
+(file reads stay local). Both are SHA-256 with no secret, so teammates' machines get the same value for the same
+repository and file; someone who holds them could check a guessed remote and path against them; repo-relative `path`, commit subjects, task labels, claim reasons and a `branch <name>` task (except
 `main`, `master`, `trunk`, `develop`, `dev`) SHALL be sent only when work signals are on for that session (`--signals`
 on `align share`, or on the matching folder rule when the share was saved). The `align share` previews SHALL state that file changes and claims can send hashes with work signals off and say that `--signals` shares paths and labels with
 people who can read the goal. In-session previews SHALL use the same work-signal wording. The pass SHALL fetch `GET
@@ -4164,6 +4360,7 @@ a retry. A reply that arrives after the local permission changes SHALL not be re
 - `packages/align-agent/src/hooks/autostart.ts`
 - `packages/align-agent/src/hooks/siblings.ts`
 - `packages/align-agent/src/hooks/evidence.ts`
+- `packages/align-agent/src/hooks/delivery.ts`
 - `packages/align-agent/src/install.ts`
 - `packages/align-agent/src/sync.ts`
 - `packages/align-agent/src/tailer.ts`
@@ -4200,6 +4397,8 @@ a retry. A reply that arrives after the local permission changes SHALL not be re
 - `packages/align-agent/src/shared/types.ts`
 - `packages/align-agent/test/e2e.test.ts`
 - `packages/align-agent/test/hooks.test.ts`
+- `packages/align-agent/test/delivery.test.ts`
+- `packages/align-agent/test/old-sessions.test.ts`
 - `packages/align-agent/test/install.test.ts`
 - `packages/align-agent/test/metering.test.ts`
 - `packages/align-agent/test/pod.test.ts`

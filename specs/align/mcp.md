@@ -551,7 +551,7 @@ remaining requests that do not fit in the text. Structured output SHALL retain t
 
 ### Requirement: MCP and OAuth routes when hosted
 
-When hosted (`HOSTED=1`), Align SHALL let `/api/mcp`, `/oauth/*`, `/api/oauth/*` and `/.well-known/*` through the request edge, together with the rest of the hosted allowlist (`/app*`, `/api/v2/*` and static assets), after the hosted host, `https` (`X-Forwarded-Proto`) and `Fly-Client-IP` checks in `proxy.ts`, and SHALL answer every path outside the allowlist with `404 {"error":"Not found"}`. Both token kinds SHALL work at `/api/mcp` when hosted.
+When hosted (`HOSTED=1`), Align SHALL let `/api/mcp`, `/oauth/*`, `/api/oauth/*` and `/.well-known/*` through the request edge, together with the rest of the hosted allowlist (`/app*`, `/api/v2/*` and static assets), after the hosted host, `https` (`X-Forwarded-Proto`) and trusted proxy header (`ALIGN_TRUSTED_IP_HEADER`, default `Fly-Client-IP`) checks in `proxy.ts`, and SHALL answer every path outside the allowlist with `404 {"error":"Not found"}`. Both token kinds SHALL work at `/api/mcp` when hosted.
 
 #### Scenario: Device token when hosted
 
@@ -749,12 +749,17 @@ On approval the endpoint SHALL write a v2 audit row in that workspace with the p
 
 ### Requirement: Authorization codes
 
-The authorization server SHALL issue each authorization code as 32 random bytes in base64url, held in memory for 60 seconds. Each code SHALL be single-use (only one exchange can succeed; a failed exchange, such as one with a wrong `code_verifier`, does not use it up) and bound to the client id, client name, redirect URI, PKCE challenge, resource, person (`user_id`) and workspace (`ws_id`). At most 1000 codes SHALL be held. Expired codes SHALL be kept a further 60 seconds so that reuse can be detected. A restart SHALL drop all codes.
+The authorization server SHALL issue each authorization code as 32 random bytes in base64url, held in memory for 60 seconds. Each code SHALL be single-use (only one exchange can succeed; a failed exchange, such as one with a wrong `code_verifier`, does not use it up) and bound to the client id, client name, redirect URI, PKCE challenge, resource, person (`user_id`) and workspace (`ws_id`). At most 1000 codes SHALL be held. Expired codes SHALL be kept a further 60 seconds so that reuse can be detected. A restart SHALL drop all codes. Signing out everywhere with `apps: true` and deleting the account SHALL end the person's unexchanged codes, and leaving or being removed from a workspace SHALL end their codes for it, including one whose exchange has started and has made no grant yet.
 
 #### Scenario: Code replay
 
 - **WHEN** a code that was already exchanged is presented again at `POST /oauth/token`
 - **THEN** the response is `400 {"error":"invalid_grant","error_description":"This code was already used"}`, and the grant created by the first exchange is removed, so its access token gets `401`
+
+#### Scenario: Signing out before the exchange
+
+- **WHEN** a person approves an app and signs out everywhere with `apps: true` before the app exchanges its code
+- **THEN** the exchange is `400 invalid_grant` and no grant is made
 
 ### Requirement: Token endpoint
 
@@ -912,12 +917,17 @@ The Apps tab at `/app/w/{ws}/apps` (its full content is in the `interface` part)
 
 ### Requirement: OAuth endpoint rate limits
 
-The authorization server SHALL rate-limit its unauthenticated endpoints in memory, per client. The client key is the Fly-Client-IP network when hosted (an IPv6 client keyed by its /64) and the single key `local` in Mode L. The limits are:
+The authorization server SHALL rate-limit its unauthenticated endpoints in memory, per client. The client key is the network of the address in the trusted proxy header when hosted (`ALIGN_TRUSTED_IP_HEADER`, default `Fly-Client-IP`; an IPv6 client keyed by its /64) and the single key `local` in Mode L. The limits are:
 
 - `POST /oauth/register`: 20 per hour. Over the limit, it returns `429 {"error":"slow_down","error_description":"Too many registrations"}`.
 - `POST /oauth/token`: 120 per minute. Over the limit, it returns `429 {"error":"slow_down","error_description":"Too many requests"}`.
 - `GET /oauth/authorize`: 30 per minute. Over the limit, it renders a `Too many requests from this network` page.
 - `POST /api/oauth/approve`: 30 per minute. Over the limit, it returns `429 {"error":"Too many requests, try again later"}`.
+
+#### Scenario: Another proxy header
+
+- **WHEN** `ALIGN_TRUSTED_IP_HEADER=x-real-ip` and a client sends a different `Fly-Client-IP` with each registration
+- **THEN** its 21st registration within one hour is still `429`, because only `x-real-ip` names the client
 
 #### Scenario: Registration flood
 
@@ -930,7 +940,7 @@ Align SHALL ship `packages/align-connect/align-connect.mjs`, a dependency-free N
 
 - The URL comes from the first argument or `ALIGN_URL`; a trailing `/api/mcp` is stripped. Without an `http(s)://` URL it prints a usage line to stderr and exits with code `2`.
 - To sign in it reads the protected resource metadata and the authorization server metadata, starts a one-shot server on `127.0.0.1` with a random port, and registers a client named `Align connector (this computer)` through DCR with that `/callback` redirect. It then opens the browser on the authorization endpoint with PKCE S256, a random `state` and the `resource`, or, with `ALIGN_CONNECT_NO_BROWSER=1`, writes the URL to stderr. It accepts the callback only when `state` matches and `iss` equals the authorization server's `issuer`, and gives up after 5 minutes.
-- Tokens are kept in `<ALIGN_HOME or ~/.align>/connect/<host>.json` with mode `0600`, where `<host>` is the URL's host with every character other than letters, digits, `.` and `-` replaced by `_` (so `127.0.0.1:3100` becomes `127.0.0.1_3100`). An access token within 30 seconds of expiry is refreshed. A failed refresh clears the file and starts a new sign-in. A `401` from `/api/mcp` forces one refresh or sign-in, then one retry.
+- Tokens are kept in `<ALIGN_HOME or ~/.align>/connect/<host>.json` with mode `0600`, where `<host>` is the URL's host with every character other than letters, digits, `.` and `-` replaced by `_` (so `127.0.0.1:3100` becomes `127.0.0.1_3100`). An access token within 30 seconds of expiry is refreshed. A refresh the token endpoint refuses with `invalid_grant` or `invalid_client` clears the file and starts a new sign-in. After any other failure (no connection, a timeout, `429`, `5xx`) the file stays as it was, no browser opens, the request gets `-32603`, and the next request tries the refresh again (test `align-connect`). Before refreshing it uses newer tokens another app on this computer saved in the file. A `401` from `/api/mcp` forces one refresh or sign-in, then one retry.
 - stdout carries only JSON-RPC responses (from a JSON body or the first SSE `data:` event). Diagnostics go to stderr. A request that can't reach Align, or whose sign-in fails, gets a JSON-RPC error `-32603` `Align is not reachable: <reason>`. A reply that is not JSON gets `-32603` `Align answered <status>`. Notifications (no `id`) and `202` answers write nothing.
 
 #### Scenario: First start
@@ -999,6 +1009,7 @@ An Align URL that fails the scheme rule at start SHALL make the script write `al
 - `app/app/sign-in/page.tsx`, `app/app/_ui/server.ts` (`next` handling)
 - `lib/oauth/server.ts`
 - `lib/oauth/clients.ts`
+- `lib/oauth/codes.ts`
 - `lib/oauth/grants.ts`
 - `lib/oauth/limits.ts`
 - `lib/v2/auth.ts`
@@ -1026,4 +1037,5 @@ An Align URL that fails the scheme rule at start SHALL make the script write `al
 - `package.json`, `package-lock.json` (mcp-handler 2.3.0, @modelcontextprotocol/server 2.3.1)
 - `scripts/test-v2.mjs`
 - `scripts/test-oauth.mjs`
+- `scripts/test-access.mjs`
 - `packages/align-connect/align-connect.mjs`, `packages/align-connect/README.md`

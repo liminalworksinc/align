@@ -12,6 +12,7 @@ import { captchaPlugin } from "./captcha";
 import { creationMode, emailSignInEnabled, githubConfigured, googleConfigured, localCodesPerHour, localOwnerEmail, publicOrigin, RECENT_SIGN_IN_MS, sessionMaxDays, testIdpEnabled, testOAuthUrl, trustedIpHeader } from "./config";
 import { liveCodeFor } from "./core.mts";
 import { audit, authDb, dbDir, get, run, sql, tx } from "./db";
+import { displayName } from "./display-name";
 import { isDisposable } from "./disposable";
 import { nowIso, rand32 } from "./ids";
 import { hasUsableInvite } from "./invite-policy";
@@ -73,29 +74,44 @@ const otpIdentifier = (email: string) => `sign-in-otp-${email}`;
 /** Better Auth's "hashed" OTP storage: base64url(SHA-256(code)), unpadded. */
 const otpHash = (code: string) => createHash("sha256").update(code).digest("base64url");
 
-/** The email plugin's other routes (password reset, email change, code checks) are not part of Align. Nor are Better
- *  Auth's own session revocation and passkey management routes: Align's are /api/v2/account/* (a recent sign-in where
- *  it matters, and audited). Nor are the routes that hand out, refresh or describe a provider's tokens, or unlink a
- *  provider: Align never uses provider tokens after sign-in, and unlinking is not offered. */
-const DISABLED_PATHS = [
-  "/get-access-token",
-  "/refresh-token",
-  "/account-info",
-  "/unlink-account",
-  "/revoke-session",
-  "/revoke-sessions",
-  "/revoke-other-sessions",
-  "/passkey/list-user-passkeys",
-  "/passkey/update-passkey",
-  "/passkey/delete-passkey",
-  "/email-otp/check-verification-otp",
-  "/email-otp/verify-email",
-  "/email-otp/request-password-reset",
-  "/email-otp/reset-password",
-  "/forget-password/email-otp",
-  "/email-otp/request-email-change",
-  "/email-otp/change-email",
+/** The Better Auth routes Align serves; every other one is 404 (`handleAuth`), so a route a new Better Auth version or
+ *  plugin brings stays closed until it is listed here. `scripts/test-access.mjs` lists the closed ones and fails when the
+ *  two lists together are not exactly what is installed.
+ *  Closed, among others: `/update-user` (a display name is changed at PATCH /api/v2/me, one line of 80 characters,
+ *  audited); session listing and revocation (the list carries raw session tokens) and passkey management (Align's are
+ *  /api/v2/account/*, with a recent sign-in where it matters, audited); every route that changes, resets or checks a
+ *  password or an email address or deletes the user (Align deletes at DELETE /api/v2/me); and the ones that hand out,
+ *  refresh or describe a provider's tokens or unlink a provider: Align never uses those tokens after sign-in, and
+ *  unlinking is not offered. */
+export const OPEN_AUTH_PATHS: readonly string[] = [
+  "/sign-in/social",
+  "/callback/:id",
+  "/error", // where a provider sign-in that fails before its state is read lands
+  "/link-social",
+  "/list-accounts",
+  "/get-session",
+  "/sign-out",
+  OTP_SEND,
+  OTP_SIGN_IN,
+  "/passkey/generate-register-options",
+  "/passkey/verify-registration",
+  "/passkey/generate-authenticate-options",
+  "/passkey/verify-authentication",
+  // The test identity provider's; Better Auth refuses both unless emailAndPassword is enabled (never when hosted).
+  "/sign-up/email",
+  "/sign-in/email",
 ];
+
+/** Is this path (below AUTH_BASE_PATH) one of the open routes? Compared as sent, never decoded or trimmed: Better Auth
+ *  matches the raw path too, so another spelling of a route reaches nothing. */
+const isOpen = (path: string) => OPEN_AUTH_PATHS.includes(path) || /^\/callback\/[^/]+$/.test(path);
+
+/** Better Auth's HTTP handler, for the open routes only. */
+export async function handleAuth(req: Request): Promise<Response> {
+  const { pathname } = new URL(req.url);
+  if (!pathname.startsWith(`${AUTH_BASE_PATH}/`) || !isOpen(pathname.slice(AUTH_BASE_PATH.length))) return new Response("Not Found", { status: 404 });
+  return getAuth().handler(req);
+}
 
 /** May an email code create an account for this (normalized) address? */
 export function mayCreateByEmailCode(email: string): boolean {
@@ -345,7 +361,6 @@ export function authOptions(): BetterAuthOptions {
     trustedOrigins: hosted && origin ? [origin] : [],
     socialProviders: social,
     plugins,
-    disabledPaths: DISABLED_PATHS,
     hooks: { before: beforeHook, after: afterHook },
     databaseHooks: {
       // The absolute cap: no session is ever extended past ALIGN_SESSION_MAX_DAYS after its sign-in. On a refresh, the
@@ -372,11 +387,11 @@ export function authOptions(): BetterAuthOptions {
           // address), with a live creation code, or for the hosted first owner.
           // Other creations (Google, GitHub, the test IdP, the Mode L local owner) are not limited here.
           async before(user, ctx) {
-            if (ctx?.path !== OTP_SIGN_IN) return;
             const email = String(user.email).toLowerCase();
-            if (!mayCreateByEmailCode(email)) throw new APIError("FORBIDDEN", { code: "cannot_sign_in", message: CANNOT_SIGN_IN });
-            // An email code carries no name: start from the address's local part (the person can be renamed later).
-            if (!user.name) return { data: { ...user, name: email.split("@")[0].slice(0, 100) } };
+            if (ctx?.path === OTP_SIGN_IN && !mayCreateByEmailCode(email)) throw new APIError("FORBIDDEN", { code: "cannot_sign_in", message: CANNOT_SIGN_IN });
+            // A provider's name is whatever its account says, and an email code carries none: then the address's local
+            // part is the name to start from (the person can change it).
+            return { data: { ...user, name: displayName(user.name, email) } };
           },
         },
       },
@@ -440,4 +455,16 @@ export function getAuth(): Auth {
 export async function migrateAuth() {
   const { runMigrations } = await getMigrations(authOptions());
   await runMigrations();
+  reshapeNames();
+}
+
+/** Names stored before every name had one shape (lib/v2/display-name.ts) are put in it, at startup, so no reader or
+ *  device is sent them as they were. Better Auth's /update-user took names of any length and content. */
+function reshapeNames() {
+  const db = authDb();
+  const people = db.prepare("SELECT id, name, email FROM ba_user").all() as { id: string; name: string | null; email: string }[];
+  for (const p of people) {
+    const name = displayName(p.name, p.email);
+    if (name !== p.name) db.prepare("UPDATE ba_user SET name = ? WHERE id = ?").run(name, p.id);
+  }
 }

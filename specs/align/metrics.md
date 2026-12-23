@@ -26,7 +26,7 @@ Vocabulary:
 | First-time event | An event recorded at most once per workspace (`first_…`, `workspace_created`, `code_redeemed`, `second_member_joined`, `loi_sent`, `loi_signed`) |
 | Once-per-person event | An event recorded at most once per person in a workspace (`member_first_session_captured`, `value_card_viewed`, `value_reported`, `follow_up_clicked`); a row whose actor was cleared no longer counts |
 | Value card | The "What this decision gave you" card on an approved change request (the `interface` part); its value reports are stored in `v2_value_reports`, never in an event |
-| Sample workspace | A workspace whose `workspace_created` event has `kind` `sample`; it is left out of every workspace count in the report |
+| Sample workspace | A workspace marked as a sample (`v2_workspaces.is_sample`), or one whose `workspace_created` event has `kind` `sample` (which still names it after a purge, until events are deleted at 13 months); it is left out of every workspace count in the report |
 | Week | Monday 00:00 UTC to the next Monday 00:00 UTC |
 | Active workspace | A workspace that, in a given week, had a session shared to it, a binding epoch opened or usage uploaded (`v2_sessions.created_at`, `v2_epochs.created_at`, `v2_usage.received_at`), or an action by a person in its audit log (a `v2_audit` row of the workspace with an actor); operator actions, which have no actor, don't count |
 | Creation cohort | The non-sample workspaces whose `workspace_created` falls in one week |

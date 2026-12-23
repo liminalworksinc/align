@@ -8,7 +8,7 @@
 - `packages/align-connect/`: Stdio MCP bridge for clients without OAuth support.
 - `specs/align/`: Behavioral contract specifications (goals, proposals, directives, budgets, MCP, local agent, transfer authorization, metrics, workspaces, interface).
 - `docs/`: User guide (`docs/user/getting-started.md`), operational guides (`HOSTING.md`, `MCP.md`, `RETENTION.md`, `ALLOCATION_EXPERIMENT.md`), wire contract (`docs/v2/WIRE.md`), trust/security pack (`docs/trust/`), ADRs (`docs/decisions/`), design docs (`docs/design/`), roadmap (`docs/roadmap/`), and archives.
-- `scripts/`: Operator script (`align-admin.mjs`), end-to-end test harnesses (`test-all.sh`, `test-v2.mjs`, `test-oauth.mjs`, `test-agent-live.mjs`, `test-budgets.mjs`, `test-v3-live-relay*.mjs`), and docs checks (`check-docs.mjs`).
+- `scripts/`: Operator script (`align-admin.mjs`), end-to-end test harnesses (`test-all.sh`, `test-v2.mjs`, `test-oauth.mjs`, `test-agent-live.mjs`, `test-budgets.mjs`, `test-v3-live-relay*.mjs`), docs checks (`check-docs.mjs`), and the check that every test script runs in both gates (`check-gates.mjs`).
 
 ## Key commands
 
@@ -21,7 +21,8 @@ npm run build
 npm test                                                  # runs scripts/test-all.sh (default port 3600)
 bash scripts/test-all.sh <port>                           # full gate on a chosen port (also uses <port>+1)
 npm run --prefix packages/align-agent test:confirm-helper # macOS Touch ID helper and agent confirmation tests
-node scripts/check-docs.mjs                               # verify markdown links and path hygiene
+node scripts/check-docs.mjs                               # verify markdown links, path hygiene and matching translations
+node scripts/check-gates.mjs                              # every scripts/test-* file runs in test-all.sh and app-tests.yml
 ```
 
 ## Hard invariants

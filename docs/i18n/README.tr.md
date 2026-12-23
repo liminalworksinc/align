@@ -74,7 +74,7 @@ Kodlama ajanları hızlı hareket eder, planlar ise daha da hızlı değişir. O
 <table>
   <tr>
     <td><b>Sürümlenmiş hedefler ve teklifler</b></td>
-    <td>Açık sahipleri, ölçütleri ve sınırları (<code>must</code>, <code>must not</code>, <code>out of scope</code>) olan şirket ve ekip hedefleri tanımlayın. Herkes <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>) üzerinden değişiklik önerebilir, kararı yalnızca onay grubu verir (diğer herkes için HTTP 403) ve <b>onaylamak yayınlamak değildir</b>: bir onaylayıcı güncellemeyi yayınlayana kadar bağlı oturumlar mevcut sürümde kalır.</td>
+    <td>Açık sahipleri, ölçütleri ve sınırları (<code>must</code>, <code>must not</code>, <code>out of scope</code>) olan şirket ve ekip hedefleri tanımlayın. Herkes <b>Goal proposals</b> (<code>/app/w/&lt;ws&gt;/requests</code>) üzerinden değişiklik önerebilir, kararı yalnızca onay grubu verir (diğer herkes için HTTP 403) ve <b>onaylamak yayınlamak değildir</b>: bir onaylayıcı güncellemeyi yayınlayana kadar bağlı oturumlar mevcut sürümde kalır. Hedefin sahibi, öneri olmadan doğrudan yeni bir sürüm de kaydedebilir; hedefin oturumları bunu bir sonraki turda alır.</td>
   </tr>
   <tr>
     <td><b>5 kodlama harness'ında canlı hook'lar</b></td>
@@ -98,7 +98,7 @@ Kodlama ajanları hızlı hareket eder, planlar ise daha da hızlı değişir. O
   </tr>
   <tr>
     <td><b>Yerel öncelikli yapı ve yerleşik güven sayfaları</b></td>
-    <td>Tek bir SQLite dosyası ve sıfır harici bağımlılıkla yerel olarak <code>127.0.0.1:3100</code> üzerinde çalışır (Teammate Inbox varsayılan olarak etkindir) veya barındırılan modda (<code>HOSTED=1</code>) Turnstile, passkey'ler, Google/GitHub OAuth, e-posta kodları, otomatik veri saklama ve <code>docs/trust/</code> kaynağından oluşturulan canlı <code>/privacy</code> ile <code>/trust</code> sayfalarıyla self-host edilebilir.</td>
+    <td>Tek bir SQLite dosyası ile, harici hesap veya veritabanı olmadan yerel olarak <code>127.0.0.1:3100</code> üzerinde çalışır (Teammate Inbox varsayılan olarak etkindir) veya barındırılan modda (<code>HOSTED=1</code>) Turnstile, passkey'ler, Google/GitHub OAuth, e-posta kodları, otomatik veri saklama ve <code>docs/trust/</code> kaynağından oluşturulan canlı <code>/privacy</code> ile <code>/trust</code> sayfalarıyla self-host edilebilir.</td>
   </tr>
 </table>
 
@@ -120,7 +120,7 @@ flowchart LR
 ```
 
 1. **Kararları web uygulamasında insanlar verir.** Hedefler değişmez sürümler, ölçütler, sınırlar ve hedef payları taşır. Onaylayıcılar tekliflere karar verir ve bunların çalışan oturumlara ne zaman yayınlanacağını seçer.
-2. **Yerel hook'lar oturumları senkronize tutar.** Claude Code, Codex, Antigravity, Cursor ve Gemini CLI genelindeki çevrimdışı hook'lar yalnızca yerel dosyaları okur (asla ağa çıkmaz), 300 ms içinde sonlanır ve arka planda tek geçişli kısa bir `align sync` tetikler. Durdurma kilitleri ve hedef duraklatmaları anında fail-closed olarak devreye girer.
+2. **Yerel hook'lar oturumları senkronize tutar.** Claude Code, Codex, Antigravity, Cursor ve Gemini CLI genelindeki çevrimdışı hook'lar yalnızca yerel dosyaları okur (asla ağa çıkmaz), 300 ms içinde sonlanır ve arka planda tek geçişli kısa bir `align sync` tetikler. Durdurmalar ve hedef duraklatmaları, bir eşitleme onları bilgisayara getirdiği andan itibaren engeller (fail-closed); hemen öncesindeki araç çağrısı yine çalışır.
 3. **Hassas yerel işlemler kapı arkasında kalır.** Doğrudan BYOK incelemeleri (Anthropic, OpenAI veya yerel uç noktalar), Docker'sız veya mühürlü konteyner sandbox düzenlemeleri ve `/app/h/<token>` ekip arkadaşı devirleri insan onayı (macOS Touch ID veya Linux/SSH Ed25519 TTY; tarayıcı oturumu için WebAuthn passkey'ler) gerektirir, eksiksiz yerel makbuzlar kaydeder (`align sent --share-card`) ve temiz biçimde geri alınır.
 
 ---
@@ -128,11 +128,17 @@ flowchart LR
 <a id="quick-start"></a>
 ## Hızlı Başlangıç
 
-**Node.js 24 veya üzeri** gerektirir. `align` CLI'yi tek satırda kurun, ardından hiçbir harici hesap olmadan Align'ı 30 saniyede yerel olarak başlatın:
+**Node.js 24 veya üzeri** ve git gerektirir. Her şey bilgisayarınızda çalışır ve harici hesap gerekmez. İlk çalıştırma paketleri indirir ve birkaç dakika sürer. Kurulum betiği yayımlanan son sürümü alır ve commit kimliğiyle doğrular; yeniden çalıştırmak onu günceller.
 
 ```sh
-# Tek satırda hızlı CLI kurulumu (macOS / Linux, Node.js 24+)
+# macOS veya Linux: align CLI ve yerel web uygulaması, ~/.align-app içinde
 curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
+```
+
+```sh
+# Ya da macOS'te: Homebrew'dan CLI, ardından yalnızca web uygulaması
+brew install liminalworksinc/tap/align
+curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --app-only
 ```
 
 ```sh
@@ -145,12 +151,24 @@ npm run quickstart    # bağımlılıkları kurar, Align'ı başlatır ve ön do
 İlk başlatmada Align `/` adresinde etkileşimli herkese açık önizlemeyi sunar (giriş gerekmez), bir **Local owner** hesabı (`owner@align.localhost`) oluşturur ve terminalinize tek kullanımlık bir giriş bağlantısı yazdırır (aynı zamanda `data/v2/sign-in.txt` dosyasına kaydedilir). Bir çalışma alanı oluşturmak veya yerleşik **Northstar** örnek çalışma alanını incelemek için bu bağlantıyı açın.
 
 ```sh
-# 2. align CLI'yi yerel sunucunuzla eşleştirin
+# 2. Başka bir terminalde align CLI'yi yerel sunucunuzla eşleştirin
 align login --server http://127.0.0.1:3100   # kodu /app/device adresinde onaylayın
 align install                                # algılanan harness'lar için hook'ları kurun (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 
-# 3. BYOK incelemelerini, Docker'sız sandbox'ı, çapraz OS onayını ve Teammate Inbox'ı açın
-align on                                     # Anthropic, OpenAI veya yerel OpenAI uyumlu uç noktaları destekler
+# 3. Bir klasörün yeni oturumlarını bir hedefle paylaşın. O zamana kadar ajanınıza hiçbir şey ulaşmaz ve hiçbir oturum verisi gönderilmez
+cd ~/your-project
+align goals                                  # seçebileceğiniz hedefler
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # ne gönderileceğini gösterir
+align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # etkinleştirir
+```
+
+Şimdi o klasörde yeni bir Claude Code veya Codex oturumu başlatın: hedef, ölçütleri ve sınırlarıyla açılır. Codex'te önce `/hooks` ekranını açıp Align hook'larına güvenin.
+
+```sh
+# 4. İsteğe bağlı: model incelemeleri, sandbox düzenlemeleri, onay ve Teammate Inbox. Sağlayıcının API anahtarını sorar
+align on --provider anthropic                # ya da openai (varsayılan), ya da --base-url ve --model ile openai-compatible
+                                             # Linux'ta --allow-software-key ekleyin
+align supervise up                           # bu incelemelerin ve gelen kutusunun kullandığı servis; açık bırakın
 ```
 
 Tam adım adım kılavuz (passkey'ler, ekip arkadaşlarını davet etme, MCP kurulumu ve günlük kullanım) için [docs/user/getting-started.md](../user/getting-started.md) belgesine bakın. Ortam değişkenleri, veri saklama, ekip bütçeleri, testler ve self-hosting (`HOSTED=1`) için [docs/OPERATIONS.md](../OPERATIONS.md) belgesine bakın.
@@ -166,11 +184,11 @@ Yerel koordinasyon, gizlilik, bütçeler ve ekip arkadaşı iş akışları içi
 | `align status` | Eşleştirilmiş çalışma alanları, etkin hook'lar, incelemeler, Teammate Inbox ve yerel servis genelinde birleşik salt okunur özet (`--json` destekli) |
 | `align doctor` | Yerel durum depolarını, harness hook yoklamalarını, onay anahtarı durumunu ve isteğe bağlı çevrimiçi bağlantıyı doğrular (`--fix`, `--online`) |
 | `align on` | Çapraz OS onayını (macOS Touch ID veya Linux/SSH Ed25519 TTY), BYOK sağlayıcısını (Anthropic / OpenAI / yerel), Docker'sız veya mühürlü konteyner sandbox'ı ve Teammate Inbox'ı yapılandırır |
-| `align ask <email> <cwd> <prompt>` | Bir ekip arkadaşına maskelenmiş inceleme veya `--change` isteği gönderir ya da durgun veride sıfır baytlı `/app/h/<token>` devir davet bağlantısı üretir |
-| `align sent` | Bilgisayarınızdan dışarı gönderilen her yükü listeler (`align sent --show <sha256>` tam baytları yazdırır; `align sent --share-card` kod içermeyen PR güvenlik makbuzu Markdown kartı üretir) |
+| `align ask <email> --files <path> "<summary>"` | Bir ekip arkadaşına maskelenmiş inceleme veya `--change` isteği gönderir ya da durgun veride sıfır baytlı `/app/h/<token>` devir davet bağlantısı üretir |
+| `align sent` | Bilgisayarınızdan dışarı gönderilen incelemeleri, düzenlemeleri ve ekip arkadaşı isteklerini listeler (`align sent --show <sha256>` tam baytları yazdırır; `align sent --share-card` kod içermeyen PR güvenlik makbuzu Markdown kartı üretir). Paylaşılan oturumların verileri bu listede yoktur: hangilerinin paylaşıldığını `align sessions` gösterir |
 | `align undo` | Mevcut depoda uygulanan en son sandbox düzenlemesini geri alır |
 | `align inbox` | Gelen ve giden ekip arkadaşı kod incelemelerini ve düzenleme isteklerini görüntüler (`/app/inbox` ile aynıdır) |
-| `align approve <id>` | Bir ekip arkadaşı isteğini veya bekleyen başsız (headless) TTY doğrulamasını onaylar (ayrıca bkz. `align decline`, `align withdraw`) |
+| `align approve <id>` | Bir ekip arkadaşı isteğini onaylar (ayrıca bkz. `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Bir ekip arkadaşının gelen düzenleme isteklerini çalışma dosyalarınıza dokunmadan yeni bir taslak dalına indirir |
 | `align permissions` | Bir depo veya ekip arkadaşı için kayıtlı izinleri listeler veya iptal eder |
 | `align limit <dollars>` | Günlük harcama limitinizi USD cinsinden ayarlar |

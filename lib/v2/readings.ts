@@ -5,6 +5,7 @@ import { V2Error, badRequest, conflict, notFound } from "./errors";
 import { event } from "./events";
 import { contentOf, goalObj, goalRow, visibleGoal, type GoalRow, type Measure } from "./goals";
 import { newId, nowIso } from "./ids";
+import { isOwnerNow } from "./invite-policy";
 import { BRANCH, CHECK, REPOSITORY, ciField, commandReader, exactFields, readingCredential, type CiSource } from "./measure-sources";
 import { count } from "./plural.mts";
 import type { PolicyPrincipal } from "./policy";
@@ -149,10 +150,16 @@ function decimalReading(value: unknown): string | null {
   return value;
 }
 
+/** The credential behind this secret, for this workspace. Only an owner may make one, and it works only while its maker is
+ *  still an owner: someone removed or demoted may have kept the secret, and its readings carry their name. The refusal
+ *  says so, because the job that holds the secret is the team's and has to be given a new one. */
 export function requireReadingCredential(secret: string, ws: string) {
   const credential = readingCredential(secret);
   if (!credential) throw new V2Error(401, "invalid_token", "Use an active CI reading credential.");
   if (credential.ws_id !== ws || !get("SELECT 1 FROM v2_workspaces WHERE id = ? AND deleted_at IS NULL", ws)) throw notFound();
+  if (!isOwnerNow(ws, credential.created_by)) {
+    throw new V2Error(403, "credential_inactive", "This CI reading credential stopped working because the person who created it is no longer an owner of the workspace. An owner can create a new one on the Apps page.");
+  }
   return credential;
 }
 

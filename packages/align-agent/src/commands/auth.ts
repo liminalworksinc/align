@@ -39,6 +39,7 @@ import { ADAPTERS, resolveHarnessPaths } from "../adapters/registry.ts";
 import { install, uninstall, type InstallRecord } from "../install.ts";
 import { newDeviceKey } from "../keys.ts";
 import { inspectLocalTopology, type LocalTopology } from "../local-topology.ts";
+import { LEASE_NAMES, staleLease } from "../lease.ts";
 import { MIN_NODE } from "../node-version.ts";
 import { resolvePaths, type Paths } from "../paths.ts";
 import { ENDED_UNREAD, endSharesIfSignedOut, endSharesSignedOut, stoppedByPerson } from "../share.ts";
@@ -825,6 +826,13 @@ export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: stri
     add("hooks build", "OK", `${mine.version} build ${mine.build}, as this \`align\``);
   }
   if (superseded) add("newest build", "WARN", supersededWords(superseded, selfBuild()));
+  for (const name of LEASE_NAMES) {
+    const l = staleLease(home, name);
+    if (!l) continue;
+    const held = l.pid ? `process ${l.pid} (${l.alive ? "still running" : "gone"})` : "an unknown process";
+    add(`${name} lock`, "WARN", `${l.file} is held by ${held} and was last refreshed ${Math.round(l.ageMs / 60_000)} min ago; the next pass takes it over`);
+    if (l.alive) addStep(`Run \`align sync\` to take over the ${name} lock (up to a minute). If process ${l.pid} is an \`align\` command that hangs, stop it.`);
+  }
   const rec = readJson<InstallRecord>(layout.install(home));
   if (rec && !fs.existsSync(rec.node)) {
     add("hook node path", "FAIL", `${rec.node} no longer exists; rerun align install`);
@@ -1059,7 +1067,7 @@ export async function cmdStart(argv: string[], env: NodeJS.ProcessEnv = process.
         "To connect this CLI to an existing or hosted Align server:\n" +
         "  align login\n\n" +
         "To install and start the local Align web app:\n" +
-        "  git clone https://github.com/liminalworksinc/align.git ~/.align-app\n" +
+        "  curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --app-only\n" +
         "  cd ~/.align-app && npm run quickstart\n\n" +
         "If your checkout lives elsewhere, set ALIGN_APP_DIR=/path/to/align and rerun `align start`.",
     );

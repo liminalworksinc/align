@@ -1,8 +1,9 @@
 import os from "node:os";
 import path from "node:path";
+import { isPush, shellCommands } from "./shell-actions.ts";
 
 // Deterministic shell-command analysis: segment splitting, a stable "command prefix" for spin-loop grouping, test-run
-// detection, and git subcommand extraction (used by the deny_git_push guardrail).
+// detection, git subcommand extraction, and the files a command writes. Block rules read commands with shell-actions.ts.
 
 const WRAPPERS = new Set(["sudo", "command", "exec", "env", "nohup", "time", "xargs", "nice", "doas"]);
 const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -196,8 +197,9 @@ export function gitSubcommands(cmd: string | null | undefined): string[] {
   return out;
 }
 
+/** Does the command line push to a git remote, in any form Align can read (shell-actions.ts)? */
 export function isGitPush(cmd: string | null | undefined): boolean {
-  return gitSubcommands(cmd).includes("push");
+  return !!cmd && shellCommands(cmd).commands.some(isPush);
 }
 
 const VERIFY_AT =
@@ -314,7 +316,9 @@ export function judgeCheck(cmd: string | null | undefined, status: string, outpu
 
 /** Replace heredoc bodies with a placeholder so their lines are not read as commands or redirections. */
 export function stripHeredocs(cmd: string): string {
-  const terminated = cmd.replace(/<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1([^\n]*)\n[\s\S]*?\n[ \t]*\2[ \t]*(?=\n|$)/g, (_m, _q, _d, rest: string) => `<<HEREDOC${rest}`);
+  if (!cmd.includes("\n")) return cmd; // no body
+  // Looking for every terminator takes the square of their number. Past any real count, the first one runs to the end.
+  const terminated = cmd.split("<<", 202).length > 201 ? cmd : cmd.replace(/<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1([^\n]*)\n[\s\S]*?\n[ \t]*\2[ \t]*(?=\n|$)/g, (_m, _q, _d, rest: string) => `<<HEREDOC${rest}`);
   // A heredoc with no terminator (a stored command cut at 1 KB, or a malformed one): its body runs to the end.
   return terminated.replace(/<<-?[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1([^\n]*)\n[\s\S]*$/, (_m, _q, _d, rest: string) => `<<HEREDOC${rest}`);
 }

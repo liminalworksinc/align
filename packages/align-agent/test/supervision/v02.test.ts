@@ -60,7 +60,7 @@ test("hooks record outcome tails, commit milestones and the failure onset; brief
     await call("c", 'git commit -m "Fix rounding"', "[main abc1234] Fix rounding\n 1 file changed, 2 insertions(+)");
     w = ws(brief(d.ctx.db, { window: "2h", group_by: "workstream" }), "repo@nogit");
     assert.deepEqual(w.recent_spans[0].git_milestones.map((m: any) => m.sha), ["abc1234"]);
-    assert.match(w.narrative, /committed abc1234 "Fix rounding"\.$/);
+    assert.match(w.narrative, /committed abc1234 "Fix rounding"\.<\/untrusted-text>$/);
   } finally {
     await d.close();
   }
@@ -255,7 +255,7 @@ test("zero-key fallback: brief lists unclassified workstreams; projects group by
   assert.equal(created.isError, undefined);
   b = brief(db, { window: "2h" }, now) as any;
   const alpha = ws(b, "alpha");
-  assert.deepEqual([alpha.label, alpha.workstreams], ["Alpha", ["alpha@main"]]);
+  assert.deepEqual([alpha.label, alpha.workstreams], ['<untrusted-text source="label">Alpha</untrusted-text>', ["alpha@main"]]);
   assert.deepEqual(b.unclassified_workstreams, ["beta@main"]);
   db.prepare("INSERT INTO spend_events (request_key, ts, session_id, harness, workstream_id, provider, model, query_source, input_tokens, cost_micros, pricing_basis) VALUES ('r', ?, 'u', 'h', 'alpha@main', 'p', 'm', 'main', 5, 10, 'estimated')").run(now - MIN);
   const spend = JSON.parse((await callTool(ctx, "align_spend", { window: "2h", group_by: "project" })).content[0].text);

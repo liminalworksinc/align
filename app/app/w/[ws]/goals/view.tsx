@@ -91,7 +91,7 @@ export default function Goals({ me, ws }: { me: Me; ws: string }) {
           </p>
           {created.first ? (
             <>
-              <p className="mt-1 text-(--text-2)">Next: connect one agent. It reads this goal at its next turn, as you.</p>
+              <p className="mt-1 text-(--text-2)">Next: connect one agent. A coding session gets this goal once you share it (align share). An app connected over MCP reads it when it asks.</p>
               <Link
                 href={`/app/w/${ws}?connect=1`}
                 className="mt-3 inline-flex min-h-[40px] items-center rounded-(--radius-s) bg-(--accent) px-3.5 text-[14px] font-medium text-(--text-on-accent) hover:bg-(--accent-hover) max-sm:min-h-[44px]"

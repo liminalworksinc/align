@@ -46,6 +46,9 @@ export interface SendResult {
   readonly expires_at: number;
   /** One sentence on where the request stands. */
   readonly note: string;
+  /** What the server and the other person see before the request is accepted, and a sentence that says so. */
+  readonly summary: string;
+  readonly summary_note: string;
 }
 
 export interface OutboxEntry {
@@ -357,7 +360,7 @@ const OUT_NOTES: Record<OutState, string> = {
   expired: "Expired before it was delivered.",
 };
 const IN_NOTES: Record<InState, string> = {
-  waiting: "Waiting for your approval.",
+  waiting: "Waiting for your approval. `align approve` with its id shows the approval again, and `align decline` with its id declines it.",
   accepted: "Accepted. Waiting for their computer to deliver it.",
   ready: "On its way. This Mac takes it as soon as Align is running and not paused.",
   received: "Received.",

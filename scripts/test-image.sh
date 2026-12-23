@@ -30,7 +30,8 @@ forbidden $'package.json\n.env.production' ""; ok $? "matcher: a top-level .env.
 ! forbidden $'package.json\nnode_modules\npublic' $'/app/lib/env.ts\n/app/.envrc-not'; ok $? "matcher: a clean listing passes (env.ts and .envrc-not are not .env files)"
 
 docker info >/dev/null 2>&1 || { echo "test-image: no Docker daemon"; [ $fails = 0 ] && echo "test-image: matcher checks passed"; exit 2; }
-docker build -q -t "$TAG" . >/dev/null || { echo "FAIL  docker build"; exit 1; }
+COMMIT="$(git rev-parse HEAD)"
+docker build -q --build-arg ALIGN_BUILD_COMMIT="$COMMIT" -t "$TAG" . >/dev/null || { echo "FAIL  docker build"; exit 1; }
 echo "PASS  docker build"
 
 listing="$(docker run --rm --entrypoint sh "$TAG" -c 'ls -A /app')"
@@ -60,6 +61,7 @@ st() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 for _ in $(seq 1 60); do [ "$(st "${EDGE[@]}" "$B/api/v2/health")" = 200 ] && break; sleep 0.5; done
 
 [ "$(st "${EDGE[@]}" "$B/api/v2/health")" = 200 ]; ok $? "configured: the server answers (/api/v2/health)"
+curl -s "${EDGE[@]}" "$B/api/v2/health" | grep -q "\"commit\":\"$COMMIT\""; ok $? "health names the commit the image was built from"
 [ "$(st -H 'host: evil.example' -H 'x-forwarded-proto: https' -H 'fly-client-ip: 192.0.2.1' "$B/api/v2/health")" = 421 ]; ok $? "a wrong Host -> 421"
 [ "$(st -H 'host: align.test' -H 'x-forwarded-proto: http' -H 'fly-client-ip: 192.0.2.1' "$B/api/v2/health")" = 403 ]; ok $? "plain http -> 403"
 [ "$(st -H 'host: align.test' -H 'x-forwarded-proto: https' "$B/api/v2/health")" = 403 ]; ok $? "no Fly-Client-IP -> 403"

@@ -8,7 +8,7 @@ import { ESTIMATES, NOTE_REF_RE, recordEvent, type Sql } from "./core.mts";
 //
 // Definitions (also in specs/align/metrics.md):
 //   - Weeks run Monday 00:00 UTC to the next Monday.
-//   - A sample workspace (workspace_created with kind sample) is left out of every workspace count.
+//   - A sample workspace (v2_workspaces.is_sample, or workspace_created with kind sample) is left out of every workspace count.
 //   - The workspace funnel follows the workspaces created on or after --since (all kept ones without it) and counts
 //     those that ever reached each step.
 //   - A workspace is active in a week when in that week a session was shared to it, opened a binding epoch or uploaded
@@ -131,7 +131,15 @@ export function buildReport(db: Sql, { since = null, now = new Date() }: { since
   const from = since ?? "";
   const nowMs = now.getTime();
   const count = (name: string, extra = "", ...p: string[]) => db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM v2_events WHERE name = ? AND at >= ? ${extra}`, name, from, ...p)?.n ?? 0;
-  const sample = new Set(db.all<{ ws_id: string }>("SELECT ws_id FROM v2_events WHERE name = 'workspace_created' AND json_extract(props, '$.kind') = 'sample'").map((r) => r.ws_id));
+  // The workspace itself says it is a sample (is_sample) for as long as it exists. Its workspace_created event says so
+  // too, for a purged sample whose other events are still kept, but only until retention deletes it at 13 months.
+  const sample = new Set(
+    db
+      .all<{ ws_id: string }>(
+        "SELECT id AS ws_id FROM v2_workspaces WHERE is_sample = 1 UNION SELECT ws_id FROM v2_events WHERE name = 'workspace_created' AND ws_id IS NOT NULL AND json_extract(props, '$.kind') = 'sample'",
+      )
+      .map((r) => r.ws_id),
+  );
 
   // First time of each event per workspace.
   const firsts = new Map<string, Map<string, string>>();
@@ -226,15 +234,15 @@ export function buildReport(db: Sql, { since = null, now = new Date() }: { since
     from,
   );
   const live = db.get<{ requests: number; bound_requests: number | null; usd: number | null; bound_usd: number | null }>(
-    `SELECT COUNT(*) AS requests, SUM(e.goal_id IS NOT NULL) AS bound_requests, SUM(u.est_list_usd_micros) AS usd,
-            SUM(CASE WHEN e.goal_id IS NOT NULL THEN u.est_list_usd_micros END) AS bound_usd
+    `SELECT COUNT(*) AS requests, SUM(e.goal_id IS NOT NULL) AS bound_requests, TOTAL(u.est_list_usd_micros) AS usd,
+            TOTAL(CASE WHEN e.goal_id IS NOT NULL THEN u.est_list_usd_micros END) AS bound_usd
      FROM v2_usage u LEFT JOIN v2_epochs e ON e.ws_id = u.ws_id AND e.session_key = u.session_key AND e.epoch_id = u.epoch_id
      WHERE u.ts >= ?`,
     from,
   );
   const rolled = db.get<{ requests: number | null; bound_requests: number | null; usd: number | null; bound_usd: number | null }>(
     `SELECT SUM(requests) AS requests, SUM(CASE WHEN goal_id <> '' THEN requests END) AS bound_requests,
-            SUM(est_list_usd_micros) AS usd, SUM(CASE WHEN goal_id <> '' THEN est_list_usd_micros END) AS bound_usd
+            TOTAL(est_list_usd_micros) AS usd, TOTAL(CASE WHEN goal_id <> '' THEN est_list_usd_micros END) AS bound_usd
      FROM v2_spend_rollups WHERE day >= ?`,
     from,
   );

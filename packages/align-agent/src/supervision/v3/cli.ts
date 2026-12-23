@@ -7,6 +7,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentMayRead } from "../../hooks/siblings.ts";
+import { answerApproval, waitingApprovals } from "./approval-handoff.ts";
 import { ensurePrivateDir, writeFileAtomic, writeJsonAtomic } from "../../shared/fsx.ts";
 import { recordSupervisionHome } from "./armed.ts";
 import { dollars, repoFolder, usd } from "./ask.ts";
@@ -83,8 +84,10 @@ export const V3_USAGE = `usage: align <command>   (legacy alias: align v3 <comma
   permissions remove <repository folder|name or email> | --person <name or email> | --all
                      end a saved permission for one repository or person, or all of them (alias: revoke)
   inbox [--json]     requests people sent you, the ones you sent, and who you said yes to
-  approve <request id>
-                     open the approval window for one request that is waiting for you
+  approve [<id>]     answer one approval that is waiting for you. A request a person sent you
+                     (rq_...) shows its approval here. One a coding app is waiting for on Linux
+                     or over SSH (ap_...) is shown and signed in this terminal. Without an id,
+                     list the ones waiting for this terminal
   decline <request id> | withdraw <request id>
                      say no to a request you received, or take back one you sent
   drafts <name or email> on|off
@@ -1198,9 +1201,50 @@ function requestsCommand(args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps
   return 0;
 }
 
+/**
+ * `align approve ap_...`: an approval the background service has no terminal to ask in. It is shown and signed here,
+ * by the same helper and with the same text the service would have used. Without an id, list what waits. False when no
+ * id was given and nothing waits.
+ */
+async function approveInTerminal(id: string | undefined, rt: V3Runtime, io: Io): Promise<boolean> {
+  const { cfg, db } = rt;
+  const waiting = waitingApprovals(db, cfg.home, cfg.now());
+  if (id === undefined) {
+    if (waiting.length === 0) return false;
+    io.out(["Waiting for your answer:", ...waiting.map(w => {
+      const left = Math.max(1, Math.round((w.challenge.expiresAt - cfg.now()) / 1000));
+      return `  align approve ${w.id}   ${w.challenge.statement.split("\n", 1)[0]} (${left} seconds left)`;
+    })].join("\n"));
+    return true;
+  }
+  const one = waiting.find(w => w.id === id || w.challenge.id === id);
+  if (!one) {
+    throw new Stop("No approval with that id is waiting. It was answered, or its two minutes ended.", "Ask again from your coding app, then run the command it gives you.");
+  }
+  const outcome = await rt.helper.decide(one.challenge);
+  if (outcome.status === "unavailable") {
+    throw new Stop("The approval could not be shown in this terminal, so nothing was approved.", "Run this command yourself in a terminal on this machine, outside a coding app.");
+  }
+  if (outcome.status === "timeout") throw new Stop("The two minutes ended, so nothing was approved.", "Ask again from your coding app.");
+  const taken = await answerApproval(cfg.home, one, outcome);
+  if (outcome.status === "cancelled") {
+    io.out("Not approved. Nothing was sent.");
+    return true;
+  }
+  if (taken === "gone" || cfg.now() >= one.challenge.expiresAt) {
+    throw new Stop("The request stopped waiting before your answer arrived, so nothing was approved.", "Ask again from your coding app.");
+  }
+  io.out("Your approval was handed to the request that was waiting.");
+  return true;
+}
+
 async function decideCommand(command: string, args: string[], env: NodeJS.ProcessEnv, deps: V3CliDeps, io: Io): Promise<number> {
   const id = args.shift();
   noMore(args);
+  if (command === "approve" && (id === undefined || /^(?:ap|ch)_/.test(id))) {
+    requirePerson("align approve", env, deps);
+    if (await approveInTerminal(id, existing(env, deps), io)) return 0;
+  }
   if (!id) throw new Stop("Give the request id.", "Run `align inbox` to list them.", 2);
   if (command === "approve") requirePerson("align approve", env, deps);
   const relay = needRelay(existing(env, deps), deps);
