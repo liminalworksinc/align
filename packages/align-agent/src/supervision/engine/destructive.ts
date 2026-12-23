@@ -1089,7 +1089,7 @@ function fedTargets(fed: Fed): string[] | null {
 
 /** cmd switches, joined or not: `/s /q`, `/s/q` and `/S/Q` give ["s", "q"]; null when the word is not switches. */
 function cmdSwitches(t: string): string[] | null {
-  if (!/^(?:\/[a-z](?::\S*?)?)+$/i.test(t)) return null;
+  if (!/^(?:\/[a-z])+(?::\S*)?$/i.test(t)) return null;
   return t.split("/").slice(1).map((x) => x.toLowerCase().replace(/:.*$/, ""));
 }
 
@@ -1718,8 +1718,43 @@ function checkSpecs(specs: readonly Word[], forceFlag: boolean, current: string 
 }
 
 const SQLITE_VALUES = set("-cmd", "-init", "-separator", "-newline", "-nullvalue", "-mmap", "-maxsize", "-vfs", "-heap", "--cmd", "--init", "--separator", "--newline", "--nullvalue", "--mmap", "--maxsize", "--vfs", "--heap");
-/** DROP TABLE, with whitespace or SQL comments (block or line) between the two words. */
-const DROP_TABLE = /\bdrop(?:\s|\/\*[\s\S]*?\*\/|--[^\n]*(?:\n|$))+table\b/i;
+/**
+ * DROP TABLE, with whitespace or SQL comments (block or line) between the two words. Read by position, each one once, so
+ * that no text takes long: as one expression this took twice as long for every comment more.
+ */
+export function dropsTable(text: string): boolean {
+  const drop = /\bdrop(?=\s|\/\*|--)/gi;
+  const table = /table\b/iy;
+  const seen = new Set<number>();
+  const last = new Map<string, { from: number; found: number }>();
+  /** Where `mark` next stands at or after `from`; -1 when it does not. The last search is reused where it still holds. */
+  const next = (mark: string, from: number): number => {
+    const known = last.get(mark);
+    if (known && known.from <= from && (known.found === -1 || known.found >= from)) return known.found;
+    const found = text.indexOf(mark, from);
+    last.set(mark, { from, found });
+    return found;
+  };
+  while (drop.exec(text)) {
+    let at = drop.lastIndex;
+    while (at < text.length && !seen.has(at)) {
+      seen.add(at);
+      const block = text.startsWith("/*", at);
+      if (block || text.startsWith("--", at)) {
+        const end = block ? next("*/", at + 2) : next("\n", at + 2);
+        if (end < 0) break;
+        at = end + (block ? 2 : 1);
+      } else if (/\s/.test(text[at])) {
+        at++;
+      } else {
+        table.lastIndex = at;
+        if (table.test(text)) return true;
+        break;
+      }
+    }
+  }
+  return false;
+}
 
 /** `DROP TABLE` given to sqlite3 as an argument, through `-cmd`, a here-string, a heredoc or a pipe. */
 function sqliteRule(args: Word[], simple: Simple, stdin: readonly string[], report: Report): void {
@@ -1740,7 +1775,7 @@ function sqliteRule(args: Word[], simple: Simple, stdin: readonly string[], repo
   texts.push(...positional.slice(1).map((w) => w.text));
   if (simple.hereString !== null) texts.push(simple.hereString);
   texts.push(...stdin);
-  if (texts.some((t) => DROP_TABLE.test(t))) report("sqlite_drop_table", positional[0]?.text ?? null);
+  if (texts.some(dropsTable)) report("sqlite_drop_table", positional[0]?.text ?? null);
 }
 
 /**

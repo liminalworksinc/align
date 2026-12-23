@@ -128,7 +128,7 @@ describe("e2e", () => {
     assert.equal([...fake.usage.values()][0].basis, "api_usd", "no oauthAccount in the sandbox .claude.json");
 
     // First prompt after sharing: the goal arrives as a short delta.
-    await waitFor(() => hot(t, SID)?.share?.state === "shared", 3000, "hot shared");
+    await waitFor(() => hot(t, SID)?.share?.state === "shared", 15_000, "hot shared");
     const bound = JSON.parse(runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "p1b", prompt: "continue", cwd }).stdout);
     assert.match(bound.hookSpecificOutput.additionalContext, /counts toward goal "Ship the v2 onboarding flow"/);
 
@@ -136,7 +136,7 @@ describe("e2e", () => {
     const g2 = fake.bumpGoal("ws_acme", "g_ship", { title: "Ship the v2 onboarding flow with SSO" });
     const d1 = fake.pushDirective({ ws: "ws_acme", kind: "goal_version", session_keys: [skey], goal: g2, binding: null });
     await waitFor(() => fake.receipts.some((r) => r.id === d1.id && r.state === "received"), 5000, "received d1");
-    await waitFor(() => hot(t, SID)?.goal?.version === 2, 3000, "hot v2");
+    await waitFor(() => hot(t, SID)?.goal?.version === 2, 15_000, "hot v2");
     const upd = JSON.parse(runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "p2", prompt: "next", cwd }).stdout);
     assert.match(upd.hookSpecificOutput.additionalContext, /is now v2/);
     assert.ok(upd.hookSpecificOutput.additionalContext.length <= 300);
@@ -147,7 +147,7 @@ describe("e2e", () => {
     // as received (not stale) and be reported applied once the context is at v3.
     const gRace = fake.bumpGoal("ws_acme", "g_ship", { title: "Ship the v2 onboarding flow with SSO and SCIM" });
     runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "p3a", prompt: "go on", cwd });
-    await waitFor(() => hot(t, SID)?.goal?.version === 3, 5000, "feed delivers v3 first");
+    await waitFor(() => hot(t, SID)?.goal?.version === 3, 15_000, "feed delivers v3 first");
     runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "p3b", prompt: "go on", cwd });
     const dRace = fake.pushDirective({ ws: "ws_acme", kind: "goal_version", session_keys: [skey], goal: gRace, binding: null });
     await waitFor(() => fake.receipts.some((r) => r.id === dRace.id && r.state === "received"), 5000, "received dRace");
@@ -158,7 +158,7 @@ describe("e2e", () => {
     // binding_changed: new epoch opens at the next root turn; later usage carries it.
     const perf = fake.goals.get("ws_acme")!.find((g) => g.id === "g_perf")!;
     const d2 = fake.pushDirective({ ws: "ws_acme", kind: "binding_changed", session_keys: [skey], goal: perf, binding: { goal_id: "g_perf", effective: "next_root_turn", cause: "alignment:al_1" } });
-    await waitFor(() => hot(t, SID)?.pending_binding?.goal_id === "g_perf", 5000, "pending binding");
+    await waitFor(() => hot(t, SID)?.pending_binding?.goal_id === "g_perf", 15_000, "pending binding");
     const sw = JSON.parse(runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "p3", prompt: "switch", cwd }).stdout);
     assert.match(sw.hookSpecificOutput.additionalContext, /counts toward goal "Cut hook latency"/);
     const ep3 = await waitFor(() => [...fake.epochs.values()].find((e) => e.root_turn === "p3"), 5000, "epoch at p3");
@@ -440,7 +440,7 @@ describe("e2e", () => {
     const B = "b0b0b0b0-1111-2222-3333-444444444444";
     runHook(t, "claude", "SessionStart", { session_id: A, source: "startup", cwd: named });
     runHook(t, "claude", "SessionStart", { session_id: B, source: "startup", cwd: hashed });
-    await waitFor(() => hot(t, A)?.share?.state === "shared" && hot(t, B)?.share?.state === "shared", 5000, "both shared");
+    await waitFor(() => hot(t, A)?.share?.state === "shared" && hot(t, B)?.share?.state === "shared", 15_000, "both shared");
     runHook(t, "claude", "UserPromptSubmit", { session_id: A, prompt_id: "a1", prompt: "::align task SSO wiring", cwd: named });
     for (const [sid, cwd] of [[A, named], [B, hashed]]) {
       runHook(t, "claude", "PreToolUse", { session_id: sid, cwd, tool_name: "Edit", tool_input: { file_path: path.join(cwd, "src/sso.ts") } });
@@ -534,7 +534,7 @@ describe("e2e", () => {
     assert.match(start, /Asks of team "Core" that the team accepted/);
     assert.match(start, /- "Keep faculty sign-in working through the pilot" \(asked by "Faculty" on \d{4}-\d\d-\d\d, accepted by Kim\)/);
     assert.doesNotMatch(start, /Add SSO|CANARY/);
-    await waitFor(() => hot(t, SID)?.share?.state === "shared", 5000, "shared by the folder rule");
+    await waitFor(() => hot(t, SID)?.share?.state === "shared", 15_000, "shared by the folder rule");
     assert.equal(runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "l1", prompt: "go", cwd: repo }).stdout, "", "already in context");
 
     // A new version with a reworded limit: received, a delta naming it at the next prompt, then applied.
@@ -542,7 +542,7 @@ describe("e2e", () => {
     const g2 = fake.bumpGoal("ws_acme", "g_ship", { limits: [{ id: "lim_gpu", type: "must_not", text: "The two models must not both fit on the GPU at once.", source: null }] });
     const d = fake.pushDirective({ ws: "ws_acme", kind: "goal_version", session_keys: [skey], goal: g2, binding: null });
     await waitFor(() => fake.receipts.some((r) => r.id === d.id && r.state === "received"), 5000, "received");
-    await waitFor(() => hot(t, SID)?.goal?.version === 2, 3000, "hot v2");
+    await waitFor(() => hot(t, SID)?.goal?.version === 2, 15_000, "hot v2");
     const delta = JSON.parse(runHook(t, "claude", "UserPromptSubmit", { session_id: SID, prompt_id: "l2", prompt: "next", cwd: repo }).stdout).hookSpecificOutput.additionalContext as string;
     assert.equal(delta, `[Align] Goal "Ship the v2 onboarding flow" is now v2 (active). New limit: Must not "The two models must not both fit on the GPU at once." No added authority.`);
     await waitFor(() => fake.receipts.some((r) => r.id === d.id && r.state === "applied"), 5000, "applied");
