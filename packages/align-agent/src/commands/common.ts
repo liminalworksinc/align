@@ -90,6 +90,18 @@ export const HELP = `align ${VERSION}: Align local agent
                                print the verified handoff of this folder's mission (or the one named), to paste into another coding app
   align lane create|list|land|drop
                                a folder, branch, ports and files of its own for each agent working side by side
+  align top [--once] [--json] [--interval <n>s] [--ascii] [--no-color] [--offline]
+                               Mission Control in this terminal: what needs your call, active missions, today's
+                               external receipts and resources (served by the background service)
+  align open [--print] [--stop]
+                               open Mission Control in your browser (served by the background service; not the web
+                               app that align start runs)
+  align update <mission> --for cofounder|team|pr|jira [--window 24h|7d|30d] [--post-pr <n>] [--json] [--redact-blocked]
+                               write a status update for a mission from what Align recorded, for a cofounder, a team,
+                               a pull request or a Jira review; it does not update Align. --post-pr posts the pull
+                               request receipt as one comment (a person only, with their approval key; on Linux with
+                               no key yet, --allow-software-key sets one up)
+                               Approve only what you started. An agent can run this command too.
 
   align advanced               workspace sharing, goals, budgets, data-sharing, excerpts, and supervision commands`;
 
@@ -157,6 +169,13 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                Approve only what you started. An agent can run this command too.
   align focus list | set <focus key> <percent> | clear <focus key>
                                the share of agent spend you aim for per focus key; align audit --spend shows the drift
+  align audit --pr-receipt | --rubric [--window 7d] [--mission <mission id>] [--redact-blocked]
+             [--post-pr <n> [--allow-software-key]]
+                               the audit of this repository (or one mission) for other people: a pull request receipt
+                               or a review with three sections, with other projects and machine paths left out;
+                               --post-pr posts it as one comment on pull request <n> (a person only, with their
+                               approval key)
+                               Approve only what you started. An agent can run this command too.
   align mission list [--all] [--json]
                                missions with activity in the last 7 days, newest first; --all adds older and archived ones
   align mission show <mission id> [--json]

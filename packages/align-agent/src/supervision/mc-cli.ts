@@ -10,7 +10,8 @@
 // sentLedgerFlags finds a ledger flag (--external, --mission, --window, --pending), so `sent` is not in MC_COMMANDS.
 // Plain `align sent` and every v3 flag stay the v3 receipt; with v3 off it first prints sentLedgerHint on stderr when
 // the ledger holds sends. PR 5 adds align watch (watch-cli.ts), align remote (remote-cli.ts) and align mission
-// failover (routed by mission-cli.ts).
+// failover (routed by mission-cli.ts). PR 6 adds align update (update-cli.ts), and align top and align open
+// (ui-cli.ts), each with its help lines in commands/common.ts HELP.
 
 /** Where a command writes: whole chunks of text, newlines included. */
 export interface McIo {
@@ -20,6 +21,7 @@ export interface McIo {
 
 export const MC_COMMANDS: ReadonlySet<string> = new Set([
   "audit", "clean", "mission", "handoff", "focus", "mode", "boundary", "fleet", "approve-action", "deny-action", "lane", "watch", "remote",
+  "top", "open", "update",
 ]);
 
 /** The options that select the External Action Ledger view of `align sent` (D23). */
@@ -146,6 +148,21 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       case "remote": {
         const { remoteCommand } = await import("./remote-cli.ts");
         return await remoteCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t) });
+      }
+      case "update": {
+        const { updateCommand } = await import("./update-cli.ts");
+        return await updateCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t) });
+      }
+      case "top": {
+        const { topCommand } = await import("./ui-cli.ts");
+        // With the default io align top uses the real terminal (process.stdout and process.stdin). With another io it
+        // writes there as to a pipe: one snapshot, or the JSON.
+        const own = io === defaultIo ? {} : { out: (t: string) => io.out(t), err: (t: string) => io.err(t) };
+        return await topCommand(argv, env, { ...own, ...(opts.workspaceHome ? { workspaceHome: opts.workspaceHome } : {}) });
+      }
+      case "open": {
+        const { openCommand } = await import("./ui-cli.ts");
+        return await openCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t) });
       }
       case "mode":
       case "boundary":
