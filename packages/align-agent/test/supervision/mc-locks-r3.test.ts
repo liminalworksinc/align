@@ -27,7 +27,7 @@ import { supervisionHomeNote } from "../../src/supervision/v3/armed.ts";
 import { clearCommonDirCache, clearRepoCache, gitCommonDirFor } from "../../src/supervision/workstream.ts";
 import { mcChildEnv } from "./mc-support/no-network.ts";
 import { MC_T0, fakeVerifier, fakeWorktreeRepo } from "./mc-support/fixtures.ts";
-import { tmpDb, tmpDir } from "./helpers.ts";
+import { tmpDb, tmpDir, tmpRepoDir } from "./helpers.ts";
 
 const PACKAGE = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const T = MC_T0;
@@ -51,7 +51,7 @@ type Mode = "design_only" | "draft_only";
 function twoRepos(mode: Mode, opts: { lockOther?: boolean; base?: string } = {}) {
   const { db, home } = tmpDb();
   setGuardVerifier(V);
-  const base = opts.base ?? fs.realpathSync(tmpDir("align-mc-r3b4-"));
+  const base = opts.base ?? fs.realpathSync(tmpRepoDir("align-mc-r3b4-"));
   const A = fakeWorktreeRepo("locked", "main", base).main;
   const B = fakeWorktreeRepo("other", "feature-x", base).main;
   fs.mkdirSync(path.join(A, "src"), { recursive: true });

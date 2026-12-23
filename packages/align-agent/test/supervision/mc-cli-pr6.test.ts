@@ -267,7 +267,7 @@ test("align open hands the opener the launch file, never the code; the code is o
   const [first, second] = a.o.out.trimEnd().split("\n");
   const code = LINE.exec(first)?.[2];
   assert.ok(code, first);
-  assert.equal(second, "Opened in your browser.");
+  assert.equal(second, process.platform === "linux" ? OPENED_LINUX_TEXT : "Opened in your browser.");
   assert.equal(runs.length, 1);
   assert.equal(runs[0].cmd, "open");
   assert.equal(runs[0].args.length, 1);

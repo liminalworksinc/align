@@ -6,7 +6,7 @@
 import "./mc-support/no-network.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -951,7 +951,7 @@ test("mission failover <id>: the stop is answered with a switch through the disp
   // The prompt is on the person's screen and on the terminal badge, as the watchdog queued it.
   const prompt = failoverCard(getFailoverRow(s.db()), s.title, "codex");
   assert.equal(enqueueNotification(s.db(), prompt, NOW - 30_000).queued.length, 3, "a high notice: desktop, terminal and slack");
-  for (const row of s.db().prepare("SELECT notif_id FROM notifications WHERE channel = 'terminal'").all() as { notif_id: string }[]) markSent(s.db(), row.notif_id, NOW - 29_000);
+  for (const row of s.db().prepare("SELECT notif_id FROM notifications WHERE channel = 'terminal'").all() as { notif_id: string }[]) markSent(s.db(), row.notif_id, null, NOW - 29_000);
   assert.deepEqual([badgeCounts(s.db(), NOW), openAlerts(s.db(), NOW, 20).map((a) => a.title)], [{ needs_call: 1, high: 1 }, ["Claude Code reached its usage limit"]]);
   s.db().close();
   const r = await s.run([s.id], { failoverDispatch: rec.dispatch, serviceHealth: async () => ({ ok: true, wake: null }) });
@@ -1247,10 +1247,25 @@ test("as a person at a terminal without a key this terminal can use, mission fai
     hint = notEnrolledHint("linux"); // no key set up, and no --allow-software-key
   }
   /** The CLI from source under a pseudo-terminal (`script`), with no agent marker in its environment. */
-  const asPerson = (args: string[]): { status: number | null; out: string } => {
+  const asPerson = async (args: string[]): Promise<{ status: number | null; out: string }> => {
     const quote = (x: string) => `'${x.replaceAll("'", "'\\''")}'`;
     const command = [process.execPath, CLI, ...args];
     const [file, scriptArgs] = process.platform === "darwin" ? ["script", ["-q", "/dev/null", ...command]] : ["script", ["-qec", command.map(quote).join(" "), "/dev/null"]];
+    if (process.platform !== "darwin") {
+      // The Linux `script` passes the end of its input on once, and before the prompt is ready it is lost. So its input
+      // stays open until the prompt is on the screen.
+      const child = spawn(file, scriptArgs, { env, timeout: 60_000, stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      const seen = (chunk: Buffer): void => {
+        out += chunk.toString("utf8");
+        if (out.includes("it is not shown")) child.stdin.end();
+      };
+      child.stdout.on("data", seen);
+      child.stderr.on("data", seen);
+      child.stdin.on("error", () => {});
+      const status = await new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+      return { status, out: out.replaceAll("\r\n", "\n") };
+    }
     const r = spawnSync(file, scriptArgs, { env, encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] });
     return { status: r.status, out: `${r.stdout}${r.stderr}`.replace(/^\^D\x08\x08/, "").replaceAll("\r\n", "\n") };
   };
@@ -1260,7 +1275,7 @@ test("as a person at a terminal without a key this terminal can use, mission fai
   ] as const) {
     const piped = spawnSync(process.execPath, [CLI, ...args], { env, encoding: "utf8", timeout: 60_000 });
     assert.deepEqual([piped.status, piped.stdout, piped.stderr], [1, "", PERSON_ONLY(label)], label);
-    const r = asPerson([...args]);
+    const r = await asPerson([...args]);
     assert.equal(r.status, 1, `${label}: ${r.out}`);
     if (label === "align remote slack setup") {
       // Setup asks for its approval last, for exactly the settings Slack accepted. Here nothing can be typed (stdin
