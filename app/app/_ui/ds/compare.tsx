@@ -34,7 +34,7 @@ function Item({ m, children }: { m: Mark; children: ReactNode }) {
     <li
       data-mark={m ?? "same"}
       className={`flex flex-wrap items-baseline gap-x-2 gap-y-1 rounded-(--radius-s) px-2 py-1 text-[14px] [overflow-wrap:anywhere] ${
-        m === "removed" ? "text-(--text-2) line-through decoration-(--edge)" : m ? "bg-(--accent-soft) text-(--text-1)" : "text-(--text-2)"
+        m === "removed" ? "text-(--text-2) line-through decoration-(--edge)" : m ? "bg-(--accent-soft) text-(--text-1) [--text-3:var(--text-2)]" : "text-(--text-2)"
       }`}
     >
       <span className="min-w-0 flex-1">{children}</span>

@@ -1,6 +1,6 @@
 # Goal sessions wire contract (local agent ⇄ hosted server)
 
-Status: v2.4, schema 40 (multi-harness support across 6 coding harnesses, multi-algorithm approval keys, zero-bytes-at-rest `/app/h/<token>` handoff invites, which only owners may send to people outside the workspace unless an owner allows members). Previous milestones: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2); v2.2, 2026-10-22 (goal tree fields; in-flight activity); v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves.
+Status: v2.4, schema 44 (sharing choices made before a person had to make them in the browser are cleared, and transfer grants; schema 43: agent questions to goal owners, LIM-2505, proposed, off by default; schema 42: product events keep their workspace and actor; schema 41: stamps; schema 40: only owners may send handoff invites to people outside the workspace unless an owner allows members; schema 39: multi-harness support across 6 coding harnesses, multi-algorithm approval keys, zero-bytes-at-rest `/app/h/<token>` handoff invites). Previous milestones: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2); v2.2, 2026-10-22 (goal tree fields; in-flight activity); v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves.
 Always on (no flag): `/` (public landing preview) and every `/app*` and `/api/v2/*` path are served in Mode L and when hosted (Teammate Inbox relay routes `/api/v2/v3/*` and `/app/h/<token>` require `ALIGN_V3_RELAY=1`, on by default in Mode L and opt-in when hosted).
 
 ## Conventions
@@ -103,7 +103,7 @@ version's author.
 `repo_key = base64url(HMAC-SHA256(device_secret, ws + "\0repo\0" + realpath(git toplevel or cwd)))`.
 
 `PUT /api/v2/workspaces/:ws/sessions/:session_key` (Bearer): share or update
-→ req `{ "harness": "claude-code"|"codex"|"antigravity"|"cursor"|"gemini-cli"|"opencode", "repo_key", "repo_alias": string|null, "started_at", "title": string|null }` (legacy aliases `claude`, `agy`, `antigravity-client`, `gemini` normalize to canonical names; migration 39)
+→ req `{ "harness": "claude-code"|"codex"|"antigravity"|"cursor"|"gemini-cli"|"opencode", "repo_key", "repo_alias": string|null, "started_at", "title"?: string|null }` (`title` is accepted from older clients and never stored; legacy aliases `claude`, `agy`, `antigravity-client`, `gemini` normalize to canonical names; migration 39)
 → 200 `{ "session_key", "state": "shared"|"suspended", "current_epoch": Epoch|null }`
 Key owned by another user/device → 404. `started_at` more than 5 min ahead of the server's clock → 400
 `{ "error": "clock_skew", "message", "server_time" }` (as a refresh gets).
@@ -126,6 +126,24 @@ For workspace owners, `all[]` includes `origin` of the current or most recent cl
 "last", or null when no epoch exists), without the binding's goal or directive. `mine_total` and `all_total` (null when `all`
 is) say how many sessions each list has in all. `?limit=<n>` (a whole number from 1, else 400) returns only the newest n
 of each list, by `started_at`; without it both lists are complete, so a client that shows a cut list must say so.
+
+`POST /api/v2/workspaces/:ws/sessions/:session_key/stamps` (Bearer): idempotent batch, ≤100 stamps, ≤64 KB (schema 41)
+→ req `{ "stamps": [ { "commit": <full SHA>, "patch_id": <git patch id>|null, "epoch_id", "goal_id", "goal_version": int|null, "model": string|null, "at" } ] }`
+→ 200 `{ "accepted": n, "duplicates": n, "refused": [commit] }`. One stamp per session and commit; a repeat changes nothing.
+Any other field in a stamp → 400, and nothing in the batch is stored. `refused` names the commits whose epoch is not this
+session's, whose goal is not that epoch's, whose `at` is before the epoch, at a time the session was not shared, from when its
+person became a viewer or more than 5 minutes in the future, or past 5,000 for one session.
+A commit belongs to the period its turn started in, so `at` may be after that period ended if another period of the session was open then.
+A `goal_version` below the epoch's `goal_version_at_start`, or above both it and the latest version this session has a
+receipt for, is stored as null. The CLI sends stamps only for commits made after the person accepted the notice about them
+on that machine for that workspace; the server can't check that, and treats every stamp alike. `patch_id` is stored only as an HMAC under a key for the workspace.
+A stopped session → `409 sharing_stopped`. A database below schema 41 → `409 stamps_unavailable`; the CLI keeps the stamps
+and asks again after an hour. Another device's session → 404.
+
+`GET /api/v2/workspaces/:ws/stamps?commit=<full SHA>` or `?patch_id=<git patch id>` (cookie or Bearer; exactly one)
+→ 200 `{ "stamps": [ { "goal": { "id", "title" }, "goal_version": int|null, "version_current_at": iso|null, "model"|null, "harness"|null, "evidence_class": "agent_reported" } ] }`,
+newest first: every stamp on a goal the caller can read. `model` and `harness` are null for a reader who can't see the
+goal's activity detail. It names no person, session or commit time. Nothing readable → the same 404 as an unknown commit.
 
 `POST /api/v2/workspaces/:ws/sessions/:session_key/usage` (Bearer): idempotent batch, ≤500 rows, ≤256 KB
 → req `{ "rows": [ UsageRow ] }`
@@ -154,8 +172,8 @@ and the key is kept 13 months), 404 to anyone else.
 ## Directives
 Only structured content reaches agents: ratified goal fields, enumerated states and Align's typed requests (REQ-001).
 Never alignment notes or counters; the only person-written text is a request's quoted `note` and a hold's `reason`.
-`Directive = { "id": "dir_...", "seq": <int>, "ws", "kind": "goal_version"|"binding_changed"|"binding_suspended"|"stop"|"resume"|"request"|"hold"|"release", "session_keys": [string], "goal": Goal|null, "binding": { "goal_id", "effective": "next_root_turn"|"cancel_pending", "cause": "alignment:<al_id>"|"goal_closed:<al_id>"|"manual" } | null, "created_at" }`,
-plus `request` on kind `request` and `hold` on kinds `hold` and `release` (absent on the other kinds).
+`Directive = { "id": "dir_...", "seq": <int>, "ws", "kind": "goal_version"|"binding_changed"|"binding_suspended"|"stop"|"resume"|"request"|"hold"|"release"|"answer", "session_keys": [string], "goal": Goal|null, "binding": { "goal_id", "effective": "next_root_turn"|"cancel_pending", "cause": "alignment:<al_id>"|"goal_closed:<al_id>"|"manual" } | null, "created_at" }`,
+plus `request` on kind `request`, `hold` on kinds `hold` and `release` and `answer` on kind `answer` (absent on the other kinds).
 - `goal_version`: a goal bound/governing for these sessions got a new version or status. Its `goal` snapshot carries
   that version's `limits` (a snapshot stored before limits existed reads `[]`); limit text reaches agents only this way.
   `goal.depends_on` in every directive lists only the goals the device's person can read now, as in the goals feed.
@@ -182,6 +200,10 @@ plus `request` on kind `request` and `hold` on kinds `hold` and `release` (absen
   string|null, "at" }`: block every tool of sessions on that goal until a `release`. Acknowledge with `received`, then
   `enforced`. A session that binds to a held goal later gets its own `hold` directive.
 - `release`: `"hold": { "goal": { "id", "title"|null }, "released_by": { "id", "name" }, "at" }`: lift that goal's hold.
+- `answer` (`goal` and `binding` null): `"answer": { "question_id": "aq_...", "action": "continue"|"defer"|"dismiss",
+  "goal": { "id", "version" }, "limit_id", "by": { "id", "name" }, "at" }`: the goal's owner answered this session's
+  question (below). Acknowledge with `received`, then `applied` once it is in the agent's context. A Steer or Switch
+  goal answer is a `request` instead, whose `request.in_answer_to` is the question's id on the asking device only.
 
 `GET /api/v2/directives?cursor=<seq>` (Bearer) → `{ "directives": [Directive], "next_cursor": "<seq>", "workspaces": [ "<ws id>" ], "ended_sessions": [ { "ws", "session_key", "ended_reason": null | "member_removed", "stopped_at" } ] }` (≤100, this device's sessions only; `workspaces`: the ids, sorted, of the workspaces this device reaches now, so it re-reads `/me` when they changed; `ended_sessions`: this device's sessions in those workspaces whose share ended in the last 30 days, newest first, at most 200, so a share stopped on the web ends on the device at its next pass, not at the session's next usage upload).
 The directive response also carries additive `budget_stamps: [{ws, team, month, stamp}]` for this UTC month's
@@ -203,6 +225,25 @@ Requests and holds are sent from the web (cookie): `GET`/`POST /api/v2/workspace
 (`{ type, note?, session_keys?, target_goal_id? }`), `DELETE .../requests/:id`, `GET`/`PUT`/`DELETE
 .../goals/:goal/hold` (`{ reason? }`, recent sign-in) and `GET /api/v2/workspaces/:ws/holds`; see `lib/v2/requests.ts`.
 
+## Agent questions to goal owners (LIM-2505, proposed)
+Needs schema 43. Off unless a workspace owner turns it on (`PATCH /api/v2/workspaces/:ws { "agent_questions": bool }`,
+cookie, owners; read back as `agent_questions`) and the machine's owner runs `align config questions on`. The goals feed
+carries the workspace's switch as `"questions": "on"|"off"`. Rules and reasons: `specs/align/directives.md`.
+`POST /api/v2/workspaces/:ws/sessions/:key/questions` (Bearer, ≤1 KB) with exactly `{ "id": "aq_<24 base32>",
+"epoch_id", "goal_id", "goal_version", "limit_id", "limit_type", "evidence": "tool"|"git"|"file"|"model"|"example"|"wording",
+"reason": "crossed"|"after_answer", "stretch": { "first_at", "last_at", "turns": 1..99, "findings": 1..99, "files": 0..99|null } }`
+→ 201 `{ "question": { "id", "state", "created_at", "expires_at" } }`, 200 for an identical repeat. Any other key is 400:
+no text, path, file name or digest is accepted. 400 `bad_request` / `unknown_limit` / `below_bar` / `clock_skew` (with
+`server_time`); 409 `questions_off` / `sharing_stopped` / `not_bound` / `goal_closed` / `own_goal` / `limit_changed_in_epoch` /
+`question_conflict` / `question_open` / `question_suppressed` (with `retry_after` when it ends); 429 `question_budget`
+(3 per asker and goal in 7 days) or `rate_limited` (6 an hour, 20 a day per device), with `retry_after` in seconds.
+`POST …/sessions/:key/questions/:id/withdraw` (Bearer, empty body) → the same shape; 409 `question_closed`.
+`GET /api/v2/workspaces/:ws/questions` → `{ "questions": [ QuestionView ] }` and `GET …/questions/:id` → `{ "question" }`
+(cookie): only the goal's owner and the person whose session asked; anyone else gets 404, and nothing in the list.
+`POST …/questions/:id/answer` (cookie; the goal's owner, not a viewer) `{ "action": "continue"|"steer"|"switch_goal"|"defer"|"dismiss",
+"note"? (≤280, Steer and Switch goal), "target_goal_id"? (Switch goal) }` → `{ "question", "request_id" }`; 403
+`not_goal_owner` / `read_only`; 409 `question_closed` / `already_deferred`, or the request path's own refusal.
+
 ## Activity (v2.2)
 In-flight work signals for agents toward related goals. Deterministic metadata from the user's own hooks, never model
 output, prompts, tool output or file contents.
@@ -210,16 +251,16 @@ output, prompts, tool output or file contents.
 "at", "repo_id": hex, "path_hash": hex|null, "path": repo-relative string|null, "text": string|null } ] }` →
 `{ "accepted", "refused": [ { "index", "reason": "clock_skew"|"too_old"|"not_shared"|"work_signals_off" } ], "server_time" }`.
 At most 200 items and 128 KB. Items for sessions this device didn't share, sessions not in `shared`, more than 5 minutes
-ahead or older than 24 h are skipped and listed in `refused`. `path` and `text` are sent only when the user turned on work signals (`align share ... --signals`);
-otherwise only `path_hash` goes up. The server also requires consent recorded by the sharing device and permission from
-the workspace. Current clients include the protocol version with named fields. A device paired before the schema 32 migration can send its opted-in names using the earlier request
-shape (without `work_signals_version`) until an explicit session choice is recorded. The workspace ban still applies.
-Other legacy requests with names receive an update message in the refusal reason. `repo_id` = sha256(ws + "\0repo\0" + normalized git remote) so clones on different
+ahead or older than 24 h are skipped and listed in `refused`. `path` and `text` are stored only when the capability is
+released, the workspace allows it, the session's own person turned file names on in the browser, and the request
+carries a grant for exactly this body ("Transfer grants" below). A named batch holds one session and one epoch.
+Otherwise only `path_hash` goes up: a named item without permission is listed as `work_signals_off`, and one from a
+client that sends no `work_signals_version` is listed with a message to update. `repo_id` = sha256(ws + "\0repo\0" + normalized git remote) so clones on different
 machines match; `path_hash` = sha256(repo_id + "\0" + repo-relative path). Absolute and `..` paths are refused.
 Kept 24 hours, or one hour for a claim. With version 2, a named item names the epoch in effect when it
 was recorded. The server checks it against the recorded time. Earlier requests resolve an epoch by recorded time.
-When the epoch cannot be established, only otherwise eligible metadata is accepted. The agent retries edits,
-claims and commits without names after a refusal of work signals.
+When the epoch cannot be established, only otherwise eligible metadata is accepted. The agent sends edits, claims and
+commits again without names after a refusal of work signals or of the grant.
 `GET /api/v2/workspaces/:ws/activity?after=<seq>` (Bearer) → `{ "cursor", "items": [ { "seq", "session_key", "harness",
 "user": { "id", "name" }, "mine", "goal_id", "repo_id", "kind", "path_hash", "path", "text", "at", "expires_at" } ] }`,
 oldest first, at most 500, only items on goals the caller can read (an unbound session's items only to its own user).
@@ -228,57 +269,92 @@ The agent uploads and fetches inside the normal hook-started sync pass; hooks re
 ## Session sharing choices
 
 The authority for tier contents is [Nothing private leaves the machine](../../specs/align/local-agent.md#requirement-nothing-private-leaves-the-machine).
+
+**The release switch** ([Released only when switched on](../../specs/align/transfer-authorization.md#requirement-released-only-when-switched-on)).
+Everything in this section above metadata is off unless the server setting `ALIGN_TRANSFER_CAPABILITIES` lists its
+capability: `activity_names` (tier 1), `finding` (tier 2), `suggestion` and `model_check` (tier 3), `excerpt` (tier 4).
+The default is empty, and a hosted server refuses to start with it set. While a capability is off:
+
+- a request that would store content, turn sharing on in the browser, get a grant or open a direct send gets 403
+  `capability_not_released`. That covers `POST .../grants`, every `phase=dispatch` request, `POST .../analysis` and
+  `POST .../excerpts` (refused before the body is read), hosted or local alike;
+- a status read answers `enabled: false`, as it does under an owner's block;
+- a named activity item is refused in `refused` with `work_signals_off`, and the same item as hashes only is accepted;
+- names stored earlier are read as null, and the server clears them at its next start or daily run;
+- turning any choice off, deleting findings, revoking an excerpt, stopping a share and all metadata work as before.
+
+**A person turns sharing on, in the browser.** A device token that asks to turn any choice on gets 403
+`consent_requires_person`. Each request below is a cookie request from the device's or session's own person, and
+turning on needs a sign-in from the last 15 minutes (403 `reauth_required`). Turning off needs neither.
+
+- `PUT /api/v2/devices/:id/data-sharing` (cookie) `{choice: "results"|"excerpts", enabled}` for one of the person's own
+  devices → the choices as `GET /api/v2/devices/self/data-sharing` returns them. Another person's device → 404.
+- `PUT /api/v2/workspaces/:ws/sessions/:key/work-signals` (cookie or Bearer) `{enabled}` for one session's file names
+  and labels. The returned `enabled` is false when the workspace prohibits a new opt-in. A Bearer request can only turn
+  it off. It is off again when the session stops, when its person is made a viewer or leaves the workspace, and whenever
+  the session is shared again. Leaving a workspace also turns findings and excerpts off for each of the person's devices
+  that had it, in every workspace, because those are chosen for a device.
+- `GET /api/v2/devices/self/data-sharing` (Bearer) → `{results: {available, enabled, enabled_since}, excerpts:
+  {available, enabled, revision}}`: what the person chose for this device. `available` is false while the capability is off.
+- `PUT /api/v2/devices/self/data-sharing` (Bearer) turns off: `{enabled: false}` for findings, `{tier: 4, enabled:
+  false, revision}` for excerpts. The server applies only a greater revision and returns its current
+  `{enabled, revision}`, so a device whose local store was reset sends the next one.
+
+**Transfer grants.** A write above metadata to Align carries a grant for exactly that write.
+`POST /api/v2/workspaces/:ws/grants` (Bearer) `{capability: "activity_names"|"finding"|"excerpt", session_key,
+epoch_id (not for an excerpt), recipient?: "align", digest}` → 201 `{grant_id, expires_in_ms: 60000}`. `digest` is the
+SHA-256, in lowercase hex, of the RFC 8785 canonical JSON of the body the device will send. Errors: 403
+`capability_not_released`, `consent_required` (the person has not turned it on, or the workspace blocks it),
+`author_decision_required` (`model_check` and `suggestion`), 404 for a session or epoch that is not this device's to
+share, 429 `rate_limited` past 60 a minute for one device in one workspace.
+
+The write sends the id as `Align-Grant`. The server uses the grant up in the transaction that stores the content. When it
+can't, nothing is stored and the answer is 409 `grant_missing`, `grant_mismatch` (another device, session, epoch,
+capability or body), `grant_expired`, `grant_used` or `grant_void`. An identical retry under a used grant gets the first
+answer, except for a finding deleted since, which gets 410 `finding_gone`. A change to a sharing choice, a block, a role, a membership, a team, a goal's readers, a session's state or a
+device's pairing voids unused grants in its own transaction. The change never waits for a send.
+
 `GET /api/v2/workspaces/:ws/data-sharing` returns `{blocked: [tier], model_check_blocked, decision_service: {url, revision} | null}`
 for a workspace the caller can access. Hosted mode omits a retained address that it would refuse on a new save.
 A goal suggestion dispatch read uses `?for=model-suggestion&phase=dispatch&recipient=<provider>` and requires
-permission to share sessions and a current device grant. It returns `{enabled, send_for_ms?, revision?, goals?,
-decision_service?}`. The goals in a grant contain only ids and titles and come from the authorization transaction.
-A workspace owner can `PATCH` with `{tier, blocked}` for tiers 1 through 4, `{model_check_blocked}` for
-the independent model check block, or `{decision_service_url: string | null}` to set or clear the shared service.
-Each address change expires consent to its earlier revision. The audit action records a service change without the address. Migration 33 adds the decision service setting.
-Migration 34 adds independent model check blocks, send windows and excerpt sharing.
-The sharing device records tier 1 with `PUT /api/v2/workspaces/:ws/sessions/:key/work-signals` and
-`{enabled: true|false}`. The returned `enabled` is false if the workspace prohibits a new opt-in.
-`?phase=dispatch&epoch=<id>` on an enabled request issues a short window and lists the requested epochs
-whose goals the sender can read. The epoch parameter can be repeated.
+permission to share sessions and a current device grant. `recipient` is `typesafe`, `openai`, `google` or `workspace`;
+any other value gets 400. The read answers 403 `author_decision_required` until its author can decide in the browser,
+so no goal title and no permission is given.
+A workspace owner can `PATCH` (with a sign-in from the last 15 minutes) `{tier, blocked}` for tiers 1 through 4,
+`{model_check_blocked}` for the independent model check block, or `{decision_service_url: string | null}` to set or
+clear the shared service. The answer adds `voided_sends` and `voided_until`: how many direct sends to a model were
+still open, and when the last of them would have ended. Their answers are discarded.
+Each address change expires consent to its earlier revision. The audit action records a service change without the address.
 
-In Mode L, `PUT /api/v2/devices/self/data-sharing` with `{enabled: true|false}` sets proposed tier 2 consent for the
-calling device. Hosted Align refuses opt-ins and uploads with 403 `results_unavailable`.
 `GET /api/v2/workspaces/:ws/sessions/:key/analysis?status=1` returns `{available, enabled, enabled_since}`.
-`available` is false in hosted mode. `enabled` also checks the device grant, current workspace role, session state,
-device consent and workspace ban. `enabled_since` is the start of the current consent period when enabled, or null.
-A dispatch request adds `epoch=<id>&phase=dispatch`. That epoch must be readable and the response adds
-`send_for_ms` and `revision`. To use an upload acknowledgement, the client rechecks the same epoch with
-`phase=answer&revision=<grant revision>`. Without the query, the response includes the device's own readable
-findings in local mode.
+`available` is false in hosted mode and while `finding` is not released. `enabled` also checks the device grant, current
+workspace role, session state, the person's choice and the workspace ban. `enabled_since` is the start of the current
+consent period when enabled, or null. Without the query, the response includes the device's own readable findings in
+local mode. An older client's `phase=dispatch` gets 403 `capability_not_released` while `finding` is not released,
+hosted or local, and otherwise the same status with no send window: a finding goes up under a grant.
 
 `POST` accepts exactly `id`, `epoch_id`, `goal_version`, `limit_id`, `evidence`, `digest` and `turn_started_at`.
 The id and keyed digest are 32 lowercase hex characters. Evidence is one of `wording`, `example`, `tool`, `file`,
 `git` or `model`. The reported turn start is an ISO timestamp with milliseconds in UTC, later than the server's current
-consent time. A matching retry is acknowledged while the finding is available. Findings expire 30 days from
+consent time. A matching retry is acknowledged while the finding is available, with or without a grant. Findings expire 30 days from
 the turn start. Deleted and expired findings return 410 `finding_gone` on replay.
 `DELETE ?before=<turn cutoff>` removes the sharing device's findings at or before that time and returns 204.
 The same cutoff can be retried without affecting later turns. It also returns 204 when the sharer's authorized
 request reaches a marker for deleted session history. Other requests outside the device's scope receive 404.
 This API accepts only the finding fields above.
 
-`POST /api/v2/workspaces/:ws/sessions/:key/model-check?phase=dispatch&epoch=<id>` grants a short dispatch window
-(`{enabled, send_for_ms?, revision?, decision_service?}`) to the sharing device when the epoch's goal is still readable.
-Both decisions go directly from the device to its selected recipient. The device measures each dispatch window from
-before its authorization request and starts at most one request within 750 ms. Before using an answer it calls
-the same endpoint with `phase=answer&revision=<grant revision>` and the same recipient or epoch. A saved block or
-relevant authorization change invalidates earlier answers. Blocks and permission changes wait for applicable dispatch
-windows before they are saved. Requests without a phase receive no dispatch grant. Schema 35 starts with no usable
-grants from older clients.
+`POST /api/v2/workspaces/:ws/sessions/:key/model-check?phase=dispatch&epoch=<id>` is refused the same way, 403
+`author_decision_required` to the sharing device. No request opens a send to a model today, so none is made. Once an
+author can decide, both sends go directly from the device to its selected recipient. Before using an answer the device
+calls the same endpoint once with `phase=answer&revision=<permission>` and the same recipient or epoch, within a minute,
+and uses the answer only if that returns `enabled: true`.
+A saved block or relevant authorization change voids the revision at once, so the answer is discarded. Requests without
+a phase receive no dispatch grant.
 
-`PUT /api/v2/devices/self/data-sharing` with `{tier: 4, enabled: true|false, revision}` sets proposed
-excerpt consent on the device. The device increments its revision before each command. The server applies only
-a greater revision and returns its current `{enabled, revision}`. At `/api/v2/workspaces/:ws/sessions/:key/excerpts` the sharing device gets `{enabled, readers}`
-and the confirmed upload obtains a short window using `GET ?phase=dispatch`. A successful grant adds
-`send_for_ms` and a dispatch revision to the response. The device starts the upload within that window
-and checks the revision with `phase=answer` before using the acknowledgement. It can POST exactly
+At `/api/v2/workspaces/:ws/sessions/:key/excerpts` the sharing device gets `{enabled, readers}`.
+It can POST exactly
 `{id, text, purpose, readers, hours}`, with the current consent revision in a quoted
-`If-Match` header. Reader ids name current members. The id is
+`If-Match` header and its grant in `Align-Grant`. Reader ids name current members. The id is
 `ex_` followed by 32 lowercase hex characters. Repeating the same share id and details returns its original expiry.
 Expired or revoked shares cannot be reopened with the same id, even after their audit history expires.
 
@@ -320,7 +396,7 @@ unchanged; same team and text on an open or accepted ask with another date → a
 `GET /api/v2/workspaces/:ws/goals/:goal/activity` (cookie; readers of the goal) → `{ "window_days": 14, "sessions",
 "active_now", "by_harness": { "claude-code", "codex", "antigravity", "cursor", "gemini-cli", "opencode" }, "last_activity_at": string|null, "evidence_class":
 "agent_reported"|"not_observed", "detail": { "files":
-[repo-relative path] (top 4), "files_hidden", "mine": [ { "session_key", "harness", "state", "last_activity_at" } ] } |
+[repo-relative path] (top 4), "files_hidden", "file_count" (every file, named or not), "mine": [ { "session_key", "harness", "state", "last_activity_at" } ] } |
 null }`. Counts come from bindings (epochs bound to or governed by the goal overlapping the last 14 days), usage times
 and work signals; never prompts, replies, task labels, commit subjects, tokens or cost. `detail` only for the goal's
 owner, its team and workspace owners. `evidence_class` (LIM-2455 §E2) is `agent_reported` when there is any session or
@@ -552,7 +628,7 @@ rejection_reason, decided_at }) } | null, asks: { waiting_on_me } | null, alignm
 the server couldn't read is `null`; see `lib/v2/home.ts`),
 the workspace's live stream (`GET .../stream`, cookie only, members and viewers, Server-Sent Events: `hello` on connect
 `{ presence, views, resync }`, then `change` `{ views, presence }` when one of the reader's own views moves after a write
-(`views` from `home`, `changes`, `goals`, `sessions`, `alignments`, `presence`; never content: the page reads them again),
+(`views` from `home`, `changes`, `goals`, `sessions`, `alignments`, `asks`, `questions`, `presence`; never content: the page reads them again),
 `gone` `{ status }` when the reader is signed out or no longer a member (the stream ends); every `hello` and `change` has
 an id, an opaque random token of this reader's stream (never a counter), and a reconnect with `Last-Event-ID` (or
 `?last_event_id=`) gets in `hello` the views that moved since, or `resync: true` when that id is unknown; a keep-alive

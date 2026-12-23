@@ -338,7 +338,7 @@ describe("cycle 7, section 5: works, but would confuse a developer", () => {
     start(t, sid, "startup", cwd);
     assert.match(prompt(t, sid, "::align share Cut hook", cwd).reason, new RegExp(`Goal: Cut hook latency; counts from session start\\. ${HELD.replace(/[.()]/g, "\\$&")}`));
     prompt(t, sid, "::align share Cut hook", cwd);
-    assert.equal(prompt(t, sid, "::align share Cut hook confirm", cwd).reason, `Align: sharing requested toward "Cut hook latency". The next sync asks the Align server for it (within a few seconds); once it is shared, your next prompt carries the goal. ${HELD}`);
+    assert.equal(prompt(t, sid, "::align share Cut hook confirm", cwd).reason.split("\n\n")[0], `Align: sharing requested toward "Cut hook latency". The next sync asks the Align server for it (within a few seconds); once it is shared, your next prompt carries the goal. ${HELD}`);
     const sid2 = newSid();
     const cwd2 = path.join(t.root, "held-dir");
     fs.mkdirSync(cwd2, { recursive: true });

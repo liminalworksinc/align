@@ -1,7 +1,8 @@
 "use client";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { DataTable, EmptyState, EvidenceSummary, hasEvidence, NeedAction, Segmented, sendChoice, StatusPill, type Column, type SendResult } from "../ds";
+import { DataTable, EmptyState, EvidenceSummary, FreshTag, hasEvidence, NeedAction, Segmented, sendChoice, StatusPill, type Column, type SendResult } from "../ds";
+import { freshSentence, useFresh } from "../fresh";
 import { useApi } from "../kit";
 import type { ChangeRequest } from "../types";
 import { needForChangeRequest } from "../home/needs";
@@ -34,6 +35,7 @@ export function Desk({
   onOpen,
   selectedId = null,
   reloadToken = 0,
+  liveToken = 0,
   empty,
 }: {
   ws: string;
@@ -43,6 +45,9 @@ export function Desk({
   selectedId?: string | null;
   /** Change it to read the requests again (after a decision made elsewhere on the page). */
   reloadToken?: number;
+  /** Change it together with `reloadToken` when the read is for a move on the workspace's live stream: what that read
+   *  adds or changes is marked for a moment, and the rows on screen stay until the filter or the search changes. */
+  liveToken?: number;
   /** What to show when this person can read no change request at all. */
   empty?: ReactNode;
 }) {
@@ -71,14 +76,49 @@ export function Desk({
   }, [rows]);
   // Until the person picks a filter: their own queue when anything waits on them, else everything.
   const f: Filter = filter ?? (counts.on_me ? "on_me" : "all");
+  // Live (LIM-2516): what a live re-read adds or changes is marked for a moment, and said once to a screen reader.
+  // Every row on screen when that read was asked for stays in view, in its new state, until the person changes the
+  // filter or the search, so a request someone else just decided never slides out from under a pointer. The filter is
+  // held where it was too: left to its default it would jump to "Waiting on me" the moment a first request arrived.
+  const fresh = useFresh(feed.data ? rows : undefined, (r) => r.id, (r) => `${r.state}|${r.launch ?? ""}|${r.revision}|${r.behind}|${r.evidence_count}|${phaseOf(r)}`);
+  const [keep, setKeep] = useState<ReadonlySet<string>>(new Set());
+  const onScreen = useRef<{ ids: string[]; f: Filter }>({ ids: [], f });
+  const { arm } = fresh;
+  useEffect(() => {
+    // Not after this person's own action (arm says no): then the row leaves its filter as it always has.
+    if (!liveToken || !arm()) return;
+    const { ids, f: held } = onScreen.current;
+    const t = setTimeout(() => {
+      setKeep((k) => new Set([...k, ...ids]));
+      setFilter((cur) => cur ?? held);
+    }, 0);
+    return () => clearTimeout(t);
+  }, [liveToken, arm]);
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase();
     return rows.filter((r) => {
+      if (keep.has(r.id)) return true;
       if (f !== "all" && phaseOf(r) !== f) return false;
       if (!needle) return true;
       return [r.goal.title, r.requester.name, r.reason, ...r.approvers.map((p) => p.name), crStatus(r).label].join(" ").toLowerCase().includes(needle);
     });
-  }, [rows, f, q]);
+  }, [rows, f, q, keep]);
+  useEffect(() => {
+    onScreen.current = { ids: shown.map((r) => r.id), f };
+  }, [shown, f]);
+  // One sentence per live re-read. A new request that waits on this person is said as that; the rest by count.
+  const freshSaid = useMemo(() => {
+    if (!fresh.said) return "";
+    const onMe = (id: string) => rows.some((r) => r.id === id && phaseOf(r) === "on_me");
+    const mine = new Map([...fresh.said.marks].filter(([id, v]) => v === "new" && onMe(id)));
+    const rest = new Map([...fresh.said.marks].filter(([id]) => !mine.has(id)));
+    return [
+      freshSentence(mine, (n) => `${n} new ${n === 1 ? "decision waits" : "decisions wait"} on you.`, () => ""),
+      freshSentence(rest, (n) => `${n} new ${n === 1 ? "request" : "requests"}.`, (n) => `${n} ${n === 1 ? "request" : "requests"} changed just now.`),
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }, [fresh.said, rows]);
 
   const columns: Column<ChangeRequest>[] = [
     {
@@ -88,7 +128,10 @@ export function Desk({
       sortValue: (r) => r.goal.title.toLowerCase(),
       render: (r) => (
         <span className="flex min-w-0 flex-col gap-0.5" data-row={r.id}>
-          <span className="text-[14px] font-medium text-(--text-1)">{r.goal.title}</span>
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span className="text-[14px] font-medium text-(--text-1)">{r.goal.title}</span>
+            {fresh.marks.has(r.id) && <FreshTag fresh={fresh.marks.get(r.id)!} />}
+          </span>
           <span className="text-[12px] font-normal text-(--text-3)">
             {oneLine(r)} · {r.requester.id === me ? (r.can.approve ? "your request, on your own goal" : "your request") : `${r.requester.name}'s request`}
           </span>
@@ -201,6 +244,10 @@ export function Desk({
 
   return (
     <div data-desk className="flex min-w-0 flex-col gap-3">
+      {/* Keyed by the re-read, so two re-reads that say the same words are both announced. */}
+      <p className="sr-only" aria-live="polite" data-desk-fresh>
+        {fresh.said && freshSaid && <span key={fresh.said.id}>{freshSaid}</span>}
+      </p>
       <p className="text-[14px] text-(--text-2)" data-desk-summary>
         {loading
           ? "Reading the change requests…"
@@ -221,13 +268,26 @@ export function Desk({
       {!!rows.length && (
         <>
           <div className="flex flex-wrap items-end gap-3">
-            <Segmented label="Show" hideLabel size="s" options={filters} value={f} onChange={setFilter} />
+            <Segmented
+              label="Show"
+              hideLabel
+              size="s"
+              options={filters}
+              value={f}
+              onChange={(v) => {
+                setFilter(v);
+                setKeep(new Set());
+              }}
+            />
             <label className="ml-auto flex min-w-[220px] flex-1 flex-col gap-1 sm:max-w-[320px]">
               <span className="sr-only">Search change requests</span>
               <input
                 type="search"
                 value={q}
-                onChange={(e) => setQ(e.target.value)}
+                onChange={(e) => {
+                  setQ(e.target.value);
+                  setKeep(new Set());
+                }}
                 placeholder="Search goal, person, reason"
                 className="min-h-[36px] rounded-(--radius-s) border border-(--edge) bg-(--bg-inset) px-3 text-[14px] text-(--text-1) placeholder:text-(--text-3) max-sm:min-h-[44px]"
               />

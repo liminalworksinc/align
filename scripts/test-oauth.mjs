@@ -1169,18 +1169,24 @@ async function local(env) {
       headers: { authorization: `Bearer ${DS.access}` },
       body: { enabled: true },
     });
+    check("a device token cannot turn file names on for a person: 403 consent_requires_person", sConsent.status === 403 && sConsent.json?.error === "consent_requires_person", `${sConsent.status} ${sConsent.text}`);
     const sAct = await req("POST", `/api/v2/workspaces/${A}/activity`, {
       headers: { authorization: `Bearer ${DS.access}` },
       body: {
         items: [
-          { session_key: SKS, kind: "edit", at: nowAt, repo_id: "a".repeat(32), path_hash: "b".repeat(32), path: "api/auth.py" },
-          { session_key: SKS, kind: "commit", at: nowAt, repo_id: "a".repeat(32), text: COMMIT_CANARY },
-          { session_key: SKS, kind: "claim", at: nowAt, repo_id: "a".repeat(32), path_hash: "c".repeat(32), path: "api/keys.py", text: LABEL_CANARY },
+          { session_key: SKS, kind: "edit", at: nowAt, repo_id: "a".repeat(32), path_hash: "b".repeat(32) },
+          { session_key: SKS, kind: "commit", at: nowAt, repo_id: "a".repeat(32) },
+          { session_key: SKS, kind: "claim", at: nowAt, repo_id: "a".repeat(32), path_hash: "c".repeat(32) },
           { session_key: SKS, kind: "edit", at: nowAt, repo_id: "a".repeat(32), path_hash: "d".repeat(32) },
         ],
       },
     });
-    check("setup: a Security session shared, bound to Security's workspace-visible goal, with work signals", sShare.status === 200 && sBind.status === 200 && sConsent.json?.enabled === true && sAct.status === 200 && sAct.json?.accepted === 4, `${sShare.status} ${sBind.status} ${sConsent.status} ${sAct.text}`);
+    // Names a server still holds (a person released them, or an older server took them): the rows are written directly.
+    const PATH_CANARY = "api/auth.py", CLAIM_CANARY = "api/keys.py";
+    const named = withDb((d) => [["edit", "b", PATH_CANARY, null], ["commit", null, null, COMMIT_CANARY], ["claim", "c", CLAIM_CANARY, LABEL_CANARY]]
+      .reduce((n, [kind, hash, file, text]) => n + Number(d.prepare("UPDATE v2_activity SET path = ?, text = ? WHERE session_key = ? AND kind = ? AND path_hash IS ?")
+        .run(file, text, SKS, kind, hash && hash.repeat(32)).changes), 0));
+    check("setup: a Security session shared, bound to Security's workspace-visible goal, with stored names", sShare.status === 200 && sBind.status === 200 && named === 3 && sAct.status === 200 && sAct.json?.accepted === 4, `${sShare.status} ${sBind.status} ${sConsent.status} ${sAct.text}`);
     const act = (tok, args = {}) => tool(tok, "align_get_goal_activity", args);
     const [actU4, actSec, actOwner, actNot, actAllOwner] = await Promise.all([act(tU4app, { goal_id: GSecW.id }), act(DS.access, { goal_id: GSecW.id }), act(app, { goal_id: GSecW.id }), act(DN.access, { goal_id: GSecW.id }), act(app)]);
     const actHidden = await act(tU4app, { goal_id: GSecT.id });
@@ -1197,12 +1203,12 @@ async function local(env) {
       JSON.stringify((actAllOwner.sc?.goals ?? []).map((g) => [g.sessions, g.last_activity_at, g.evidence_class])),
     );
     check(
-      "align_get_goal_activity: Security's lead and a workspace owner get the detail (the repo-relative paths as untrusted_text, the hash-only item counted); every reader gets the counts (1 session, 1 Claude Code)",
-      a0(actSec)?.detail?.files?.some((f) => JSON.stringify(f) === JSON.stringify(ut("api/auth.py"))) && a0(actSec).detail.files_hidden >= 1 && a0(actOwner)?.detail !== null && a0(actU4)?.sessions === 1 && a0(actU4).by_harness["claude-code"] === 1,
+      "align_get_goal_activity: Security's lead and a workspace owner get the detail with the number of files touched; every reader gets the counts (1 session, 1 Claude Code)",
+      a0(actSec)?.detail?.files === 3 && a0(actOwner)?.detail?.files === 3 && a0(actU4)?.sessions === 1 && a0(actU4).by_harness["claude-code"] === 1,
       JSON.stringify([a0(actSec), a0(actU4)]),
     );
     const actText = JSON.stringify([actU4, actSec, actOwner, actNot, actAllOwner].map((r) => [r.sc, r.text]));
-    check("align_get_goal_activity: no commit subject, task label or prompt in any output", !actText.includes(COMMIT_CANARY) && !actText.includes(LABEL_CANARY) && !actText.includes("a session"), "");
+    check("align_get_goal_activity: no file path, commit subject, task label or prompt in any output, though the server holds them", !actText.includes(PATH_CANARY) && !actText.includes(CLAIM_CANARY) && !actText.includes(COMMIT_CANARY) && !actText.includes(LABEL_CANARY) && !actText.includes("a session"), "");
 
     // -- the brief --
     const BRIEF_REASON = `REASON-CANARY-${randomBytes(4).toString("hex")}`;

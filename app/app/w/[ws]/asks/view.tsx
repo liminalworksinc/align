@@ -1,10 +1,12 @@
 "use client";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useLiveReload } from "../../../_ui/live";
 import { api, ApiError, Btn, Err, Field, Input, Loading, Note, Pill, Select, sentence, Shell, TextArea, useAction, useApi } from "../../../_ui/kit";
 import { Panel } from "../../../_ui/ds";
 import { NoticeBox, useNotice } from "../../../_ui/notice";
+import { AgentQuestionsSetting, AgentsAsking } from "./questions";
 import type { Me } from "../../../_ui/server";
 import type { Goal, WsDetail } from "../../../_ui/types";
 import { isBlankText } from "@/lib/v2/text-core.mts";
@@ -36,6 +38,8 @@ interface Ask {
 // LIM-2472 (stream R): a disclosure is a full-height row on a phone, with a visible focus ring from the global style.
 const SUMMARY = "cursor-pointer py-1 font-medium text-(--text-1) max-sm:flex max-sm:min-h-[44px] max-sm:items-center";
 const TONE: Record<AskState, "amber" | "violet" | "green" | "neutral"> = { open: "amber", accepted: "violet", done: "green", declined: "neutral", withdrawn: "neutral" };
+/** Where the tab lists an ask: waiting on this person, else asked of a team of theirs, else recorded by them, else others. */
+type Section = "waiting" | "teams" | "mine" | "others";
 const today = () => new Date().toISOString().slice(0, 10);
 
 /** "<meeting>, <date> · came up again N times, last on <date> (<source>)". */
@@ -46,14 +50,45 @@ function askSubline(a: Pick<Ask, "source" | "mentions">): string {
   return `${where} · came up again ${a.mentions.length === 1 ? "once" : `${a.mentions.length} times`}, last on ${last.date} (${last.source_title})`;
 }
 
-function MentionForm({ ws, a, onDone }: { ws: string; a: Ask; onDone: () => void }) {
-  const [date, setDate] = useState(today());
-  const [text, setText] = useState("");
-  const [where, setWhere] = useState("");
+/** A "Came up again" note with words in it, per ask, held outside the card (LIM-2516): a card that mounts again still has
+ *  the words typed so far in its form. Closing the form, saving it or emptying it forgets them. */
+const mentionDrafts = new Map<string, { date: string; text: string; where: string }>();
+
+/** The ask whose form was just closed: its card takes the keyboard, also when closing the form moved it to another
+ *  section and so mounted it again. */
+let focusAsk: string | null = null;
+
+/** Why a note can't be added to this ask any more (someone decided it, or this person may no longer write here). */
+function closedReason(a: Ask, me: string): string {
+  const what = a.state === "done" ? "marked done" : a.state;
+  if (a.state === "open" || a.state === "accepted") return "You can no longer add to this ask";
+  return a.decided_by ? `This ask was ${what} by ${said(a.decided_by, me)}` : `This ask was ${what}`;
+}
+
+/** `closed`: why the ask takes no more notes, when that happened under the open form. What was typed stays in its
+ *  fields, to copy (or to save if the ask is reopened); Save is off, and the person closes the form themself. */
+function MentionForm({ ws, a, closed, onDone }: { ws: string; a: Ask; closed: string | null; onDone: (saved: boolean) => void }) {
+  const kept = mentionDrafts.get(a.id);
+  const [date, setDate] = useState(kept?.date ?? today());
+  const [text, setText] = useState(kept?.text ?? "");
+  const [where, setWhere] = useState(kept?.where ?? "");
+  useEffect(() => {
+    if (text || where) mentionDrafts.set(a.id, { date, text, where });
+    else mentionDrafts.delete(a.id);
+  }, [a.id, date, text, where]);
   const act = useAction();
+  const written = !isBlankText(text) || !isBlankText(where);
   return (
-    <div className="mt-3 rounded-(--radius-m) border border-(--edge) p-3">
+    <div className="mt-3 rounded-(--radius-m) border border-(--edge) p-3" data-mention-form={closed ? "closed" : "open"}>
       <p className="mb-2 text-[15px] text-(--text-2)">Record that this came up again.</p>
+      {/* Always here, so a screen reader hears the words when they arrive. */}
+      <div role="status">
+        {closed && (
+          <p className="mb-3 rounded-(--radius-s) border border-(--st-retry)/50 bg-(--st-retry-soft) px-3 py-2 text-[14px] text-(--text-1)">
+            {closed}, so Align won&apos;t record this note.{written ? " Your text stays here to copy." : ""}
+          </p>
+        )}
+      </div>
       <Field label="When">
         <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
       </Field>
@@ -63,9 +98,16 @@ function MentionForm({ ws, a, onDone }: { ws: string; a: Ask; onDone: () => void
       <Field label="Where (the meeting or document)">
         <Input value={where} maxLength={120} onChange={(e) => setWhere(e.target.value)} />
       </Field>
-      <Btn kind="secondary" disabled={act.busy || isBlankText(text) || isBlankText(where)} onClick={() => void act.run(() => api(`/api/v2/workspaces/${ws}/asks/${a.id}/mention`, { body: { date, text, source_title: where } }), onDone)}>
-        Save
-      </Btn>
+      <div className="flex flex-wrap gap-2">
+        <Btn kind="secondary" disabled={!!closed || act.busy || isBlankText(text) || isBlankText(where)} onClick={() => void act.run(() => api(`/api/v2/workspaces/${ws}/asks/${a.id}/mention`, { body: { date, text, source_title: where } }), () => onDone(true))}>
+          Save
+        </Btn>
+        {closed && (
+          <Btn kind="secondary" onClick={() => onDone(false)}>
+            {written ? "Discard this note" : "Close"}
+          </Btn>
+        )}
+      </div>
       <Err>{act.error}</Err>
     </div>
   );
@@ -74,10 +116,22 @@ function MentionForm({ ws, a, onDone }: { ws: string; a: Ask; onDone: () => void
 /** A person as the reader hears them: "you" for themself (c9 W3), never their own name. */
 const said = (p: Person, me: string) => (p.id === me ? "you" : p.name);
 
-function AskCard({ ws, a, me, onDone }: { ws: string; a: Ask; me: string; onDone: () => void }) {
+function AskCard({ ws, a, me, onWriting, onDone }: { ws: string; a: Ask; me: string; onWriting: (on: boolean) => void; onDone: () => void }) {
   const act = useAction();
-  const [mentioning, setMentioning] = useState(false);
-  // The card is keyed by its state, so a decision remounts it: the notice outlives that.
+  const card = useRef<HTMLDivElement>(null);
+  // Open again when the card mounts with a note half-written (the person left the tab and came back).
+  const [mentioning, setMentioningHere] = useState(() => mentionDrafts.has(a.id));
+  const setMentioning = (on: boolean) => {
+    if (!on) mentionDrafts.delete(a.id);
+    setMentioningHere(on);
+    onWriting(on);
+  };
+  useEffect(() => {
+    if (focusAsk !== a.id) return;
+    focusAsk = null;
+    card.current?.focus();
+  }, [a.id, mentioning]);
+  // A decision can move the card to another section, which mounts it again: the notice outlives that.
   const [notice, setNotice] = useNotice(`ask:${a.id}`);
   /** An action, refused like a decision on a change request (c9 W4): a 409 (the ask was decided meanwhile, in another
    *  tab) is the card's focused "Not recorded. <the server's words>", and the card reloads to show the ask as it is. */
@@ -93,7 +147,7 @@ function AskCard({ ws, a, me, onDone }: { ws: string; a: Ask; me: string; onDone
       onDone();
     });
   return (
-    <div className="ask-card mb-3 rounded-(--radius-m) border border-(--line) bg-(--bg-raised) p-4 last:mb-0" data-ask={a.id}>
+    <div ref={card} tabIndex={-1} className="ask-card mb-3 rounded-(--radius-m) border border-(--line) bg-(--bg-raised) p-4 last:mb-0" data-ask={a.id}>
       {notice && <NoticeBox notice={notice} />}
       <div className="mb-1 flex flex-wrap items-center gap-2">
         <span className="min-w-0 text-[15px] font-semibold text-(--text-1)">
@@ -145,7 +199,7 @@ function AskCard({ ws, a, me, onDone }: { ws: string; a: Ask; me: string; onDone
           </Btn>
         )}
         {a.can.mention && (
-          <Btn kind="secondary" disabled={act.busy} onClick={() => setMentioning((m) => !m)}>
+          <Btn kind="secondary" disabled={act.busy} expanded={mentioning} onClick={() => setMentioning(!mentioning)}>
             Came up again
           </Btn>
         )}
@@ -155,7 +209,19 @@ function AskCard({ ws, a, me, onDone }: { ws: string; a: Ask; me: string; onDone
           </Btn>
         )}
       </div>
-      {mentioning && <MentionForm ws={ws} a={a} onDone={onDone} />}
+      {mentioning && (
+        <MentionForm
+          ws={ws}
+          a={a}
+          closed={a.can.mention ? null : closedReason(a, me)}
+          onDone={(saved) => {
+            // The form goes, and the button pressed in it: the keyboard stays on this ask.
+            focusAsk = a.id;
+            setMentioning(false);
+            if (saved) onDone();
+          }}
+        />
+      )}
       <Err>{act.error}</Err>
     </div>
   );
@@ -265,7 +331,7 @@ function ImportAsks({ ws, teams, onDone }: { ws: string; teams: { id: string; na
           Teams here: {teams.map((t) => `${t.name} (team_id ${t.id})`).join(", ")}.
         </p>
       )}
-      <TextArea rows={6} value={json} onChange={(e) => setJson(e.target.value)} />
+      <TextArea rows={6} aria-label="Asks to import, as JSON" value={json} onChange={(e) => setJson(e.target.value)} />
       <div className="mt-2">
         <Btn kind="secondary" disabled={act.busy || !json.trim()} onClick={() => void run()}>
           Import
@@ -279,20 +345,38 @@ function ImportAsks({ ws, teams, onDone }: { ws: string; teams: { id: string; na
 
 export default function Asks({ me, ws }: { me: Me; ws: string }) {
   const d = useApi<{ asks: Ask[] }>(`/api/v2/workspaces/${ws}/asks`);
+  // Live (LIM-2516): the asks read again when the workspace's stream says this person's asks moved. The read keeps
+  // the cards on screen until it lands, and a card is keyed by its ask alone, so an ask that someone else decides or
+  // adds to changes in place under an open "Came up again" form instead of mounting again and emptying it.
+  useLiveReload(ws, ["asks"], d.reload);
   const w = useApi<WsDetail>(`/api/v2/workspaces/${ws}`);
   const goals = useApi<{ goals: Goal[] }>(`/api/v2/workspaces/${ws}/goals`);
   const role = w.data?.role;
   const myTeams = new Set((w.data?.teams ?? []).filter((t) => t.my_role).map((t) => t.id));
   const all = d.data?.asks ?? [];
-  const waiting = all.filter((a) => a.waiting_on_me);
-  const ofTeams = all.filter((a) => !a.waiting_on_me && myTeams.has(a.team.id));
-  const mine = all.filter((a) => !a.waiting_on_me && !myTeams.has(a.team.id) && a.requester.id === me.id);
-  const others = all.filter((a) => !a.waiting_on_me && !myTeams.has(a.team.id) && a.requester.id !== me.id);
+  // Someone else's decision can move an ask to another section. While its "Came up again" form is open it keeps the
+  // place it had, so the form, its text and the cursor stay where the person is typing (LIM-2516).
+  const [held, setHeld] = useState<ReadonlyMap<string, Section>>(new Map());
+  const sectionOf = (a: Ask): Section => held.get(a.id) ?? (a.waiting_on_me ? "waiting" : myTeams.has(a.team.id) ? "teams" : a.requester.id === me.id ? "mine" : "others");
+  const inSection = (s: Section) => all.filter((a) => sectionOf(a) === s);
+  const waiting = inSection("waiting");
+  const ofTeams = inSection("teams");
+  const mine = inSection("mine");
+  const others = inSection("others");
+  const hold = (a: Ask, on: boolean) => {
+    const at = sectionOf(a);
+    setHeld((h) => {
+      const next = new Map(h);
+      if (on) next.set(a.id, at);
+      else next.delete(a.id);
+      return next;
+    });
+  };
   const list = (asks: Ask[], empty: string) => (
     <>
       {asks.length === 0 && <p className="text-[15px] text-(--text-2)">{empty}</p>}
       {asks.map((a) => (
-        <AskCard key={`${a.id}:${a.state}:${a.mentions.length}`} ws={ws} a={a} me={me.id} onDone={d.reload} />
+        <AskCard key={a.id} ws={ws} a={a} me={me.id} onWriting={(on) => hold(a, on)} onDone={d.reload} />
       ))}
     </>
   );
@@ -300,6 +384,7 @@ export default function Asks({ me, ws }: { me: Me; ws: string }) {
     <Shell me={me} ws={ws} tab="Asks">
       <h1 className={`${PAGE_H1} mb-2`}>Asks</h1>
       <p className="mb-5 max-w-prose text-[15px] text-(--text-2)">What people asked of a team, from meetings or recorded by hand. An open ask is not an agreed goal until a lead of the team accepts it.</p>
+      <AgentsAsking ws={ws} me={me.id} goals={goals.data?.goals ?? []} />
       {d.loading && <Loading />}
       <Err>{d.error}</Err>
       {d.data && (
@@ -321,6 +406,7 @@ export default function Asks({ me, ws }: { me: Me; ws: string }) {
           <ImportAsks ws={ws} teams={w.data?.teams ?? []} onDone={d.reload} />
         </Panel>
       )}
+      {role === "owner" && w.data && <AgentQuestionsSetting ws={ws} on={w.data.workspace.agent_questions === true} onDone={w.reload} />}
     </Shell>
   );
 }

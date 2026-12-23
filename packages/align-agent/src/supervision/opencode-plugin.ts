@@ -55,7 +55,7 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
   const gateHomes = supHome === HOME ? [supHome] : [supHome, HOME];
   const call = async (event: string, body: { session_id: string } & Record<string, unknown>, steering = false, gated = false): Promise<any | null> => {
     let isPaused = localPauseReason(supHome, body.session_id);
-    const mustCheck = event === "PreToolUse" && !isPaused && !gated && blockRuleMayApply(supHome, body.session_id, [directory, ...callPlaces(body.tool_name as string, body.tool_input, directory)]);
+    const mustCheck = event === "PreToolUse" && !isPaused && !gated && blockRuleMayApply(supHome, body.session_id, () => [directory, ...callPlaces(body.tool_name as string, body.tool_input, directory)]);
     let reply;
     try {
       reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), isPaused ? "pause" : gated ? "gate" : null, true, event === "PreToolUse", steering && !isPaused && !gated, mustCheck ? BLOCK_RULE_WAIT_MS : undefined);

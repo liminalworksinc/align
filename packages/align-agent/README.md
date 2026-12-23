@@ -77,10 +77,10 @@ align on --provider anthropic   # or openai (the default), or openai-compatible 
 align supervise up        # the background service the reviews and the inbox use; leave it running
 align status              # check identity, sync, hooks, limits, and saved permissions
 align doctor              # check local stores, harness hook probes, and approval key status
-align ask <email> --files <path> "<summary>"  # send a redacted review or --change request or mint a /app/h/<token> handoff invite
+align ask <email> [--files <path>...] "<summary>"  # create a /app/h/<token> handoff link: a redacted review, or --change or --message
 align sent                # list the reviews, edits and teammate requests sent off your computer (alias: align receipt); shared-session data is not in this list, see align sessions
 align sent --show <sha>   # inspect the exact bytes of one transfer
-align sent --share-card <sha>  # print a zero-code Markdown PR safety receipt
+align sent --share-card [sha256]  # print a zero-code Markdown PR safety receipt
 align undo --cwd <dir>    # reverse the most recent sandbox edit applied in a repository
 align permissions         # list saved permissions (`align permissions remove` or `align revoke` to end one)
 align limit 25            # set the daily spending limit in USD
@@ -104,10 +104,10 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | `align on [--provider <openai\|anthropic\|openai-compatible>] [--base-url <url>] [--model <id>] [--key-file <path>] [--allow-software-key] [--skip-image] [--no-requests]` | Turn on macOS Touch ID or Linux/SSH Ed25519 TTY approval, BYOK provider, zero-Docker or sealed-container sandbox, and Teammate inbox. `--provider` defaults to `openai`; `--base-url` is for `openai-compatible`; Linux needs `--allow-software-key` |
 | `align off [--forget-keys]` | End every saved permission and stop running sandboxes |
 | `align pause` / `align resume` | Immediately pause or resume new requests and sandboxes |
-| `align ask <email> [--change] [--files <path>...] [--workspace <name>] [--cwd <dir>] [--hours <n>] "<summary>"` | Send a redacted review or edit request to a teammate or mint a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
+| `align ask <email> [--change \| --message] [--workspace <name\|id>] [--files <path>...] [--cwd <dir>] [--hours <n>] "<summary>"` | Send a redacted review, edit request, or message to a teammate through a zero-bytes-at-rest `/app/h/<token>` handoff invite link. The person at the computer approves each one in the Align window first |
 | `align sent [--since <hours>h\|<days>d] [--conversation <id>] [--json]` | List the reviews, edits and teammate requests sent off your computer (alias: `align receipt`). Shared-session data is not in this list: `align sessions` shows which sessions are shared |
 | `align sent --show <sha256>` | Print the exact bytes of one transfer |
-| `align sent --share-card [<sha256>]` | Print a zero-code Markdown PR safety receipt for a transfer |
+| `align sent --share-card [sha256]` | Print a zero-code Markdown PR safety receipt for a transfer |
 | `align undo [--cwd <dir>]` | Reverse the most recent sandbox edit applied in a repository |
 | `align permissions` | List saved permissions (`align permissions remove` or `align revoke` to end one) |
 | `align limit <dollars>` | Set the daily spending limit in USD |
@@ -123,7 +123,7 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | --- | --- |
 | `align login [--server <url> \| --dev] [--name <name>]` | Device flow with key-bound tokens; names your other paired computers |
 | `align logout` | Revokes this computer, wipes tokens and device key, and stops shares (sessions stopped or held from the web stay blocked until re-shared and lifted; offline revokes complete on the next `align sync` or `align login`) |
-| `align status` | Identity, last sync, hooks + hash, outbox, unpriced count, and context characters added |
+| `align status` | Identity, last sync, hooks + hash, outbox, unpriced count and the models without a price, and context characters added |
 | `align sessions [--all] [--json]` | Local sessions, tokens, basis, and list-price estimate (offline) |
 | `align goals [--workspace <name\|id>] [--refresh]` | Cached goal feed |
 | `align share --dir [folder] --workspace W --goal G [--signals]` | Share every new session started in a folder (rule stays local) |
@@ -144,6 +144,9 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | `align requests accept\|decline <id> [--session S]` | Answer a request; receipt goes to the sender |
 | `align latch status` | Stop latches and goal holds issued from the web |
 | `align allocation [--workspace W] [--week YYYY-MM-DD] [--refresh] [--json]` | Agent time per goal against its target, plus this machine's local-only unshared share |
+| `align stamp <commit>` | Which goal version an agent had in context when it made a commit, from this computer's record (offline) |
+| `align data-sharing commits [on\|off]` | Read the notice about recording commits, accept it or decline it, for one workspace (`--workspace <name>`). Nothing about a commit is recorded until a person accepts. Confirming a share doesn't accept it: a person is asked separately afterwards, once per workspace. `::align commits` shows it in a session and `::align commits yes` then accepts it (in Claude Code; from Codex, use the terminal command). `off` always works; records already sent stay until 13 months after their session ends or until you delete its shared history |
+| `align stamp pr [--base <branch>] [--title]` | One line about this branch's commits to paste into a pull request. Posts nothing; leaves out goal titles unless asked |
 | `align steering status [--workspace W]` | Steering switch, lines shown this week, and lines waiting to report |
 | `align budget [--team <name>] [--workspace <name\|id>]` | Show this UTC month's team budget, burn, forecast, and allowance left |
 | `align budget request --amount <USD> --reason <text> [--goal <ref>] [--team <name>] [--session <ref> ...]` | File a monthly budget request that waits for a person in Align |
@@ -156,6 +159,8 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 | `align uninstall [--purge]` | Remove hooks (`--purge` also revokes this computer and removes its key) |
 | `align sync` | One pass: spool, transcripts, outbox, directives, upload (exits 1 naming server if unreachable) |
 | `align config [drift on\|off]` | Local settings (drift notice on by default) |
+| `align config questions on\|off` | Let this computer ask a goal's owner when a shared session may be crossing a limit (off by default; only a person can turn it on) |
+| `align questions [withdraw <id>]` | List the questions this computer sent, or take one back |
 | `align data-sharing` | Inspect and manage local analysis, decision model, and excerpt opt-ins |
 | `align analysis show\|delete <session> [--json]` | Inspect or delete local turn analysis and limit findings |
 | `align doctor` | Health checks plus hook latency |
@@ -166,7 +171,7 @@ Every transfer and action is confirmed locally via macOS Touch ID (Secure Enclav
 
 Type these directly inside a Claude Code or Codex prompt. They are answered locally by the hook and never reach the model:
 
-`::align status` · `::align goals` · `::align share [--dir] [--signals] [goal]` (then `... confirm`) · `::align bind <goal>` · `::align unshare [--dir]` · `::align task <label>` · `::align claim <file> [what for]` · `::align team` · `::align requests` · `::align accept <id>` · `::align decline <id>` · `::align dismiss` · `::align not this` · `::align quiet` · `::align suggestions on` · `::align drift wrong [limit id]` · `::align drift missed`
+`::align status` · `::align goals` · `::align share [--dir] [--signals] [goal]` (then `... confirm`) · `::align bind <goal>` · `::align unshare [--dir]` · `::align task <label>` · `::align claim <file> [what for]` · `::align team` · `::align requests` · `::align accept <id>` · `::align decline <id>` · `::align question withdraw` · `::align dismiss` · `::align not this` · `::align quiet` · `::align suggestions on` · `::align drift wrong [limit id]` · `::align drift missed`
 
 ---
 
@@ -201,7 +206,7 @@ The same `align` build can keep a local execution ledger and show session briefs
   ```
   Before a tool call that a `block` rule could cover, the hook waits for the Align background service inside its 300 ms deadline. If the service is off, too slow, or gives a reply the hook cannot read, the action is not run, and the agent is told that Align could not check the rule, not that the rule was broken. So an allowed action is sometimes blocked while the service is busy or stopped; `align supervise doctor` shows whether it is running, and `align supervise guardrail remove` works without it. If the database cannot be opened, stop the service and run `align supervise uninstall`: it turns block rules off and keeps the history. Rules with `"enforcement":"observe"`, and sessions no block rule names, are never blocked this way. A custom adapter follows this when its app obeys the `deny` the adapter prints. A custom adapter that sends no session id is checked by its folder, and is blocked when a block rule names one of that app's sessions.
 
-  Block rules guide an agent; they are not a security boundary. An agent runs as you, so a process it starts can remove a rule, stop the service, or change the files this check reads (`block-rules.json` in the supervision folder). Codex hosted tools, such as web search, never reach this hook, so no rule covers them. A rule on a repository also covers its linked worktrees, and commands from elsewhere that act on it (`cd <repo> && git push`, `git -C <repo> push`). Push and path rules read the command the agent wrote. They do not see inside scripts, `make` targets, aliases, variables or other programs. Path rules know a list of common programs (such as `cat`, `cp`, `rm`, `tar`, `curl` and git); a file opened by any other program or script is not seen. When a rule names branches and Align cannot tell which branch a push updates, the push is blocked and the reason says so. For a branch that must not be pushed to, use branch protection on the git host.
+  Block rules guide an agent; they are not a security boundary. An agent runs as you, so a process it starts can remove a rule, stop the service, or change the files this check reads (`block-rules.json` in the supervision folder). Codex hosted tools, such as web search, never reach this hook, so no rule covers them. A rule on a repository also covers its linked worktrees, and commands from elsewhere that act on it (`cd <repo> && git push`, `git -C <repo> push`). Push and path rules read the command the agent wrote and what it makes run: variables, functions, shell and git aliases, shell scripts, `make` targets, package scripts, git hooks, and code for Python, Node, Perl or Ruby. The reason says where the action was found, such as `(in ./deploy.sh)`. Rules catch ordinary commands. They are not a sandbox: a program that builds the action while it runs is not caught, and neither is one inside a compiled program, an imported module, a script over 128 KB, a script nobody can read before it runs (`curl ... | sh`) or a command on another machine. Path rules know a list of common programs (such as `cat`, `cp`, `rm`, `tar`, `curl` and git); a file opened by any other program is not seen. In-place editors are covered when the file is named: `sed -i`, `prettier --write`, `eslint --fix`, `black`, `yq -i`, `patch`, `sponge` and `ex`. Others, such as `ruff`, `gofmt -w`, `rustfmt` and `isort`, are not, and neither is a formatter run on a folder above the protected one. A script that holds a covered action is blocked even when that run would skip it. A `deny_cmd_pattern` rule matches only the command as typed. When a rule names branches and Align cannot tell which branch a push updates, the push is blocked and the reason says so. For a branch that must not be pushed to, use branch protection on the git host.
 - **Local steering (`--steering`):** Queue local messages via `align supervise steer '{"target":"SESSION_ID","mode":"next_turn","message":"Confirm the result before continuing."}'`. Modes: `next_turn`, `mid_turn_advisory`, `mid_turn_interrupt` (can deny a tool call; Antigravity and OpenCode can also deliver in next-turn context), and `stop_gate` (can continue once; OpenCode uses its local plugin client's asynchronous prompt). Receipts record hook output or client acceptance; if a hook times out or a receipt is lost, a later eligible hook can deliver it. Workspace stops and holds retain precedence.
 - **Local pause and control:** Pause a known session with `align supervise control '{"session_id":"SESSION_ID","action":"pause","reason":"Review the result"}'`; use `resume` or `cancel_pending_steer` to reverse. A local pause blocks tools even while the background service is offline (Claude Code and Codex also block prompt submission; Antigravity and OpenCode show the pause in prompt context). A managed installation adopts the previous service's private pause records.
 - **Wake (`--wake`):** After queuing steering, run `align supervise wake <message-id>`. Delivers when safe after checking workspace stops, goal holds, and local pauses; otherwise returns a receipt explaining why it remains queued. Live Claude relay requires the target app to accept incoming session messages; OpenCode uses its recorded loopback server; Antigravity receives queued messages at its hooks.
@@ -212,6 +217,22 @@ The same `align` build can keep a local execution ledger and show session briefs
 - **Provider proxy and OTLP (`--proxy`, `--otlp`):** Enable independently on `up` or `install`. Loopback listener defaults to port `4200` (override with `ALIGN_INGRESS_PORT`); credentials save to `ingress.json`. Get private URLs with `align supervise ingress-url <target>` (`anthropic`, `openai`, `google`, or `otlp`).
   - Provider clients keep their normal API credentials; override upstreams via `ALIGN_UPSTREAM_ANTHROPIC`, `ALIGN_UPSTREAM_OPENAI`, or `ALIGN_UPSTREAM_GOOGLE` (managed service reads private `ingress-overrides.json`). The proxy streams responses and records local usage, system context, and tool names while excluding auth headers from the ledger.
   - For OTLP traces, set `OTEL_EXPORTER_OTLP_PROTOCOL=http/json` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to the `ingress-url otlp` URL (accepts plain JSON or gzip).
+
+### List prices
+
+Dollar amounts are estimates from exact token counts and the list prices in `src/shared/prices.ts`. A request whose model has no price keeps its tokens and is left out of every dollar total. Align does not guess: Antigravity's `gemini-4-hydrogen-tiered-high`, for example, has no price, because none of Google's pages says what "tiered" costs.
+
+- **See which models have no price:** `align status` prints a `No price:` line for the sessions `align sync` reads. The brief's summary line and the `unpriced_models` list of the `align_spend` tool show the same for the background service.
+- **Set a price for the background service:** put a `prices.json` in its home, `~/.align-local` (or `ALIGN_SUPERVISION_HOME`), under the model's exact name. Rates are US dollars per million tokens; the numbers here only show the format:
+
+  ```json
+  {
+    "gemini-4-hydrogen-tiered-high": { "provider": "google", "input": 1.0, "output": 5.0, "cache_read": 0.1 }
+  }
+  ```
+
+  The service reads a change within about 30 seconds and also prices the requests it had already stored for that model. `align supervise doctor` lists the entries it skipped. An Anthropic model also needs `cache_write_5m` and `cache_write_1h`; for the others `cache_write` is optional.
+- **What it does not change:** `align sync` never reads `prices.json`, so your own price stays on this computer, and a shared session's requests on that model still reach the workspace without an estimate.
 
 ### Upgrading and rollback from standalone supervision
 
@@ -278,7 +299,7 @@ After sync releases its lock, a short local pass reads completed turns from orig
 
 - Run `align analysis show <session>` for record counts, limit findings, and local feedback (`--json` shows exact records Align acknowledged). Run `align analysis delete <session>` to remove local results and request deletion of shared findings.
 - Inside a session, `::align drift wrong [limit id]` and `::align drift missed` record local feedback.
-- Run `align data-sharing` to review what can leave the machine. Derived results start off and work only with a local Align server (findings stay local in hosted mode).
+- Run `align data-sharing` to review what can leave the machine. Everything above metadata starts off and works only with a local Align server whose operator allows it. File names, derived results and excerpts are turned on by you, in the browser: the `on` commands print the page and change nothing.
 
 ### Goal suggestions and decision models
 
@@ -294,11 +315,11 @@ Workspace owners can block both model choices; both start off:
 ### Proposed model limit checks
 
 - Opt in per pairing/workspace with `align data-sharing model preview` and follow the printed confirmation command (re-preview if the workspace address changes; uses `ALIGN_DECISION_WORKSPACE_KEY`). Independent of goal suggestions.
-- Recipient receives the last assistant reply (up to 2,000 UTF-8 bytes), selected limit wording and types, and fixed questions. Stop with `align data-sharing model off`. Sharing a finding with Align also requires `align data-sharing results on`, a local Align server, and workspace permission.
+- Recipient receives the last assistant reply (up to 2,000 UTF-8 bytes), selected limit wording and types, and fixed questions. Stop with `align data-sharing model off`. Sharing a finding with Align also requires turning derived results on in the browser (`align data-sharing results on` prints the page), a local Align server, and workspace permission.
 
 ### Proposed deliberate excerpts
 
-1. Run `align data-sharing excerpts on` and `align excerpt readers <session>`.
+1. Run `align data-sharing excerpts on`, turn excerpts on at the page it prints, and run `align excerpt readers <session>`.
 2. Find the completed turn's `root` via `align analysis show <session> --json` and save the exact passage (matching line breaks and trailing newline) to a text file.
 3. Run `align excerpt preview <session> --turn <root> --file <path> --reader <id> --purpose "<purpose>" --hours <n>` (up to 5 `--reader` flags, 1 to 168 whole hours).
 4. Within 10 minutes, repeat with `share` instead of `preview` and `--confirm <code>`. The expiry starts on acceptance; sharer and named readers view it on Sessions, and the sharer can revoke it there. Disable new uploads with `align data-sharing excerpts off`.
@@ -333,7 +354,8 @@ Align has added 742 characters to this session's context in 1 addition, last at 
 
 - **Limits:** Up to 5 limits (`must` / `must not` / `out of scope`) per goal version, quoted in the envelope (1,800-char budget with limits; clipped to 100 chars before dropping). Later limit changes arrive as deltas (`limits_seen` in `injected/<lid>.json`), re-listing all limits if more than one is added.
 - **Accepted asks:** Sync revalidates `GET /api/v2/workspaces/:ws/asks` (ETag) into `feeds/asks-<ws>.json` (up to 200). Only *accepted* asks addressed to the goal's team (up to 5, newest first, <= 280 chars each) enter the envelope as quoted information (<= 2,200 chars for newly accepted updates). Open, declined, done, withdrawn, or other teams' asks never enter model context; `align team` prints open asks only in an interactive terminal.
-- **Drift notice:** After each turn of a shared session with limits, the Stop hook checks the agent's last reply locally against each limit's verb, clause polarity, and contrast words (ignoring lists, quotes, questions, code, conditions, and goal titles/measures). Potential conflicts show *you* a `systemMessage` on the next prompt (up to 3 per prompt, 3 per limit per session, deduped by sentence digest). Nothing is uploaded, nothing enters model context, and nothing blocks. Disable with `align config drift off`.
+- **Drift notice:** After each turn of a shared session with limits, the Stop hook checks the agent's last reply locally against each limit's verb, clause polarity, and contrast words (ignoring lists, quotes, questions, code, conditions, and goal titles/measures). Potential conflicts show *you* a `systemMessage` on the next prompt (up to 3 per prompt, 3 per limit per session, deduped by sentence digest). The notice uploads nothing, enters no model context and blocks nothing. Disable it, and questions, with `align config drift off`.
+- **Questions to the goal's owner (proposed, off by default):** With `align config questions on`, a workspace owner's switch on, and the local supervisor running with steering (`align supervise up --steering`), a stretch of possible crossings in a shared session sends the goal's owner one question. It holds ids, the kind of evidence, counts and times: no text, file name or path. The answer reaches the agent's next turn once, marked as from the owner. A Switch goal answer moves the session only if you accept it.
 - **Past sessions (`--past <days>`):** Shares metered sessions from the last 1 to 14 days whose recorded folders all fall strictly inside `<folder>` (after preview). Skips sessions with no folder, previously shared sessions, or deleted history (`epoch_overlap` refused by server).
 
 ---
@@ -375,8 +397,8 @@ Copies `dist/` to `ALIGN_HOME/bin/<version>/` (with `"type": "module"`) and poin
 
 Nothing below runs unless you explicitly opt in (and, where noted, your workspace allows it):
 
-- **Model limit checks (`align data-sharing model`):** When opted in and permitted by the workspace, the CLI checks completed turns after sync using the workspace owner's decision service address (HTTPS, or loopback HTTP in local mode, authenticated with `ALIGN_DECISION_WORKSPACE_KEY`). Run `align data-sharing model preview` and confirm with the printed command to allow that recipient for the workspace; re-run preview if the address changes. The recipient receives the last assistant reply up to 2,000 UTF-8 bytes, selected limit wording and types, and fixed questions. Inspect evidence with `align analysis show <session>`, mark false positives with `::align drift wrong`, and stop requests anytime with `align data-sharing model off`. Sharing a finding with Align also requires `align data-sharing results on`, a local Align server, and workspace permission.
-- **Deliberate excerpts (`align data-sharing excerpts`):** Turn on with `align data-sharing excerpts on`, list eligible recipients with `align excerpt readers <session>`, locate a completed turn's `root` via `align analysis show <session> --json`, and save the exact selected prompt or reply text (matching line breaks) to a file. Preview with `align excerpt preview <session> --turn <root> --file <path> --reader <id> --purpose "<purpose>" --hours <n>` (up to 5 named readers, 1 to 168 whole hours), then confirm within 10 minutes by re-running with `share` and `--confirm <code>`. The sharer and named readers can view the excerpt on the workspace's Sessions page, and the sharer can revoke it there. `align data-sharing excerpts off` stops new uploads.
+- **Model limit checks (`align data-sharing model`):** When opted in and permitted by the workspace, the CLI checks completed turns after sync using the workspace owner's decision service address (HTTPS, or loopback HTTP in local mode, authenticated with `ALIGN_DECISION_WORKSPACE_KEY`). Run `align data-sharing model preview` and confirm with the printed command to allow that recipient for the workspace; re-run preview if the address changes. The recipient receives the last assistant reply up to 2,000 UTF-8 bytes, selected limit wording and types, and fixed questions. Inspect evidence with `align analysis show <session>`, mark false positives with `::align drift wrong`, and stop requests anytime with `align data-sharing model off`. Sharing a finding with Align also requires turning derived results on in the browser (`align data-sharing results on` prints the page), a local Align server, and workspace permission.
+- **Deliberate excerpts (`align data-sharing excerpts`):** Run `align data-sharing excerpts on` and turn excerpts on at the page it prints, list eligible recipients with `align excerpt readers <session>`, locate a completed turn's `root` via `align analysis show <session> --json`, and save the exact selected prompt or reply text (matching line breaks) to a file. Preview with `align excerpt preview <session> --turn <root> --file <path> --reader <id> --purpose "<purpose>" --hours <n>` (up to 5 named readers, 1 to 168 whole hours), then confirm within 10 minutes by re-running with `share` and `--confirm <code>`. The sharer and named readers can view the excerpt on the workspace's Sessions page, and the sharer can revoke it there. `align data-sharing excerpts off` stops new uploads.
 - **Goal-suggestion decision model (`align data-sharing decision-model`):** `align data-sharing decision-model on [typesafe|openai|google]` sends your first prompt, branch when known, saved repository alias, and eligible goal IDs and titles to the named provider using your own key (`ALIGN_DECISION_TYPESAFE_KEY`, `ALIGN_DECISION_OPENAI_KEY`, or `ALIGN_DECISION_GOOGLE_KEY`). `align data-sharing decision-model on workspace` opts in to the address set by a workspace owner in People.
 
 ---

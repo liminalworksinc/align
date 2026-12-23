@@ -1,7 +1,10 @@
+import type { Metadata } from "next";
 import { Suspense } from "react";
 import { creationOptions, inWorkspace, requireUser } from "../../_ui/server";
 import { NotInWorkspace } from "../../_ui/missing";
 import Home from "./view";
+
+export const metadata: Metadata = { title: "Home" };
 
 export default function Page({ params }: PageProps<"/app/w/[ws]">) {
   return (

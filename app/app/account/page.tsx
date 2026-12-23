@@ -1,6 +1,9 @@
+import type { Metadata } from "next";
 import { Suspense } from "react";
 import { param, requireUser, signInOptions } from "../_ui/server";
 import Account from "./view";
+
+export const metadata: Metadata = { title: "Your account" };
 
 export default function Page({ searchParams }: PageProps<"/app/account">) {
   return (

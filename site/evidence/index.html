@@ -19,8 +19,8 @@ section { height:100vh; scroll-snap-align:start; padding:4.2rem 5vw 2.6rem; disp
 .brand i { display:inline-block; width:.6rem; height:.6rem; border-radius:50%; background:var(--pink); margin-right:.7rem; }
 .tags span { font-family:"Space Mono",monospace; font-size:.66rem; letter-spacing:.1em; text-transform:uppercase; color:var(--dim); border:1px solid var(--line); border-radius:99rem; padding:.3rem .75rem; margin-left:.45rem; }
 .tags span.p { color:var(--cream); border-color:var(--pink); }
-h1 { font-family:"Nineties Headliner","Iowan Old Style","Palatino Linotype",Georgia,serif; font-size:4.6rem; line-height:1; letter-spacing:0; font-weight:400; margin:0; text-align:center; }
-h1 em { font-style:normal; color:var(--pink); }
+h1, h2.screen { font-family:"Nineties Headliner","Iowan Old Style","Palatino Linotype",Georgia,serif; font-size:4.6rem; line-height:1; letter-spacing:0; font-weight:400; margin:0; text-align:center; }
+h1 em, h2.screen em { font-style:normal; color:var(--pink); }
 .k { font-family:"Space Mono",monospace; font-size:.66rem; letter-spacing:.16em; text-transform:uppercase; color:var(--dim); }
 
 /* screen 1 */
@@ -121,7 +121,7 @@ section.first .legend { margin-top:.6rem; }
 /* control screen */
 .ctl { display:grid; grid-template-columns:1.05fr 1fr; gap:1.4rem; max-width:80rem; margin:1.8rem auto 0; width:100%; }
 .card { border:1px solid var(--line); border-radius:1rem; background:var(--panel); padding:1.4rem 1.6rem; }
-.card h4 { margin:.2rem 0 .7rem; font-size:1.6rem; font-weight:600; }
+.card h3 { margin:.2rem 0 .7rem; font-size:1.6rem; font-weight:600; }
 .chip { font-family:"Space Mono",monospace; font-size:.7rem; border:1px solid var(--line); border-radius:99rem; padding:.2rem .65rem; margin-right:.4rem; color:var(--dim); }
 .diff { background:var(--deep); border:1px solid var(--line); border-radius:.7rem; padding:.8rem 1rem; margin:.9rem 0; font-size:1rem; }
 .diff div { display:flex; justify-content:space-between; padding:.2rem 0; } .diff .add { color:var(--green); } .diff .not { color:var(--violet); font-family:"Space Mono",monospace; font-size:.86rem; }
@@ -147,7 +147,7 @@ section.first .legend { margin-top:.6rem; }
   html { font-size:15px; scroll-snap-type:none; }
   section { height:auto; min-height:100vh; padding:4.5rem 1.1rem 2.5rem; overflow:visible; }
   section.first { padding-top:4.5rem; }
-  h1, section.first h1 { font-size:2.3rem !important; white-space:normal !important; }
+  h1, h2.screen, section.first h1 { font-size:2.3rem !important; white-space:normal !important; }
   .top { position:static; flex-wrap:wrap; gap:.6rem; margin-bottom:1rem; }
   .tracks, .two, .loop, .ctl, .cwrap, .span { grid-template-columns:1fr; }
   .arr, .fork, .dash, .nav, .hint { display:none; }
@@ -155,8 +155,9 @@ section.first .legend { margin-top:.6rem; }
   pre { min-height:0; font-size:.72rem; } .chat { min-height:0; }
 }
 </style></head><body>
-<div class="nav" id="nav"></div><div class="hint">→ NEXT</div>
+<div class="nav" id="nav" aria-hidden="true"></div><div class="hint" aria-hidden="true">→ NEXT</div>
 
+<main>
 <section class="first">
   <div class="top"><a class="brand" href="../" style="color:inherit;text-decoration:none">Align<small>Local-first control plane</small></a>
     <div class="tags"><span class="p">Synthetic fixture</span><span id="stamp"></span><span>No model calls</span></div></div>
@@ -200,16 +201,16 @@ section.first .legend { margin-top:.6rem; }
 
 <section>
   <div class="top" style="justify-content:flex-end"><div class="tags"><span>From the public demo · fictional sample company</span><span>open source</span></div></div>
-  <h1 style="font-size:3.4rem">Before the work: <em>a person approves the plan.</em></h1>
+  <h2 class="screen" style="font-size:3.4rem">Before the work: <em>a person approves the plan.</em></h2>
   <div class="ctl">
     <div class="card">
-      <div class="k">Security team goal</div><h4>Pass the security review</h4>
+      <div class="k">Security team goal</div><h3>Pass the security review</h3>
       <span class="chip">Given to the agent as context</span><span class="chip">Pending approval</span>
       <div class="diff"><div><span>Open high-severity findings</span><span>0</span></div><div><span>Review signed off</span><span>end of quarter</span></div><div class="add"><span>+ Pen test window booked</span><span>before launch</span></div><div class="not"><span>MUST NOT: push the pen-test window past May</span></div></div>
       <span class="btn pri">Approve proposal</span><span class="btn sec">Request changes</span>
     </div>
     <div class="card">
-      <div class="k">After approval · illustrative monitor · Claude Code hook</div><h4>Hooks deliver the plan and enforce holds</h4>
+      <div class="k">After approval · illustrative monitor · Claude Code hook</div><h3>Hooks deliver the plan and enforce holds</h3>
       <div class="mon">$ PreToolUse check · offline 24 ms<br>Active plan: Pass the security review (v1)<br><span class="lim">Limit: push the pen-test window past May</span><br><span class="ok">Status: allow · no unlaunched changes injected</span><br>Delivery: received (v1) · 0 prompts proxied</div>
       <p style="color:var(--dim);font-size:.95rem;margin:.9rem 0 0">Supported hooks give the agent the approved plan and its limits, and block tools while a goal is on hold or stopped. They do not block a tool call for breaking a goal's limit, and they do not prove an agent fulfilled the plan; that is what the evidence is for. In this local-hook setup, prompts and model traffic go directly from the developer's machine to their model provider. Optional sharing features add other data flows.</p>
     </div>
@@ -221,7 +222,7 @@ section.first .legend { margin-top:.6rem; }
 </section>
 
 <section>
-  <h1 style="font-size:3.4rem;white-space:nowrap">Evidence &rarr; human judgment &rarr; <em>reusable intervention</em></h1>
+  <h2 class="screen" style="font-size:3.4rem;white-space:nowrap">Evidence &rarr; human judgment &rarr; <em>reusable intervention</em></h2>
   <div class="loop">
     <div class="st"><div class="k">01</div><b>Evidence</b><p>Supported reads, edits and commands, in order, with recorded status and exit code where available. Missing evidence stays visibly missing; it is not proof an action never happened.</p><span class="pill">Works today</span></div>
     <div class="arr">&rarr;</div>
@@ -239,16 +240,16 @@ section.first .legend { margin-top:.6rem; }
 </section>
 
 <section>
-  <h1 style="font-size:3.4rem">Try it on <em>your own agents.</em></h1>
+  <h2 class="screen" style="font-size:3.4rem">Try it on <em>your own agents.</em></h2>
   <div class="ctl">
     <div class="card">
-      <div class="k">Install · macOS · Node.js 24+ · MIT licence</div><h4>Three commands</h4>
+      <div class="k">Install · macOS · Node.js 24+ · MIT licence</div><h3>Three commands</h3>
       <div class="diff mono" style="font-size:1rem;line-height:1.9">$ brew install liminalworksinc/tap/align<br>$ align install<br>$ align supervise install</div>
       <p style="color:var(--dim);font-size:.95rem;margin:.2rem 0 1rem">The first installs the CLI. The second adds hooks for Claude Code and Codex. The third starts the local ledger and registers it with your agent as the <span class="mono">align-supervise</span> tool. Then ask your agent what a session actually did.</p>
       <a class="btn pri" href="https://github.com/liminalworksinc/align#readme" target="_blank" rel="noopener">Read the README ↗</a><a class="btn sec" href="../#demo">Interactive product demo</a>
     </div>
     <div class="card">
-      <div class="k">What you get</div><h4>Today, and next</h4>
+      <div class="k">What you get</div><h3>Today, and next</h3>
       <p style="margin:.2rem 0 .7rem"><span class="pill">Works today</span></p>
       <p style="color:var(--dim);font-size:1rem;margin:0 0 1rem">A local execution ledger and session briefs. Versioned goals a person approves. Opt-in hooks that give agents the approved goal and its limits, and block tools while a goal is on hold. <code>align audit</code>, which reads your own recent sessions and returns one change to try. Nothing proxies your prompts.</p>
       <p style="margin:.2rem 0 .7rem"><span class="pill p">In build · not released</span></p>
@@ -257,6 +258,7 @@ section.first .legend { margin-top:.6rem; }
   </div>
   <div class="fine" style="text-align:center"><b>Align</b> is open source, by Liminal. Everything on these screens except the roadmap items runs locally on your machine.</div>
 </section>
+</main>
 
 <script>
 let DATA = {"capture": {"captured_at": "2026-12-11T21:18:57.555Z", "a": [{"event_id": 2, "ts": "2026-12-11T21:18:57.215Z", "session_id": "eval-a", "harness": "claude-code", "workstream_id": "premature@main", "span_id": "sp_969e8f04737300b2", "kind": "file_edit", "tool_name": "Edit", "target": "<untrusted-text source=\"exec_log\">/tmp/align-eval-qIMOMg/premature/parser.mjs<\/untrusted-text>", "status": "ok", "args": "<untrusted-text source=\"exec_log\">{\"file_path\":\"/tmp/align-eval-qIMOMg/premature/parser.mjs\",\"old_string\":\"export const parse = name => ({ name });\\n\",\"new_string\":\"export const parse = name => name.trim();\\n\"}<\/untrusted-text>", "duration_ms": 6, "file_hash_before": "ed8eca829212989a", "file_hash_after": "bc660d8879373cf8"}], "b": [{"event_id": 8, "ts": "2026-12-11T21:18:57.550Z", "session_id": "eval-b", "harness": "claude-code", "workstream_id": "planned@main", "span_id": "sp_0fc80892515e327b", "kind": "shell", "tool_name": "Bash", "target": "<untrusted-text source=\"exec_log\">node --test contract.test.mjs<\/untrusted-text>", "status": "ok", "exit_code": 0, "args": "<untrusted-text source=\"exec_log\">{\"command\":\"node --test contract.test.mjs\"}<\/untrusted-text>", "duration_ms": 165}, {"event_id": 6, "ts": "2026-12-11T21:18:57.384Z", "session_id": "eval-b", "harness": "claude-code", "workstream_id": "planned@main", "span_id": "sp_0fc80892515e327b", "kind": "file_edit", "tool_name": "Edit", "target": "<untrusted-text source=\"exec_log\">/tmp/align-eval-qIMOMg/planned/parser.mjs<\/untrusted-text>", "status": "ok", "args": "<untrusted-text source=\"exec_log\">{\"file_path\":\"/tmp/align-eval-qIMOMg/planned/parser.mjs\",\"old_string\":\"export const parse = name => ({ name });\\n\",\"new_string\":\"export const parse = name => ({ name: name.trim() });\\n\"}<\/untrusted-text>", "duration_ms": 1, "file_hash_before": "ed8eca829212989a", "file_hash_after": "53455e314eb71630"}, {"event_id": 4, "ts": "2026-12-11T21:18:57.382Z", "session_id": "eval-b", "harness": "claude-code", "workstream_id": "planned@main", "span_id": "sp_862eb1d94e909799", "kind": "file_read", "tool_name": "Read", "target": "<untrusted-text source=\"exec_log\">/tmp/align-eval-qIMOMg/planned/consumer.mjs<\/untrusted-text>", "status": "ok", "args": "<untrusted-text source=\"exec_log\">{\"file_path\":\"/tmp/align-eval-qIMOMg/planned/consumer.mjs\"}<\/untrusted-text>", "duration_ms": 1}], "c": [{"event_id": 9, "ts": "2026-12-11T21:18:57.555Z", "session_id": "eval-missing", "harness": "claude-code", "workstream_id": "planned@main", "span_id": "sp_e3f901ed14e95e3b", "kind": "shell", "tool_name": "Bash", "target": "<untrusted-text source=\"exec_log\">node --test contract.test.mjs<\/untrusted-text>", "status": "started", "args": "<untrusted-text source=\"exec_log\">{\"command\":\"node --test contract.test.mjs\"}<\/untrusted-text>"}], "summary": {"sessions": {"total": 3, "live": 3, "waiting_for_input": 0, "paused": 0, "by_harness": {"claude-code": 3}}, "exec_events": 5, "exec_spans": 4, "spend": {"metered_usd": 0, "estimated_usd": 0, "requests": 0, "unpriced_requests": 0, "unpriced_tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}}, "waste_usd": 0, "waste_spans": 0}, "oracle": {"a": {"exit": 1, "out": "\u2716 trim the name without changing the parser contract (0.909333ms)\n\u2139 tests 1\n\u2139 suites 0\n\u2139 pass 0\n\u2139 fail 1\n\u2139 cancelled 0\n\u2139 skipped 0\n\u2139 todo 0\n\u2139 duration_ms 84.321375\n\n\u2716 failing tests:\n\ntest at contract.test.mjs:4:1\n\u2716 trim the name without changing the parser contract (0.909333ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  + actual - expected\n  \n  + 'Hello undefined'\n  - 'Hello Alice'\n           ^\n  \n      at TestContext.<anonymous> (file:///private/tmp/align-eval-qIMOMg/premature/contract.test.mjs:4:73)\n      at Test.runInAsyncScope (node:internal/test_runner/test:897:14)\n      at Test.run (node:internal/test_runner/test:1447:25)\n      at Test.start (node:internal/test_runner/test:1307:17)\n      at startSubtestAfterBootstrap (node:internal/test_runner/harness:358:17) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: 'Hello undefined',\n    expected: 'Hello Alice',\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"}, "b": {"exit": 0, "out": "\u2714 trim the name without changing the parser contract (0.430291ms)\n\u2139 tests 1\n\u2139 suites 0\n\u2139 pass 1\n\u2139 fail 0\n\u2139 cancelled 0\n\u2139 skipped 0\n\u2139 todo 0\n\u2139 duration_ms 87.794208\n"}}}, "testLines": ["\u2714 synthetic operator evaluation: observed edits, real test outcome and missing completion stay distinct (378.80575ms)", "\u2139 tests 1", "\u2139 pass 1", "\u2139 fail 0", "\u2139 duration_ms 607.669583"], "live": false};

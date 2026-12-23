@@ -188,6 +188,22 @@ CREATE TABLE IF NOT EXISTS repo_aliases (
   alias TEXT NOT NULL,
   PRIMARY KEY(workspace_id, repo_root)
 );
+-- LIM-2510: one row per commit a shared, goal-bound session made. uploaded: 0 waiting, 1 sent, 2 the server refused it.
+CREATE TABLE IF NOT EXISTS stamps (
+  local_id TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  workspace_id TEXT NOT NULL,
+  patch_id TEXT,
+  epoch_id TEXT NOT NULL,
+  goal_id TEXT NOT NULL,
+  goal_version INTEGER,
+  model TEXT,
+  at TEXT NOT NULL,
+  ambiguous INTEGER NOT NULL DEFAULT 0,
+  uploaded INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (local_id, commit_sha)
+);
+CREATE INDEX IF NOT EXISTS stamps_by_commit ON stamps(commit_sha);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS analysis_jobs (
   local_id TEXT NOT NULL,
@@ -271,6 +287,25 @@ CREATE TABLE IF NOT EXISTS goal_suggestion_streaks (
   root TEXT NOT NULL,
   count INTEGER NOT NULL
 );
+-- Questions this machine sent to a goal's owner (src/questions.ts): ids and a time. A question's state is kept in one
+-- place, the local supervisor's ledger; "closed" only says this machine has nothing left to do about it.
+CREATE TABLE IF NOT EXISTS owner_questions (
+  id TEXT PRIMARY KEY,
+  local_id TEXT NOT NULL,
+  epoch_id TEXT NOT NULL,
+  goal_id TEXT NOT NULL,
+  limit_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  closed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS owner_questions_by_session ON owner_questions(local_id, closed);
+-- Until when nothing more is asked about a limit in one epoch ('' = any limit of its goal; NULL = for the whole epoch).
+CREATE TABLE IF NOT EXISTS question_waits (
+  epoch_id TEXT NOT NULL,
+  limit_id TEXT NOT NULL,
+  until INTEGER,
+  PRIMARY KEY (epoch_id, limit_id)
+);
 CREATE TABLE IF NOT EXISTS gaps (reason TEXT PRIMARY KEY, n INTEGER NOT NULL);
 `;
 
@@ -330,6 +365,8 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["root_turns", "first_hook_at", "TEXT"],
   ["pending_bindings", "origin", "TEXT"],
   ["analysis_copies", "server", "TEXT"],
+  // The goal's limits when the epoch opened: only one unchanged since may be asked about (src/questions.ts).
+  ["epochs", "limits", "TEXT"],
 ];
 
 function addColumns(db: Db): void {

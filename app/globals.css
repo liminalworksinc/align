@@ -195,6 +195,12 @@
   --al-display: "Nineties Headliner", "Perfectly Nineties", "Iowan Old Style", Georgia, serif;
 }
 
+/* The approved tint always sits on the panel surface: over an inset one, approved text on it is 4.32:1 in the light theme.
+   Quiet text (--text-3) misses 4.5:1 on a tint too, so a tinted row sets --text-3 to --text-2 for what is in it. */
+@utility tint-approved {
+  background: linear-gradient(var(--st-approved-soft), var(--st-approved-soft)) var(--bg-panel);
+}
+
 @theme inline {
   --font-sans: var(--al-sans);
   --font-mono: var(--al-mono);
@@ -365,6 +371,25 @@ body {
   }
   .al-reach {
     animation: al-reach 0.7s ease-out both;
+  }
+  /* A row a live re-read added or changed (LIM-2516, _ui/fresh.ts): its "New" or "Changed just now" tag fades in and
+     the row warms for a moment. The page removes the tag after 8 seconds, so there is no fade out to keep in step
+     with a timer. Reduced motion: the tag simply appears and the row keeps its own background. */
+  @keyframes al-fresh {
+    from {
+      opacity: 0;
+    }
+  }
+  .al-fresh {
+    animation: al-fresh 0.4s ease-out;
+  }
+  @keyframes al-fresh-row {
+    from {
+      background-color: var(--accent-soft);
+    }
+  }
+  .al-fresh-row {
+    animation: al-fresh-row 3s ease-out;
   }
   /* The live dot breathes while the stream is open. */
   @keyframes al-breathe {

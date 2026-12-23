@@ -100,7 +100,7 @@ export function Drawer({
         tabIndex={-1}
         className={`relative flex h-full w-full flex-col border-l border-(--line-strong) bg-(--bg-overlay) shadow-(--shadow-pop) outline-none ${width === "l" ? "sm:max-w-[720px]" : "sm:max-w-[480px]"}`}
       >
-        <header className="flex items-start justify-between gap-3 border-b border-(--line) px-5 py-4">
+        <div className="flex items-start justify-between gap-3 border-b border-(--line) px-5 py-4">
           <div className="min-w-0">
             {eyebrow && <p className="font-mono text-[11px] uppercase tracking-[0.1em] text-(--text-3)">{eyebrow}</p>}
             <h2 id={id} className="text-[17px] font-semibold text-(--text-1)">
@@ -118,9 +118,9 @@ export function Drawer({
               <Kbd>Esc</Kbd>
             </span>
           </button>
-        </header>
+        </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
-        {footer && <footer className="flex min-h-0 flex-wrap items-center justify-end gap-2 overflow-y-auto overscroll-contain border-t border-(--line) px-5 py-3">{footer}</footer>}
+        {footer && <div className="flex min-h-0 flex-wrap items-center justify-end gap-2 overflow-y-auto overscroll-contain border-t border-(--line) px-5 py-3">{footer}</div>}
       </div>
     </div>,
     document.body,

@@ -79,7 +79,7 @@ npm run --prefix packages/align-agent test:confirm-helper
 
 Please follow these repository rules on every pull request:
 
-1. **Never mutate historical SQL migrations `1..40`**: Do not edit existing migration files `1..40` in `lib/v2/migrations/`. Always add a new numbered migration and increment `SCHEMA_VERSION` in `lib/v2/core.mts`.
+1. **Never mutate historical SQL migrations `1..44`**: Do not edit existing migration files `1..44` in `lib/v2/migrations/`. Always add a new numbered migration and increment `SCHEMA_VERSION` in `lib/v2/core.mts`.
 2. **Never commit secrets or local paths**: Keep `.env` files, keys, credentials, machine-local home directory paths, and local file-scheme URLs out of tracked files.
 3. **Keep trust and retention docs in sync with code**: The `/privacy` and `/trust` pages build directly from `docs/trust/` and [docs/RETENTION.md](docs/RETENTION.md). Automated tests (`scripts/test-v2.mjs`) verify that [docs/trust/subprocessors.md](docs/trust/subprocessors.md) lists every external host the server can call.
 4. **No em dashes or AI attribution**: Do not include `Co-Authored-By`, AI tool names, or em dashes in commit messages, documentation, or user-facing copy. Use standard ASCII punctuation (commas, colons, parentheses, or hyphens) instead.

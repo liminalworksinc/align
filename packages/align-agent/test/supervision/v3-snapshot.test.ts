@@ -12,7 +12,7 @@ import type { TestContext } from "node:test";
 import { REDACTED, redactForEgress } from "../../src/supervision/v3/redact.ts";
 import {
   buildSnapshot, eachSnapshotFile, isBinary, isDenyListed, materializeSnapshot, MAX_FILE_BYTES, narrowSnapshot, readSnapshotFile,
-  renderSelection, selectForBudget, setGitTimeoutForTests, snapshotCounts, snapshotDiff,
+  renderSelection, repoIdentity, selectForBudget, setGitTimeoutForTests, snapshotCounts, snapshotDiff,
 } from "../../src/supervision/v3/snapshot.ts";
 import { V3Refusal } from "../../src/supervision/v3/types.ts";
 import type { Selection, Snapshot } from "../../src/supervision/v3/types.ts";
@@ -1317,6 +1317,24 @@ test("a git command that does not finish is stopped, and the snapshot fails inst
   assert.throws(() => buildSnapshot(repo, { cacheDir: cache }), /git add took longer than 0\.5 seconds and was stopped/);
   assert.ok(performance.now() - started < 4000, "it did not wait for the command to end");
   assert.deepEqual(fs.readdirSync(cache).filter((name) => name.startsWith("index-")), [], "the temporary index is gone");
+});
+
+test("a git command that ran out of time is reported as that, not as a missing repository or commit", (t) => {
+  const { base, repo } = fixture(t);
+  write(repo, "a.txt", "one\n");
+  commitAll(repo, "base");
+  // The stand-in never answers within the limit, however slow or fast the machine is: it only ends when it is stopped.
+  // `answers` is what it does for the first questions, so the one that hangs can be the last commit.
+  const hang = (answers: string) => {
+    gitOnPath(t, base, `#!/bin/sh\n${answers}\nexec sleep 600\n`);
+    setGitTimeoutForTests(1000);
+    t.after(() => setGitTimeoutForTests(null));
+  };
+  const limit = /^git rev-parse took longer than 1 seconds and was stopped\.$/;
+  hang("");
+  assert.throws(() => repoIdentity(repo), (error: Error) => !(error instanceof V3Refusal) && limit.test(error.message));
+  hang(`case "$*" in *--git-common-dir*) exit 128 ;; *--show-toplevel*) echo "${repo}"; exit 0 ;; esac`);
+  assert.throws(() => repoIdentity(repo), (error: Error) => !(error instanceof V3Refusal) && limit.test(error.message));
 });
 
 test("a credentials file written while the snapshot is built does not stay in the cache", (t) => {

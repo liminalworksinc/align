@@ -34,7 +34,7 @@ export interface Goal {
 }
 
 export interface WsDetail {
-  workspace: { id: string; name: string; steering: "off" | "on"; members_may_send_handoff_invites?: boolean };
+  workspace: { id: string; name: string; steering: "off" | "on"; agent_questions?: boolean; members_may_send_handoff_invites?: boolean };
   members_may_send_handoff_invites?: boolean;
   role: "owner" | "member" | "viewer";
   me: string;
@@ -63,6 +63,8 @@ export interface MySession {
   harness: string;
   repo_alias: string | null;
   title: string | null;
+  /** Its person turned on file names, branch names and task labels for it. */
+  work_signals: boolean;
   started_at: string;
   state: "shared" | "suspended" | "stopped";
   stopped_at: string | null;

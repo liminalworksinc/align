@@ -235,7 +235,7 @@ export function ingestEvent(db: Db, ev: ExecEventInput, now = Date.now()): Inges
 
 export const PROMPT_MAX_CHARS = 300;
 /** Harness-injected wrappers that arrive as "user" text but are not something the user typed. */
-const WRAPPER_PREFIXES = ["Goal check-in:", "[Align supervisor", "<cross-session-message", "<agent-message", "Another Claude session sent a message", "Stop hook feedback:", "This session is being continued from a previous conversation", "<bash-", "<task-notification", "<local-command", "<system-reminder", "<command-name", "<command-message", "<command-args", "<environment_context", "<user_instructions", "<turn_aborted", "[Request interrupted", "Caveat: The messages below were generated"];
+const WRAPPER_PREFIXES = ["Goal check-in:", "[Align supervisor", "[Align workspace", "<cross-session-message", "<agent-message", "Another Claude session sent a message", "Stop hook feedback:", "This session is being continued from a previous conversation", "<bash-", "<task-notification", "<local-command", "<system-reminder", "<command-name", "<command-message", "<command-args", "<environment_context", "<user_instructions", "<turn_aborted", "[Request interrupted", "Caveat: The messages below were generated"];
 
 /** The user's own words, scrubbed and bounded, or null for empty text and harness wrappers. */
 export function cleanPrompt(text: unknown): string | null {

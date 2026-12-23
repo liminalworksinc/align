@@ -45,6 +45,8 @@ export interface AnalysisNotice {
   digest: string;
   repeat?: string;
   evidence: Evidence;
+  /** The question to the goal's owner that covers this finding, once the server accepted it. */
+  question?: string;
 }
 
 export interface DriftFeedback {
@@ -56,10 +58,10 @@ export interface DriftFeedback {
   at: string;
 }
 
-export const RESULTS_PREVIEW = "Derived findings stay on this machine with hosted Align. A local Align server can receive them only if you turn sharing on. Model checks and excerpts require separate consent. Run `align data-sharing` to review it.";
+export const RESULTS_PREVIEW = "Derived findings stay on this machine with hosted Align. A local Align server can receive them only if you turn sharing on in your browser. Model checks and excerpts require separate consent. Run `align data-sharing` to review it.";
 
 export function signalsPreview(enabled: boolean): string {
   return enabled
-    ? "Work signals ON: repo-relative paths of edited files, commit subjects, task labels and the branch name, plus claim labels, go to Align and people who can read the goal if the workspace allows it. Run `align data-sharing signals <session> off` to turn it off for a session."
+    ? "Work signals ON: repo-relative paths of edited files, commit subjects, task labels and the branch name, plus claim labels, go to Align and people who can read the goal, once you also press 'Share file names' for the session in your browser and if the workspace allows it. Run `align data-sharing signals <session> off` to turn it off for a session."
     : "Work signals OFF: Align can receive file hashes for edits and claims. Add --signals to share paths and labels with people who can read the goal.";
 }

@@ -52,6 +52,7 @@ const rawActs = (home: string, lid: string): Act[] => {
 
 async function world() {
   const fake = new FakeServer();
+  fake.namesApproved = true; // the person turned file names on in the browser
   await fake.start();
   cleanups.push(() => fake.stop());
   const t = makeEnv({ ALIGN_SERVER: fake.url, ...FAST });

@@ -4,6 +4,7 @@ import { visibleGoals, visibleGoal, type GoalRow } from "./goals";
 import { activityEvidence, type EvidenceClass } from "./home-core.mts";
 import { nowIso } from "./ids";
 import type { PolicyPrincipal } from "./policy";
+import { released } from "./transfer-release";
 
 // Agent activity toward a goal (PORT-003), over the last 14 days: derived from bindings (epochs), usage times and work
 // signals, never from what agents or people wrote. Counts are for every reader of the goal; the detail (repo-relative
@@ -31,10 +32,12 @@ export interface GoalActivity {
   evidence_class: EvidenceClass;
   /** Only for the readers named above, else null. */
   detail: {
-    /** The top 4 repo-relative paths of unexpired work signals on the goal. */
+    /** The top 4 repo-relative paths of unexpired work signals on the goal; none while the server releases no names. */
     files: string[];
     /** Distinct path hashes that have no path. */
     files_hidden: number;
+    /** Every distinct file, named or not. */
+    file_count: number;
     /** The reader's own sessions bound to the goal. */
     mine: { session_key: string; harness: CanonicalHarness; state: string; last_activity_at: string | null }[];
   } | null;
@@ -119,7 +122,7 @@ function goalRows(ws: string, since: string, goalId: string | null = null): Goal
   for (const a of all<{ goal_id: string; t: string }>("SELECT goal_id, MAX(at) AS t FROM v2_activity WHERE ws_id = ? AND goal_id IS NOT NULL GROUP BY goal_id", ws)) out.signal.set(a.goal_id, a.t);
   out.touched = Map.groupBy(
     all<Touched>(
-      `SELECT goal_id, path, path_hash, COUNT(*) AS n, MAX(at) AS t FROM v2_activity
+      `SELECT goal_id, ${released("activity_names") ? "path" : "NULL AS path"}, path_hash, COUNT(*) AS n, MAX(at) AS t FROM v2_activity
        WHERE ws_id = ? AND ${goalId ? "goal_id = ?" : "goal_id IS NOT NULL"} AND expires_at > ? GROUP BY goal_id, path, path_hash`,
       ws,
       ...(goalId ? [goalId] : []),
@@ -131,7 +134,7 @@ function goalRows(ws: string, since: string, goalId: string | null = null): Goal
 }
 
 /** The top 4 paths named by a goal's work signals (most signals, then newest), and how many files have only a hash. */
-function filesOf(rows: Touched[]): { files: string[]; files_hidden: number } {
+function filesOf(rows: Touched[]): { files: string[]; files_hidden: number; file_count: number } {
   const paths = new Map<string, { n: number; t: string }>();
   const named = new Set<string>();
   for (const r of rows) {
@@ -142,7 +145,7 @@ function filesOf(rows: Touched[]): { files: string[]; files_hidden: number } {
   }
   const files = [...paths].sort(([a, x], [b, y]) => y.n - x.n || (y.t > x.t ? 1 : y.t < x.t ? -1 : 0) || (a < b ? -1 : 1)).slice(0, 4);
   const hidden = new Set(rows.flatMap((r) => (r.path === null && r.path_hash && !named.has(r.path_hash) ? [r.path_hash] : [])));
-  return { files: files.map(([path]) => path), files_hidden: hidden.size };
+  return { files: files.map(([path]) => path), files_hidden: hidden.size, file_count: paths.size + hidden.size };
 }
 
 const windowStart = (now: number) => new Date(now - ACTIVITY_WINDOW_DAYS * DAY_MS).toISOString();

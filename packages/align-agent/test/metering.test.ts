@@ -6,7 +6,7 @@ import { after, describe, test } from "node:test";
 import { applyEvents, basisFor, ensureSession, epochFor, recordRootTurn, repriceRequests } from "../src/ledger.ts";
 import { deviceSecret, repoKey, requestKey, sessionKey } from "../src/keys.ts";
 import { layout, localId } from "../src/shared/layout.ts";
-import { picoToMicros, PRICE_TABLE_VERSION, priceRequest } from "../src/spend/prices.ts";
+import { picoToMicros, PRICE_TABLE_VERSION, priceRequest, priceRow } from "../src/spend/prices.ts";
 import { tailFile } from "../src/tailer.ts";
 import { promoteSettled } from "../src/sync.ts";
 import {
@@ -21,6 +21,7 @@ import {
   ctxFor,
   makeEnv,
   rows,
+  runCli,
   tok,
   usage,
   writeLines,
@@ -323,6 +324,73 @@ describe("keys, prices, epochs", () => {
     const at = (d: string) => priceRequest("gemini-3.8-flash", c, undefined, { at: Date.parse(d) }).est_list_usd_micros;
     assert.equal(at("2026-12-31T23:59:59Z"), 750_000);
     assert.equal(at("2027-01-01T00:00:00Z"), 1_500_000);
+  });
+
+  // [input, output, cache read, cache write] in micro-USD per million tokens at a time.
+  const ratesOn = (model: string, d: string) => {
+    const M = 1_000_000;
+    const zero = { input: 0, output: 0, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: 0 };
+    return (["input", "output", "cache_read", "cache_write_unsplit"] as const).map((k) => priceRequest(model, { ...zero, [k]: M }, 1, { at: Date.parse(d) }).est_list_usd_micros! / M);
+  };
+
+  test("Gemini 4 Carbon and Argon cost half until November 30, 2026, cached input included", () => {
+    for (const model of ["gemini-4-carbon", "gemini-4-argon", "gemini-4-carbon-high"]) {
+      assert.deepEqual(ratesOn(model, "2026-11-30T23:59:59Z"), [2, 10, 0.1, 2], model);
+      assert.deepEqual(ratesOn(model, "2026-12-01T00:00:00Z"), [4, 20, 0.2, 4], model);
+      assert.deepEqual(ratesOn(model, "2027-01-12T00:00:00Z"), [4, 20, 0.2, 5], model);
+    }
+  });
+
+  test("Gemini cache writes cost 1.25 times input from January 12, 2027", () => {
+    for (const [model, now, later] of [["gemini-4-neon", [3, 15, 0.15, 3], 3.75], ["gemini-4-hydrogen", [1.5, 7.5, 0.075, 1.5], 1.875], ["gemini-helium", [1.5, 7.5, 0.075, 1.5], 1.875]] as const) {
+      assert.deepEqual(ratesOn(model, "2027-01-11T23:59:59Z"), [...now], model);
+      assert.deepEqual(ratesOn(model, "2027-01-12T00:00:00Z"), [...now.slice(0, 3), later], model);
+    }
+  });
+
+  test("a one-word Gemini name with a thinking level costs what the model costs; a name Google does not price stays unpriced", () => {
+    for (const level of ["low", "medium", "high", "xhigh"]) assert.deepEqual(ratesOn(`gemini-helium-${level}`, "2026-12-20"), ratesOn("gemini-helium", "2026-12-20"), level);
+    const c = { input: 1, output: 0, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: 0 };
+    for (const model of ["gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen-tiered", "gemini-high", "gemini-nitrogen-high"]) assert.equal(priceRequest(model, c).unpriced, "unknown_model", model);
+  });
+
+  test("GPT-5.6 price changes apply from their dates, one after another", () => {
+    assert.deepEqual(ratesOn("gpt-5.6-sol", "2026-08-20T23:59:59Z"), [5, 30, 0.5, 6.25]);
+    assert.deepEqual(ratesOn("gpt-5.6-sol", "2026-08-21T00:00:00Z"), [4, 20, 0.4, 5]);
+    assert.deepEqual(ratesOn("gpt-5.6-sol", "2026-11-21T23:59:59Z"), [4, 20, 0.4, 5]);
+    assert.deepEqual(ratesOn("gpt-5.6-sol", "2026-11-22T00:00:00Z"), [5, 30, 0.5, 6.25]);
+    assert.deepEqual(ratesOn("gpt-5.6-terra", "2026-07-29T23:59:59Z"), [2.5, 15, 0.25, 3.125]);
+    assert.deepEqual(ratesOn("gpt-5.6-terra", "2026-07-30T00:00:00Z"), [2, 12, 0.2, 2.5]);
+    assert.deepEqual(ratesOn("gpt-5.6-luna", "2026-07-29T23:59:59Z"), [1, 6, 0.1, 1.25]);
+    assert.deepEqual(ratesOn("gpt-5.6-luna", "2026-07-30T00:00:00Z"), [0.2, 1.2, 0.02, 0.25]);
+  });
+
+  test("priceRow gives the rates in force at a time, which is what a spending limit is worked out from", () => {
+    const input = (d: string) => priceRow("gemini-4-carbon", Date.parse(d))!.input;
+    assert.deepEqual([input("2026-11-30"), input("2026-12-01"), input("2027-06-01")], [2_000_000, 4_000_000, 4_000_000]);
+    assert.ok(priceRow("gemini-4-carbon")!.input === 4_000_000, "now");
+    assert.equal(priceRow("gemini-4-hydrogen-tiered-high"), null);
+  });
+
+  test("align status names the models without a price, and prices.json does not change what a workspace is sent", async () => {
+    const { t, ctx } = sandbox();
+    const file = path.join(t.claudeDir, "projects", "p", `${SID}.jsonl`);
+    writeLines(file, ["req_1", "req_2", "req_3"].map((id, i) => claudeAssistant(SID, id, `2026-12-20T10:00:0${i}.000Z`, usage(1000, 1000))));
+    tailFile(ctx, file, "claude-code");
+    const none = await runCli(t, ["status"]);
+    assert.doesNotMatch(none.stdout, /No price:/);
+    ctx.db.prepare("UPDATE requests SET model='gemini-4-hydrogen-tiered-high', est_list_usd_micros=NULL, unpriced='unknown_model', price_table_version='older' WHERE request_key<>?").run(requestKey(ctx.secret, "anthropic", "req_3"));
+    ctx.db.prepare("UPDATE requests SET model='antigravity-checkpoint', est_list_usd_micros=NULL, unpriced='unknown_model' WHERE request_key=?").run(requestKey(ctx.secret, "anthropic", "req_3"));
+    const card = JSON.stringify({ "gemini-4-hydrogen-tiered-high": { provider: "google", input: 1.5, output: 7.5, cache_read: 0.075 } });
+    for (const dir of [t.home, path.join(t.root, "home", ".align-local")]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "prices.json"), card);
+    }
+    repriceRequests(ctx);
+    assert.equal(rows(ctx).filter((r) => r.unpriced === "unknown_model").length, 3);
+    const shown = await runCli(t, ["status"]);
+    assert.match(shown.stdout, /Unpriced: +3 unknown_model\n +No price: +gemini-4-hydrogen-tiered-high \(2\); their tokens are counted and their cost is left out/);
+    assert.deepEqual(JSON.parse((await runCli(t, ["status", "--json"])).stdout).workspace.unpricedModels, { "gemini-4-hydrogen-tiered-high": 2 });
   });
 
   test("a price table update prices rows an older table did not know, except rows already uploaded", () => {

@@ -8,6 +8,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Ask, Goal } from "../src/shared/types.ts";
+import { transferDigest } from "../src/transfer.ts";
 
 interface Device {
   id: string;
@@ -41,6 +42,7 @@ export interface FakeDirective {
   binding: { goal_id: string | null; effective: string; cause: string } | null;
   request?: FakeRequestWire;
   hold?: Record<string, unknown>;
+  answer?: Record<string, unknown>;
   created_at: string;
 }
 
@@ -55,6 +57,7 @@ export interface FakeRequestWire {
   sender: { id: string; name: string; role: "approver" | "owner" };
   note: string | null;
   created_at: string;
+  in_answer_to?: string;
 }
 
 /** A request and its per-session target states (`v2_request_targets`). */
@@ -87,7 +90,7 @@ export class FakeServer {
   server: http.Server;
   opts: Required<FakeOptions>;
   offline = false;
-  log: { method: string; path: string; status: number; auth: boolean; origin: boolean; device?: string }[] = [];
+  log: { method: string; path: string; status: number; auth: boolean; origin: boolean; device?: string; grant?: boolean }[] = [];
   /** `replaces` of each token poll that created a device (null when the poll named none). */
   replacesSeen: (string | null)[] = [];
   /** Each self-revoke, with the device it named as its replacement (`replaced_by`, null when none). */
@@ -106,6 +109,13 @@ export class FakeServer {
   goals = new Map<string, Goal[]>();
   /** Workspace steering switch, as the goals feed reports it. */
   steering = new Map<string, "on" | "off">();
+  /** "Agents may ask goal owners", as the goals feed reports it. */
+  questionsOn = new Map<string, "on" | "off">();
+  /** Questions taken, by id, each with the session it came from; and every body posted, taken or not. */
+  questions = new Map<string, { key: string; body: any; state: string; created_at: string; expires_at: string }>();
+  questionPosts: any[] = [];
+  /** Refuse a question: what to answer instead of taking it. */
+  refuseQuestion: ((body: any) => { status: number; body: Record<string, unknown> } | null) | null = null;
   /** POST /steering events as accepted. */
   steeringEvents: any[] = [];
   pending = new Map<string, Pending>();
@@ -124,12 +134,36 @@ export class FakeServer {
   /** POST /activity items as received, plus items other people's machines "sent" (addRemoteActivity). */
   activity: any[] = [];
   activitySeq = 0;
-  /** Work-signal consent in the local test stand-in. */
+  /** Sessions whose person pressed "Share file names" in the browser. A device token never adds one (LIM-2529). */
   workSignals = new Set<string>();
+  /** The person presses it for every session as it is shared. */
+  namesApproved = false;
+  /** Capabilities this server released (ALIGN_TRANSFER_CAPABILITIES). */
+  released = new Set(["activity_names", "finding", "excerpt"]);
+  /** Single-use grants, as lib/v2/transfer-grants.ts keeps them. */
+  grants = new Map<string, { device: string; capability: string; key: string; digest: string; state: "issued" | "consumed" | "void" }>();
+  /** As the triggers of migration 44: a sharing choice changed, so no unused grant holds any more. */
+  voidGrants(): void {
+    for (const g of this.grants.values()) if (g.state === "issued") g.state = "void";
+  }
+  /** The person's own choice for a device, made in the browser. */
+  chooseInBrowser(device: string, share: "results" | "excerpts", on: boolean): void {
+    if (share === "results") {
+      if (!on) this.resultConsent.delete(device);
+      else if (!this.resultConsent.has(device)) this.resultConsent.set(device, new Date().toISOString());
+    } else {
+      this.excerptRevisions.set(device, (this.excerptRevisions.get(device) ?? 0) + 1);
+      if (on) this.excerptConsent.add(device);
+      else this.excerptConsent.delete(device);
+    }
+    this.voidGrants();
+  }
+  /** Runs once a grant is issued, before the device hears of it. */
+  afterGrant: ((capability: string) => void) | null = null;
   activityRedirect?: string;
+  /** Devices whose person turned derived results on in the browser, and since when. */
   resultConsent = new Map<string, string>();
   findingsBlocked = false;
-  findingsAvailable = true;
   modelChecksBlocked = false;
   excerptsBlocked = false;
   excerptRevisions = new Map<string, number>();
@@ -141,6 +175,11 @@ export class FakeServer {
   /** AskView per workspace, as `GET /api/v2/workspaces/:ws/asks` returns them (the reader's `can` flags included). */
   asks = new Map<string, (Ask & { can: Record<string, boolean> })[]>();
   usage = new Map<string, any>();
+  /** Stamps as received (LIM-2510), each with how many receipts of its session had arrived before it. */
+  stamps: any[] = [];
+  stampsUnavailable = false;
+  /** When set, a stamp upload it returns a status for is answered that status and stores nothing. */
+  stampsRefuse: ((stamps: any[], key: string) => number | null) | null = null;
   /** The answer to `GET …/allocation` (one week); unset: no shared agent time, every active goal with its target. */
   allocationWeek: unknown = null;
   /** Session keys whose history was deleted (on the web or by a device): a later DELETE gets 410 history_deleted. */
@@ -255,7 +294,7 @@ export class FakeServer {
   }
 
   feedVersion(ws: string): string {
-    return crypto.createHash("sha256").update(JSON.stringify({ g: this.goals.get(ws) || [], s: this.steering.get(ws) || "off" })).digest("hex").slice(0, 12);
+    return crypto.createHash("sha256").update(JSON.stringify({ g: this.goals.get(ws) || [], s: this.steering.get(ws) || "off", q: this.questionsOn.get(ws) })).digest("hex").slice(0, 12);
   }
 
   asksVersion(ws: string): string {
@@ -306,6 +345,16 @@ export class FakeServer {
     return full;
   }
 
+  /** The goal's owner answers a question with Continue, Defer or Dismiss finding (lib/v2/questions.ts). */
+  answerQuestion(ws: string, id: string, action: "continue" | "defer" | "dismiss"): FakeDirective {
+    const q = this.questions.get(id)!;
+    q.state = action === "defer" ? "deferred" : action === "dismiss" ? "dismissed" : "answered";
+    return this.pushDirective({
+      ws, kind: "answer", session_keys: [q.key], goal: null, binding: null,
+      answer: { question_id: id, action, goal: { id: q.body.goal_id, version: q.body.goal_version }, limit_id: q.body.limit_id, by: { id: "u_dana", name: "Dana Lee" }, at: new Date().toISOString() },
+    });
+  }
+
   private goalRef(ws: string, id: string): { id: string; title: string; version: number } {
     const g = (this.goals.get(ws) || []).find((x) => x.id === id)!;
     return { id: g.id, title: g.title, version: g.version };
@@ -314,7 +363,7 @@ export class FakeServer {
   /** POST …/goals/{goal}/requests: one `request` directive to the target sessions. */
   sendRequest(
     ws: string,
-    o: { type: FakeRequestWire["type"]; goal_id: string; session_keys: string[]; target_goal_id?: string; note?: string | null; sender?: FakeRequestWire["sender"] },
+    o: { type: FakeRequestWire["type"]; goal_id: string; session_keys: string[]; target_goal_id?: string; note?: string | null; sender?: FakeRequestWire["sender"]; in_answer_to?: string },
   ): FakeRequest {
     const wire: FakeRequestWire = {
       id: `rq_${Array.from(crypto.randomBytes(24), (b) => "abcdefghijklmnopqrstuvwxyz234567"[b % 32]).join("")}`,
@@ -325,6 +374,7 @@ export class FakeServer {
       target_goal: o.target_goal_id ? this.goalRef(ws, o.target_goal_id) : null,
       sender: o.sender || { id: "u_dana", name: "Dana Lee", role: "approver" },
       note: o.note ?? null,
+      ...(o.in_answer_to ? { in_answer_to: o.in_answer_to } : {}),
       created_at: new Date().toISOString(),
     };
     const d = this.pushDirective({ ws, kind: "request", session_keys: o.session_keys, goal: null, binding: null, request: wire });
@@ -430,7 +480,7 @@ export class FakeServer {
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const url = new URL(req.url || "/", "http://x");
     const p = url.pathname;
-    const entry = { method: req.method || "", path: p, status: 0, auth: !!req.headers.authorization, origin: !!req.headers.origin };
+    const entry = { method: req.method || "", path: p, status: 0, auth: !!req.headers.authorization, origin: !!req.headers.origin, grant: false };
     this.log.push(entry);
     this.beforeRequest?.(req.method || "", p);
     const send = (status: number, body?: unknown, headers?: Record<string, string>) => {
@@ -529,20 +579,48 @@ export class FakeServer {
         this.revokesSeen.push({ device: dev.id, replaced_by: url.searchParams.get("replaced_by") });
         return send(204);
       }
+      if (req.method === "GET" && p === "/api/v2/devices/self/data-sharing") {
+        const since = this.resultConsent.get(dev.id) ?? null;
+        return send(200, {
+          results: { available: this.released.has("finding"), enabled: since !== null, enabled_since: since },
+          excerpts: { available: this.released.has("excerpt"), enabled: this.excerptConsent.has(dev.id), revision: this.excerptRevisions.get(dev.id) ?? 0 },
+        });
+      }
+      const grantIn = (capability: string, key: string): string | null => {
+        const g = this.grants.get(String(req.headers["align-grant"] ?? ""));
+        if (!g || g.device !== dev.id) return "grant_missing";
+        if (g.capability !== capability || g.key !== key || g.digest !== transferDigest(body)) return "grant_mismatch";
+        if (g.state !== "issued") return g.state === "void" ? "grant_void" : "grant_used";
+        g.state = "consumed";
+        entry.grant = true;
+        return null;
+      };
+      const grants = /^\/api\/v2\/workspaces\/([^/]+)\/grants$/.exec(p);
+      if (grants && req.method === "POST") {
+        const { capability, session_key: key, digest } = body;
+        if (!this.released.has(capability)) return send(403, { error: "capability_not_released" });
+        const sess = this.sessions.get(key);
+        if (!sess || sess.device !== dev.id || sess.ws !== grants[1]) return send(404, { error: "not_found" });
+        const on = sess.state === "shared" && (capability === "activity_names" ? this.workSignals.has(key)
+          : capability === "finding" ? this.resultConsent.has(dev.id) && !this.findingsBlocked : this.excerptConsent.has(dev.id) && !this.excerptsBlocked);
+        if (!on) return send(403, { error: "consent_required" });
+        const id = crypto.randomBytes(16).toString("hex");
+        this.grants.set(id, { device: dev.id, capability, key, digest, state: "issued" });
+        this.afterGrant?.(capability);
+        return send(201, { grant_id: id, expires_in_ms: 60_000 });
+      }
       if (req.method === "PUT" && p === "/api/v2/devices/self/data-sharing") {
+        if (body.enabled) return send(403, { error: "consent_requires_person" });
         if (body.tier === 4) {
           const prior = this.excerptRevisions.get(dev.id) ?? 0;
           if (!Number.isSafeInteger(body.revision) || body.revision < 1) return send(400);
           if (body.revision <= prior) return send(200, { enabled: this.excerptConsent.has(dev.id), revision: prior });
           this.excerptRevisions.set(dev.id, body.revision);
-          if (body.enabled) this.excerptConsent.add(dev.id);
-          else this.excerptConsent.delete(dev.id);
-          return send(200, { enabled: this.excerptConsent.has(dev.id), revision: body.revision });
+          this.excerptConsent.delete(dev.id);
+          return send(200, { enabled: false, revision: body.revision });
         }
-        if (body.enabled && !this.findingsAvailable) return send(403, { error: "results_unavailable" });
-        if (body.enabled && !this.resultConsent.has(dev.id)) this.resultConsent.set(dev.id, new Date().toISOString());
-        else if (!body.enabled) this.resultConsent.delete(dev.id);
-        return send(200, { enabled: this.resultConsent.has(dev.id) });
+        this.resultConsent.delete(dev.id);
+        return send(200, { enabled: false });
       }
       if (req.method === "GET" && p === "/api/v2/me") return send(200, { user: this.user, device: { id: dev.id, name: dev.name }, workspaces: this.workspaces, other_workspaces: this.otherWorkspaces });
       if (req.method === "GET" && p === "/api/v2/devices") {
@@ -576,7 +654,7 @@ export class FakeServer {
       if (m && req.method === "GET") {
         const v = this.feedVersion(m[1]);
         if (req.headers["if-none-match"] === `"${v}"`) return send(304, undefined, { etag: `"${v}"` });
-        return send(200, { version: v, goals: this.goals.get(m[1]) || [], steering: this.steering.get(m[1]) || "off" }, { etag: `"${v}"` });
+        return send(200, { version: v, goals: this.goals.get(m[1]) || [], steering: this.steering.get(m[1]) || "off", questions: this.questionsOn.get(m[1]) || "off" }, { etag: `"${v}"` });
       }
       m = /^\/api\/v2\/workspaces\/([^/]+)\/asks$/.exec(p);
       if (m && req.method === "GET") {
@@ -587,7 +665,7 @@ export class FakeServer {
         const list = (this.asks.get(m[1]) || []).filter((a) => (!state || a.state === state) && (!team || a.team.id === team));
         return send(200, { version: v, asks: list }, { etag: `"${v}"` });
       }
-      m = /^\/api\/v2\/workspaces\/([^/]+)\/sessions\/([^/]+)(\/(epochs|usage|stop-sharing|work-signals|analysis|model-check|excerpts))?$/.exec(p);
+      m = /^\/api\/v2\/workspaces\/([^/]+)\/sessions\/([^/]+)(\/(epochs|usage|stop-sharing|work-signals|analysis|stamps|model-check|excerpts|questions|questions\/aq_[a-z2-7]+\/withdraw))?$/.exec(p);
       if (m) {
         const [, ws, key, , sub] = m;
         // As the server: a workspace this device's person is no longer a member of is out of reach.
@@ -617,6 +695,7 @@ export class FakeServer {
           const state = sess?.state === "suspended" ? "suspended" : "shared";
           // A re-PUT never changes started_at.
           this.sessions.set(key, { ws, device: dev.id, body: sess ? { ...body, started_at: sess.body.started_at } : body, state });
+          if (this.namesApproved && !sess) this.workSignals.add(key);
           const open = [...this.epochs.values()].find((e) => e.session_key === key && !e.ends_at) || null;
           return send(200, { session_key: key, state, current_epoch: open });
         }
@@ -637,6 +716,25 @@ export class FakeServer {
           for (const [k, u] of this.usage) if (u.session_key === key) this.usage.delete(k);
           return send(204);
         }
+        // As lib/v2/questions.ts, for what the agent does with each answer: a question is taken once, and withdrawn once.
+        if (sub === "questions" && req.method === "POST") {
+          this.questionPosts.push(body);
+          const had = this.questions.get(body.id);
+          if (had) return send(JSON.stringify(had.body) === JSON.stringify(body) ? 200 : 409, JSON.stringify(had.body) === JSON.stringify(body) ? { question: { id: body.id, state: had.state, created_at: had.created_at, expires_at: had.expires_at } } : { error: "question_conflict" });
+          const no = this.refuseQuestion?.(body);
+          if (no) return send(no.status, no.body);
+          if (ahead(body.stretch.last_at)) return skewed();
+          const q = { key, body, state: "open", created_at: new Date().toISOString(), expires_at: new Date(Date.now() + 72 * 3_600_000).toISOString() };
+          this.questions.set(body.id, q);
+          return send(201, { question: { id: body.id, state: q.state, created_at: q.created_at, expires_at: q.expires_at } });
+        }
+        if (sub?.startsWith("questions/") && sub.endsWith("/withdraw") && req.method === "POST") {
+          const q = this.questions.get(sub.split("/")[1]);
+          if (!q || q.key !== key) return send(404, { error: "not_found" });
+          if (q.state !== "open" && q.state !== "deferred") return send(409, { error: "question_closed", state: q.state });
+          q.state = "withdrawn";
+          return send(200, { question: { state: q.state } });
+        }
         if (sub === "model-check" && req.method === "POST") {
           const decision_service = this.decisionServices.get(ws);
           const phase = url.searchParams.get("phase");
@@ -649,20 +747,20 @@ export class FakeServer {
           const enabled = !this.excerptsBlocked && sess.state === "shared" && this.excerptConsent.has(dev.id);
           if (req.method === "GET") return send(200, {
             enabled, readers: enabled ? [{ id: "u_reader", name: "Named reader" }] : [],
-            ...(enabled && url.searchParams.get("phase") === "dispatch" ? { send_for_ms: 750, revision: "4".repeat(32) } : {}),
           });
           if (req.method === "POST" && enabled) {
+            const refusal = grantIn("excerpt", key);
+            if (refusal) return send(409, { error: refusal });
             if (req.headers["if-match"] !== `"${this.excerptRevisions.get(dev.id)}"`) return send(409, { error: "excerpt_preview_expired" });
             return send(200, { id: body.id, expires_at: new Date(Date.now() + body.hours * 3_600_000).toISOString() });
           }
           return send(403, { error: "excerpts_off" });
         }
         if (sub === "analysis") {
-          const enabled = this.findingsAvailable && !this.findingsBlocked && this.resultConsent.has(dev.id);
+          const enabled = this.released.has("finding") && !this.findingsBlocked && this.resultConsent.has(dev.id);
           const findings = this.findings.get(key) ?? [];
           if (req.method === "GET") return send(200, {
-            available: this.findingsAvailable, enabled, enabled_since: enabled ? this.resultConsent.get(dev.id) : null, findings,
-            ...(enabled && url.searchParams.get("phase") === "dispatch" ? { send_for_ms: 750, revision: "3".repeat(32) } : {}),
+            available: this.released.has("finding"), enabled, enabled_since: enabled ? this.resultConsent.get(dev.id) : null, findings,
           });
           if (req.method === "DELETE") {
             const before = url.searchParams.get("before");
@@ -672,17 +770,17 @@ export class FakeServer {
             return send(204);
           }
           if (req.method === "POST" && enabled) {
+            const refusal = grantIn("finding", key);
+            if (refusal) return send(409, { error: refusal });
             this.findings.set(key, [...findings, body]);
             return send(200, body);
           }
           return send(403, { error: "results_off" });
         }
         if (sub === "work-signals" && req.method === "PUT") {
-          if (body.enabled && sess.state === "shared") this.workSignals.add(key);
-          else this.workSignals.delete(key);
-          return send(200, { enabled: this.workSignals.has(key),
-            ...(this.workSignals.has(key) && url.searchParams.get("phase") === "dispatch" ? { send_for_ms: 750, epochs: url.searchParams.getAll("epoch") } : {}),
-          });
+          if (body.enabled) return send(403, { error: "consent_requires_person" });
+          this.workSignals.delete(key);
+          return send(200, { enabled: false });
         }
         if (sub === "stop-sharing") {
           this.stopOnWeb(key);
@@ -714,6 +812,13 @@ export class FakeServer {
           if (sess.state === "suspended") sess.state = "shared";
           const { session_key: _k, root_turn: _r, cause: _c, ...wire } = epoch;
           return send(200, wire);
+        }
+        if (sub === "stamps") {
+          if (this.stampsUnavailable) return send(409, { error: "stamps_unavailable" });
+          const refuse = this.stampsRefuse?.(body.stamps, key);
+          if (refuse) return send(refuse, { error: "refused_by_test" });
+          for (const s of body.stamps) this.stamps.push({ ...s, session_key: key, receipts: this.receipts.filter((r) => r.session_key === key).length });
+          return send(200, { accepted: body.stamps.length, duplicates: 0, refused: [] });
         }
         if (sub === "usage") {
           const refuse = this.usageRefuse?.(Array.isArray(body?.rows) ? body.rows : []);
@@ -801,6 +906,10 @@ export class FakeServer {
         let accepted = 0;
         // As lib/v2/activity.ts: what isn't taken is listed in `refused` (C3-4).
         const refused: { index: number; reason: string }[] = [];
+        if (req.headers["align-grant"] !== undefined || items.some((it: any) => (it.path != null || it.text != null) && this.workSignals.has(it.session_key))) {
+          const refusal = grantIn("activity_names", items[0]?.session_key);
+          if (refusal) return send(409, { error: refusal });
+        }
         for (const [index, it] of items.entries()) {
           if (Date.parse(it.at) > Date.now() + 5 * 60_000) {
             refused.push({ index, reason: "clock_skew" });

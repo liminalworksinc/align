@@ -8,9 +8,10 @@ kind: area
 
 Status: **Ratified by the founder, Wed Nov 25, 2026** ("1. yes with hooks 2. yes 3. yes diagnose", relayed by the
 reconciliation session), with the hooks below. Sean's review of the server half comes before any build. Merging, building,
-deploying and releasing each need a separate go. Nothing in this spec is built. When ratified, it replaces the
-dispatch-window mechanism added by PRs 104, 107, 108 and 110 (migration 35's `v2_model_send_windows` and its
-blocking triggers) and closes the findings listed in [Findings this spec closes](#findings-this-spec-closes).
+deploying and releasing each need a separate go. It replaces the dispatch-window mechanism added by PRs 104, 107, 108
+and 110 (migration 35's `v2_model_send_windows` and its blocking triggers) and closes the findings listed in
+[Findings this spec closes](#findings-this-spec-closes). Part of it is built, with nothing released:
+[What is built](#what-is-built).
 
 Ownership is split into experience and enforcement (founder ruling, Nov 25, 2026, "yes send the re-cut"). This spec is
 the single contract between the two sides, and a change to it needs the founder's ratification again.
@@ -32,6 +33,26 @@ an independent reviewer covers the rest. No build starts until Sean has reviewed
 - **Grant before content:** A cross-owner proposal in `pending_consent` holds only scoped metadata, the exact SHA-256 digest, and byte count; `payload_json` is null. Redact at the source before hashing. Subject to its policy, the author or a valid author rule must authorize the exact redacted bytes independently of recipient acceptance. Bytes remain at the source while either authorization is missing. No author consent, owner ceiling override, or provider grant follows from recipient acceptance, even when a recipient standing rule applies.
 - **Browser consent:** Only the recipient in a recently authenticated browser session can Accept, Deny, or manage their standing rules. Agents and MCP bearer tokens cannot take these actions. Deny creates no grant. Accept can record recipient approval and issue a grant without bytes; an accepted item awaiting upload is not deliverable. An eligible standing rule can substitute for the recipient click, not author approval. Same-owner hosted content still requires an explicit egress grant.
 - **Atomic delivery eligibility:** Issue or validate a single-use grant bound to the exact bytes, sender, recipient, target session and epoch, purpose, policy revision, and expiry. Recheck current memberships, opt-in, author authority, recipient acceptance or rule, and the policy revision when redeeming. Consume the grant in the same transaction as persisting the exact redacted bytes and marking them deliverable. Revoking consent, withdrawing an opt-in, or changing policy invalidates outstanding grants and prevents pending delivery under stale authority. Never imply that already delivered bytes can be recalled. A delivered message is untrusted data, not execution authority.
+
+## What is built
+
+As of December 22, 2026, not reviewed yet. Nothing is released: `ALIGN_TRANSFER_CAPABILITIES` is empty by default, and
+hosted Align refuses to start with it set.
+
+- **Built:** the release switch on every route; consent turned on only by the person in the browser, with a recent
+  sign-in; grants for `activity_names`, `finding` and `excerpt`, bound to the digest and used up with the write; every
+  listed change voiding unused grants without waiting (migration 44, which drops migration 35's windows and triggers
+  and turns every earlier choice off); the refusal of every direct send for `model_check` and `suggestion`, listed or not
+  (`403 author_decision_required`), with the redemption that voids a permission after a change, accepts it for one answer
+  and only for the recipient it names; file names off again on every new share, and every choice off after a removal; a
+  finding's used grant deleted with the finding.
+- **Not built:** the outbox, "allow once", standing rules and owner ceiling presets; the transfer log, the weekly receipt
+  and undo; the author's browser decision for each excerpt; digests, on-machine redaction and author decisions for
+  `model_check` and `suggestion` (so nothing issues their permission); the consent sequence for findings and file names (only excerpts carry one);
+  findings of one batch landing together; the vendor suggestion recipients are still there.
+- **Until those exist:** do not list `excerpt` on a server people rely on, and expect nothing from listing `model_check` or `suggestion`. For `excerpt`,
+  one approval in the browser covers every later excerpt from that device, so a program holding the device's sign-in
+  could share one.
 
 ## Why
 
@@ -274,7 +295,9 @@ SHA-256 of the received canonical body equals the grant's digest, and that the w
 consent sequence equal those recorded at issue. It SHALL then set the grant to `consumed` with a conditional update that
 affects exactly one row, and only then write. Any failed check SHALL roll back the write and return `409` with a reason
 from `grant_missing`, `grant_expired`, `grant_used`, `grant_void`, `grant_mismatch`. An identical replay of an
-already-consumed grant's write SHALL return the original result without writing again.
+already-consumed grant's write SHALL return the original result without writing again. A finding's consumed grant SHALL
+keep only the finding's id, and SHALL be deleted with the finding and when its session stops, so a deleted finding is
+never returned.
 
 #### Scenario: A send delayed across a block
 
@@ -363,6 +386,18 @@ requirements above differ, these govern; enforcement PR 1 reconciles the text.
 5. **Regulated.** When the Regulated preset blocks a request, the agent may create a request to the owner to change the
    preset. Only the owner's recently signed-in browser may change it, the agent can never change it, and the author's item
    waits for the owner. Widening the ceiling sends nothing by itself.
+
+Answered (founder, Dec 4, 2026), as recorded that day. Where a later item below differs, it says so:
+
+- **Vendor sends may use Liminal's own provider account, through Align, disclosed** ("Align relays, disclosed").
+  Liminal's provider key never goes to a device. The device sends Align the already redacted, digest-bound payload, and
+  Align forwards it to the named provider under the same single-use grant. The preview and the receipt say plainly that
+  Align forwards it. Align does not store or log the forwarded prompt or the answer beyond what the receipt records.
+  Bring-your-own key stays available and sends directly. (See item 6.)
+- **Server-held excerpt previews live outside backed-up storage** ("Store outside backups"), so deleting a preview on
+  approval, decline or the 72-hour expiry really deletes it. (See item 7.)
+- **Existing testers approve again** ("Yes, approve again"). No legacy consent flag, OAuth scope or demo outbox decision
+  becomes a standing rule or authority under this spec. (See item 8; migration 44 turns every earlier choice off.)
 
 Settled (founder, Dec 7, 2026):
 
@@ -567,8 +602,8 @@ helper signs canonical JSON of the decision, which carries that id. A signed dec
 destination, person, amount or request no longer matches its own id, and "Allow once" covers the exact request that
 was shown and no other. The Align server computes the same value for a person rule. The daemon SHALL refuse a stale,
 replayed, edited, moved or wrong-key decision and SHALL consume the challenge in the transaction that creates the
-rule. The kinds of decision are `enroll`, `repo_rule`, `person_rule`, `raise_limit`, `scope` and `resume`. An
-enrollment is signed only by the key it creates, and the helper never lets a key already in use sign one.
+rule. The kinds of decision are `enroll`, `repo_rule`, `person_rule`, `raise_limit`, `scope` and `resume`. An enrollment is signed only by the key it creates, and the helper
+never lets a key already in use sign one.
 
 The window SHALL come up within 500 ms of the request and in front. A request builds its snapshot and chooses its
 files before the first window, because the window states the size of the first request and "Allow once" binds the

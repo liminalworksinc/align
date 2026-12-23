@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import net from "node:net";
 
 /**
@@ -6,6 +7,9 @@ import net from "node:net";
  */
 export function isListening(socketPath: string): Promise<boolean> {
   return new Promise((resolve, reject) => {
+    // Some systems reject long socket names before reporting that no socket exists.
+    // Do not probe an absent Unix path. Named pipes still need a connection attempt.
+    if (process.platform !== "win32" && !fs.lstatSync(socketPath, { throwIfNoEntry: false })) return resolve(false);
     const probe = net.createConnection(socketPath);
     probe.once("connect", () => {
       probe.destroy();

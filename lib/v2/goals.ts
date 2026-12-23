@@ -16,6 +16,7 @@ import { endAlignmentsToClosedGoal } from "./alignments";
 import { feedAllocation } from "./allocation";
 import { workspaceSteering } from "./steering";
 import { supersedeReallocations } from "./reallocations";
+import { closeGoalQuestions, closeRemovedLimitQuestions, workspaceAsksOwners } from "./questions-store";
 import { cleanName, optStr, str, type Body } from "./validate";
 import { isBlankText } from "./text-core.mts";
 import { DEPENDS_ON_MAX } from "./change-words.mts";
@@ -229,14 +230,15 @@ export function visibleGoals(pp: PolicyPrincipal): GoalRow[] {
 }
 
 /** The goals feed: the visible set with `bindable` and each active goal's trailing-7-day allocation (whole percents,
- *  lib/v2/allocation.ts), the workspace's steering switch, and a short version hash of both for ETag / If-None-Match.
+ *  lib/v2/allocation.ts), the workspace's steering switch and whether agents may ask goal owners, and a short version hash of all of it for ETag /
+ *  If-None-Match.
  *  Shares are whole percents, so usage moves the hash only when a share moves a full point. */
 export function goalsFeed(pp: PolicyPrincipal, device = false) {
   const shares = feedAllocation(pp);
   const goals = visibleGoals(pp).map((g) => ({ ...serializeGoal(pp, g), allocation: shares.get(g.id) ?? null }));
   const steering = workspaceSteering(pp.wsId);
   const due = device ? readableDueExpectations(pp).map(({ goal_id, measure_id, measure_text, due_on }) => ({ goal_id, measure_id, measure_text, due_on })) : [];
-  const feed = { goals, steering, ...(due.length ? { due_expectations: due } : {}) };
+  const feed = { goals, steering, questions: workspaceAsksOwners(pp.wsId) ? ("on" as const) : ("off" as const), ...(due.length ? { due_expectations: due } : {}) };
   const version = sha256hex(JSON.stringify(feed)).slice(0, 16);
   return { version, ...feed };
 }
@@ -608,8 +610,9 @@ export function writeGoalVersion(g: GoalRow, content: GoalContent, actorId: stri
     supersedeOpenRequests(g.ws_id, g.id, actorId, at);
     expireOpenRequests(g.ws_id, g.id, actorId, at); // nobody can act on a request toward a goal that is done
     releaseHold(g.ws_id, g.id, actorId, at); // a goal that is done holds no agents
+    closeGoalQuestions(g.ws_id, g.id, at); // an agent's question about it needs no answer now
     endAlignmentsToClosedGoal(g.ws_id, g.id, actorId, at); // and governs no session through an alignment
-  }
+  } else closeRemovedLimitQuestions(g.ws_id, g.id, c.limits.map((l) => l.id), at);
   return next;
 }
 

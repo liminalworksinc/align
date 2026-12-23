@@ -52,6 +52,7 @@ const sessions = await import("../lib/v2/sessions.ts");
 const { createAlignment } = await import("../lib/v2/alignments.ts");
 const { confirmParent } = await import("../lib/v2/goals.ts");
 const { memberPrincipal, setMemberRole } = await import("../lib/v2/workspaces.ts");
+const { actOnAsk } = await import("../lib/v2/asks.ts");
 const { spend } = await import("../lib/v2/spend.ts");
 const { budgetBurn } = await import("../lib/v2/budgets.ts");
 const { allocation } = await import("../lib/v2/allocation.ts");
@@ -127,8 +128,14 @@ function usage(key, epoch, n, ts, more = {}) {
   db.run(`INSERT INTO v2_usage (ws_id, session_key, ${cols.join(", ")}, received_at) VALUES (?, ?, ${cols.map(() => "?").join(", ")}, ?)`, W, key, ...cols.map((c) => r[c]), ts);
 }
 
-/** 25 people, 5 teams, 120 goals (every tenth private) and `count` shared sessions over a year that nobody ended, as
- *  real ones are left; the newest 1 in 100 are at work now. */
+/** An ask of `team`, recorded by `who`, with `times` mentions of it coming up again. */
+function ask(id, team, who, at, times = 0) {
+  db.run("INSERT INTO v2_asks (id, ws_id, team_id, text, created_by, source_kind, source_date, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'manual', ?, 'open', ?, ?)", id, W, team, `Ask ${id}`, who, at.slice(0, 10), at, at);
+  for (let n = 1; n <= times; n++) db.run("INSERT INTO v2_ask_mentions (ws_id, ask_id, n, date, text, source_title, added_by, added_at) VALUES (?, ?, ?, ?, 'Again', 'Review', ?, ?)", W, id, n, at.slice(0, 10), who, at);
+}
+
+/** 25 people, 5 teams, 120 goals (every tenth private), 1000 asks and `count` shared sessions over a year that nobody
+ *  ended, as real ones are left; the newest 1 in 100 are at work now. */
 async function seedMany(count, perSession) {
   const now = Date.now();
   const at = iso(now - 380 * DAY);
@@ -139,6 +146,7 @@ async function seedMany(count, perSession) {
     for (let t = 0; t < 5; t++) db.run("INSERT INTO v2_pods VALUES (?, ?, ?, ?)", `pod${t}`, W, `Team ${t}`, at);
     for (let i = 0; i < 25; i++) db.run("INSERT INTO v2_pod_members VALUES (?, ?, ?, ?, ?)", W, `pod${i % 5}`, `u${i}`, i < 5 ? "lead" : "member", at);
     for (let g = 0; g < 120; g++) goal(`g${g}`, `u${g % 25}`, at, { team: `pod${g % 5}`, visibility: g % 10 === 0 ? "private" : "workspace" });
+    for (let i = 0; i < 1000; i++) ask(`ask_${i}`, `pod${i % 5}`, `u${pick(25)}`, at, 3);
     for (let i = 0; i < count; i++) {
       const recent = i >= count - Math.ceil(count / 100);
       const start = recent ? now - 3600_000 : now - Math.floor((1 - i / count) * 365 * DAY) - 4 * 3600_000;
@@ -304,6 +312,49 @@ await test("streams that share a read never tell a reader of a goal they can't r
   assert.match(texts.owner, /event: change/, "the owner's list of everyone's sessions moved");
   for (const who of ["bob", "owner"]) assert.doesNotMatch(texts[who], /g_ann|private_/, `${who} hears nothing of the goal or session`);
   assert.doesNotMatch(texts.bob, /event: change/);
+});
+
+await test("streams hear of asks from one read of them, and only of asks their reader can read (LIM-2516)", async () => {
+  const at = await small();
+  await db.tx(() => {
+    for (const team of ["pod_ann", "pod_bob"]) db.run("INSERT INTO v2_pods VALUES (?, ?, ?, ?)", team, W, team, at);
+    db.run("INSERT INTO v2_pod_members VALUES (?, 'pod_ann', 'ann', 'member', ?)", W, at);
+    db.run("INSERT INTO v2_pod_members VALUES (?, 'pod_bob', 'bob', 'member', ?)", W, at);
+    ask("ask_ann", "pod_ann", "ann", at, 1);
+    ask("ask_bob", "pod_bob", "bob", at, 1);
+  });
+  const stops = [];
+  const texts = {};
+  const { domain, stmts } = db.openDb();
+  const prepare = domain.prepare.bind(domain);
+  let reads = 0;
+  try {
+    for (const who of ["ann", "bob", "owner"]) {
+      const ac = new AbortController();
+      stops.push(ac);
+      const res = await live.openStream(new Request("http://localhost/", { headers: { "x-test-user": who }, signal: ac.signal }), W);
+      texts[who] = "";
+      void (async () => { for await (const chunk of res.body) texts[who] += new TextDecoder().decode(chunk); })().catch(() => {});
+    }
+    stmts.clear();
+    domain.prepare = (sql) => {
+      const st = prepare(sql);
+      if (sql !== "SELECT * FROM v2_asks WHERE ws_id = ?") return st;
+      return new Proxy(st, { get: (t, k) => (typeof t[k] === "function" ? (...a) => (k === "all" && reads++, t[k](...a)) : t[k]) });
+    };
+    await actOnAsk(pp("ann"), "ask_ann", "mention", { date: "2026-12-01", text: "Once more", source_title: "Review" });
+    // Each stream looks on its own turn, so wait for the two that hear of it, then long enough for the third to have looked.
+    for (let i = 0; i < 200 && !["ann", "owner"].every((who) => /event: change/.test(texts[who])); i++) await new Promise((r) => setTimeout(r, 25));
+    await new Promise((r) => setTimeout(r, 400));
+  } finally {
+    domain.prepare = prepare;
+    stmts.clear();
+    for (const ac of stops) ac.abort();
+  }
+  const heard = (who) => [...texts[who].matchAll(/event: change\ndata: (.*)/g)].flatMap((m) => JSON.parse(m[1]).views);
+  assert.deepEqual([heard("ann"), heard("owner")], [["asks"], ["asks"]], "the person asked and the owner hear that their asks moved, and nothing else");
+  assert.doesNotMatch(texts.bob, /event: change/, "a member who can't read the ask hears nothing");
+  assert.equal(reads, 1, "one write reads the workspace's asks once for the three streams");
 });
 
 await test("the session list can be cut to the newest, and says how many there are", async () => {

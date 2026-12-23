@@ -309,6 +309,8 @@ export function getAsk(pp: PolicyPrincipal, id: string): AskView {
 
 const STATE_ORDER: Record<AskState, number> = { open: 0, accepted: 1, done: 2, declined: 2, withdrawn: 2 };
 
+const mentionRows = (wsId: string) => all<MentionRow>("SELECT * FROM v2_ask_mentions WHERE ws_id = ? ORDER BY ask_id, n", wsId);
+
 /** Readable asks, filtered: the reader's own (their teams' and those they recorded) first, then open, accepted and
  *  closed, then the newest source date, then the newest recorded; at most `limit` (default all). */
 export function listAsks(pp: PolicyPrincipal, o: { states?: readonly AskState[]; teamId?: string; limit?: number; followed?: ReadonlyMap<string, string> } = {}): AskView[] {
@@ -323,10 +325,25 @@ export function listAsks(pp: PolicyPrincipal, o: { states?: readonly AskState[];
     where.push("team_id = ?");
     params.push(o.teamId);
   }
+  return asRead(pp, all<AskRow>(`SELECT * FROM v2_asks WHERE ${where.join(" AND ")}`, ...params), () => mentionRows(pp.wsId), o);
+}
+
+/** The workspace's asks and mentions as stored, before any reader's view of them (it names asks a reader may not see,
+ *  so it never leaves the server). */
+export const storedAsks = (wsId: string) => ({ asks: all<AskRow>("SELECT * FROM v2_asks WHERE ws_id = ?", wsId), mentions: mentionRows(wsId) });
+
+/** listAsks with no filter, from the workspace's storedAsks(), when several readers are answered at once (live.ts). */
+export function listAsksFrom(pp: PolicyPrincipal, stored: ReturnType<typeof storedAsks>): AskView[] {
+  need(pp, "workspace.read");
+  return asRead(pp, stored.asks, () => stored.mentions);
+}
+
+/** Of `found`, the asks this reader can read, in listAsks' order, as they read them. */
+function asRead(pp: PolicyPrincipal, found: readonly AskRow[], mentions: () => readonly MentionRow[], o: { limit?: number; followed?: ReadonlyMap<string, string> } = {}): AskView[] {
   const mine = (a: AskRow) => (pp.pods.has(a.team_id) || a.created_by === pp.userId ? 0 : 1);
   // An ask read only through a followed team (device feed): accepted ones, marked with the goal followed.
   const via = (a: AskRow) => (!canReadAsk(pp, a) && a.state === "accepted" ? o.followed?.get(a.team_id) : undefined);
-  const rows = all<AskRow>(`SELECT * FROM v2_asks WHERE ${where.join(" AND ")}`, ...params)
+  const rows = found
     .filter((a) => canReadAsk(pp, a) || !!via(a))
     .sort(
       (a, b) =>
@@ -339,7 +356,7 @@ export function listAsks(pp: PolicyPrincipal, o: { states?: readonly AskState[];
     .slice(0, o.limit ?? Infinity);
   const byAsk = new Map<string, MentionRow[]>();
   if (rows.length) {
-    for (const m of all<MentionRow>("SELECT * FROM v2_ask_mentions WHERE ws_id = ? ORDER BY ask_id, n", pp.wsId)) {
+    for (const m of mentions()) {
       if (!byAsk.has(m.ask_id)) byAsk.set(m.ask_id, []);
       byAsk.get(m.ask_id)!.push(m);
     }

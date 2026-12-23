@@ -186,14 +186,14 @@ export function ReviewBody({
   return (
     <div className="flex min-w-0 flex-col gap-4" {...(embedded ? {} : { "data-cr": cr.id, "data-cr-view": "review" })}>
       <Returned ws={ws} cr={cr} me={me} />
-      <header className="flex flex-wrap items-center gap-x-3 gap-y-1">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <StatusPill kind={s.kind} label={s.label} size="s" />
         <p className="text-[14px] text-(--text-2)">
           <span className="font-medium text-(--text-1)">{who(cr.requester, me) === "you" ? "You" : cr.requester.name}</span> asked to change{" "}
           <span className="font-medium text-(--text-1)">{cr.goal.title}</span> (version {n}) · {at(cr.created_at)}
           {cr.revision > 1 && ` · revision ${cr.revision}`}
         </p>
-      </header>
+      </div>
       <DecisionLinks ws={ws} goalId={cr.goal.id} crId={cr.id} here="review" className="-mt-2" />
 
       {!blank(cr.reason) && (
@@ -930,9 +930,9 @@ export function ReviewActions({
 
       {choice && shown === "confirm" && (
         <div role="region" aria-labelledby={`confirm-${cr.id}`} data-confirm={choice} className="flex flex-col gap-2 rounded-(--radius-m) border border-(--line-strong) bg-(--bg-raised) p-3">
-          <h4 id={`confirm-${cr.id}`} ref={confirmRef} tabIndex={-1} className="text-[15px] font-semibold text-(--text-1) outline-none">
+          <h3 id={`confirm-${cr.id}`} ref={confirmRef} tabIndex={-1} className="text-[15px] font-semibold text-(--text-1) outline-none">
             {TITLE[choice]}: {cr.goal.title}
-          </h4>
+          </h3>
           {oneRow ? (
             // One short consequence line at every width: approval and launch stay distinguishable in words.
             <p data-consequence className="text-[14px] text-(--text-2)">{SHORT[choice]}</p>

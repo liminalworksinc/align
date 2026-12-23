@@ -14,6 +14,7 @@ import { autoClassify, warmCommonRoots, bind, createProject, listProjects, merge
 import { pushWithin, type WakeDeps } from "../engine/wake.ts";
 import { rawCompleteSince } from "../engine/retention.ts";
 import { envelopeResult, untrusted } from "../untrusted.ts";
+import { NO_PRICE_HELP } from "../spend/overrides.ts";
 import { guardrailsOff, GUARDRAILS_OFF } from "../engine/block-record.ts";
 import type { Schema } from "./validate.ts";
 
@@ -319,13 +320,24 @@ const alignSpend: Tool = {
     }
     const list = [...groups.values()].sort((x, y) => y.metered_usd + y.estimated_usd - (x.metered_usd + x.estimated_usd) || y.requests - x.requests);
     for (const g of list) if (!g.unpriced_reasons.length) delete g.unpriced_reasons;
+    // Which models the unpriced requests used, so a person can see what to price. Checkpoint lines carry no model name.
+    const unpriced = total.unpriced_requests
+      ? (ctx.db
+          .prepare(
+            `SELECT model, unpriced_reason AS reason, COUNT(*) AS requests FROM spend_events
+             WHERE pricing_basis = 'unpriced' AND model <> 'antigravity-checkpoint' AND ts >= ? AND ts < ?${f.sql} GROUP BY 1, 2 ORDER BY requests DESC, model LIMIT 10`,
+          )
+          .all(w.from, w.to, ...f.args) as { model: string; reason: string; requests: number }[])
+      : [];
     return {
       window: { from: iso(w.from), to: iso(w.to) },
       group_by: a.group_by,
       totals: { ...total, metered_usd: usd(total.metered_usd), estimated_usd: usd(total.estimated_usd) },
       groups: list.slice(0, 50),
       ...(list.length > 50 ? { groups_more: list.length - 50 } : {}),
+      ...(unpriced.length ? { unpriced_models: unpriced } : {}),
       note: "estimated = list price from exact token counts; unpriced rows keep exact tokens and are excluded from dollar totals",
+      ...(unpriced.some((u) => u.reason === "unknown_model") ? { price_note: NO_PRICE_HELP } : {}),
       ...ingestNote(ctx, w.from),
     };
   },
@@ -511,7 +523,7 @@ const alignCheckin: Tool = {
       workstream_id: w.workstream_id,
       paused: latch.paused,
       ...(latch.paused ? { pause_reason: latch.reason, instruction: "The supervisor paused you. Stop working and call align_checkin again later." } : {}),
-      pending_steering: msgs.map((m) => ({ message_id: m.message_id, mode: m.mode, priority: m.priority, reply_to_escalation_id: m.reply_to_escalation_id, message: m.body })),
+      pending_steering: msgs.map((m) => ({ message_id: m.message_id, mode: m.mode, priority: m.priority, ...(m.origin ? { origin: m.origin } : {}), reply_to_escalation_id: m.reply_to_escalation_id, message: m.body })),
       guardrails: g.rules.map((r) => ({ guardrail_id: r.guardrail_id, rule_type: r.rule_type, enforcement: r.enforcement, label: r.label, rule_spec: JSON.parse(r.rule_spec_json) })),
     };
   },

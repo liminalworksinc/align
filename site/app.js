@@ -49,10 +49,10 @@
       themeLabel.textContent = mode === "light" ? "Warm Paper" : "Obsidian";
     }
     if (themeToggle) {
-      themeToggle.setAttribute("aria-pressed", String(mode === "light"));
+      // The name starts with the words on the button, then says what pressing it does.
       themeToggle.setAttribute(
         "aria-label",
-        mode === "light" ? "Switch to Obsidian dark theme" : "Switch to Warm Paper light theme"
+        mode === "light" ? "Warm Paper theme. Switch to the dark theme" : "Obsidian theme. Switch to the light theme"
       );
     }
     if (themeMeta) {
@@ -117,6 +117,28 @@
     },
   };
 
+  // Tabs by keyboard: one tab stop per set; the arrow keys, Home and End move between its tabs and show them.
+  function wireTabKeys(tabs) {
+    tabs.forEach((tab, at) => {
+      tab.addEventListener("keydown", (e) => {
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        const last = tabs.length - 1;
+        const to = { ArrowRight: at === last ? 0 : at + 1, ArrowLeft: at === 0 ? last : at - 1, Home: 0, End: last }[e.key];
+        if (to === undefined) return;
+        e.preventDefault();
+        tabs[to].click();
+        tabs[to].focus();
+      });
+    });
+  }
+
+  function selectTab(tab, selected) {
+    tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    const panel = selected && document.getElementById(tab.getAttribute("aria-controls"));
+    if (panel) panel.setAttribute("aria-labelledby", tab.id);
+  }
+
   let activeInstall = "homebrew";
   const installTabs = Array.from(document.querySelectorAll("[data-install-tab]"));
   const installCode = document.querySelector("[data-install-code]");
@@ -138,8 +160,7 @@
       installNote.textContent = opt.note;
     }
     installTabs.forEach((tab) => {
-      const selected = tab.getAttribute("data-install-tab") === activeInstall;
-      tab.setAttribute("aria-selected", String(selected));
+      selectTab(tab, tab.getAttribute("data-install-tab") === activeInstall);
     });
   }
 
@@ -187,6 +208,7 @@
     });
   }
 
+  wireTabKeys(installTabs);
   renderInstall();
 
   // ---------------------------------------------------------------------------
@@ -280,10 +302,15 @@
   const btnInboxDecline = document.querySelector('[data-action="inbox-decline"]');
   const btnInboxUndo = document.querySelector('[data-action="inbox-undo"]');
 
+  /** Writes only a change, so a status line is announced when it says something new. */
+  function setText(el, text) {
+    if (el.textContent !== text) el.textContent = text;
+  }
+
   function setPill(el, toneClass, text) {
     if (!el) return;
     el.className = toneClass ? `pill ${toneClass}` : "pill";
-    el.textContent = text;
+    setText(el, text);
   }
 
   function renderAudit() {
@@ -472,7 +499,7 @@
       const id = tab.getAttribute("data-demo-tab");
       const active = id === state.step;
       const done = Boolean(completed[id]);
-      tab.setAttribute("aria-selected", String(active));
+      selectTab(tab, active);
       tab.setAttribute("data-completed", String(done));
 
       const numEl = tab.querySelector(`[data-step-num="${id}"]`);
@@ -560,15 +587,15 @@
     // Decision record strip
     if (decisionRecordEl) {
       if (state.held) {
-        decisionRecordEl.textContent = "Goal held by you (agents paused fail-closed)";
+        setText(decisionRecordEl, "Goal held by you (agents paused fail-closed)");
       } else if (state.proposal === "launched") {
-        decisionRecordEl.textContent = "Approved rev 1 -> Launched v2 by you";
+        setText(decisionRecordEl, "Approved rev 1 -> Launched v2 by you");
       } else if (state.proposal === "approved") {
-        decisionRecordEl.textContent = "Approved rev 1 by you (not yet launched)";
+        setText(decisionRecordEl, "Approved rev 1 by you (not yet launched)");
       } else if (state.proposal === "changes_requested") {
-        decisionRecordEl.textContent = "Changes requested on rev 1 by you";
+        setText(decisionRecordEl, "Changes requested on rev 1 by you");
       } else {
-        decisionRecordEl.textContent = "Waiting for Security lead review";
+        setText(decisionRecordEl, "Waiting for Security lead review");
       }
     }
 
@@ -587,6 +614,8 @@
       }
     });
   });
+
+  wireTabKeys(demoTabs);
 
   if (btnApprove) {
     btnApprove.addEventListener("click", () => {

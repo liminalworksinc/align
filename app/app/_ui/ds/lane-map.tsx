@@ -138,11 +138,11 @@ export function LaneMap({ lanes, cards, links = [], caption }: { lanes: Lane[]; 
           </svg>
           <div className="relative grid gap-x-8 gap-y-6" style={columns}>
             {lanes.map((l, i) => (
-              <header key={l.id} className="min-w-0 border-b border-(--line-strong) pb-2" style={{ gridColumn: i + 1, gridRow: 1 }}>
-                <h4 className="font-mono text-[11px] uppercase tracking-[0.1em] text-(--text-3)">{l.label}</h4>
+              <div key={l.id} className="min-w-0 border-b border-(--line-strong) pb-2" style={{ gridColumn: i + 1, gridRow: 1 }}>
+                <h3 className="font-mono text-[11px] uppercase tracking-[0.1em] text-(--text-3)">{l.label}</h3>
                 {l.role && <p className="text-[12px] text-(--text-2)">{l.role}</p>}
                 {l.people && <div className="mt-0.5 text-[13px] text-(--text-1)">{l.people}</div>}
-              </header>
+              </div>
             ))}
             {cards.map((c) => {
               const state = c.state ?? "idle";

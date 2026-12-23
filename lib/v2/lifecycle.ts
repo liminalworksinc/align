@@ -1,7 +1,9 @@
 import { revokeGrantsFor } from "../oauth/grants";
+import { turnOffDeviceChoices } from "./data-sharing";
 import { all, run, sql } from "./db";
 import { dropPendingGrant } from "./devices";
 import { nowIso } from "./ids";
+import { closeOwnerQuestions } from "./questions-store";
 import { endSessions } from "./sessions";
 import { deleteOrphanDirectives } from "./retention";
 import { closeLiveHandoffsFor } from "./v3-relay-retention.mts";
@@ -27,11 +29,22 @@ import { closeLiveHandoffsFor } from "./v3-relay-retention.mts";
 export function onMemberRemoved(wsId: string, userId: string) {
   revokeGrantsFor(wsId, userId);
   endSessions(all<{ ws_id: string; session_key: string }>("SELECT ws_id, session_key FROM v2_sessions WHERE ws_id = ? AND user_id = ? AND state <> 'stopped'", wsId, userId), "member_removed", nowIso());
+  closeOwnerQuestions(wsId, userId, nowIso()); // agents' questions to them: nobody is left to answer
+  // What they chose to share ends too, so someone let back in starts with everything off. Findings and excerpts are
+  // chosen for a device, not a workspace, so those go off for each of their devices that had this workspace.
+  turnOffNames(wsId, userId);
+  for (const d of all<{ id: string }>("SELECT d.id FROM v2_devices d JOIN v2_device_grants g ON g.device_id = d.id WHERE g.ws_id = ? AND d.user_id = ?", wsId, userId)) turnOffDeviceChoices(d.id);
   run("DELETE FROM v2_pod_members WHERE ws_id = ? AND user_id = ?", wsId, userId);
   run("DELETE FROM v2_device_grants WHERE ws_id = ? AND device_id IN (SELECT id FROM v2_devices WHERE user_id = ?)", wsId, userId);
   dropPendingGrant(userId, wsId);
   // Requests between people (the live relay): nothing of theirs stays in flight here, and no rule names them.
   closeLiveHandoffsFor(sql, wsId, userId, userId, Date.now());
+}
+
+/** File names are off again for every session this person shares in the workspace: they left, or can no longer share
+ *  (made a viewer). Only they can turn them on, in the browser. Inside the caller's tx(). */
+export function turnOffNames(wsId: string, userId: string) {
+  run("UPDATE v2_sessions SET work_signals = NULL WHERE ws_id = ? AND user_id = ? AND work_signals = 1", wsId, userId);
 }
 
 /** Delete a person's shared sessions in one workspace now (their epochs, usage, deliveries and receipts cascade).

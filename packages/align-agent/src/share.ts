@@ -121,7 +121,8 @@ function freshEpochId(ctx: Ctx, wanted: string | null | undefined): string {
   return randomId("ep_");
 }
 
-export function renderPreview(p: SharePlan): string {
+/** `commits`: what this share says about commits (`commitsLine`). */
+export function renderPreview(p: SharePlan, commits: string): string {
   const g = p.goal ? `${p.goal.title} (${p.goal.id}, v${p.goal.version})` : "none (usage counts as unallocated)";
   return [
     "Share preview. Nothing has been uploaded yet.",
@@ -134,6 +135,7 @@ export function renderPreview(p: SharePlan): string {
     `  Repository key (a hash), alias: ${p.put_body.repo_alias ?? "none"}`,
     `  Goal binding recorded from ${p.starts_at}.`,
     `  Usage includes the model, token counts and estimated cost for ${p.rows_now} completed requests, plus new requests as they finish.`,
+    `  ${commits}`,
     "Never sent: prompts, responses, tool input or output, absolute repo path, file contents, transcript text.",
     p.unfinalized_now ? `${p.unfinalized_now} unfinished request rows stay local until they finish.` : "",
   ]
@@ -167,8 +169,8 @@ export function applyShare(ctx: Ctx, p: SharePlan): void {
       ctx.db.prepare("INSERT INTO repo_aliases(workspace_id, repo_root, alias) VALUES(?,?,?) ON CONFLICT DO UPDATE SET alias=excluded.alias").run(p.workspace.id, root, p.alias);
     }
     ctx.db
-      .prepare("INSERT INTO epochs(epoch_id, local_id, workspace_id, goal_id, starts_at, root_turn, cause, origin, created_at) VALUES(?,?,?,?,?,?,?,?,?)")
-      .run(p.epoch_body.epoch_id, lid, p.workspace.id, p.epoch_body.goal_id, p.starts_at, null, "manual", p.epoch_body.origin, nowIso());
+      .prepare("INSERT INTO epochs(epoch_id, local_id, workspace_id, goal_id, starts_at, root_turn, cause, origin, created_at, limits) VALUES(?,?,?,?,?,?,?,?,?,?)")
+      .run(p.epoch_body.epoch_id, lid, p.workspace.id, p.epoch_body.goal_id, p.starts_at, null, "manual", p.epoch_body.origin, nowIso(), p.goal ? JSON.stringify(p.goal.limits ?? []) : null);
     ctx.db.prepare("DELETE FROM pending_bindings WHERE local_id=?").run(lid);
     notePriorShare(ctx, lid, false);
     // Which share this is: a share made again after an earlier one ended is told to the model as bound (cycle 6).
@@ -265,6 +267,7 @@ export function forgetShare(ctx: Ctx, lid: string): void {
   tx(ctx.db, () => {
     ctx.db.prepare("UPDATE requests SET uploaded=0, epoch_id=NULL WHERE local_id=?").run(lid);
     ctx.db.prepare("DELETE FROM epochs WHERE local_id=?").run(lid);
+    ctx.db.prepare("DELETE FROM stamps WHERE local_id=?").run(lid);
     ctx.db.prepare("DELETE FROM shares WHERE local_id=?").run(lid);
     ctx.db.prepare("DELETE FROM notices WHERE local_id=?").run(lid);
     ctx.db.prepare("DELETE FROM outbox WHERE local_id=? AND kind='delete_session'").run(lid);

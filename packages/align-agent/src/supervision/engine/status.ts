@@ -119,11 +119,11 @@ export function narrativeFacts(db: Db, where: Where, win: ResolvedWindow, files_
     .get(...where.args, win.from, win.to) as { n: number; c: number | null; f: number | null; last: number | null };
   const inGroup = `session_id IN (SELECT session_id FROM sessions WHERE ${where.sql})`;
   const quiet = quietQuestion(now);
-  const asked = (stmt(db, `SELECT COUNT(*) AS n FROM escalations WHERE status = 'open' AND NOT ${quiet.sql} AND ${inGroup}`).get(...quiet.args, ...where.args) as { n: number }).n;
+  const asked = (stmt(db, `SELECT COUNT(*) AS n FROM escalations WHERE status = 'open' AND kind <> 'owner_question' AND NOT ${quiet.sql} AND ${inGroup}`).get(...quiet.args, ...where.args) as { n: number }).n;
   // Blocked Claude Code sessions that say what they need count as questions too (see blockedSessions).
   const blocked = (stmt(db,
       `SELECT COUNT(*) AS n FROM agent_blocked WHERE ask_kind IN ('needs_input','question') AND seen_at >= ? AND ${inGroup}
-         AND session_id NOT IN (SELECT session_id FROM escalations WHERE status = 'open')`,
+         AND session_id NOT IN (SELECT session_id FROM escalations WHERE status = 'open' AND kind <> 'owner_question')`,
     ).get(now - BLOCKED_FRESH_MS, ...where.args) as { n: number }).n;
   const q = asked + blocked;
   const g = stmt(db, `SELECT COUNT(*) AS n, SUM(decision = 'blocked') AS b FROM guardrail_hits WHERE ts >= ? AND ts < ? AND ${inGroup}`)

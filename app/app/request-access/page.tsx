@@ -1,9 +1,12 @@
+import type { Metadata } from "next";
 import { Suspense } from "react";
 import { connection } from "next/server";
 import { config } from "@/lib/config";
 import { turnstile } from "@/lib/v2/config";
 import { param } from "../_ui/server";
 import RequestAccess from "./view";
+
+export const metadata: Metadata = { title: "Request access" };
 
 // /app/request-access: public (no sign-in), so people without an account can ask for a creation code.
 // ?interest=evaluate preselects "Evaluate Align on a real workflow"; ?via=value_card (the decision value card's

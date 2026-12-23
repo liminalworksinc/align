@@ -27,7 +27,7 @@ export function LandingPillars() {
       {PILLARS.map((p) => (
         <article key={p.eyebrow} className="flex flex-col gap-2 rounded-(--radius-m) border border-(--line) bg-(--bg-panel) p-5">
           <p className={`font-mono text-[11px] uppercase tracking-[0.1em] ${p.accent}`}>{p.eyebrow}</p>
-          <h3 className="text-[18px] font-semibold text-(--text-1)">{p.title}</h3>
+          <h2 className="text-[18px] font-semibold text-(--text-1)">{p.title}</h2>
           <p className="text-[14px] leading-relaxed text-(--text-2)">{p.body}</p>
         </article>
       ))}

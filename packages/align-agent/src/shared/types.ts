@@ -139,6 +139,18 @@ export interface WireRequest {
   sender: { id: string; name: string; role: "approver" | "owner" };
   note: string | null;
   created_at: string;
+  /** The question to the goal's owner this request answers (`aq_...`); absent on every other request. */
+  in_answer_to?: string;
+}
+
+/** `answer` of a `kind: "answer"` directive: a goal owner's Continue, Defer or Dismiss finding. It holds no text. */
+export interface WireAnswer {
+  question_id: string;
+  action: "continue" | "defer" | "dismiss";
+  goal: { id: string; version: number };
+  limit_id: string;
+  by: { id: string; name: string };
+  at: string;
 }
 
 /** `hold` of a `kind: "hold"` or `kind: "release"` directive. */
@@ -164,6 +176,8 @@ export interface HotRequest extends Omit<WireRequest, "cancelled"> {
   answered_at: string | null;
   /** The `request` directive that carried it: an accepted switch_goal's binding names it as its cause. */
   directive_id?: string;
+  /** With `in_answer_to`: the limit the question was about, from this machine's own copy of the goal. */
+  about?: Pick<Limit, "type" | "text">;
 }
 
 /** latch/<lid>.hold.json: the goal holds on this session. Any hold, or a file that can't be read, blocks every tool. */
@@ -308,6 +322,8 @@ export interface FeedFile {
   due_expectations?: { goal_id: string; measure_id: string; measure_text?: string; due_on: string }[];
   /** The workspace's steering switch (absent from older servers, which means off). */
   steering?: "off" | "on";
+  /** Agents may ask goal owners in this workspace (absent from older servers, which means off). */
+  questions?: "off" | "on";
 }
 
 /** An ask as `GET /api/v2/workspaces/:ws/asks` returns it (AskView, PORT-003), without the `can` flags. */
@@ -400,6 +416,7 @@ export type SpoolRecord =
     }
   | { type: "analysis_turn"; harness: Harness; native_id: string; turn: AnalysisTurn; ts: string; legacy: boolean }
   | { type: "drift_feedback"; local_id: string; feedback: DriftFeedback; ts: string }
+  | { type: "question_withdraw"; local_id: string; ts: string }
   | { type: "root_turn"; harness: Harness; native_id: string; root_turn: string; cwd: string | null; ts: string }
   | {
       type: "epoch_open";

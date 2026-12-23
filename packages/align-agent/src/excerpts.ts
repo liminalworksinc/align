@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import { api, bindDevice, loadCredentials, signedIn } from "./api.ts";
 import { excerptSource } from "./analysis.ts";
-import { decisionWindow, decisionWindowStart } from "./decision-model.ts";
 import type { Ctx } from "./context.ts";
 import { kvGet, kvSet, tx } from "./db.ts";
 import { getShare } from "./hot.ts";
 import { confirmedPreview, previewCode } from "./preview-code.ts";
+import { readSharingChoices, requestGrant } from "./transfer.ts";
 
 const CONSENT = "excerpt_sharing_consent";
 const BIDI_OR_CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u;
@@ -15,36 +15,38 @@ export function excerptSharingOn(ctx: Ctx): boolean {
   return !!device && !device.signed_out && kvGet(ctx.db, CONSENT) === device.device_id;
 }
 
-export async function setExcerptSharing(ctx: Ctx, enabled: boolean) {
-  const device = loadCredentials(ctx.home);
-  if (!device || !signedIn(ctx.home)) {
-    if (enabled) throw new Error("Sign in on this machine before allowing excerpt sharing.");
-    kvSet(ctx.db, CONSENT, "");
-    return false;
-  }
-  const revisionKey = `excerpt_sharing_revision:${device.device_id}`;
-  const revision = tx(ctx.db, () => {
-    const next = Number(kvGet(ctx.db, revisionKey) ?? 0) + 1;
-    kvSet(ctx.db, revisionKey, String(next));
-    kvSet(ctx.db, CONSENT, "");
-    return next;
+const revisionKey = (device: string) => `excerpt_sharing_revision:${device}`;
+
+/** Read what the person chose in the browser, and keep it as this machine's early refusal. */
+export async function refreshExcerptChoice(ctx: Ctx): Promise<void> {
+  const choices = await readSharingChoices(ctx);
+  if (!choices) return;
+  tx(ctx.db, () => {
+    // A lower revision was read before a choice this machine has made since.
+    if (choices.excerpts.revision < Number(kvGet(ctx.db, revisionKey(choices.device)) ?? 0)) return;
+    kvSet(ctx.db, revisionKey(choices.device), String(choices.excerpts.revision));
+    kvSet(ctx.db, CONSENT, choices.excerpts.enabled ? choices.device : "");
   });
+}
+
+/** Off here at once, then at Align. False when this machine is not signed in, so Align was not told. */
+export async function turnExcerptsOff(ctx: Ctx): Promise<boolean> {
+  kvSet(ctx.db, CONSENT, "");
+  const device = loadCredentials(ctx.home);
+  if (!device || !signedIn(ctx.home)) return false;
   const unbind = bindDevice(ctx, device.device_id);
   try {
-    const response = await api(ctx, "PUT", "/api/v2/devices/self/data-sharing", {
-      body: { tier: 4, enabled, revision }, redirect: "error",
-    });
-    return tx(ctx.db, () => {
-      if (kvGet(ctx.db, revisionKey) !== String(revision) || !signedIn(ctx.home)
-        || loadCredentials(ctx.home)?.device_id !== device.device_id || response.json?.revision > revision) {
-        throw new Error("A newer sharing choice or pairing replaced this request.");
-      }
-      if (response.status !== 200 || response.json?.enabled !== enabled || response.json?.revision !== revision) {
-        throw new Error("Align did not save this sharing choice.");
-      }
-      if (enabled) kvSet(ctx.db, CONSENT, device.device_id);
-      return true;
-    });
+    let known = Number(kvGet(ctx.db, revisionKey(device.device_id)) ?? 0);
+    // A machine whose local store was reset starts low: Align answers with the current revision, and the next one counts.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const revision = known + 1;
+      const { status, json } = await api(ctx, "PUT", "/api/v2/devices/self/data-sharing", { body: { tier: 4, enabled: false, revision }, redirect: "error" });
+      if (status !== 200 || !Number.isSafeInteger(json?.revision)) break;
+      known = json.revision;
+      kvSet(ctx.db, revisionKey(device.device_id), String(known));
+      if (json.enabled === false) return true;
+    }
+    throw new Error("Align did not save this sharing choice. Excerpts are off on this machine. Run the command again.");
   } finally {
     unbind();
   }
@@ -53,34 +55,36 @@ export async function setExcerptSharing(ctx: Ctx, enabled: boolean) {
 function sessionDestination(ctx: Ctx, lid: string) {
   const device = loadCredentials(ctx.home);
   const share = getShare(ctx, lid);
-  if (!device || !excerptSharingOn(ctx)) throw new Error("Allow excerpts on this machine with align data-sharing excerpts on.");
+  if (!device || !excerptSharingOn(ctx)) throw new Error("Excerpts are off for this machine. Run align data-sharing excerpts on for the page where you can turn them on.");
   if (share?.state !== "shared") throw new Error("Choose a session you are sharing from this machine.");
   return {
     device: device.device_id,
     server: device.server_url,
     ws: share.workspace_id,
+    key: share.session_key,
     goal: share.binding_goal,
-    revision: Number(kvGet(ctx.db, `excerpt_sharing_revision:${device.device_id}`) ?? 0),
+    revision: Number(kvGet(ctx.db, revisionKey(device.device_id)) ?? 0),
     url: `/api/v2/workspaces/${encodeURIComponent(share.workspace_id)}/sessions/${encodeURIComponent(share.session_key)}/excerpts`,
   };
 }
 
 type Reader = { id: string; name: string };
 
-async function readersAt(ctx: Ctx, url: string, phase?: string) {
-  const reply = await api(ctx, "GET", phase ? url + "?phase=" + phase : url, { redirect: "error" });
+async function readersAt(ctx: Ctx, url: string): Promise<Reader[]> {
+  const reply = await api(ctx, "GET", url, { redirect: "error" });
   if (reply.status === 404) throw new Error("This shared session is unavailable.");
   if (reply.status !== 200 || reply.json?.enabled !== true || !Array.isArray(reply.json.readers)) {
     throw new Error("This session cannot share excerpts. Check the workspace's sharing settings.");
   }
-  return { readers: reply.json.readers as Reader[], duration: decisionWindow(reply), revision: reply.json.revision };
+  return reply.json.readers as Reader[];
 }
 
 export async function excerptReadersOnMachine(ctx: Ctx, lid: string): Promise<Reader[]> {
+  await refreshExcerptChoice(ctx);
   const before = sessionDestination(ctx, lid);
   const unbind = bindDevice(ctx, before.device);
   try {
-    const { readers } = await readersAt(ctx, before.url);
+    const readers = await readersAt(ctx, before.url);
     const current = sessionDestination(ctx, lid);
     if (JSON.stringify(before) !== JSON.stringify(current)) throw new Error("The session's sharing changed. Request the readers again.");
     return readers;
@@ -115,7 +119,8 @@ function loadExactText(file: string) {
 export type ExcerptChoice = { turn: string; file: string; purpose: string; readerIds: string[]; hours: number };
 
 export async function prepareExcerpt(ctx: Ctx, lid: string, choice: ExcerptChoice, code?: string) {
-  const { url, device, server, ws, goal, revision } = sessionDestination(ctx, lid);
+  await refreshExcerptChoice(ctx);
+  const { url, device, server, ws, key, goal, revision } = sessionDestination(ctx, lid);
   const { turn, file, purpose, readerIds, hours } = choice;
   if (!purpose.trim() || !purpose.isWellFormed() || [...purpose].length > 160 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(purpose) || BIDI_OR_CONTROL.test(purpose)) {
     throw new Error("Enter a purpose on one line, up to 160 characters.");
@@ -139,12 +144,10 @@ export async function prepareExcerpt(ctx: Ctx, lid: string, choice: ExcerptChoic
   }
   const unbind = bindDevice(ctx, device);
   try {
-    const remaining = decisionWindowStart();
-    const { readers: roster, duration, revision: grant } = await readersAt(ctx, url, code === undefined ? undefined : "dispatch");
+    const roster = await readersAt(ctx, url);
     const selected = readers.map((id) => roster.find((reader) => reader.id === id));
     if (selected.some((reader) => !reader)) throw new Error("Choose readers from this workspace. Run align excerpt readers.");
     if (code === undefined) return { text, purpose, readers: selected as Reader[], hours, server, ws, code: previewCode(ctx.secret, scope) };
-    if (typeof grant !== "string" || !/^[a-f0-9]{32}$/.test(grant)) throw new Error("Align could not confirm permission to share this excerpt.");
     const id = `ex_${code.slice(14)}`;
     const sameSelection = () => {
       if (!sourceMatches()) return false;
@@ -152,10 +155,13 @@ export async function prepareExcerpt(ctx: Ctx, lid: string, choice: ExcerptChoic
       return current.device === device && current.server === server && current.url === url && current.goal === goal
         && current.revision === revision && confirmedPreview(ctx.secret, scope, code);
     };
+    const body = { id, text, purpose, readers, hours };
+    const { grant } = await requestGrant(ctx, ws, { capability: "excerpt", session_key: key }, body);
+    if (!grant) throw new Error("Align did not give permission to share this excerpt. Nothing was sent.");
     const reply = await api(ctx, "POST", url, {
-      body: { id, text, purpose, readers, hours }, headers: { "if-match": `"${revision}"` }, redirect: "error",
+      body, headers: { "if-match": `"${revision}"`, ...grant.headers }, redirect: "error",
       dispatch: (send) => tx(ctx.db, () => {
-        if (!sameSelection() || !duration || remaining(duration) <= 0) {
+        if (!sameSelection() || !grant.live()) {
           throw new Error("The session's sharing changed. Preview the excerpt again.");
         }
         return send();
@@ -164,8 +170,7 @@ export async function prepareExcerpt(ctx: Ctx, lid: string, choice: ExcerptChoic
     if (reply.status !== 200 || reply.json?.id !== id || typeof reply.json?.expires_at !== "string") {
       throw new Error(reply.json?.message ?? "Align did not confirm the excerpt was shared.");
     }
-    const afterwards = await readersAt(ctx, url, `answer&revision=${grant}`);
-    if (!sameSelection() || remaining(Number.MAX_SAFE_INTEGER) <= 0 || readers.some((id) => !afterwards.readers.some((reader) => reader.id === id))) {
+    if (!sameSelection()) {
       throw new Error("Sharing changed before Align confirmed the excerpt. Check the session's excerpts.");
     }
     return { id, expiresAt: reply.json.expires_at as string, server, ws };

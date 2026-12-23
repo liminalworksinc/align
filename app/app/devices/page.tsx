@@ -1,6 +1,9 @@
+import type { Metadata } from "next";
 import { Suspense } from "react";
 import { requireUser } from "../_ui/server";
 import Devices from "./view";
+
+export const metadata: Metadata = { title: "Your devices" };
 
 export default function Page() {
   return (

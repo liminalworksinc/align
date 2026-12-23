@@ -13,11 +13,12 @@ import { attributedCommit, happened, verdictsOf } from "../src/hooks/evidence.ts
 import { exampleCrossings } from "../src/shared/drift.ts";
 import { takeLease } from "../src/lease.ts";
 import { kvSet } from "../src/db.ts";
+import { getShare } from "../src/hot.ts";
 import { setRule } from "../src/shared/rules.ts";
 import { credentialsFile, loadCredentials, saveCredentials } from "../src/api.ts";
 import { prepareExcerpt, terminalText } from "../src/excerpts.ts";
 import { readTurn } from "../src/analysis-transcript.ts";
-import { inspectAnalysis, pathMatches, runAnalysis, setResultsEnabled } from "../src/analysis.ts";
+import { inspectAnalysis, pathMatches, runAnalysis, turnResultsOff } from "../src/analysis.ts";
 import { syncOnce } from "../src/sync.ts";
 import { sessionKey } from "../src/keys.ts";
 import { layout, localId } from "../src/shared/layout.ts";
@@ -70,6 +71,10 @@ async function startSyncing(t: TestEnv) {
   cleanups.push(halt);
   return { ctx, halt };
 }
+
+/** The person turns a kind of sharing on or off for this machine, in the browser. */
+const choose = (fake: FakeServer, t: TestEnv, share: "results" | "excerpts", on = true) =>
+  fake.chooseInBrowser(loadCredentials(t.home)!.device_id, share, on);
 
 const hot = (t: TestEnv, sid: string) => readJson<HotState>(layout.hot(t.home, localId("claude-code", sid)));
 const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
@@ -409,6 +414,7 @@ describe("e2e", () => {
 
   test("pod activity: uploaded inside the sync pass with names only under consent; another person's edit reaches the card; our own never echoes back", async () => {
     const { fake, t } = await world();
+    fake.namesApproved = true; // the person allows names in the browser; the hashed folder still never sends them
     await login(t);
     const mkRepo = (name: string) => {
       const dir = path.join(t.root, name);
@@ -424,10 +430,10 @@ describe("e2e", () => {
     assert.equal(on.code, 0, on.stderr);
     assert.match(on.stdout, /Work signals ON: repo-relative paths of edited files, commit subjects, task labels and the branch name/);
     assert.match(on.stdout, /Never sent: prompts, responses, tool input or output\./);
-    assert.match(on.stdout, /A local Align server can receive them only if you turn sharing on/);
+    assert.match(on.stdout, /A local Align server can receive them only if you turn sharing on in your browser/);
     const off = await runCli(t, ["share", "--dir", hashed, "--workspace", "ws_acme", "--goal", "g_ship", "--yes"]);
     assert.match(off.stdout, /Work signals OFF: Align can receive file hashes for edits and claims/);
-    assert.match(off.stdout, /A local Align server can receive them only if you turn sharing on/);
+    assert.match(off.stdout, /A local Align server can receive them only if you turn sharing on in your browser/);
     assert.match((await runCli(t, ["rules"])).stdout, /app +-> +Acme \/ Ship.*work signals on/);
     const { halt } = await startSyncing(t);
     const A = "a0a0a0a0-1111-2222-3333-444444444444";
@@ -715,9 +721,14 @@ test("the analysis worker sends nothing by default and sends only the allowed fi
   };
   complete("off");
   await syncOnce(ctx, { tailBudgetMs: 200 });
-  assert.equal(fake.log.slice(mark).some((row) => /analysis|data-sharing|work-signals/.test(row.path)), false);
+  // It may read what the person chose. It writes nothing.
+  assert.deepEqual(fake.log.slice(mark).filter((row) => row.method !== "GET" && /analysis|data-sharing|work-signals|grants/.test(row.path)), []);
   assert.equal(inspectLocal().turns[0].findings.length, 1);
-  assert.match((await runCliAsPerson(t, ["data-sharing", "results", "on"])).stdout, /Derived results on/);
+  const link = await runCliAsPerson(t, ["data-sharing", "results", "on"]);
+  assert.match(link.stdout, /Nothing changed yet[\s\S]*\/app\/devices\?device=[^&\s]+&share=results/);
+  assert.equal(fake.resultConsent.size, 0, "the command turned nothing on");
+  choose(fake, t, "results");
+  assert.match((await runCli(t, ["data-sharing"])).stdout, /Derived/);
   let separateLease = false;
   let malformed = false;
   fake.beforeRequest = (method, url) => {
@@ -737,16 +748,13 @@ test("the analysis worker sends nothing by default and sends only the allowed fi
   assert.match(readable.stdout, /Align acknowledged 1 finding/);
   assert.match(readable.stdout, /--json/);
   assert.doesNotMatch(readable.stdout, /delivery_unknown|epoch_id|goal_version/);
-  fake.findingsAvailable = false;
-  complete("now-hosted");
+  fake.released.delete("finding");
+  complete("not-released");
   const sinceHosted = fake.log.length;
   await syncOnce(ctx, { tailBudgetMs: 200 });
-  assert.ok(fake.log.slice(sinceHosted).some((row) => row.method === "GET" && row.path.endsWith("/analysis")));
+  assert.ok(fake.log.slice(sinceHosted).some((row) => row.method === "POST" && row.path.endsWith("/grants") && row.status === 403), "it asked, and was refused");
   assert.ok(fake.log.slice(sinceHosted).every((row) => row.method !== "POST" || !row.path.endsWith("/analysis")));
-  const hostedChoice = await runCliAsPerson(t, ["data-sharing", "results", "on"]);
-  assert.match(hostedChoice.stdout, /Hosted Align cannot receive derived findings/);
-  fake.findingsAvailable = true;
-  assert.match((await runCliAsPerson(t, ["data-sharing", "results", "on"])).stdout, /Derived results on/);
+  fake.released.add("finding");
   fake.findingsBlocked = true;
   complete("blocked");
   await syncOnce(ctx, { tailBudgetMs: 200 });
@@ -1078,7 +1086,8 @@ test("model and excerpt opt-ins send only their own fields, with the model runni
   await cli(["sync"]);
   assert.equal(Buffer.byteLength(String(requests.at(-1)?.state)), 2000);
   extraCase = undefined;
-  await cli(["data-sharing", "results", "on"]);
+  choose(fake, t, "results");
+  await cli(["data-sharing"]);
   complete("both");
   await cli(["sync"]);
   const findings = [...fake.findings.values()].flat();
@@ -1093,28 +1102,32 @@ test("model and excerpt opt-ins send only their own fields, with the model runni
   fs.writeFileSync(file, tags[5]);
   assert.notEqual((await runCliAsPerson(t, ["excerpt", "preview", ...args], env)).code, 0);
   const consentPath = "/api/v2/devices/self/data-sharing";
+  assert.match(await cli(["data-sharing", "excerpts", "on"]), /Nothing changed yet[\s\S]*share=excerpts/);
+  assert.equal(fake.excerptConsent.size, 0, "the command turned nothing on");
+  // The person turned excerpts on in the browser. An off made here while that choice is still being read wins.
+  choose(fake, t, "excerpts");
   let releaseOn!: () => void;
   const onHeld = new Promise<void>((resolve) => { releaseOn = resolve; });
   let receivedOn = false;
   fake.beforeReply = async (method, url, status, answer) => {
-    if (method === "PUT" && url === consentPath && status === 200 && answer?.enabled) {
+    if (method === "GET" && url === consentPath && status === 200 && answer?.excerpts?.enabled) {
       receivedOn = true;
       await onHeld;
     }
   };
-  const enabling = runCliAsPerson(t, ["data-sharing", "excerpts", "on"], env);
+  const reading = runCliAsPerson(t, ["data-sharing"], env);
   try {
-    await waitFor(() => receivedOn, 3000, "enabled response is held");
+    await waitFor(() => receivedOn, 3000, "the answer that says on is held");
     await cli(["data-sharing", "excerpts", "off"]);
   } finally {
     releaseOn();
-    await enabling;
+    await reading;
     fake.beforeReply = undefined;
   }
   assert.match(await cli(["data-sharing"]), /Excerpts \(proposed\)\. Off/i);
   assert.equal(fake.excerptConsent.size, 0);
   assert.notEqual((await runCli(t, ["excerpt", "readers", sid], env)).code, 0);
-  await cli(["data-sharing", "excerpts", "on"]);
+  choose(fake, t, "excerpts");
   assert.match(await cli(["excerpt", "readers", sid]), /Named reader/);
   fs.writeFileSync(file, `${hidden} ${spelled}`);
   const hiddenPreview = await cli(["excerpt", "preview", ...args]);
@@ -1141,10 +1154,9 @@ test("model and excerpt opt-ins send only their own fields, with the model runni
   const sentBeforeGrant = fake.requestBodies.length;
   let heldExcerptGrant = false;
   fake.beforeReply = async (method, url, status, answer) => {
-    if (method === "GET" && url.endsWith("/excerpts") && status === 200 && answer?.enabled) {
+    if (method === "POST" && url.endsWith("/grants") && status === 201) {
       heldExcerptGrant = true;
-      answer.send_for_ms = 60;
-      fake.excerptsBlocked = true;
+      answer.expires_in_ms = 60;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   };
@@ -1162,7 +1174,7 @@ test("model and excerpt opt-ins send only their own fields, with the model runni
   assert.equal(requests.length, 10);
   await cli(["data-sharing", "excerpts", "off"]);
   assert.notEqual((await runCliAsPerson(t, shareArgs, env)).code, 0);
-  await cli(["data-sharing", "excerpts", "on"]);
+  choose(fake, t, "excerpts");
   assert.notEqual((await runCliAsPerson(t, shareArgs, env)).code, 0, "renewed consent needs a new excerpt preview");
   const oldResult = ctxFor(t);
   try {
@@ -1177,7 +1189,7 @@ test("model and excerpt opt-ins send only their own fields, with the model runni
     const wall = testContext.mock.method(Date, "now", () => wallTime() + offset);
     let readerLookup = false;
     fake.beforeReply = async (method, url, status, body) => {
-      if (method === "GET" && url.endsWith("/excerpts") && status === 200 && body?.send_for_ms) {
+      if (method === "GET" && url.endsWith("/excerpts") && status === 200) {
         readerLookup = true;
         await new Promise((resolve) => setTimeout(resolve, 350));
       }
@@ -1379,27 +1391,28 @@ test("a successful no-op edit and explicitly safe wording do not become evidence
 });
 
 
-test("an offline off then on delivers both choices and logout cannot enable derived results", async () => {
+test("turning derived results off offline holds here at once and reaches Align later, and an old answer cannot undo it", async () => {
   const { fake, t } = await world();
   await login(t);
   const ctx = ctxFor(t);
   try {
-    assert.equal(await setResultsEnabled(ctx, true), "saved");
     const device = loadCredentials(t.home)!.device_id;
-    const first = fake.resultConsent.get(device);
-    assert.ok(first);
+    const state = async () => /Derived results \(proposed\)\. (On|Off)/.exec((await runCli(t, ["data-sharing"])).stdout)?.[1];
+    choose(fake, t, "results");
+    assert.equal(await state(), "On");
     fake.offline = true;
-    assert.equal(await setResultsEnabled(ctx, false), "pending");
-    assert.equal(await setResultsEnabled(ctx, true), "pending");
+    assert.equal(await turnResultsOff(ctx), "pending");
     fake.offline = false;
+    assert.ok(fake.resultConsent.has(device), "Align has not heard yet");
+    assert.equal(await state(), "Off", "what Align still says does not turn it back on here");
     fake.requestBodies = [];
-    const mark = fake.requestBodies.length;
     await syncOnce(ctx, { tailBudgetMs: 200 });
-    const choices = fake.requestBodies.slice(mark).filter((body) => body && Object.keys(body).join() === "enabled");
-    assert.deepEqual(choices, [{ enabled: false }, { enabled: true }]);
-    assert.ok(fake.resultConsent.get(device)! > first);
-    await runCli(t, ["logout"]);
-    await assert.rejects(setResultsEnabled(ctx, true), /Sign in/);
+    assert.deepEqual(fake.requestBodies.filter((body) => body && Object.keys(body).join() === "enabled"), [{ enabled: false }]);
+    assert.equal(fake.resultConsent.has(device), false);
+    choose(fake, t, "results");
+    assert.equal(await state(), "On", "a later choice in the browser counts");
+    assert.equal(await turnResultsOff(ctx), "saved");
+    assert.equal(fake.resultConsent.has(device), false);
   } finally {
     fake.offline = false;
     ctx.db.close();
@@ -1419,6 +1432,8 @@ test("activity rechecks consent after refresh and retries a rejected name as a h
   runHook(t, "claude", "SessionStart", { session_id: sid, cwd: t.root, source: "startup" });
   await syncOnce(ctx, { tailBudgetMs: 200 });
   assert.equal((await runCliAsPerson(t, ["share", sid, "--goal", "g_ship", "--signals", "--yes"])).code, 0);
+  const key = getShare(ctx, lid)!.session_key;
+  fake.workSignals.add(key); // the person pressed "Share file names" in the browser
   const file = path.join(t.root, "PRIVATE-PATH-CANARY");
   fs.writeFileSync(file, "test data");
   const add = () => record(t.home, lid, [{ t: "edit", p: file, at: new Date().toISOString(), g: "g_ship", via: "git" }]);
@@ -1427,7 +1442,7 @@ test("activity rechecks consent after refresh and retries a rejected name as a h
     let refreshStarted = false;
     const release = Promise.withResolvers<void>();
     fake.beforeReply = async (method, url, status, body) => {
-      if (method === "PUT" && url.endsWith("/work-signals") && status === 200 && body?.enabled) {
+      if (method === "POST" && url.endsWith("/grants") && status === 201) {
         const c = loadCredentials(t.home)!;
         saveCredentials(t.home, { ...c, access_expires_at: new Date().toISOString() });
       }
@@ -1450,9 +1465,13 @@ test("activity rechecks consent after refresh and retries a rejected name as a h
     fake.beforeReply = undefined;
     kvSet(ctx.db, `signals:${lid}`, "1");
     add();
+    assert.equal(await uploadActivity(ctx), 1);
+    assert.match(String(fake.activity.at(-1)?.path), /PRIVATE-PATH-CANARY/, "with the grant, the same work goes up named");
+    add();
     fake.beforeRequest = (method, url) => {
       if (method === "POST" && url.endsWith("/activity")) {
         fake.workSignals.clear();
+        fake.voidGrants();
         fake.beforeRequest = undefined;
       }
     };

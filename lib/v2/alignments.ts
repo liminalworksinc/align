@@ -4,6 +4,7 @@ import { newId, nowIso } from "./ids";
 import { effectiveSet } from "./approval";
 import { goalCore, goalObj, goalRow, parentIds, reviewParents, visibleGoal, type GoalRow } from "./goals";
 import { canBind, canReadGoal, type PolicyPrincipal } from "./policy";
+import { closeSessionQuestions } from "./questions-store";
 import { writeDirective } from "./directives";
 import { holdNewlyBound } from "./requests";
 import { openEpoch, sessionRow, type SessionRow } from "./sessions";
@@ -434,6 +435,7 @@ function endGovernance(a: AlignmentRow, at: string, cause: string): void {
   for (const k of suspended) {
     run("UPDATE v2_epochs SET ends_at = ? WHERE ws_id = ? AND session_key = ? AND ends_at IS NULL", at, a.ws_id, k);
     run("UPDATE v2_sessions SET state = 'suspended', updated_at = ? WHERE ws_id = ? AND session_key = ? AND state = 'shared'", at, a.ws_id, k);
+    closeSessionQuestions(a.ws_id, k, at);
   }
   writeDirective(a.ws_id, "binding_suspended", suspended, null, { goal_id: a.target_goal_id, effective: "next_root_turn", cause });
   const pending = all<{ session_key: string }>(
@@ -493,7 +495,7 @@ function alignmentView(pp: PolicyPrincipal, a: AlignmentRow) {
       ref, // position in this revision: a counter names sessions to keep by ref, since approvers don't see keys
       session_key: mine ? s.session_key : null,
       owner: { id: s.user_id, name: memberName(s.user_id) },
-      label: mine ? s.title || s.repo_alias || `${s.harness} session` : s.repo_alias ? `${s.repo_alias} (${s.harness})` : `a ${s.harness} session`,
+      label: mine ? s.repo_alias || `${s.harness} session` : s.repo_alias ? `${s.repo_alias} (${s.harness})` : `a ${s.harness} session`,
       // When it started and the key's last 6 characters, so two sessions of one person in one repository differ (X4), as
       // on the owner's list of everyone's sessions; never the whole key for someone else's.
       started_at: s.started_at,

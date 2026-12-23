@@ -535,7 +535,8 @@ The server SHALL serve the public landing and interactive Northstar preview at `
 under `/app`, and answer every path under `/api/v2`, in both modes and without any feature flag. Teammate Inbox relay
 pages (`/app/h/<token>`, `/app/approval-key`, `/app/relay`) and `/api/v2/v3/*` routes require `ALIGN_V3_RELAY=1` (on by
 default in Mode L, strictly opt-in when hosted) and schema 38+ (schema 39 for multi-harness support, multi-algorithm
-approval keys, and zero-bytes-at-rest `/app/h/<token>` handoff invites; schema 40 for the owners' setting on inviting outsiders).
+approval keys, and zero-bytes-at-rest `/app/h/<token>` handoff invites; schema 40 for the owners' setting on inviting outsiders;
+schema 43 for agent questions to goal owners, proposed in `directives`).
 
 #### Scenario: Root
 
@@ -1157,7 +1158,10 @@ The server SHALL let a workspace owner change a member's role on `POST /api/v2/w
 and remove a member on `DELETE .../members/{user}`, let any member (viewers included) leave by deleting their own
 membership, and on removal or leaving delete the person's team memberships, revoke their device grants and OAuth
 grants for that workspace and, in the same transaction, end their live shared sessions there (`ended_reason`
-`member_removed`, as "Sessions no device can reach end with their requests" in the directives part says), while keeping
+`member_removed`, as "Sessions no device can reach end with their requests" in the directives part says) and turn off
+what they chose to share: file names for each of their sessions there, and findings and excerpts for each of their devices
+that had the workspace (chosen for a device, so off in its other workspaces too), so a person let back in starts with
+everything off. Making a member a viewer SHALL turn off file names for their sessions there. All this while keeping
 their goals, sessions and history attributed to them until the retention job makes them a former member 30 days later; `DELETE .../members/{user}?delete_sessions=1` also deletes the person's
 shared sessions in that workspace at once.
 
@@ -1461,10 +1465,11 @@ its sessions that is not stopped: close its open spending period, clear its gove
 ### Requirement: Shared session ownership
 
 The server SHALL accept a shared session on `PUT /api/v2/workspaces/{ws}/sessions/{key} {harness, repo_key,
-repo_alias?, started_at, title?}` only from a device granted that workspace (members and owners, never viewers), keep
+repo_alias?, started_at}` only from a device granted that workspace (members and owners, never viewers), keep
 every session private to the device and person that shared it, let that person stop sharing on
 `POST .../sessions/{key}/stop-sharing` or hard-delete the history on `DELETE .../sessions/{key}`, and list sessions on
-`GET /api/v2/workspaces/{ws}/sessions` as `{mine, all}`. The hard delete SHALL be allowed to the person on the web and
+`GET /api/v2/workspaces/{ws}/sessions` as `{mine, all}`. A `title` from an older client SHALL be accepted and never
+stored. The hard delete SHALL be allowed to the person on the web and
 from any of their live paired devices granted the workspace, not only the device that shared it (a re-pair would
 otherwise strand the history where only the web could delete it), and SHALL be audited `session.history_deleted` with
 the person as actor and, from a device, the device that did it as the object. A deleted session SHALL leave a marker
@@ -1475,7 +1480,7 @@ on the web is done, and 404 to anyone else; every other call on the session (its
 spending periods, usage, stop-sharing) stays with the device that shared it, and another person's device gets 404. A session that ended because its device was revoked
 (`ended_reason` `device_signed_out`) SHALL be shared again by a `PUT` from another device of the same person with the
 same harness and repo key (its device, state `shared`, `stopped_at` and `ended_reason` cleared, its stop flag kept,
-audited `session.shared_again`), and so SHALL one that ended because its person left the workspace (`member_removed`),
+audited `session.shared_again`, its file names off until its person turns them on again in the browser), and so SHALL one that ended because its person left the workspace (`member_removed`),
 from any device of theirs once they are a member again, unless its person stopped sharing it since: stop-sharing SHALL
 clear `ended_reason`, so a session that had ended is then their stop like any other (its refusals carry `ended_reason:
 null`, and it is never shared again); any other stopped session stays 409 `sharing_stopped`, to the
@@ -1765,7 +1770,11 @@ most 200 items and 128 KB; kinds `edit`, `commit`, `task`, `claim`), answering `
 each skipped item in `refused` as `{index, reason}` (`clock_skew`: more than 5 minutes ahead of `server_time`;
 `too_old`: more than a day back; `not_shared`: not this device's shared session), and serve unexpired ones to devices on
 `GET .../activity?after=<seq>` (at most 500, oldest first) only for goals the caller may read and, for unbound
-sessions, only the caller's own.
+sessions, only the caller's own. Items with a `path` or `text` SHALL be stored with them only when the server has released
+`activity_names`, the session's person turned names on for it in the browser, and the request uses up a grant for exactly
+that body ([transfer authorization](transfer-authorization.md)). Otherwise no named item is stored: it is listed in
+`refused` as `work_signals_off`, or the whole request is refused with 409 when its grant is missing or no longer good, and
+the agent sends the same items as hashes.
 
 #### Scenario: Posting activity
 
@@ -1904,8 +1913,8 @@ days, of those the ones shared, with the agent not stopped, still on the goal an
 `agent_reported` when there is any session or activity in the window (bindings, usage and work signals all come from
 the align CLI on developers' machines, so none of it is observed by Align) and `not_observed` otherwise, never
 `delivery_receipt`; `detail` SHALL be
-`{files, files_hidden, mine}` (the top 4 repo-relative paths of unexpired work signals on the goal, the number of
-distinct path hashes with no path, and the person's own counted sessions with harness, state and last activity) only
+`{files, files_hidden, file_count, mine}` (the top 4 repo-relative paths of unexpired work signals on the goal, the number of
+distinct path hashes with no path, the number of distinct files in all, and the person's own counted sessions with harness, state and last activity) only
 for the goal's owner, members and leads of its team and workspace owners, else null; the response SHALL never hold
 prompts, replies, task labels, commit subjects, claim reasons, session titles, tokens or cost.
 
@@ -1929,7 +1938,7 @@ delete their devices, pairing requests, Better Auth sessions, linked accounts, p
 their dismissal of the add-a-passkey prompt, codes, access requests, unused creation codes bound to their email, the
 durable rate-limit counters keyed by their email and the user row, clear their email and id from used creation codes
 and their actor hash from product events (`metrics`), and keep the rows other people rely on (goals, change requests
-with the evidence links they added, alignments, sessions and their spend, asks they recorded or decided, the mentions
+with the evidence links they added, alignments, sessions with their spend and stamps, asks they recorded or decided, the mentions
 they added and their value reports) without their name or email.
 
 #### Scenario: Delete my account
@@ -1965,7 +1974,8 @@ deletes value reports on approved change requests 13 months after their last cha
 sent, with their per-session states and the directives that carried them (`requests_deleted`), and deletes the
 markers deleted sessions leave ("Shared session ownership") 13 months after the deletion
 (`deleted_session_markers_deleted`); a goal hold has no
-expiry and ends only when it is released.
+expiry and ends only when it is released. Stamps (which goal version a commit was made under) SHALL be deleted in the
+same transaction as their session: by this job 13 months after it ended, or when its person deletes its shared history.
 
 #### Scenario: Deleted workspaces
 
@@ -2069,16 +2079,17 @@ apply to new writes for that tier. Owners SHALL be able to block tier 3 goal sug
 checks independently. Removing a ban grants no machine consent. Hosted workspaces forbid central logs
 independently of any setting. A device SHALL be able to read the restrictions for a workspace it reaches
 and set only its own derived-result and deliberate excerpt consent.
-A session's work-signal consent SHALL be recorded only on a request authenticated as its sharing device. Named
+A session's work-signal consent SHALL be recorded only on a request from its own person in the browser; its sharing
+device MAY only turn it off. It SHALL be off whenever the session is shared again. Named
 activity without that session consent or under a workspace ban SHALL be refused while metadata-only activity
-continues. Devices already paired at the upgrade to schema 32 MAY keep using the prior activity request to express
-an existing local choice to send named fields, until an explicit server-side choice is recorded for the session.
-New clients SHALL identify named requests with the new activity protocol and use the consent endpoint. A workspace ban SHALL override
-both protocols. If a legacy request cannot send names, its refusal SHALL tell the person to update the CLI.
+continues. A client SHALL identify named requests with the current activity protocol. A legacy request cannot send names, and its
+refusal SHALL tell the person to update the CLI. While a server does not release file names, it SHALL return no stored
+name or label and SHALL clear them at its start and daily. It SHALL never return a stored session title.
 
 A restriction write SHALL check current membership and workspace ownership in the same transaction as the write.
 In Mode L the sharing device SHALL be able to write, read and delete proposed derived findings in its own shared
-history. Hosted Align SHALL refuse consent and uploads. Upload preflight SHALL reflect that deployment restriction,
+history. Only the device's person, in the browser, SHALL be able to turn consent on; the device MAY turn it off. Hosted
+Align SHALL refuse consent and uploads. Upload preflight SHALL reflect that deployment restriction,
 the current device grant and the same workspace sharing permission, session state, consent and ban as the write.
 The person who shared the session SHALL be able to delete the result with session history. A finding belongs to the
 session and a recorded binding spending period. Accept only the closed fields in the data-tier requirement, with a known
@@ -2091,13 +2102,14 @@ Deleting session history removes the findings. A deletion request from an author
 history deletion marker SHALL acknowledge that removal. Audit changes to consent, bans, and deletion without recording private data, and keep findings out of
 product analytics. A caller with no right to see the session or workspace SHALL get 404.
 
-Named activity and derived finding uploads SHALL also use a short workspace dispatch window. If named activity
-loses that window, the agent SHALL withhold names and keep eligible metadata. The server SHALL acknowledge
+Named activity and derived finding uploads SHALL each use up a single-use grant
+([transfer authorization](transfer-authorization.md)). If named activity is refused its grant, the agent SHALL withhold
+names and keep eligible metadata. The server SHALL acknowledge
 a readable identical finding during a workspace upload ban when the device still has its own active consent
-and its sharing role. A repeated save SHALL observe the same outstanding dispatch wait as the first save. A workspace restriction,
+and its sharing role. A save SHALL take effect at once and never wait for a transfer in flight. A workspace restriction,
 recipient change, loss of sharing access or session stop SHALL end affected dispatch permission and invalidate
-any outstanding answer. Waiting for dispatch windows SHALL measure elapsed time independently of wall-clock
-steps. A device SHALL abandon a window when its clock changes enough to make expiry uncertain.
+any outstanding answer. A device SHALL measure a grant's life independently of wall-clock steps and abandon the grant
+when its clock changes enough to make expiry uncertain.
 
 Derived-result permission for a finding SHALL include access to its recorded goal and binding. History already
 removed by the person SHALL be acknowledged to an authorized pairing of that person. Each change to the
@@ -2108,7 +2120,7 @@ and write an audit entry.
 
 #### Scenario: Permission changes while a request is waiting
 
-- **WHEN** an owner repeats a save while an earlier dispatch window is open, stops a session from sharing or removes a device's sharing role
+- **WHEN** an owner saves a block while a dispatch permission is unused, stops a session from sharing or removes a device's sharing role
 - **THEN** the saved change ends dispatch permission and outstanding answers are discarded
 
 #### Scenario: An owner forbids model suggestions
@@ -2145,13 +2157,14 @@ SHALL remove the record. A change SHALL be audited without the address.
 The workspace policy read SHALL return the current address and revision to a caller entitled to read the workspace
 only if the address passes the same rules as a new save in the current mode.
 For dispatch, require a current device grant with permission to share sessions in the workspace. The final
-suggestion authorization SHALL include the current active bindable goal ids and titles. When granting a short
-dispatch window, Align SHALL keep the checked authorization current until the window expires. Goal suggestions
+suggestion authorization SHALL include the current active bindable goal ids and titles. A change to anything that was
+checked SHALL void the permission at once, without waiting for it to expire. Goal suggestions
 and limit checks SHALL have independent workspace blocks. A saved block SHALL prevent further sends and invalidate
 outstanding answers, even if later cleared. Answer checks SHALL recheck the pairing, block, recipient and relevant
 workspace access without granting another dispatch window. An address write SHALL recheck workspace ownership in the
-same transaction as the write. A change SHALL invalidate both kinds of outstanding answers. Schema migration 35
-SHALL preserve the saved address, blocks and explicit consent choices and expire older dispatch windows.
+same transaction as the write. A change SHALL invalidate both kinds of outstanding answers. Schema migration 44
+SHALL preserve the saved address and blocks, remove migration 35's dispatch windows, and turn every sharing choice off
+so that a person makes it again in the browser.
 A member or viewer gets 403 on writes. A caller outside the workspace gets 404.
 
 #### Scenario: A configured recipient changes
@@ -2173,8 +2186,8 @@ A member or viewer gets 403 on writes. A caller outside the workspace gets 404.
 
 Under the proposed rule in [ADR 0008](../../docs/decisions/0008-limit-checks-and-excerpts.md), only a current,
 opted-in sharing device whose person owns a live shared session SHALL be able to upload an excerpt from it.
-The workspace tier 4 prohibition applies to dispatch grants and at upload time. Align SHALL wait for outstanding
-excerpt dispatch grants to expire before saving a tier 4 block. An excerpt SHALL have exact plain text of 1 to 4,000
+The workspace tier 4 prohibition applies to grants and at upload time. Saving a tier 4 block SHALL void unused excerpt
+grants at once. An excerpt SHALL have exact plain text of 1 to 4,000
 UTF-8 bytes, a stated purpose of at most 160 characters, one to five distinct current workspace readers other
 than the sharer, and an explicit lifetime of 1 to 168 whole hours from acceptance. The server SHALL accept only
 those fields and a client-generated share id used for idempotent retries. An accepted id SHALL never create a new
@@ -2309,6 +2322,8 @@ excerpts.
 - app/api/v2/workspaces/[ws]/sessions/[key]/route.ts
 - app/api/v2/workspaces/[ws]/sessions/[key]/epochs/route.ts
 - app/api/v2/workspaces/[ws]/sessions/[key]/usage/route.ts
+- app/api/v2/workspaces/[ws]/sessions/[key]/stamps/route.ts
+- app/api/v2/workspaces/[ws]/stamps/route.ts
 - app/api/v2/workspaces/[ws]/sessions/[key]/stop-sharing/route.ts
 - app/api/v2/workspaces/[ws]/spend/route.ts
 - app/api/v2/workspaces/[ws]/allocation/route.ts

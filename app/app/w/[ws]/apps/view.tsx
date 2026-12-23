@@ -221,8 +221,8 @@ export default function AppsPage({ me, ws }: { me: Me; ws: string }) {
                 </dt>
                 <dd className="text-(--text-2)">Connected, but Align hasn&apos;t served it goals yet.</dd>
               </div>
-              <p className="border-t border-(--line) pt-3 text-[13px] text-(--text-3)">Align doesn&apos;t see which goal version an app has or what it does with it.</p>
             </dl>
+            <p className="mt-3 border-t border-(--line) pt-3 text-[13px] text-(--text-3)">Align doesn&apos;t see which goal version an app has or what it does with it.</p>
           </Panel>
 
           <Panel eyebrow="This workspace" title={role === "owner" ? "Everyone's apps" : "Your apps"}>

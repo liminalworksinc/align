@@ -9,7 +9,7 @@ import { parseInline } from "@/lib/trust/markdown.mts";
 // /trust: the security pack (docs/trust): security overview, subprocessors, the retention schedule (docs/RETENTION.md),
 // the DPA cover note and questionnaire answers, one section each, plus how to reach us. Public in both modes and on the
 // hosted allowlist; the privacy policy is its own page, /privacy.
-export const metadata: Metadata = { title: "Trust · Align", description: "How Align protects data: security, subprocessors, retention, the DPA and questionnaire answers." };
+export const metadata: Metadata = { title: "Trust", description: "How Align protects data: security, subprocessors, retention, the DPA and questionnaire answers." };
 
 const sections = TRUST_DOCS.filter((d) => d.page === "/trust");
 /** A line with the contact placeholders filled (an email address becomes a mailto link). */

@@ -152,8 +152,11 @@ export function ruledRepo(target: string): RuledRepo {
 }
 export const ruledRepoCovers = (rule: RuledRepo, place: GitPlace | null): boolean => !!place && (place.root === rule.root || place.common === rule.common);
 
-/** Could a block rule cover a tool call of this session in any of these folders? What is not known counts as yes. */
-export function blockRuleMayApply(home: string, sessionId: string | null | undefined, folders: readonly string[]): boolean {
+/**
+ * Could a block rule cover a tool call of this session in any of these folders? What is not known counts as yes. Finding
+ * the folders reads the command, and the scripts it runs, so a function is asked for them only when a rule needs them.
+ */
+export function blockRuleMayApply(home: string, sessionId: string | null | undefined, given: readonly string[] | (() => readonly string[])): boolean {
   const record = readRecord(home);
   if (!record) return false;
   if (record === "unknown") return true;
@@ -161,6 +164,7 @@ export function blockRuleMayApply(home: string, sessionId: string | null | undef
   if (!scoped && !record.sessions.length) return false;
   if (!sessionId || record.sessions.includes(sessionId)) return true;
   if (!scoped) return false;
+  const folders = typeof given === "function" ? given() : given;
   if (!folders.some((f) => !f.startsWith(ACTS_ON))) return true;
   if (folders.some((f) => !f.startsWith(ACTS_ON) && folderNamed(record, f))) return true;
   return record.repos.length > 0 && placeNamed(record, folders);

@@ -1,6 +1,6 @@
 ---
 name: Work record
-summary: Stamps that tie each commit and PR a shared agent session made to the goal version in its context, and the work record of each shared session per goal version, with a person's review of it and the corrections that carry forward into the plan. Specified, not built.
+summary: Stamps that tie each commit and PR a shared agent session made to the goal version in its context, and the work record of each shared session per goal version, with a person's review of it and the corrections that carry forward into the plan. Stamps built, not yet released; the work record specified, not built.
 kind: area
 ---
 
@@ -11,7 +11,7 @@ work. Two features build it, in this order: stamps (LIM-2510), which tie each co
 session had when it was made; then the work record and its review (LIM-2508), which show the work against that version
 and let a person accept it, reject it or ask for changes.
 
-Status: specified, not built. The founder ruled on all thirteen questions in [Rulings](#rulings) on 2026-12-16, the last
+Status: stamps (LIM-2510) built, not yet released; the work record and its review (LIM-2508) specified, not built. The founder ruled on all thirteen questions in [Rulings](#rulings) on 2026-12-16, the last
 four after an independent privacy and security review of this spec the same day. On the same day the founder approved
 building the stamps (LIM-2510) as a draft PR; merging, deploying and publishing it each need a separate go, and so does
 building the review (LIM-2508). The privacy policy wording is on LIM-2508; each part is published with the feature it
@@ -52,7 +52,7 @@ is a person's judgment, recorded.
 
 | Term | Meaning |
 | --- | --- |
-| Version in context | The goal version the align CLI had last put in the session's context, which can be older than the goal's current version while a launch is on its way |
+| Version in context | The goal version the align CLI had last put in the session's context, which can be older than the goal's current version while a launch is on its way. A version counts only once the coding app has received the text that carries it (`local-agent` "Told only when the coding app receives it"), not when it reached the machine |
 | Stamp | A record that a shared, bound session made a commit while a given goal version was in context, with the model of the request before it |
 | Work item | One shared session's work in one spending period while one goal version was in context (the unit a person reviews) |
 | Ready | A work item that is waiting for a person's review because its version changed, its period ended, it went quiet or its developer marked it |
@@ -110,6 +110,11 @@ run outside the hooks, and SHALL never delay or block the agent.
 - **WHEN** version 4 is launched but the session has not yet received it when it commits
 - **THEN** the stamp records version 3
 
+#### Scenario: A launch the coding app never got
+
+- **WHEN** version 4 has reached the machine, but a local pause replaced the hook output that would have told the session, and the session then commits
+- **THEN** the stamp records version 3, and the next commit after the session is told records version 4
+
 #### Scenario: Two versions in one spending period
 
 - **WHEN** a session commits under version 3, receives version 4 at its next prompt without changing its binding, and commits again
@@ -127,14 +132,28 @@ under an older notice SHALL record no stamps, not even locally, and SHALL read n
 accepts the notice that describes them (founder decision of 2026-12-16). Only commits made after that count. Earlier ones
 are never filled in, and a lookup of one answers "no record".
 
-The CLI SHALL keep, on each machine and for each workspace, which notice the person accepted and when. Until they answer,
-new sessions under an old share or rule SHALL say at their start, in one line the developer sees and the agent doesn't,
-that Align can now record commits and how to read the notice. Everything they already share SHALL go on as before. "No"
-SHALL be remembered and not asked again until a later notice describes something more; the person can still accept later.
+The CLI SHALL keep, on each machine and for each workspace, which notice the person accepted and when. A yes covers only
+commits made after it: a "no" SHALL drop every stamp not yet sent, also when a new "yes" follows before the next sync. A
+typed yes SHALL count only for a notice whose text reached the person.
+
+Until they answer, new sessions under an old share or rule SHALL say at their start, in one line the developer sees and
+the agent doesn't, that Align can now record commits and how to read the notice. Everything they already share SHALL go
+on as before. "No" SHALL be remembered and not asked again until a later notice describes something more; the person can
+still accept later.
 
 Only the person can accept: typed in the session as `::align`, which never reaches the model, or at a prompt in their own
 terminal. The CLI SHALL refuse it when it runs without a terminal or inside an agent's shell (`local-agent` lists how that
-is recognized), with or without `--yes`. Nobody else can accept for them, a workspace owner included.
+is recognized), with or without `--yes`. A typed yes SHALL count only where Align can tell that a person is typing.
+Elsewhere, including in Codex, it SHALL accept nothing and name the terminal command. A typed no SHALL turn recording off
+anywhere, but where Align can't tell that a person is typing it SHALL NOT turn an unanswered notice into a lasting no: the
+question stays open, nothing is recorded meanwhile, and the reply SHALL say that Align may ask again and name the terminal
+command that says no for good. The reply to a no SHALL mention records already sent only if recording was ever on for that
+workspace on that machine. Nobody else can accept for them, a workspace owner included.
+
+Confirming a share or a folder rule SHALL NOT answer the notice, in the terminal or in chat, for anyone (founder decision
+of 2026-12-17). Once a person's share goes through, the CLI SHALL ask about commits as a separate question, once for each
+workspace on each machine. The question SHALL say that it covers sessions and folders already shared with that workspace.
+"No", or no answer, SHALL NOT block or change the share, and `--yes` SHALL NOT answer it.
 
 The same holds for the rest of this part's new data: work items SHALL NOT be kept or sent before the person accepts a
 notice that describes them. A notice for stamps alone SHALL NOT cover them. Pull request linking keeps its own setting.
@@ -143,6 +162,11 @@ notice that describes them. A notice for stamps alone SHALL NOT cover them. Pull
 
 - **WHEN** a person with a folder rule from before stamps existed updates the CLI, and a session in that folder makes two commits, then the person accepts the notice and the session makes a third
 - **THEN** usage is shared throughout, no local or server row exists for the first two commits, and the third has a stamp
+
+#### Scenario: Sharing doesn't answer the notice
+
+- **WHEN** a person with a folder rule from before stamps confirms a new share with `--yes`, and later confirms another share at a prompt and answers yes to the separate question about commits
+- **THEN** the first confirmation leaves the notice unanswered and asks nothing, commits under the old rule are recorded only after that yes, and the question is not asked again for that workspace on that machine
 
 #### Scenario: Declining
 
@@ -164,7 +188,8 @@ notice that describes them. A notice for stamps alone SHALL NOT cover them. Pull
 The one-pass sync SHALL upload a shared session's stamps with the tier 0 fields in "What leaves the machine" and
 nothing else, whether or not work signals are on. The server SHALL accept a stamp only from the device sharing that
 session, for a spending period of that session and a version of that period's goal, and SHALL treat a repeated upload
-as the same stamp. Once sharing stops, stamps not yet sent SHALL stay on the machine.
+as the same stamp. As for usage, it SHALL refuse a stamp made from the moment its person became a viewer, and any stamp
+once they have left the workspace. Once sharing stops, stamps not yet sent SHALL stay on the machine.
 
 A server that doesn't keep stamps yet SHALL answer 409 `stamps_unavailable`, not a 5xx, which the CLI would report as a
 failed sync. The CLI SHALL keep those stamps, send them once the server accepts them, and sync everything else as usual.

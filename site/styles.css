@@ -1,5 +1,8 @@
 /* Align Brand-4 standalone static stylesheet (zero external dependencies) */
 
+/* A status tint always sits on the panel surface, never straight on the page or an inset, so the status colour as
+   text on it stays at 4.5:1 or more in both themes. */
+
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -421,7 +424,7 @@ kbd {
 }
 
 .btn-danger {
-  background: var(--st-declined-soft);
+  background: linear-gradient(var(--st-declined-soft), var(--st-declined-soft)) var(--bg-panel);
   border-color: var(--st-declined);
   color: var(--st-declined);
 }
@@ -431,7 +434,7 @@ kbd {
 }
 
 .btn-approved {
-  background: var(--st-approved-soft);
+  background: linear-gradient(var(--st-approved-soft), var(--st-approved-soft)) var(--bg-panel);
   border-color: var(--st-approved);
   color: var(--st-approved);
 }
@@ -485,43 +488,43 @@ kbd {
 
 .pill-pending {
   border-color: var(--st-pending);
-  background: var(--st-pending-soft);
+  background: linear-gradient(var(--st-pending-soft), var(--st-pending-soft)) var(--bg-panel);
   color: var(--st-pending);
 }
 
 .pill-approved {
   border-color: var(--st-approved);
-  background: var(--st-approved-soft);
+  background: linear-gradient(var(--st-approved-soft), var(--st-approved-soft)) var(--bg-panel);
   color: var(--st-approved);
 }
 
 .pill-launched {
   border-color: var(--st-launched);
-  background: var(--st-launched-soft);
+  background: linear-gradient(var(--st-launched-soft), var(--st-launched-soft)) var(--bg-panel);
   color: var(--st-launched);
 }
 
 .pill-declined {
   border-color: var(--st-declined);
-  background: var(--st-declined-soft);
+  background: linear-gradient(var(--st-declined-soft), var(--st-declined-soft)) var(--bg-panel);
   color: var(--st-declined);
 }
 
 .pill-receipt {
   border-color: var(--ev-receipt);
-  background: var(--ev-receipt-soft);
+  background: linear-gradient(var(--ev-receipt-soft), var(--ev-receipt-soft)) var(--bg-panel);
   color: var(--ev-receipt);
 }
 
 .pill-watch {
   border-color: var(--st-watch);
-  background: var(--st-watch-soft);
+  background: linear-gradient(var(--st-watch-soft), var(--st-watch-soft)) var(--bg-panel);
   color: var(--st-watch);
 }
 
 .pill-reported {
   border-color: var(--ev-reported);
-  background: var(--ev-reported-soft);
+  background: linear-gradient(var(--ev-reported-soft), var(--ev-reported-soft)) var(--bg-panel);
   color: var(--ev-reported);
 }
 
@@ -844,7 +847,7 @@ main {
 }
 
 .step-tab[data-completed="true"]:not([aria-selected="true"]) .step-num {
-  background: var(--st-approved-soft);
+  background: linear-gradient(var(--st-approved-soft), var(--st-approved-soft)) var(--bg-panel);
   color: var(--st-approved);
 }
 
@@ -939,7 +942,7 @@ main {
 
 .measure-row.added {
   border: 1px solid color-mix(in srgb, var(--st-approved) 45%, transparent);
-  background: var(--st-approved-soft);
+  background: linear-gradient(var(--st-approved-soft), var(--st-approved-soft)) var(--bg-panel);
   border-radius: 6px;
   padding: 5px 8px;
   color: var(--text-1);
@@ -1027,25 +1030,25 @@ main {
 
 .callout-approved {
   border-color: color-mix(in srgb, var(--st-approved) 45%, transparent);
-  background: var(--st-approved-soft);
+  background: linear-gradient(var(--st-approved-soft), var(--st-approved-soft)) var(--bg-panel);
   color: var(--text-1);
 }
 
 .callout-watch {
   border-color: color-mix(in srgb, var(--st-watch) 50%, transparent);
-  background: var(--st-watch-soft);
+  background: linear-gradient(var(--st-watch-soft), var(--st-watch-soft)) var(--bg-panel);
   color: var(--text-1);
 }
 
 .callout-declined {
   border-color: color-mix(in srgb, var(--st-declined) 50%, transparent);
-  background: var(--st-declined-soft);
+  background: linear-gradient(var(--st-declined-soft), var(--st-declined-soft)) var(--bg-panel);
   color: var(--text-1);
 }
 
 .callout-launched {
   border-color: color-mix(in srgb, var(--st-launched) 50%, transparent);
-  background: var(--st-launched-soft);
+  background: linear-gradient(var(--st-launched-soft), var(--st-launched-soft)) var(--bg-panel);
   color: var(--text-1);
 }
 
@@ -1100,19 +1103,19 @@ main {
 
 .term-box.denied {
   border-color: color-mix(in srgb, var(--st-declined) 55%, transparent);
-  background: var(--st-declined-soft);
+  background: linear-gradient(var(--st-declined-soft), var(--st-declined-soft)) var(--bg-panel);
   color: var(--text-1);
 }
 
 .term-box.launched {
   border-color: color-mix(in srgb, var(--st-launched) 55%, transparent);
-  background: var(--st-launched-soft);
+  background: linear-gradient(var(--st-launched-soft), var(--st-launched-soft)) var(--bg-panel);
   color: var(--text-1);
 }
 
 .term-box.approved {
   border-color: color-mix(in srgb, var(--st-approved) 50%, transparent);
-  background: var(--st-approved-soft);
+  background: linear-gradient(var(--st-approved-soft), var(--st-approved-soft)) var(--bg-panel);
   color: var(--text-1);
 }
 
@@ -1159,7 +1162,7 @@ main {
 
 .audit-entry.tone-denied {
   border-color: color-mix(in srgb, var(--st-declined) 50%, transparent);
-  background: var(--st-declined-soft);
+  background: linear-gradient(var(--st-declined-soft), var(--st-declined-soft)) var(--bg-panel);
 }
 
 .audit-entry.tone-approved {

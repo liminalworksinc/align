@@ -135,7 +135,7 @@ if (mode === "--observe" && harness === "antigravity" && observationHome) {
   // Decided before the collector is asked anything, so it holds when the collector is down or slow.
   const gate = await gateReason(observationHome, body);
   const preTool = event === "PreToolUse";
-  const mustCheck = preTool && !paused && !gate && blockRuleMayApply(observationHome, sessionId, foldersOf(body));
+  const mustCheck = preTool && !paused && !gate && blockRuleMayApply(observationHome, sessionId, () => foldersOf(body));
   let reply;
   try {
     const { observeHook, acknowledgeSteering } = await import("./workspace-hook.ts");

@@ -84,6 +84,7 @@ export async function refreshFeed(ctx: Ctx, ws: string): Promise<{ changed: bool
     goals: Array.isArray(r.json?.goals) ? (r.json.goals as Goal[]) : [],
     due_expectations: Array.isArray(r.json?.due_expectations) ? r.json.due_expectations : undefined,
     steering: r.json?.steering === "on" ? "on" : "off",
+    questions: r.json?.questions === "on" ? "on" : "off",
   };
   writeJsonAtomic(layout.feed(ctx.home, ws), feed);
   syncSnapshots(ctx, feed);

@@ -104,7 +104,7 @@ function programAt(tokens: string[]): number {
   let i = 0;
   for (;;) {
     while (i < tokens.length && ASSIGNMENT.test(tokens[i])) i++; // VAR=value before the program
-    const name = path.basename(tokens[i] ?? "");
+    const name = path.basename(tokens[i] ?? "").replace(/^g(?=(?:env|nohup|time|nice|timeout)$)/, ""); // GNU tools from Homebrew
     if (!WRAPPERS.has(name)) return i;
     i++;
     while (i < tokens.length) { // the wrapper's own arguments

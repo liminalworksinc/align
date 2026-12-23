@@ -58,7 +58,8 @@ The CLI and its hooks require Node.js 24 or later and refuse an older Node with 
 - `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`: Optional GitHub sign-in provider.
 - `ALIGN_SESSION_MAX_DAYS`: Absolute session cap, `1` to `365` days, default `30` (local mode ignores a bad value).
 - `ALIGN_V3_RELAY`: Teammate Inbox live relay switch. Defaults to on in local mode when unset or empty; set `0` to disable (any other non-empty value fails closed to off).
-- `ALIGN_SCHEMA_MAX`: Database schema ceiling (`36` to `40`). Defaults to `40` in local mode so Teammate Inbox, 6-harness support, multi-algorithm approval keys, and `/app/h/<token>` handoff invites work out of the box.
+- `ALIGN_TRANSFER_CAPABILITIES`: what may be shared above metadata, comma-separated from `activity_names`, `finding`, `finding_delete`, `model_check`, `suggestion` and `excerpt`. Default empty: only metadata is shared. An unknown name stops the server from starting, and so does a list with `ALIGN_SCHEMA_MAX` below `44`. Each person still turns `activity_names`, `finding` and `excerpt` on in the browser. Listing `model_check` or `suggestion` sends nothing to a model: the server refuses each send (`author_decision_required`) until the author's own decision in the browser is built. With `activity_names` not listed, file names and labels stored earlier are not shown, and the server clears them when it starts and once a day. Leave `excerpt` out unless you accept that, once a person turns excerpts on for a device, a program holding that device's sign-in can share one: the browser decision for each excerpt is not built yet.
+- `ALIGN_SCHEMA_MAX`: Database schema ceiling (`36` to `44`). Defaults to `44` in local mode so Teammate Inbox, 6-harness support, multi-algorithm approval keys, `/app/h/<token>` handoff invites and commit stamps (schema 41) work out of the box. A database is never downgraded: with a ceiling below the version it already has, the server refuses to start.
 
 **Test-only settings** (refused in hosted mode):
 
@@ -113,7 +114,7 @@ npm run admin -- events record loi_signed --workspace ws_... --verified-original
 
 Sharing a session sends metadata by default. Choose `--signals` to share repo-relative paths and labels for a session or folder. Derived limit findings are off by default and can send a limited finding record only to a local Align server. Findings stay on your computer in hosted mode. Workspace owners can block either option. Run `align data-sharing` to review your choices and `align analysis show <session>` to inspect local results. Add `--json` to see the exact records Align acknowledged. Transcript content remains in its original files.
 
-Model limit checks are a separate opt-in for the workspace decision service shown in its preview. Deliberate excerpts require their own opt-in and confirmation of each selected passage, named audience, purpose, and expiry. Read or revoke an excerpt from Sessions. Workspace owners can block model checks and new excerpts.
+Model limit checks are a separate opt-in for the workspace decision service shown in its preview. The server refuses each one until its author's decision in the browser is built. Deliberate excerpts require their own opt-in and confirmation of each selected passage, named audience, purpose, and expiry. Read or revoke an excerpt from Sessions. Workspace owners can block model checks and new excerpts.
 
 ---
 
@@ -147,7 +148,7 @@ Hosted mode only; local mode ignores all of these:
 | `ALIGN_TURNSTILE_SITE_KEY`, `ALIGN_TURNSTILE_SECRET_KEY` | unset | Cloudflare Turnstile on email-code sign-in, access requests, and workspace creation (both or neither; without them the server logs one warning) |
 | `ALIGN_TURNSTILE_VERIFY_URL` | Cloudflare's | The siteverify URL (https; tests point it at a stub) |
 | `ALIGN_V3_RELAY` | unset (off) | Teammate Inbox live relay switch in hosted mode: strictly opt-in (`1` enables; `0`, unset, or any other value keeps it off) |
-| `ALIGN_SCHEMA_MAX` | `36` | Database schema ceiling (`36` to `40`) in hosted mode; set `40` alongside `ALIGN_V3_RELAY=1` when enabling the live relay and `/app/h/<token>` handoff invites |
+| `ALIGN_SCHEMA_MAX` | `36` | Database schema ceiling (`36` to `44`) in hosted mode; set `40` alongside `ALIGN_V3_RELAY=1` when enabling the live relay and `/app/h/<token>` handoff invites, `41` to also keep commit stamps, `42` to also stop product events from changing workspace or person, `43` for agent questions to goal owners, and `44` to clear sharing choices made before a person had to make them in the browser |
 
 `ALIGN_FOLLOW_UP_URL` (both modes, optional) is the decision value card's follow-up link on an approved Goal proposal: an `https` URL without credentials or a non-default port, or a `mailto:` with one address and only a subject. When it is unset, hosted mode links to its own `/app/request-access?interest=evaluate&via=value_card` and local mode shows no link; when it is set but not one of those, the card shows no link and the server logs one warning at startup.
 
@@ -240,7 +241,7 @@ scripts/test-all.sh <port>              # all of the above and the other test sc
 
 | Path | What |
 | --- | --- |
-| `app/app/` | The web app (`/app`), including **Teammate inbox** (`/app/inbox`), shareable handoff invites (`/app/h/<token>`), **Goal proposals** (`/app/w/<ws>/requests`), **Your computers** (`/app/devices`), and approval-key confirmation (`/app/approval-key`) |
+| `app/app/` | The web app (`/app`), including **Teammate inbox** (`/app/inbox`), shareable links for a person (`/app/h/<token>`), **Goal proposals** (`/app/w/<ws>/requests`), **Your computers** (`/app/devices`), and approval-key confirmation (`/app/approval-key`) |
 | `app/api/v2/` | The HTTP API; [docs/v2/WIRE.md](v2/WIRE.md) is the wire contract the CLI uses |
 | `app/api/mcp`, `lib/mcp/` | The read-only MCP endpoint (plus the opt-in evidence tool) |
 | `app/oauth/`, `app/api/oauth/`, `app/.well-known/`, `lib/oauth/` | The OAuth authorization server for AI apps |

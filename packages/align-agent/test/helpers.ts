@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { openCtx, type Ctx } from "../src/context.ts";
 import { nowIso } from "../src/db.ts";
-import { AGENT_MARKS } from "../src/hooks/siblings.ts";
+import { AGENT_ENV_MARKERS } from "../src/hooks/siblings.ts";
 import { renderHot } from "../src/hot.ts";
 import { ensureSession } from "../src/ledger.ts";
 import type { GoalSnapshot, Harness } from "../src/shared/types.ts";
@@ -78,13 +78,13 @@ export function runCli(t: TestEnv, args: string[], extraEnv: NodeJS.ProcessEnv =
   });
 }
 
-
 /** Run the CLI as a person at a terminal: under a real pseudo-terminal (`script`) with no agent markers, the only way to
  *  pass the person checks on turning a consent on (spec #117). There is deliberately no environment switch for this:
  *  one would let an agent pass too. The terminal merges stderr into stdout, so both are in `stdout`. */
 export function runCliAsPerson(t: TestEnv, args: string[], extraEnv: NodeJS.ProcessEnv = {}): Promise<{ stdout: string; stderr: string; code: number | null }> {
   const env: NodeJS.ProcessEnv = { ...t.env, ...extraEnv };
-  for (const k of AGENT_MARKS) delete env[k];
+  // Every agent marker agentMayRead checks (src/hooks/siblings.ts AGENT_ENV_MARKERS); a person's shell has none.
+  for (const k of AGENT_ENV_MARKERS) delete env[k];
   const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
   const command = [process.execPath, CLI, ...args];
   const [file, scriptArgs] = process.platform === "darwin"

@@ -178,7 +178,8 @@ for (const file of readmeFiles) {
 
 // 5. The commands in each translation's Quick Start are README.md's: same commands, same order. Comments may differ.
 function quickStartCommands(md) {
-  const section = /^(?:## Quick Start|<a id="quick-start"><\/a>)$([\s\S]*?)^---$/m.exec(md)?.[1] ?? "";
+  // The section ends at the next heading, the next section's anchor or a rule, whichever comes first.
+  const section = /^(?:## Quick Start|<a id="quick-start"><\/a>\n## .*)$([\s\S]*?)(?=^(?:## |<a id="|---$)|(?![\s\S]))/m.exec(md)?.[1] ?? "";
   return [...section.matchAll(/^```sh\n([\s\S]*?)^```$/gm)]
     .flatMap((block) => block[1].split("\n"))
     .map((line) => line.replace(/(?:^|\s+)#.*$/, "").trim())

@@ -205,7 +205,7 @@ export function ForesightPanel({ ws, path, choice, body }: { ws: string; path: s
 
   return (
     <section data-foresight={choice} data-foresight-waiting={waiting || undefined} aria-live="polite" aria-busy={reading} className="flex min-w-0 flex-col gap-1.5 rounded-(--radius-s) border border-(--line) bg-(--bg-inset) px-3 py-2.5">
-      <h5 className="text-[13px] font-medium text-(--text-2)">{LEAD[choice]}</h5>
+      <h4 className="text-[13px] font-medium text-(--text-2)">{LEAD[choice]}</h4>
       {!now && !failed && <p className="text-[14px] text-(--text-3)">Working out what this would do…</p>}
       {!now && failed && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">

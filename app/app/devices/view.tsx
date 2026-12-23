@@ -1,5 +1,6 @@
 "use client";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
+import { useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { api, ApiError, Btn, Err, Loading, Note, Pill, Select, Shell, SignInAgain, useAction, useApi, when, type WsSummary } from "../_ui/kit";
 import { Panel } from "../_ui/ds";
@@ -13,7 +14,16 @@ interface Device {
   revoked_at: string | null;
   revoked_reason: string | null;
   workspaces: { id: string; name: string }[];
+  /** What its person turned on for it. Null for a revoked device. */
+  sharing: Record<Choice, { available: boolean; enabled: boolean }> | null;
 }
+
+/** Kinds of sharing above metadata that are chosen per device. Only a person can turn one on, here (LIM-2529). */
+type Choice = "results" | "excerpts";
+const SHARING: { choice: Choice; label: string; what: string }[] = [
+  { choice: "results", label: "Derived findings", what: "Align receives which limit a turn may have conflicted with, the kind of evidence and a keyed digest. Never the words." },
+  { choice: "excerpts", label: "Excerpts", what: "Allows excerpts. You still preview and confirm each passage and its readers on that computer." },
+];
 
 /** A device as `align login` names it: `dv_…` and the last 6 characters of its id, so two devices of one name are told
  *  apart (E2E cycle 5). */
@@ -34,6 +44,12 @@ export default function Devices({ me }: { me: Me }) {
    *  they left or deleted (404, W1), or one the device was given in another tab (409 already_granted, W2) reads both
    *  lists again, so the row shows what is true now (revoked, or with the workspace and not offering it), as the invite
    *  page does; the server's message says what happened. */
+  const share = (deviceId: string, choice: Choice, enabled: boolean) =>
+    act.run(() => api(`/api/v2/devices/${deviceId}/data-sharing`, { method: "PUT", body: { choice, enabled } }), list.reload);
+  // The link `align data-sharing ... on` prints names the device and the choice.
+  const asked = useSearchParams();
+  const askedFor = (id: string, choice: Choice) => asked.get("device") === id && asked.get("share") === choice;
+  const back = asked.toString();
   const give = (deviceId: string, wsId: string) =>
     act.run(async () => {
       try {
@@ -49,7 +65,7 @@ export default function Devices({ me }: { me: Me }) {
   if (act.reauth) {
     return (
       <Shell me={me} tab="Your computers">
-        <SignInAgain me={me} next="/app/devices">
+        <SignInAgain me={me} next={back ? `/app/devices?${back}` : "/app/devices"}>
           {act.reauth}
         </SignInAgain>
       </Shell>
@@ -100,6 +116,21 @@ export default function Devices({ me }: { me: Me }) {
                         Give this device the workspace
                       </Btn>
                     </div>
+                  )}
+                  {SHARING.filter(({ choice }) => d.sharing && (d.sharing[choice].available || d.sharing[choice].enabled)).map(({ choice, label, what }) => {
+                    const on = d.sharing![choice].enabled;
+                    return (
+                      <div key={choice} data-sharing-choice={choice} className={`mt-2 rounded-(--radius-s) border p-3 ${askedFor(d.id, choice) && !on ? "border-(--accent-text)" : "border-(--line)"}`}>
+                        <p className="text-[14px] text-(--text-1)">{label}: {on ? "on" : "off"}</p>
+                        <p className="mb-2 text-[14px] text-(--text-2)">{what}</p>
+                        <Btn kind="secondary" disabled={act.busy} aria-label={`Turn ${label.toLowerCase()} ${on ? "off" : "on"} for ${d.name}`} onClick={() => void share(d.id, choice, !on)}>
+                          Turn {on ? "off" : "on"}
+                        </Btn>
+                      </div>
+                    );
+                  })}
+                  {!d.revoked_at && d.sharing && SHARING.some(({ choice }) => askedFor(d.id, choice) && !d.sharing![choice].available) && (
+                    <Note>This Align server has not switched that kind of sharing on, so it can&apos;t be turned on here. Metadata is still shared.</Note>
                   )}
                 </div>
                 {!d.revoked_at && revoking !== d.id && (

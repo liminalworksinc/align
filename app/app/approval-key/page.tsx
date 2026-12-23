@@ -1,9 +1,12 @@
+import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
 import { Suspense } from "react";
 import { isV3LiveRelayOn } from "@/lib/v2/v3-relay-policy.mts";
 import { currentUser } from "../_ui/server";
 import ApprovalKey from "./view";
+
+export const metadata: Metadata = { title: "Approval key" };
 
 type Props = { searchParams: Promise<{ code?: string }> };
 

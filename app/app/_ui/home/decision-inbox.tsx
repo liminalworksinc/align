@@ -1,4 +1,5 @@
 import { NeedList, NeedRow, type Delivery } from "../ds";
+import type { Fresh } from "../fresh";
 import { decisionBrief, sourceTime } from "./decision-brief.mts";
 import { NeedEvidence, needHref } from "./need-context";
 import type { Need } from "./needs";
@@ -12,6 +13,8 @@ interface Props {
   values: ReadonlyMap<string, Delivery>;
   reviewBase: string;
   selected?: string | null;
+  /** Rows a live re-read just added or changed (../fresh.ts). */
+  fresh?: ReadonlyMap<string, Fresh>;
 }
 
 function Context({ row }: { row: Need }) {
@@ -36,7 +39,7 @@ function Context({ row }: { row: Need }) {
 }
 
 /** The brief only links back to existing source views. It never submits a decision. */
-export function DecisionInbox({ ws, rows, handled, partial, orderFallback, values, reviewBase, selected }: Props) {
+export function DecisionInbox({ ws, rows, handled, partial, orderFallback, values, reviewBase, selected, fresh }: Props) {
   const { priorities, due, held, waiting, remaining } = decisionBrief(rows, handled);
   const groups = [
     { title: "Outcomes due", items: due },
@@ -61,6 +64,7 @@ export function DecisionInbox({ ws, rows, handled, partial, orderFallback, value
               <NeedRow
                 key={row.key}
                 kind={row.word}
+                fresh={fresh?.get(row.key)}
                 tone={row.tone}
                 title={row.goal?.title ?? row.cause}
                 sub={<Context row={row} />}

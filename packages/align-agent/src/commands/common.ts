@@ -108,8 +108,12 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
   align measure revoke <workspace-id> <goal-id> <measure-id>
   align asks [--workspace <name|id>] [--all] [--json]   what other teams asked of your teams, and your own asks (offline)
   align config [drift on|off]  local settings; drift: a user-only note when a reply may conflict with a goal's limit
+  align config questions on|off   ask a goal's owner once when work may conflict with a limit (off until you turn it on)
+  align questions [--json]     questions this machine sent to goal owners (offline)
+  align questions withdraw <id>   take a waiting question back
   align data-sharing           show what this machine can share and how to change it
   align data-sharing signals <session> [on|off]
+  align data-sharing commits [on|off] [--workspace <name>]
   align data-sharing results on|off
   align data-sharing session-question on|off
   align data-sharing decision-model on [typesafe|openai|google|workspace] [--workspace <name>]
@@ -126,6 +130,8 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
   align requests accept|decline <id> [--session <session>]
   align latch status           stop latches and goal holds
   align allocation [--workspace <name|id>] [--week YYYY-MM-DD] [--refresh] [--json]   agent time per goal against its target
+  align stamp <commit>          which goal version an agent had when it made a commit, from this computer's record
+  align stamp pr [--base <branch>] [--title]   one line about this branch's commits to paste into a pull request
   align steering status [--workspace <name|id>]
   align budget [--team <name>] [--workspace <name|id>]   this folder's monthly team budget and estimates
   align budget request --amount <USD> --reason <text> [--team <name>] [--goal <ref>] [--session <ref> ...] [--workspace <name|id>]

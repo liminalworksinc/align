@@ -1,18 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { config } from "../config";
-import { all, audit, DISPATCH_WINDOW_MS, get, run, trackDispatchWindow, tx } from "./db";
+import { all, audit, get, run, tx } from "./db";
 import type { DevicePrincipal } from "./devices";
 import { V2Error, badRequest, conflict, forbidden, notFound } from "./errors";
 import { nowIso } from "./ids";
 import { expireOptionalSessionData, scheduleOptionalSessionExpiry } from "./retention";
-import { bindableFor, goalObj, goalRow, visibleGoals } from "./goals";
+import { goalObj, goalRow } from "./goals";
+import type { Principal } from "./http";
 import { authorize, canReadGoal, type PolicyPrincipal } from "./policy";
 import { ownSession, sessionRow, wasSessionDeleted } from "./sessions";
+import { needReleased, unreleased } from "./transfer-gate";
+import { consumeGrant, openDirectSends, redeemGrant, rememberResult } from "./transfer-grants";
+import { released, type TransferCapability } from "./transfer-release";
 import type { Body } from "./validate";
 import { memberPrincipal, need } from "./workspaces";
 
-type ModelCapability = "suggestion" | "limit_check";
-type DispatchCapability = ModelCapability | "excerpt" | "work_signals" | "derived_results";
+type ModelCapability = "suggestion" | "model_check";
 const TIERS = [1, 2, 3, 4] as const;
 const EVIDENCE = ["wording", "example", "tool", "file", "git", "model"] as const;
 const FINDING_FIELDS = ["id", "epoch_id", "goal_version", "limit_id", "evidence", "digest", "turn_started_at"] as const;
@@ -31,7 +34,6 @@ const since = () => new Date(Date.now() - 30 * 86_400_000).toISOString();
 const columns = "id, epoch_id, goal_version, limit_id, evidence, digest, turn_started_at";
 const deviceConsent = (dev: DevicePrincipal) =>
   get<{ enabled_at: string }>("SELECT enabled_at FROM v2_device_result_consent WHERE device_id = ?", dev.deviceId)?.enabled_at ?? null;
-const hostedRefusal = () => forbidden("results_unavailable", "Hosted Align cannot receive derived findings. They stay on this machine.");
 const findingGone = () => new V2Error(410, "finding_gone", "This finding was deleted or expired.");
 const workspaceObject = { kind: "workspace" } as const;
 
@@ -50,7 +52,7 @@ function decisionService(ws: string) {
 
 export function dataRestrictions(pp: PolicyPrincipal) {
   const blocked = all<{ tier: Tier }>("SELECT tier FROM v2_data_restrictions WHERE ws_id = ? ORDER BY tier", pp.wsId).map((r) => r.tier);
-  return { blocked, model_check_blocked: modelBlocked(pp.wsId, "limit_check"), decision_service: decisionService(pp.wsId) };
+  return { blocked, model_check_blocked: modelBlocked(pp.wsId, "model_check"), decision_service: decisionService(pp.wsId) };
 }
 
 function allowedDecisionUrl(value: unknown): string | null {
@@ -77,6 +79,7 @@ export async function setDataRestriction(pp: PolicyPrincipal, b: Body) {
   const { wsId: ws } = pp;
   return tx(() => {
     need(memberPrincipal(ws, pp.userId), "workspace.manage");
+    const open = openDirectSends(ws);
     if (Object.hasOwn(b, "decision_service_url") && Object.keys(b).length === 1) {
       const url = allowedDecisionUrl(b.decision_service_url);
       if (url === null && b.decision_service_url !== null) {
@@ -89,7 +92,7 @@ export async function setDataRestriction(pp: PolicyPrincipal, b: Body) {
         audit(ws, pp.userId, "data_sharing.decision_service_changed", null, nowIso());
       }
     } else if (typeof b.model_check_blocked === "boolean" && Object.keys(b).length === 1) {
-      if (modelBlocked(ws, "limit_check") !== b.model_check_blocked) {
+      if (modelBlocked(ws, "model_check") !== b.model_check_blocked) {
         if (b.model_check_blocked) run("INSERT INTO v2_model_check_blocks (ws_id) VALUES (?)", ws);
         else run("DELETE FROM v2_model_check_blocks WHERE ws_id = ?", ws);
         audit(ws, pp.userId, b.model_check_blocked ? "data_sharing.model_check_blocked" : "data_sharing.model_check_unblocked", null, nowIso());
@@ -105,10 +108,60 @@ export async function setDataRestriction(pp: PolicyPrincipal, b: Body) {
         audit(ws, pp.userId, b.blocked ? `data_sharing.tier_${tier}_blocked` : `data_sharing.tier_${tier}_unblocked`, null, nowIso());
       }
     }
-    return dataRestrictions(pp);
+    // Requests a device may already have sent to a model. Their answers will be discarded.
+    const left = new Set(openDirectSends(ws).map((g) => g.id));
+    const voided = open.filter((g) => !left.has(g.id));
+    const until = Math.max(0, ...voided.map((g) => g.expires_ms));
+    return { ...dataRestrictions(pp), voided_sends: voided.length, voided_until: until ? new Date(until).toISOString() : null };
   });
 }
 
+const needsPerson = () => forbidden("consent_requires_person", "Only a person can turn this on, in the browser, while signed in to Align.");
+type SharingChoice = "results" | "excerpts";
+const CHOICES: Record<SharingChoice, TransferCapability> = { results: "finding", excerpts: "excerpt" };
+
+const excerptConsent = (deviceId: string) =>
+  get<{ enabled: number; revision: number }>("SELECT enabled, revision FROM v2_device_excerpt_consent WHERE device_id = ?", deviceId);
+
+/** What this device's person has turned on for it, and what this server lets them turn on. */
+export function deviceSharingChoices(deviceId: string) {
+  const since = get<{ enabled_at: string }>("SELECT enabled_at FROM v2_device_result_consent WHERE device_id = ?", deviceId)?.enabled_at ?? null;
+  const excerpts = excerptConsent(deviceId);
+  return {
+    results: { available: released("finding"), enabled: since !== null, enabled_since: since },
+    excerpts: { available: released("excerpt"), enabled: !!excerpts?.enabled, revision: excerpts?.revision ?? 0 },
+  };
+}
+
+/** Inside tx(). Saves a choice and audits it in the workspaces the device reaches, when it changed. */
+function saveChoice(deviceId: string, actor: string | null, choice: SharingChoice, enabled: boolean, revision?: number) {
+  const before = deviceSharingChoices(deviceId);
+  const at = nowIso();
+  if (choice === "excerpts") {
+    run(`INSERT INTO v2_device_excerpt_consent (device_id, enabled, revision) VALUES (?, ?, ?)
+      ON CONFLICT(device_id) DO UPDATE SET enabled = excluded.enabled, revision = excluded.revision`,
+    deviceId, Number(enabled), revision ?? before.excerpts.revision + 1);
+  } else if (before.results.enabled !== enabled) {
+    if (enabled) run("INSERT INTO v2_device_result_consent (device_id, enabled_at) VALUES (?, ?)", deviceId, at);
+    else run("DELETE FROM v2_device_result_consent WHERE device_id = ?", deviceId);
+  }
+  if (before[choice].enabled !== enabled) {
+    for (const { ws_id } of all<{ ws_id: string }>("SELECT ws_id FROM v2_device_grants WHERE device_id = ?", deviceId)) {
+      audit(ws_id, actor, `data_sharing.${choice}_${enabled ? "on" : "off"}`, null, at);
+    }
+  }
+}
+
+/** Everything its person turned on for this device goes off, because they lost a workspace it had (lib/v2/lifecycle.ts).
+ *  Inside tx(). Audited with no actor: nobody chose this here. */
+export function turnOffDeviceChoices(deviceId: string) {
+  const { results, excerpts } = deviceSharingChoices(deviceId);
+  if (results.enabled) saveChoice(deviceId, null, "results", false);
+  if (excerpts.enabled) saveChoice(deviceId, null, "excerpts", false);
+}
+
+/** A device token turning a kind of sharing off. It can never turn one on: an agent on the machine holds the same token
+ *  (spec, "A person turns consent on"). */
 export async function setDeviceSharingConsent(dev: DevicePrincipal, b: Body) {
   const { enabled, tier, revision } = b;
   const excerpts = tier === 4;
@@ -116,34 +169,33 @@ export async function setDeviceSharingConsent(dev: DevicePrincipal, b: Body) {
     || Object.keys(b).some((key) => key !== "enabled" && key !== "tier" && !(excerpts && key === "revision"))) {
     throw badRequest("Choose whether to allow sharing.");
   }
+  if (enabled) throw needsPerson();
   if (excerpts && (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1)) {
     throw badRequest("Update the align CLI before changing excerpt sharing.");
   }
   return tx(() => {
     if (!get("SELECT 1 FROM v2_devices WHERE id = ? AND revoked_at IS NULL", dev.deviceId)) throw notFound();
-    const prior = excerpts
-      ? get<{ enabled: number; revision: number }>("SELECT enabled, revision FROM v2_device_excerpt_consent WHERE device_id = ?", dev.deviceId)
-      : undefined;
-    const wasEnabled = excerpts ? !!prior?.enabled : !!deviceConsent(dev);
-    const at = nowIso();
     if (excerpts) {
-      if (prior && prior.revision >= (revision as number)) return { enabled: wasEnabled, revision: prior.revision };
-      run(`INSERT INTO v2_device_excerpt_consent (device_id, enabled, revision) VALUES (?, ?, ?)
-        ON CONFLICT(device_id) DO UPDATE SET enabled = excluded.enabled, revision = excluded.revision`,
-      dev.deviceId, Number(enabled), revision as number);
-    } else {
-      if (enabled && config().hosted) throw hostedRefusal();
-      if (wasEnabled === enabled) return { enabled };
-      if (enabled) run("INSERT INTO v2_device_result_consent (device_id, enabled_at) VALUES (?, ?)", dev.deviceId, at);
-      else run("DELETE FROM v2_device_result_consent WHERE device_id = ?", dev.deviceId);
+      const prior = excerptConsent(dev.deviceId);
+      // A CLI whose local store was reset starts low: it gets the current revision and sends the next one.
+      if (prior && prior.revision >= (revision as number)) return { enabled: !!prior.enabled, revision: prior.revision };
     }
-    if (wasEnabled !== enabled) {
-      const choice = excerpts ? "excerpts" : "results";
-      for (const { ws_id } of all<{ ws_id: string }>("SELECT ws_id FROM v2_device_grants WHERE device_id = ?", dev.deviceId)) {
-        audit(ws_id, dev.user.id, `data_sharing.${choice}_${enabled ? "on" : "off"}`, null, at);
-      }
-    }
+    saveChoice(dev.deviceId, dev.user.id, excerpts ? "excerpts" : "results", false, revision as number | undefined);
     return excerpts ? { enabled, revision } : { enabled };
+  });
+}
+
+/** The device's own person, in the browser. The route checks who they are and, for turning on, how recent the sign-in is. */
+export async function setSharingInBrowser(deviceId: string, userId: string, b: Body) {
+  const { choice, enabled } = b;
+  if ((choice !== "results" && choice !== "excerpts") || typeof enabled !== "boolean" || Object.keys(b).length !== 2) {
+    throw badRequest("Choose what to share and whether to allow it.");
+  }
+  return tx(() => {
+    if (!get("SELECT 1 FROM v2_devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL", deviceId, userId)) throw notFound();
+    if (enabled) needReleased(CHOICES[choice]);
+    if (deviceSharingChoices(deviceId)[choice].enabled !== enabled) saveChoice(deviceId, userId, choice, enabled);
+    return deviceSharingChoices(deviceId);
   });
 }
 
@@ -155,41 +207,22 @@ export function currentDeviceWorkspace(pp: PolicyPrincipal, dev: DevicePrincipal
   return current;
 }
 
-function modelPermission(ws: string, capability: ModelCapability, phase: string | null, revision: string | null) {
-  if (modelBlocked(ws, capability)) return { enabled: false };
-  if (phase === "answer") {
-    return { enabled: dispatchRevisionMatches(ws, capability, revision) };
-  }
-  if (phase !== "dispatch") return { enabled: false };
-  return grantDispatchWindow(ws, capability);
-}
+/** Who a goal suggestion may name as its recipient: the services the `align` agent knows
+ *  (packages/align-agent/src/decision-model.ts DECISION_PROVIDERS). Anything else is refused, never stored or repeated. */
+const RECIPIENTS = ["typesafe", "openai", "google", "workspace"];
 
-export function dispatchRevisionMatches(ws: string, capability: DispatchCapability, revision: string | null) {
-  return !!revision && !!get("SELECT 1 FROM v2_model_send_windows WHERE ws_id = ? AND capability = ? AND revision = ?", ws, capability, revision);
-}
-
-export function grantDispatchWindow(ws: string, capability: DispatchCapability) {
-  const row = get<{ revision: string; until_ms: number }>(`INSERT INTO v2_model_send_windows (ws_id, capability, until_ms, revision)
-    VALUES (?, ?, ?, lower(hex(randomblob(16))))
-    ON CONFLICT(ws_id, capability) DO UPDATE SET until_ms = max(until_ms + 1, excluded.until_ms)
-    RETURNING revision, until_ms`, ws, capability, Date.now() + DISPATCH_WINDOW_MS)!;
-  trackDispatchWindow(ws, capability, row.until_ms);
-  return { enabled: true, send_for_ms: DISPATCH_WINDOW_MS, revision: row.revision };
-}
-
+/** Direct sends to a model. No permission is opened for one (`phase=dispatch` is refused by `unreleased`) until its author
+ *  can decide in the browser. `phase=answer` uses a permission up once, before the CLI may use the answer. */
 export async function suggestionSendWindow(pp: PolicyPrincipal, dev: DevicePrincipal, phase: string | null,
-  revision: string | null, workspaceRecipient: boolean) {
+  revision: string | null, recipient: string | null) {
+  if (recipient !== null && !RECIPIENTS.includes(recipient)) throw badRequest(`recipient must be one of ${RECIPIENTS.join(", ")}`);
   return tx(() => {
     const current = currentDeviceWorkspace(pp, dev);
     need(current, "session.share");
+    if (unreleased("suggestion", phase === "dispatch")) return { enabled: false };
     const decision_service = decisionService(pp.wsId);
-    if (workspaceRecipient && !decision_service) return { enabled: false };
-    if (phase === "answer") return { ...modelPermission(pp.wsId, "suggestion", phase, revision), decision_service };
-    if (phase !== "dispatch" || modelBlocked(pp.wsId, "suggestion")) return { enabled: false };
-    const goals = visibleGoals(current).filter((goal) => bindableFor(current, goal))
-      .map(({ id, title }) => ({ id, title }));
-    if (!goals.length || goals.length > 254) return { enabled: false };
-    return { ...modelPermission(pp.wsId, "suggestion", phase, revision), decision_service, goals };
+    if (phase !== "answer" || !recipient || (recipient === "workspace" && !decision_service)) return { enabled: false };
+    return { enabled: !modelBlocked(pp.wsId, "suggestion") && redeemGrant(pp.wsId, dev, "suggestion", null, null, recipient, revision), decision_service };
   });
 }
 
@@ -199,60 +232,50 @@ export async function modelSendWindow(pp: PolicyPrincipal, dev: DevicePrincipal,
     const current = currentDeviceWorkspace(pp, dev);
     const session = ownSession(current, dev, key);
     need(current, "session.share");
+    if (unreleased("model_check", phase === "dispatch")) return { enabled: false };
     const decision_service = decisionService(pp.wsId);
     if (session.state !== "shared" || !decision_service || !epoch) return { enabled: false };
-    const binding = get<{ goal_id: string | null }>(
-      "SELECT goal_id FROM v2_epochs WHERE ws_id = ? AND session_key = ? AND epoch_id = ?", pp.wsId, key, epoch,
-    );
-    const goal = binding?.goal_id ? goalRow(pp.wsId, binding.goal_id) : null;
-    if (!goal || !canReadGoal(current, goalObj(goal))) throw notFound();
-    return { ...modelPermission(pp.wsId, "limit_check", phase, revision), decision_service };
+    if (!findingGoal(current, key, epoch)) throw notFound();
+    return {
+      enabled: phase === "answer" && !modelBlocked(pp.wsId, "model_check") && redeemGrant(pp.wsId, dev, "model_check", key, epoch, "workspace", revision),
+      decision_service,
+    };
   });
 }
 
-export async function setWorkSignals(pp: PolicyPrincipal, dev: DevicePrincipal, key: string, b: Body, epochs: string[] | null = null) {
+/** Names (paths, labels, branch) for one session. Its person turns them on in the browser; the route checks how recent the
+ *  sign-in is. The device that shares it may only turn them off. */
+export async function setWorkSignals(pp: PolicyPrincipal, p: Principal, key: string, b: Body, opening = false) {
   return tx(() => {
-    const current = currentDeviceWorkspace(pp, dev);
-    const session = ownSession(current, dev, key);
+    const current = p.kind === "device" ? currentDeviceWorkspace(pp, p) : memberPrincipal(pp.wsId, pp.userId);
+    const session = ownSession(current, p, key);
     if (typeof b.enabled !== "boolean" || Object.keys(b).length !== 1) throw badRequest("Choose whether to share work signals.");
-    if (b.enabled) need(current, "session.share");
-    const allowed = !tierBlocked(pp.wsId, 1);
-    if (b.enabled && (!allowed || session.state !== "shared")) return { enabled: false };
-    if (session.work_signals !== Number(b.enabled)) {
+    if (session.user_id !== pp.userId) throw notFound();
+    if (b.enabled) {
+      need(current, "session.share");
+      // An older CLI opens a send with this request. It gets the same refusal as a grant request.
+      if (p.kind === "web" || opening) needReleased("activity_names");
+      if (p.kind === "device") throw needsPerson();
+      if (tierBlocked(pp.wsId, 1) || session.state !== "shared") return { enabled: false };
+    }
+    if ((session.work_signals ?? 0) !== Number(b.enabled)) {
       run("UPDATE v2_sessions SET work_signals = ? WHERE ws_id = ? AND session_key = ?", Number(b.enabled), pp.wsId, key);
       audit(pp.wsId, pp.userId, b.enabled ? "data_sharing.work_signals_on" : "data_sharing.work_signals_off", null, nowIso());
     }
-    if (!epochs || !b.enabled) return { enabled: b.enabled };
-    const readable = [...new Set(epochs)].filter((epoch) => findingGoal(current, key, epoch));
-    return readable.length ? { ...grantDispatchWindow(pp.wsId, "work_signals"), epochs: readable } : { enabled: false };
+    return { enabled: b.enabled };
   });
 }
 
-function resultsStart(pp: PolicyPrincipal, dev: DevicePrincipal, session: ReturnType<typeof ownSession>) {
-  if (config().hosted || !authorize(pp, "session.share", workspaceObject).ok
+export function resultsStart(pp: PolicyPrincipal, dev: DevicePrincipal, session: ReturnType<typeof ownSession>) {
+  if (config().hosted || !released("finding") || !authorize(pp, "session.share", workspaceObject).ok
     || session.state !== "shared" || tierBlocked(pp.wsId, 2)) return null;
   return deviceConsent(dev);
 }
 
-function findingGoal(pp: PolicyPrincipal, key: string, epoch: string) {
+export function findingGoal(pp: PolicyPrincipal, key: string, epoch: string) {
   const binding = get<{ goal_id: string | null }>("SELECT goal_id FROM v2_epochs WHERE ws_id = ? AND session_key = ? AND epoch_id = ?", pp.wsId, key, epoch);
   const goal = binding?.goal_id ? goalRow(pp.wsId, binding.goal_id) : null;
   return !!goal && canReadGoal(pp, goalObj(goal));
-}
-
-export async function resultSendWindow(pp: PolicyPrincipal, dev: DevicePrincipal, key: string, epoch: string | null,
-  phase: string, revision: string | null) {
-  return tx(() => {
-    const current = currentDeviceWorkspace(pp, dev);
-    const session = ownSession(current, dev, key);
-    if (!epoch || !findingGoal(current, key, epoch)) throw notFound();
-    const available = !config().hosted;
-    const enabledSince = resultsStart(current, dev, session);
-    if (!enabledSince) return { available, enabled: false };
-    const permission = phase === "dispatch" ? grantDispatchWindow(pp.wsId, "derived_results")
-      : { enabled: dispatchRevisionMatches(pp.wsId, "derived_results", revision) };
-    return { ...permission, available, enabled_since: enabledSince };
-  });
 }
 
 export async function readFindings(pp: PolicyPrincipal, dev: DevicePrincipal, key: string, statusOnly: boolean, epoch: string | null) {
@@ -289,19 +312,33 @@ function findingIn(b: Body): Finding {
   return { id, epoch_id, goal_version, limit_id, evidence: evidence as Finding["evidence"], digest, turn_started_at };
 }
 
-export async function putFinding(pp: PolicyPrincipal, dev: DevicePrincipal, key: string, b: Body) {
+export async function putFinding(pp: PolicyPrincipal, dev: DevicePrincipal, key: string, b: Body, grant: string | null) {
   const accepted = await tx(() => {
     const current = currentDeviceWorkspace(pp, dev);
     const session = ownSession(current, dev, key);
     need(current, "session.share");
-    if (config().hosted) throw hostedRefusal();
+    needReleased("finding");
+    const deleted = () => !!session.analysis_deleted_at && String(b.turn_started_at) <= session.analysis_deleted_at;
+    // Before the settings are read again, so a change made after the grant answers grant_void.
+    let granted: ReturnType<typeof consumeGrant> | null = null;
+    try {
+      if (grant !== null) granted = consumeGrant(pp.wsId, dev, "finding", key, grant, b);
+    } catch (e) {
+      throw deleted() ? findingGone() : e; // a used grant is deleted with its finding, so say what happened to it
+    }
+    if (granted?.replay) return findingIn(b); // the grant matched this exact body, so the first answer is the body itself
     const enabledSince = deviceConsent(dev);
     if (!enabledSince || session.state !== "shared") throw forbidden("results_off", "Sharing derived results is off.");
     const finding = findingIn(b);
+    if (granted && finding.epoch_id !== granted.epoch) throw conflict("grant_mismatch", "The permission was given for a different goal period. Nothing was stored.");
+    const done = () => {
+      if (granted) rememberResult(grant!, { id: finding.id });
+      return finding;
+    };
     const cutoff = since();
     if (finding.turn_started_at <= cutoff) throw findingGone();
     if (finding.turn_started_at <= enabledSince) throw forbidden("results_before_consent", "This turn started before sharing was enabled.");
-    if (session.analysis_deleted_at && finding.turn_started_at <= session.analysis_deleted_at) throw findingGone();
+    if (deleted()) throw findingGone();
     const args = [pp.wsId, key, dev.deviceId, finding.id] as const;
     const old = get<Finding & { received_at: string }>(`SELECT ${columns}, received_at FROM v2_analysis_findings WHERE ws_id = ? AND session_key = ? AND device_id = ? AND id = ?`, ...args);
     if (old) {
@@ -320,14 +357,15 @@ export async function putFinding(pp: PolicyPrincipal, dev: DevicePrincipal, key:
     );
     const goal = version ? goalRow(pp.wsId, version.goal_id) : null;
     if (!goal || !canReadGoal(current, goalObj(goal))) throw notFound();
-    if (old) return finding;
+    if (old) return done(); // already stored exactly as sent: acknowledged with or without a grant, and nothing is written
     if (tierBlocked(pp.wsId, 2)) throw forbidden("results_off", "Sharing derived results is off.");
+    if (!granted) throw conflict("grant_missing", "Align has no permission on record for this send. Nothing was stored.");
     if (get("SELECT 1 FROM v2_analysis_findings WHERE ws_id = ? AND session_key = ? AND device_id = ? AND turn_started_at > ? AND received_at > ? LIMIT 1 OFFSET 499", pp.wsId, key, dev.deviceId, cutoff, cutoff)) {
       throw conflict("findings_full", "This session has reached its derived results limit.");
     }
     run(`INSERT INTO v2_analysis_findings (ws_id, session_key, device_id, id, epoch_id, goal_version, limit_id, evidence, digest, turn_started_at, received_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, ...args, finding.epoch_id, finding.goal_version, finding.limit_id, finding.evidence, finding.digest, finding.turn_started_at, nowIso());
-    return finding;
+    return done();
   }).finally(expireOptionalSessionData);
   scheduleOptionalSessionExpiry();
   return accepted;

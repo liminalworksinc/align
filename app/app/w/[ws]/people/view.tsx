@@ -1,10 +1,11 @@
 "use client";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import { useState } from "react";
-import { api, go, Btn, Err, Field, Input, Loading, Pill, Select, Shell, SignInAgain, useAction, useApi, when } from "../../../_ui/kit";
+import { api, go, Btn, Err, Field, Input, Loading, Note, Pill, Select, Shell, SignInAgain, useAction, useApi, when } from "../../../_ui/kit";
 import { EmptyState, Panel } from "../../../_ui/ds";
 import type { Me } from "../../../_ui/server";
 import type { WsDetail } from "../../../_ui/types";
+import { count } from "@/lib/v2/plural.mts";
 import { isBlankText } from "@/lib/v2/text-core.mts";
 
 type WsRole = "owner" | "member" | "viewer";
@@ -144,7 +145,7 @@ const SHARE_TIERS = [
   [4, "Deliberate excerpts"],
 ] as const;
 
-function SharingRestrictions({ ws }: { ws: string }) {
+function SharingRestrictions({ me, ws }: { me: Me; ws: string }) {
   const url = `/api/v2/workspaces/${ws}/data-sharing`;
   const settings = useApi<{ blocked: number[]; model_check_blocked: boolean; decision_service: { url: string } | null }>(url);
   const [address, setAddress] = useState<string | null>(null);
@@ -152,6 +153,10 @@ function SharingRestrictions({ ws }: { ws: string }) {
   const savedAddress = settings.data?.decision_service?.url ?? "";
   const change = useAction();
   const blockedTiers = settings.data?.blocked;
+  // A block is saved at once. A request already on its way to a model can still arrive, but its answer is not used.
+  const [sent, setSent] = useState<{ voided_sends: number; voided_until: string | null } | null>(null);
+  const save = (body: Record<string, unknown>) => change.run(async () => setSent(await api(url, { method: "PATCH", body })), settings.reload);
+  const reauth = change.reauth ?? addressChange.reauth;
   return (
     <Panel title="Sharing restrictions">
       <p className="mb-2 text-[14px] text-(--text-2)">Shared sessions send basic activity metadata by default. Work signals add file paths, branch names, and commit subjects. Blocking an option here turns it off for everyone in this workspace.</p>
@@ -159,12 +164,22 @@ function SharingRestrictions({ ws }: { ws: string }) {
       {settings.loading && <Loading />}
       <Err>{settings.error}</Err>
       <Err>{change.error}</Err>
+      {reauth && (
+        <SignInAgain me={me} next={`/app/w/${ws}/people`}>
+          {reauth}
+        </SignInAgain>
+      )}
+      {!!sent?.voided_sends && sent.voided_until && (
+        <Note>
+          Saved. {count(sent.voided_sends, "request")} may already have been sent to a model and can still arrive there until {when(sent.voided_until)}. The answers will not be used.
+        </Note>
+      )}
       {blockedTiers && SHARE_TIERS.map(([tier, label]) => (
         <label key={tier} className="flex min-h-11 items-center gap-2 text-[14px]">
           <input type="checkbox" name={`restrict-tier-${tier}`} checked={blockedTiers.includes(tier)} disabled={change.busy}
             onChange={(e) => {
               const blocked = e.target.checked;
-              void change.run(() => api(url, { method: "PATCH", body: { tier, blocked } }), settings.reload);
+              void save({ tier, blocked });
             }} />
           Block {label}
         </label>
@@ -174,7 +189,7 @@ function SharingRestrictions({ ws }: { ws: string }) {
           <input type="checkbox" name="restrict-model-check" checked={settings.data.model_check_blocked} disabled={change.busy}
             onChange={(e) => {
               const model_check_blocked = e.target.checked;
-              void change.run(() => api(url, { method: "PATCH", body: { model_check_blocked } }), settings.reload);
+              void save({ model_check_blocked });
             }} />
           Block model limit checks
         </label>
@@ -246,7 +261,7 @@ export default function People({ me, ws }: { me: Me; ws: string }) {
       <Err>{d.error}</Err>
       {d.data && (
         <div className="flex flex-col gap-4">
-          {owner && <SharingRestrictions ws={ws} />}
+          {owner && <SharingRestrictions me={me} ws={ws} />}
           {owner && (
             <Panel title="Inviting people from outside">
               <p className="mb-2 text-[14px] text-(--text-2)">

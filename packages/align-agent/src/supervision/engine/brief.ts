@@ -61,7 +61,7 @@ export interface BriefInput {
 /** ~3K tokens at ~4 chars per token. */
 export const BRIEF_MAX_CHARS = 12_000;
 
-export const LIMITS = { attention: 12, attention_per_type: 4, waiting_for_input: 8, spend_spike: 2, promote_to_asset: 2, groups: 12, top_files: 5, recent_spans: 3, models: 4, steering_changes: 8, deliveries: 8, guardrails: 4, snapshots: 3 };
+export const LIMITS = { attention: 12, attention_per_type: 4, waiting_for_input: 8, spend_spike: 2, promote_to_asset: 2, groups: 12, top_files: 5, recent_spans: 3, models: 4, unpriced_models: 3, steering_changes: 8, deliveries: 8, guardrails: 4, snapshots: 3 };
 
 const usd = (micros: number | null | undefined): number => Math.round((micros ?? 0) / 100) / 10_000;
 
@@ -71,6 +71,8 @@ interface SpendAgg {
   requests: number;
   unpriced_requests: number;
   unpriced_tokens: { input: number; output: number; cache_read: number; cache_write: number };
+  /** The models behind unpriced_requests, most requests first. */
+  unpriced_models?: { model: string; requests: number }[];
   checkpoint_requests?: number;
   checkpoint_tokens?: { input: number; output: number; cache_read: number };
 }
@@ -87,14 +89,14 @@ function summarySection(db: Db, win: ResolvedWindow, f: Filter | undefined, now:
     .get(now - QUIET_QUESTION_MS, win.from, win.to, ...w.args) as any;
   // Questions too old to count as waiting are counted here instead, whatever the window.
   const quiet = quietQuestion(now);
-  const unanswered = (stmt(db, `SELECT COUNT(*) AS n FROM escalations WHERE status = 'open' AND ${quiet.sql}${w.sql}`).get(...quiet.args, ...w.args) as { n: number }).n;
+  const unanswered = (stmt(db, `SELECT COUNT(*) AS n FROM escalations WHERE status = 'open' AND kind <> 'owner_question' AND ${quiet.sql}${w.sql}`).get(...quiet.args, ...w.args) as { n: number }).n;
   // Blocked Claude Code sessions (agent_blocked) wait on a person whatever the window: a job blocked for a week has
   // logged nothing in the last 2 hours. Counted apart from the window's sessions: waiting_for_input takes those that ask
   // something of the person; blocked_limited (a usage or rate limit) and blocked_unstated are reported beside it.
   const wb = blockedFilterSql(f);
   const blocked = stmt(db,
       `SELECT COUNT(*) AS n, SUM(b.ask_kind IN ('needs_input','question')) AS asking, SUM(b.ask_kind = 'limit') AS limited FROM agent_blocked b WHERE b.seen_at >= ?
-         AND NOT EXISTS (SELECT 1 FROM escalations e WHERE e.session_id = b.session_id AND e.status = 'open')${wb.sql}`,
+         AND NOT EXISTS (SELECT 1 FROM escalations e WHERE e.session_id = b.session_id AND e.status = 'open' AND e.kind <> 'owner_question')${wb.sql}`,
     )
     .get(now - BLOCKED_FRESH_MS, ...wb.args) as { n: number; asking: number | null; limited: number | null };
   const byHarness = stmt(db, `SELECT harness, COUNT(*) AS n FROM sessions WHERE last_active_at >= ? AND started_at < ?${w.sql} GROUP BY harness ORDER BY n DESC LIMIT 8`)
@@ -145,6 +147,19 @@ function summarySection(db: Db, win: ResolvedWindow, f: Filter | undefined, now:
       spend.unpriced_requests = r.n;
       spend.unpriced_tokens = { input: r.input ?? 0, output: r.output ?? 0, cache_read: r.cache_read ?? 0, cache_write: r.cache_write ?? 0 };
     }
+  }
+  if (spend.unpriced_requests) {
+    const models = merge(
+      windowRows(
+        db, win, f,
+        (a, b) => [`SELECT model, COUNT(*) AS n FROM spend_events WHERE ts >= ? AND ts < ? AND pricing_basis = 'unpriced' AND model <> 'antigravity-checkpoint'${w.sql} GROUP BY 1`, [a, b, ...w.args]],
+        (d0, d1) => [`SELECT model, SUM(requests) AS n FROM rollup_spend WHERE day >= ? AND day < ? AND pricing_basis = 'unpriced' AND model <> 'antigravity-checkpoint'${w.sql} GROUP BY 1`, [d0, d1, ...w.args]],
+        false,
+      ),
+      ["model"],
+      ["n"],
+    ).filter((r) => r.n > 0);
+    spend.unpriced_models = models.sort((a, b) => b.n - a.n).slice(0, LIMITS.unpriced_models).map((r) => ({ model: r.model, requests: r.n }));
   }
   return {
     sessions: { total: sess.total ?? 0, live: sess.live ?? 0, waiting_for_input: (sess.waiting ?? 0) + (blocked.asking ?? 0), blocked: blocked.n ?? 0, blocked_limited: blocked.limited ?? 0, blocked_unstated: (blocked.n ?? 0) - (blocked.asking ?? 0) - (blocked.limited ?? 0), paused: sess.paused ?? 0, ...(unanswered ? { unanswered_quiet: unanswered } : {}), by_harness: Object.fromEntries(byHarness.map((r) => [r.harness, r.n])) },

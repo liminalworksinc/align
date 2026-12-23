@@ -1,6 +1,9 @@
+import type { Metadata } from "next";
 import { Suspense } from "react";
 import { creationOptions, requireUser } from "./_ui/server";
 import Home from "./view";
+
+export const metadata: Metadata = { title: "Workspaces" };
 
 export default function Page() {
   return (

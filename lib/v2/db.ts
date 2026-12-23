@@ -45,7 +45,7 @@ function lockDown(file: string) {
 const STABLE_SCHEMA_MAX = STABLE_SCHEMA_VERSION;
 /**
  * Default schema ceiling when ALIGN_SCHEMA_MAX is unset: hosted mode stops at STABLE_SCHEMA_VERSION (36);
- * local mode migrates through SCHEMA_VERSION (40) so Teammate Inbox works out of the box.
+ * local mode migrates through SCHEMA_VERSION (44) so Teammate Inbox works out of the box.
  */
 export function defaultSchemaMax(env: NodeJS.ProcessEnv = process.env): number {
   return env.HOSTED === "1" ? STABLE_SCHEMA_MAX : SCHEMA_VERSION;
@@ -209,77 +209,30 @@ async function begin() {
   }
 }
 
-export const DISPATCH_WINDOW_MS = 750;
-type DispatchWindow = { ws_id: string; capability: string; until_ms: number; elapsedAt: number };
-const dispatchState = globalThis as typeof globalThis & { alignDispatchWindows?: Map<string, DispatchWindow> };
-const dispatchWindows = () => dispatchState.alignDispatchWindows ??= new Map();
-const dispatchKey = (ws: string, capability: string) => JSON.stringify([ws, capability]);
-
-export function trackDispatchWindow(ws: string, capability: string, stamp: number) {
-  dispatchWindows().set(dispatchKey(ws, capability), {
-    ws_id: ws, capability, until_ms: stamp, elapsedAt: performance.now() + DISPATCH_WINDOW_MS,
-  });
-  setTimeout(() => void tx(() => undefined).catch(() => undefined), DISPATCH_WINDOW_MS + 1).unref();
-}
-
-function clearElapsedDispatchWindows() {
-  if (!dispatchWindows().size) return;
-  const now = performance.now();
-  for (const [key, window] of dispatchWindows()) {
-    if (window.elapsedAt > now) continue;
-    run("UPDATE v2_model_send_windows SET until_ms = 0 WHERE ws_id = ? AND capability = ? AND until_ms = ?",
-      window.ws_id, window.capability, window.until_ms);
-    // A blocked transaction can roll back this write. Keep the deadline until a commit.
-    if (!get("SELECT 1 FROM v2_model_send_windows WHERE ws_id = ? AND capability = ?", window.ws_id, window.capability))
-      dispatchWindows().delete(key);
-  }
-}
-
-function rememberOtherDispatchWindows() {
-  for (const row of all<Omit<DispatchWindow, "elapsedAt">>("SELECT ws_id, capability, until_ms FROM v2_model_send_windows WHERE until_ms > 0")) {
-    const key = dispatchKey(row.ws_id, row.capability);
-    if (dispatchWindows().get(key)?.until_ms === row.until_ms) continue;
-    dispatchWindows().set(key, { ...row, elapsedAt: performance.now() + DISPATCH_WINDOW_MS });
-  }
-}
-
-function forgetElapsedDispatchWindows() {
-  const now = performance.now();
-  for (const [key, window] of dispatchWindows()) {
-    if (window.elapsedAt <= now) dispatchWindows().delete(key);
-  }
-}
-
 /** Run `fn` synchronously inside BEGIN IMMEDIATE ... COMMIT (ROLLBACK if it throws). A busy start is retried
  *  asynchronously for up to ~5 s. Nested calls join the outer transaction. */
 export async function tx<T>(fn: () => T): Promise<T> {
   const state = dbState();
   if (state.depth > 0) return fn();
-  for (let attempt = 0; ; attempt++) {
-    let held: TouchHold | undefined;
-    const d = await begin();
-    state.depth++;
+  let held: TouchHold | undefined;
+  const d = await begin();
+  state.depth++;
+  try {
+    held = holdTouches();
+    const out = fn();
+    if (out instanceof Promise) throw new Error("tx() callbacks must be synchronous");
+    d.exec("COMMIT");
+    cleanExcerptStorage();
+    held.commit();
+    return out;
+  } catch (e) {
     try {
-      held = holdTouches();
-      clearElapsedDispatchWindows();
-      const out = fn();
-      if (out instanceof Promise) throw new Error("tx() callbacks must be synchronous");
-      d.exec("COMMIT");
-      forgetElapsedDispatchWindows();
-      cleanExcerptStorage();
-      held.commit();
-      return out;
-    } catch (e) {
-      try {
-        d.exec("ROLLBACK");
-      } catch {}
-      if (!(e instanceof Error) || e.message !== "decision dispatch active" || attempt >= 100) throw e;
-      rememberOtherDispatchWindows();
-    } finally {
-      held?.discard();
-      state.depth--;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+      d.exec("ROLLBACK");
+    } catch {}
+    throw e;
+  } finally {
+    held?.discard();
+    state.depth--;
   }
 }
 
@@ -417,7 +370,10 @@ if (MIGRATIONS.length !== SCHEMA_VERSION) throw new Error(`lib/v2/core.mts SCHEM
 export function migrate() {
   const d = openDb().domain;
   const max = Math.min(startupSchemaMax(), MIGRATIONS.length);
-  if (supportedVersion(d, max) === max) return lockDown(openDb().file);
+  if (supportedVersion(d, max) === max) {
+    closeOldSendWindows(d);
+    return lockDown(openDb().file);
+  }
   // Rebuilding a table (drop, then rename the copy) needs foreign keys off; it can't change inside a transaction.
   d.exec("PRAGMA foreign_keys = OFF");
   try {
@@ -447,7 +403,15 @@ export function migrate() {
   } finally {
     d.exec("PRAGMA foreign_keys = ON");
   }
+  closeOldSendWindows(d);
   lockDown(openDb().file);
+}
+
+/** Schemas 35 to 43 have triggers that refuse a policy change while a send window is open. Nothing opens one any more,
+ *  so one an older server left open is closed here. Otherwise an owner's change would be refused for good. */
+function closeOldSendWindows(d: DatabaseSync) {
+  const { user_version } = d.prepare("PRAGMA user_version").get() as { user_version: number };
+  if (user_version >= 35 && user_version < 44) d.exec("UPDATE v2_model_send_windows SET until_ms = 0 WHERE until_ms <> 0");
 }
 
 /** SQL: the workspace that `ws` (a column or a placeholder) names is not deleted. A deleted workspace, waiting out its

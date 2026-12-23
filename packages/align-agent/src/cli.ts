@@ -23,9 +23,10 @@ import {
   takePairingNote,
 } from "./commands/auth.ts";
 import { ADVANCED_HELP, commandHelp, distDir, err, HELP, out, personPresent, UsageError } from "./commands/common.ts";
-import { cmdConfig, cmdDataSharing, cmdLatch, cmdRequests } from "./commands/governance.ts";
+import { cmdConfig, cmdDataSharing, cmdLatch, cmdQuestions, cmdRequests } from "./commands/governance.ts";
 import { cmdAnalysis, cmdAsks, cmdExcerpt, cmdGoals, cmdSessions, cmdTeam } from "./commands/sessions.ts";
 import { cmdBind, cmdDeleteHistory, cmdRules, cmdShare, cmdStopSharing } from "./commands/sharing.ts";
+import { cmdStamp } from "./commands/stamp.ts";
 import { cmdAllocation, cmdBudget, cmdSteering, gapWords } from "./commands/spend.ts";
 
 export { deviceTag, gapWords };
@@ -40,7 +41,7 @@ const TOP_LEVEL_V3_COMMANDS = new Set([
 
 const ASK_HELP_LINES = [
   "  align ask <email> [--change | --message] [--workspace <name|id>] [--files <path>...] <summary>",
-  "                               create a zero-bytes-at-rest shareable handoff link (/app/h/<token>)",
+  "                               create a zero-bytes-at-rest shareable link for a person (/app/h/<token>)",
 ].join("\n");
 
 const SHARE_CARD_HELP_LINES = [
@@ -195,12 +196,16 @@ export async function main(argv: string[]): Promise<void> {
         return await cmdBudget(ctx, rest[0] === "request" ? rest.slice(1) : rest, rest[0] === "request");
       case "requests":
         return await cmdRequests(ctx, rest);
+      case "questions":
+        return await cmdQuestions(ctx, rest);
       case "install":
         return await cmdInstall(ctx, rest);
       case "uninstall":
         return await cmdUninstall(ctx, rest);
       case "sync":
         return await cmdSync(ctx, rest);
+      case "stamp":
+        return cmdStamp(ctx, rest);
       default:
         throw new UsageError(`unknown command "${cmd}"\n\n${CLI_HELP}`);
     }

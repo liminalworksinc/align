@@ -18,7 +18,7 @@ export function openEnvelope(text: string): string | null {
 }
 
 /** Fields whose text Align writes itself. */
-const OURS = new Set(["note", "hint", "waste_note", "ingest_note", "enforcement_note", "delivery_note", "trimmed_to_fit", "stat", "unpriced_reasons"]);
+const OURS = new Set(["note", "hint", "waste_note", "ingest_note", "enforcement_note", "delivery_note", "trimmed_to_fit", "stat", "unpriced_reasons", "price_note"]);
 /** Fields that are never passed back as an argument, so even a single word goes in an envelope. */
 const FREE_TEXT = new Set(["path", "label", "description", "options", "narrative", "projection"]);
 /**

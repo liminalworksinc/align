@@ -3,7 +3,7 @@ import { useLiveReload } from "../../../_ui/live";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import Link from "next/link";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, ApiError, Btn, Err, Loading, Note, num, Pill, Shell, useAction, useApi, when } from "../../../_ui/kit";
+import { api, ApiError, Btn, Err, Loading, Note, num, Pill, Shell, SignInAgain, useAction, useApi, when } from "../../../_ui/kit";
 import { Panel } from "../../../_ui/ds";
 import type { Me } from "../../../_ui/server";
 import { EvidencePill } from "../../../_ui/evidence";
@@ -131,6 +131,7 @@ interface SessionLists {
   mine_total: number;
   all: AnySessionView[] | null;
   all_total: number | null;
+  names_available: boolean;
 }
 
 /** Under a list that shows only its newest sessions: how many there are, and more of them. */
@@ -186,6 +187,13 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
         setRefused({ key, text: e.message, row, index });
       }
     }, d.reload);
+  /** Names for one session: only its person, here, can turn them on (LIM-2529). */
+  const setNames = (key: string, enabled: boolean) =>
+    act.run(() => {
+      setAlreadyDeleted(false);
+      setRefused(null);
+      return api(`${base}/${key}/work-signals`, { method: "PUT", body: { enabled } });
+    }, d.reload);
   /** The owner's list, with a refused session that has left it kept where it was, shown with its refusal. */
   const everyone = (() => {
     const list = lists?.all ?? null;
@@ -213,6 +221,11 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
       {holds.data?.holds.map((h) => (
         <HoldBanner key={h.goal.id} hold={h} goalTitle={h.goal.title} me={me.id} />
       ))}
+      {act.reauth && (
+        <SignInAgain me={me} next={`/app/w/${ws}/sessions`}>
+          {act.reauth}
+        </SignInAgain>
+      )}
       {d.loading && !lists && <Loading />}
       <Err>{d.error ?? act.error}</Err>
       {alreadyDeleted && <Note>That session&apos;s shared history was already deleted, in another tab or window or from its machine, so it is no longer listed.</Note>}
@@ -313,6 +326,24 @@ export default function Sessions({ me, ws }: { me: Me; ws: string }) {
                       Stop agent
                     </Btn>
                   ))}
+                {s.work_signals && (
+                  <Btn kind="secondary" disabled={act.busy} onClick={() => void setNames(s.session_key, false)}>
+                    Stop sharing file names
+                  </Btn>
+                )}
+                {!s.work_signals && lists.names_available && s.state === "shared" && (
+                  <Btn
+                    kind="secondary"
+                    disabled={act.busy}
+                    onClick={() => {
+                      if (window.confirm("Share file names from this session? File paths inside the repository, branch names, commit subjects and task labels go to Align. People who can read the session's goal can see them. You can turn this off here at any time.")) {
+                        void setNames(s.session_key, true);
+                      }
+                    }}
+                  >
+                    Share file names
+                  </Btn>
+                )}
                 {s.state !== "stopped" && (
                   <Btn
                     kind="secondary"

@@ -29,6 +29,11 @@ import {
 //  11. Requests between people (the live relay, migration 38): a request past its deadline (at most 72 hours) expires
 //      and its bytes are deleted; the record of a finished request is deleted 30 days after its deadline, a used
 //      approval after 7 days, and an approval-key request after 1 day.
+//  12. Agents' questions to goal owners (migration 43): one past its time is recorded as expired, and a question is
+//      deleted 30 days after it closed, with the directives that carried its answer. A request that answered one keeps
+//      its own schedule and loses the question's id.
+//  13. Session titles, which no release covers, are cleared on every schema. So are the file names and labels of
+//      activity signals when the server that runs the job releases none (the operator script leaves those to it).
 // Asks, their mentions and value reports go with their workspace when it is purged (they cascade from v2_workspaces).
 // Like lib/v2/core.mts, Node runs this file directly (type stripping): it imports only core.mts and takes its database
 // as an argument. Account deletion (lib/v2/account.ts) uses pseudonymise() at once instead of after 30 days.
@@ -55,6 +60,7 @@ export const CLOSED_ASK_MONTHS = 13;
 export const VALUE_REPORT_MONTHS = 13;
 export const REQUEST_MONTHS = 13;
 export const DELETED_SESSION_MONTHS = 13;
+export const CLOSED_QUESTION_DAYS = 30;
 export const RETENTION_INTERVAL_MS = 24 * 3600 * 1000;
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -155,6 +161,10 @@ export function workspacesNaming(db: Sql, userId: string): string[] {
   parts.push("SELECT ws_id FROM v2_directives WHERE hold_json IS NOT NULL AND json_extract(hold_json, '$.by') = ?1");
   parts.push("SELECT ws_id FROM v2_invites WHERE accepted_by = ?1");
   if (tableExists(db, "v3_handoffs")) for (const [t, c] of LIVE_RELAY_PERSON_COLUMNS) parts.push(`SELECT ws_id FROM ${t} WHERE ${c} = ?1`);
+  if (tableExists(db, "v2_agent_questions")) {
+    parts.push("SELECT ws_id FROM v2_agent_questions WHERE asker_id = ?1 OR answered_by = ?1");
+    parts.push("SELECT ws_id FROM v2_directives WHERE kind = 'answer' AND json_extract(answer_json, '$.by') = ?1");
+  }
   if (tableExists(db, "v3_handoff_invites")) parts.push("SELECT ws_id FROM v3_handoff_invites WHERE sender_id = ?1");
   return db.all<{ ws_id: string }>(parts.join(" UNION "), userId).map((r) => r.ws_id);
 }
@@ -200,6 +210,12 @@ export function pseudonymise(db: Sql, wsId: string, userId: string, at: string, 
   );
   // A hold or release directive names who held or released the goal.
   db.run("UPDATE v2_directives SET hold_json = json_set(hold_json, '$.by', ?) WHERE ws_id = ? AND hold_json IS NOT NULL AND json_extract(hold_json, '$.by') = ?", pid, wsId, userId);
+  // An agent's question names who asked and who answered; its answer directive names who answered.
+  if (tableExists(db, "v2_agent_questions")) {
+    db.run("UPDATE v2_agent_questions SET asker_id = ?, device_id = NULL WHERE ws_id = ? AND asker_id = ?", pid, wsId, userId);
+    db.run("UPDATE v2_agent_questions SET answered_by = ? WHERE ws_id = ? AND answered_by = ?", pid, wsId, userId);
+    db.run("UPDATE v2_directives SET answer_json = json_set(answer_json, '$.by', ?) WHERE ws_id = ? AND kind = 'answer' AND json_extract(answer_json, '$.by') = ?", pid, wsId, userId);
+  }
   // The live relay (migration 38). Leaving ended everything of theirs there (closeLiveHandoffsFor), so their ended
   // rules, their settings and their finished requests go now: the database keeps a request's people fixed, so it
   // cannot be renamed, and it would otherwise stay until 30 days after its deadline, at most 3 days from now. Where
@@ -279,6 +295,14 @@ function rollUpSession(db: Sql, wsId: string, key: string): number {
   return rows;
 }
 
+/** Delete one question and every trace of its id: the directives that carried its answer (their targets and receipts
+ *  cascade) and the link on the request that answered it. */
+function deleteQuestion(db: Sql, wsId: string, id: string): number {
+  db.run("DELETE FROM v2_directives WHERE ws_id = ? AND kind = 'answer' AND json_extract(answer_json, '$.question_id') = ?", wsId, id);
+  db.run("UPDATE v2_directives SET request_json = json_remove(request_json, '$.in_answer_to') WHERE ws_id = ? AND kind = 'request' AND json_extract(request_json, '$.in_answer_to') = ?", wsId, id);
+  return db.run("DELETE FROM v2_agent_questions WHERE ws_id = ? AND id = ?", wsId, id);
+}
+
 const tableExists = (db: Sql, name: string) => !!db.get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?", name);
 
 export interface RetentionCounts {
@@ -290,6 +314,7 @@ export interface RetentionCounts {
   codes_deleted: number;
   sign_in_sessions_deleted: number;
   activity_deleted: number;
+  stored_names_cleared: number;
   analysis_findings_deleted: number;
   session_excerpts_deleted: number;
   invites_deleted: number;
@@ -298,6 +323,7 @@ export interface RetentionCounts {
   asks_deleted: number;
   value_reports_deleted: number;
   requests_deleted: number;
+  agent_questions_deleted: number;
   deleted_session_markers_deleted: number;
   handoffs_expired: number;
   handoffs_deleted: number;
@@ -307,11 +333,20 @@ interface StepOptions {
   env: NodeJS.ProcessEnv;
   /** ALIGN_SECRET: the key of the product events' actor hash (lib/v2/core.mts eventActor). */
   secret: string;
+  /** Whether this server releases file names and labels (lib/v2/transfer-release.ts). Stored ones go only when it says no. */
+  namesReleased?: boolean;
 }
 
 /** A step returns true when a bounded batch came back full: runRetention runs it again, each time in its own
  *  transaction, until it does not. */
 const STEPS: ((db: Sql, now: Date, c: RetentionCounts, o: StepOptions) => boolean | void)[] = [
+  // 13. Names from before the release switch. No release covers a session title, so none is kept on any schema
+  //     (migration 44 clears them too, but hosted stops below it). File names, branches and labels go when the server
+  //     releases none: their activity stays as hashes.
+  (db, _now, c, { namesReleased }) => {
+    c.stored_names_cleared += db.run("UPDATE v2_sessions SET title = NULL WHERE title IS NOT NULL");
+    if (namesReleased === false) c.stored_names_cleared += db.run("UPDATE v2_activity SET path = NULL, text = NULL WHERE path IS NOT NULL OR text IS NOT NULL");
+  },
   // 1. Deleted workspaces past the restore window.
   (db, now, c) => {
     for (const w of db.all<{ id: string }>("SELECT id FROM v2_workspaces WHERE deleted_at IS NOT NULL AND deleted_at <= ?", daysBefore(now, RESTORE_DAYS))) {
@@ -372,6 +407,8 @@ const STEPS: ((db: Sql, now: Date, c: RetentionCounts, o: StepOptions) => boolea
       c.analysis_findings_deleted += deleteExpiredFindings(db, now);
     }
     if (tableExists(db, "v2_session_excerpts")) c.session_excerpts_deleted += deleteExpiredExcerpts(db, at);
+    // Transfer grants: single use, 60 seconds. The row is kept an hour so a retried send gets its first answer.
+    if (tableExists(db, "v2_transfer_grants")) db.run("DELETE FROM v2_transfer_grants WHERE expires_ms < ?", now.getTime() - 60 * 60_000);
     c.activity_deleted += db.run("DELETE FROM v2_activity WHERE expires_at < ?", at);
     c.invites_deleted += db.run("DELETE FROM v2_invites WHERE accepted_at IS NULL AND expires_at < ?", daysBefore(now, INVITE_GRACE_DAYS));
   },
@@ -415,6 +452,13 @@ const STEPS: ((db: Sql, now: Date, c: RetentionCounts, o: StepOptions) => boolea
     const sweepCap = RELAY_RETENTION_BATCH * RELAY_RETENTION_MAX_BATCHES;
     return expired >= sweepCap || deleted >= sweepCap;
   },
+  // 12. Agents' questions: record the ones whose time is up, then delete the ones closed 30 days ago.
+  (db, now, c) => {
+    if (!tableExists(db, "v2_agent_questions")) return;
+    db.run("UPDATE v2_agent_questions SET state = 'expired', closed_reason = 'timed_out', closed_at = expires_at WHERE state IN ('open','deferred') AND expires_at <= ?", now.toISOString());
+    for (const q of db.all<{ ws_id: string; id: string }>("SELECT ws_id, id FROM v2_agent_questions WHERE closed_at <= ?", daysBefore(now, CLOSED_QUESTION_DAYS)))
+      c.agent_questions_deleted += deleteQuestion(db, q.ws_id, q.id);
+  },
 ];
 
 const ROLLBACK = Symbol("dry run");
@@ -431,7 +475,7 @@ export async function runRetention(
   db: Sql,
   tx: Tx,
   now: Date,
-  { dryRun = false, env = process.env, secret }: { dryRun?: boolean; env?: NodeJS.ProcessEnv; secret: string },
+  { dryRun = false, env = process.env, secret, namesReleased }: { dryRun?: boolean; env?: NodeJS.ProcessEnv; secret: string; namesReleased?: boolean },
 ): Promise<RetentionCounts> {
   const c: RetentionCounts = {
     workspaces_purged: 0,
@@ -442,6 +486,7 @@ export async function runRetention(
     codes_deleted: 0,
     sign_in_sessions_deleted: 0,
     activity_deleted: 0,
+    stored_names_cleared: 0,
     analysis_findings_deleted: 0,
     session_excerpts_deleted: 0,
     invites_deleted: 0,
@@ -450,6 +495,7 @@ export async function runRetention(
     asks_deleted: 0,
     value_reports_deleted: 0,
     requests_deleted: 0,
+    agent_questions_deleted: 0,
     deleted_session_markers_deleted: 0,
     handoffs_expired: 0,
     handoffs_deleted: 0,
@@ -457,7 +503,7 @@ export async function runRetention(
   if (dryRun) {
     try {
       await tx(() => {
-        for (const s of STEPS) while (s(db, now, c, { env, secret }) === true);
+        for (const s of STEPS) while (s(db, now, c, { env, secret, namesReleased }) === true);
         throw ROLLBACK;
       });
     } catch (e) {
@@ -465,7 +511,7 @@ export async function runRetention(
     }
     return c;
   }
-  for (const s of STEPS) while ((await tx(() => s(db, now, c, { env, secret }))) === true);
+  for (const s of STEPS) while ((await tx(() => s(db, now, c, { env, secret, namesReleased }))) === true);
   return c;
 }
 

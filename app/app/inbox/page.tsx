@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
 import { Suspense } from "react";
@@ -7,6 +8,8 @@ import { Panel } from "../_ui/ds";
 import { PAGE_H1 } from "../_ui/page-title";
 import { currentUser } from "../_ui/server";
 import RelayInbox from "../relay/view";
+
+export const metadata: Metadata = { title: "Teammate inbox" };
 
 type Props = { searchParams: Promise<{ workspace_id?: string }> };
 

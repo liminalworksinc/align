@@ -60,7 +60,7 @@ let decided: HookOutput | undefined;
 let supervisionInput: string | undefined;
 let pendingWorkspaceInput: HookInput | undefined;
 /** The folders this tool call names, once its input has been read. */
-let callFolders: string[] = [];
+let callFolders: string[] | (() => string[]) = [];
 /** The local service has checked this tool call against the guardrails. */
 let guardrailsChecked = false;
 const startedAt = performance.now();
@@ -176,7 +176,8 @@ function reaching(out: HookOutput): Told {
   const had = hookOutputToDecision(canonicalEvent, decided).injectContext;
   return {
     context: action === "allow" && (!had || (!!injectContext && carriesContext(adapter, canonicalEvent.kind))),
-    message: action === "allow" || !!userMessage,
+    // The answer to an `::align` command is a blocked prompt: its person reads it unless another output replaced it.
+    message: action === "allow" || !!userMessage || (action === "block_prompt" && out === decided),
   };
 }
 
@@ -364,7 +365,8 @@ async function main(): Promise<void> {
   if (!canonical) return emitWire({ stdout: "", stderr: "", exitCode: 0 }, false);
   canonicalEvent = canonical;
   sessionId = canonical.sessionId;
-  callFolders = [...inputFolders(rawObj), ...(canonical.cwd ? [canonical.cwd] : [])];
+  let folders: string[] | undefined;
+  callFolders = () => (folders ??= [...inputFolders(rawObj), ...(canonical.cwd ? [canonical.cwd] : [])]);
   const input = canonicalToHookInput(canonical);
 
   if (canonical.kind === "pre_tool" && gateArmed(supervisionHome)) {

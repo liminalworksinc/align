@@ -1,7 +1,10 @@
+import type { Metadata } from "next";
 import { Suspense } from "react";
 import { isRecentSignIn } from "@/lib/v2/http";
 import { param, requireUser } from "../_ui/server";
 import DeviceApprove from "./view";
+
+export const metadata: Metadata = { title: "Connect a device" };
 
 export default function Page({ searchParams }: PageProps<"/app/device">) {
   return (

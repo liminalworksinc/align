@@ -105,7 +105,7 @@ export function DataTable<T>({
             <tr
               key={k}
               aria-selected={selectedKey !== undefined ? on : undefined}
-              className={`border-b border-(--line) align-middle stacked:mb-3 stacked:flex stacked:flex-col stacked:gap-2 stacked:sm:flex-row stacked:sm:flex-wrap stacked:sm:items-end stacked:sm:gap-x-8 stacked:rounded-(--radius-m) stacked:border stacked:bg-(--bg-panel) stacked:p-3 ${on ? "bg-(--accent-soft) shadow-[inset_2px_0_0_var(--accent-text)]" : "hover:bg-(--bg-raised)"}`}
+              className={`border-b border-(--line) align-middle stacked:mb-3 stacked:flex stacked:flex-col stacked:gap-2 stacked:sm:flex-row stacked:sm:flex-wrap stacked:sm:items-end stacked:sm:gap-x-8 stacked:rounded-(--radius-m) stacked:border stacked:bg-(--bg-panel) stacked:p-3 ${on ? "bg-(--accent-soft) [--text-3:var(--text-2)] shadow-[inset_2px_0_0_var(--accent-text)]" : "hover:bg-(--bg-raised)"}`}
             >
               {columns.map((c, i) => (
                 <td key={c.key} className={`px-3 py-2 stacked:p-0 ${i === 0 ? "stacked:sm:basis-full" : ""} ${c.align === "end" ? "unstacked:text-right" : ""}`}>

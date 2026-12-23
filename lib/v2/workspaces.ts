@@ -7,10 +7,11 @@ import { hasInviteSetting, isOwnerNow, usableInviteIds } from "./invite-policy";
 import { authorize, type Action, type PodRole, type PolicyObject, type PolicyPrincipal, type WsRole } from "./policy";
 import type { Principal, WebPrincipal } from "./http";
 import { config } from "../config";
+import { hasQuestions, workspaceAsksOwners } from "./questions-store";
 import { event } from "./events";
 import { take } from "./limits";
 import { addWorkspaceToDevices, liveDevicesOf } from "./devices";
-import { deleteMemberSessions, onMemberRemoved } from "./lifecycle";
+import { deleteMemberSessions, onMemberRemoved, turnOffNames } from "./lifecycle";
 import { cancelDeparture, noteDeparture, personName, RESTORE_DAYS } from "./retention";
 import { workspaceSteering, writeSteering } from "./steering";
 import { oneLine, type Body } from "./validate";
@@ -134,6 +135,7 @@ export function workspaceDetail(pp: PolicyPrincipal) {
       name: ws.name,
       created_at: ws.created_at,
       steering: ws.steering,
+      agent_questions: workspaceAsksOwners(ws.id),
       members_may_send_handoff_invites: Boolean(ws.members_may_send_handoff_invites),
     },
     role: pp.wsRole,
@@ -144,12 +146,13 @@ export function workspaceDetail(pp: PolicyPrincipal) {
   };
 }
 
-/** PATCH { name?, steering?, members_may_send_handoff_invites? } (owners): rename the workspace, turn steering on or
- *  off (lib/v2/steering.ts), and/or let members invite people from outside (lib/v2/invite-policy.ts). At least one of them; all in one tx. */
+/** PATCH { name?, steering?, agent_questions?, members_may_send_handoff_invites? } (owners): rename the workspace, turn
+ *  steering on or off (lib/v2/steering.ts), let agents ask goal owners (lib/v2/questions.ts), and/or let members invite
+ *  people from outside (lib/v2/invite-policy.ts). At least one of them; all in one tx. */
 export async function updateWorkspace(pp: PolicyPrincipal, b: Body) {
   need(pp, "workspace.manage");
-  if (b.name === undefined && b.steering === undefined && b.members_may_send_handoff_invites === undefined) {
-    throw badRequest("Send name, steering or members_may_send_handoff_invites");
+  if (b.name === undefined && b.steering === undefined && b.agent_questions === undefined && b.members_may_send_handoff_invites === undefined) {
+    throw badRequest("Send name, steering, agent_questions or members_may_send_handoff_invites");
   }
   // A one-line name, cleaned as a device name is: one of only invisible characters or marks is blank (E2E-WEB cycle 13 W8).
   const name = b.name === undefined ? undefined : oneLine(b, "name", 100);
@@ -163,6 +166,11 @@ export async function updateWorkspace(pp: PolicyPrincipal, b: Body) {
     }
     handoffInvites = b.members_may_send_handoff_invites;
   }
+  const questions = b.agent_questions;
+  if (questions !== undefined) {
+    if (typeof questions !== "boolean") throw badRequest("agent_questions must be true or false");
+    if (!hasQuestions()) throw new V2Error(503, "questions_schema_unavailable", "This setting is not available on this server yet. Agents don't ask goal owners here.");
+  }
   const at = nowIso();
   const steering = await tx(() => {
     need(memberPrincipal(pp.wsId, pp.userId), "workspace.manage");
@@ -174,6 +182,10 @@ export async function updateWorkspace(pp: PolicyPrincipal, b: Body) {
       run("UPDATE v2_workspaces SET members_may_send_handoff_invites = ? WHERE id = ?", +handoffInvites, pp.wsId);
       audit(pp.wsId, pp.userId, handoffInvites ? "workspace.handoff_invites_enabled" : "workspace.handoff_invites_disabled", pp.wsId, at);
     }
+    if (questions !== undefined && questions !== workspaceAsksOwners(pp.wsId)) {
+      run("UPDATE v2_workspaces SET agent_questions = ? WHERE id = ?", +questions, pp.wsId);
+      audit(pp.wsId, pp.userId, questions ? "workspace.agent_questions_on" : "workspace.agent_questions_off", pp.wsId, at);
+    }
     return b.steering === undefined ? workspaceSteering(pp.wsId) : writeSteering(pp, b.steering, at);
   });
   const row = hasInviteSetting()
@@ -183,6 +195,7 @@ export async function updateWorkspace(pp: PolicyPrincipal, b: Body) {
     id: pp.wsId,
     name: row.name,
     steering,
+    agent_questions: workspaceAsksOwners(pp.wsId),
     members_may_send_handoff_invites: Boolean(row.members_may_send_handoff_invites),
   };
 }
@@ -260,6 +273,7 @@ export async function setMemberRole(pp: PolicyPrincipal, userId: string, role: W
     if (current === "owner" && ownerCount(pp.wsId) <= 1) throw conflict("last_owner", LAST_OWNER);
     run("UPDATE v2_members SET role = ? WHERE ws_id = ? AND user_id = ?", role, pp.wsId, userId);
     if (role === "viewer") {
+      turnOffNames(pp.wsId, userId);
       closeLiveHandoffsFor(sql, pp.wsId, userId, pp.userId, Date.now());
     }
     audit(pp.wsId, pp.userId, "member.role_changed", userId, at);

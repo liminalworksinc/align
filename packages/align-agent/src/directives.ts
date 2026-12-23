@@ -9,8 +9,9 @@ import { addNotice, getShare, renderEndedShares, renderHot, snapshot } from "./h
 import { ENDED_UNREAD, endSharesEndedOnServer, enqueue, type EndedOnServer } from "./share.ts";
 import { RESUMED_NOTICE } from "./shared/notices.ts";
 import { clean } from "./shared/envelope.ts";
-import type { Goal, WireHold, WireRequest } from "./shared/types.ts";
+import type { Goal, WireAnswer, WireHold, WireRequest } from "./shared/types.ts";
 import { loadFeed } from "./goals.ts";
+import { applyAnswer } from "./questions.ts";
 import { applyHold, applyRequest, validRequest } from "./requests.ts";
 
 /** Workspaces whose feed should be refreshed because a directive referenced a goal we have not cached. */
@@ -42,7 +43,7 @@ export interface Directive {
   id: string;
   seq: number;
   ws: string;
-  kind: "goal_version" | "binding_changed" | "binding_suspended" | "stop" | "resume" | "request" | "hold" | "release";
+  kind: "goal_version" | "binding_changed" | "binding_suspended" | "stop" | "resume" | "request" | "hold" | "release" | "answer";
   session_keys: string[];
   goal: Goal | null;
   binding: { goal_id: string | null; effective: string; cause: string } | null;
@@ -50,6 +51,8 @@ export interface Directive {
   request?: WireRequest;
   /** kind "hold" and "release" only. */
   hold?: WireHold;
+  /** kind "answer" only: a goal owner's answer to this session's question. */
+  answer?: WireAnswer | null;
   created_at: string;
 }
 
@@ -209,6 +212,8 @@ function applyOne(ctx: Ctx, d: Directive, lid: string, seq: number, at: string):
     }
     case "request":
       return share ? applyRequest(ctx, d.id, d.request, lid, at) : "stale";
+    case "answer":
+      return applyAnswer(ctx, d.id, d.answer, lid, at);
     case "hold":
     case "release":
       return applyHold(ctx, d.id, d.hold, d.kind === "hold", lid, seq, at);

@@ -111,7 +111,7 @@ export function renderBrief(b: any): string {
       `${s.sessions.total} sessions (${s.sessions.live} live), ${s.exec_events} exec events, ${s.exec_spans} work spans. ` +
         `${s.sessions.waiting_for_input ? `${s.sessions.waiting_for_input} waiting on you. ` : ""}${s.sessions.unanswered_quiet ? `${s.sessions.unanswered_quiet} older unanswered from sessions silent for 3 days or more. ` : ""}${s.sessions.blocked_limited ? `${s.sessions.blocked_limited} held by a usage or rate limit. ` : ""}${s.sessions.blocked_unstated ? `${s.sessions.blocked_unstated} blocked without a stated reason. ` : ""}` +
         `Spend ${money(sp.estimated_usd)} estimated${sp.metered_usd ? ` + ${money(sp.metered_usd)} metered` : ""}` +
-        `${sp.unpriced_requests ? `, ${sp.unpriced_requests} requests unpriced` : ""}${sp.checkpoint_requests ? `, ${sp.checkpoint_requests} Antigravity checkpoints (no model name, not priced)` : ""}. Waste ${money(s.waste_usd)}${s.waste_unpriced_spans ? " (lower bound)" : ""}.`,
+        `${sp.unpriced_requests ? `, ${sp.unpriced_requests} requests unpriced${sp.unpriced_models?.length ? ` (${sp.unpriced_models.map((m: any) => `${short(plain(m.model), 60)} ${m.requests}`).join(", ")})` : ""}` : ""}${sp.checkpoint_requests ? `, ${sp.checkpoint_requests} Antigravity checkpoints (no model name, not priced)` : ""}. Waste ${money(s.waste_usd)}${s.waste_unpriced_spans ? " (lower bound)" : ""}.`,
     );
   }
   const d = b.since_last_brief;

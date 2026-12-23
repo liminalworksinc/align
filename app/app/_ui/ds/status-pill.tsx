@@ -18,7 +18,7 @@ const TONE: Record<StatusKind, string> = {
   pending: "text-(--st-pending) bg-(--st-pending-soft) border-(--st-pending)/40",
   countered: "text-(--st-pending) bg-(--st-pending-soft) border-(--st-pending)/40",
   held: "text-(--st-pending) bg-(--st-pending-soft) border-(--st-pending)/40",
-  approved: "text-(--st-approved) bg-(--st-approved-soft) border-(--st-approved)/40",
+  approved: "text-(--st-approved) tint-approved border-(--st-approved)/40",
   launched: "text-(--st-launched) bg-(--st-launched-soft) border-(--st-launched)/45",
   declined: "text-(--st-declined) bg-(--st-declined-soft) border-(--st-declined)/40",
 };

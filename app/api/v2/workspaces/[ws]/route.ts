@@ -2,11 +2,11 @@ import { idParam, noContent, readJson, requireRecentSignIn, route, webAuth, webW
 import { ID_RE } from "@/lib/v2/validate";
 import { deleteWorkspace, enter, updateWorkspace, workspaceDetail } from "@/lib/v2/workspaces";
 
-// GET /api/v2/workspaces/:ws (cookie): name, steering, my role, members, teams.
+// GET /api/v2/workspaces/:ws (cookie): name, steering, whether agents may ask goal owners, my role, members, teams.
 export const GET = route<{ ws: string }>(async (req, params) => workspaceDetail(enter(await webAuth(req), idParam(params.ws, ID_RE))));
 
-// PATCH (owners) { name?, steering?: "on" | "off", members_may_send_handoff_invites? }: rename the workspace, turn steering
-// on or off, let members invite people from outside. Letting them needs a sign-in from the last 15 minutes (403
+// PATCH (owners) { name?, steering?: "on" | "off", agent_questions?, members_may_send_handoff_invites? }: rename the
+// workspace, turn steering on or off, let agents ask goal owners, let members invite people from outside. Letting them needs a sign-in from the last 15 minutes (403
 // reauth_required, and nothing in the request is saved); stopping them does not.
 export const PATCH = route<{ ws: string }>(async (req, params) => {
   const p = await webWrite(req);

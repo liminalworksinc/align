@@ -40,17 +40,30 @@ stay on the machine where the session ran. The excerpts and model checks describ
 | Stored | Not stored |
 | --- | --- |
 | Account: email, name, profile picture address from Google or GitHub, linked sign-in methods, passkeys (public keys) | Passwords (there are none) |
-| Workspace: members and roles, teams, invites, goals and their versions, alignments, change requests and decisions, directives | Full transcripts and automated copies of prompt text, tool output, replies, or unshared code and files (exceptions: confirmed deliberate excerpts and, when `ALIGN_V3_RELAY=1`, user-initiated Teammate Inbox redacted handoff payloads up to 256 KiB held transiently up to 72 hours while `deliverable`) |
+| Workspace: members and roles, teams, invites, goals and their versions, alignments, change requests and decisions, directives, agent questions to goal owners when turned on (ids, counts, times and the answer) | Full transcripts and automated copies of prompt text, tool output, replies, or unshared code and files (exceptions: confirmed deliberate excerpts and, when `ALIGN_V3_RELAY=1`, user-initiated Teammate Inbox redacted handoff payloads up to 256 KiB held transiently up to 72 hours while `deliverable`) |
 | Teammate Inbox (`ALIGN_V3_RELAY=1`): `v3_handoffs` (redacted review/change payload up to 256 KiB while `deliverable` up to 72h; metadata 30d past deadline), `v3_handoff_invites` (metadata only, zero code bytes at rest; 7d after expiry), `v3_approval_keys` (device public keys and assurance levels), `v3_person_rules` (standing rules; 30d after revocation once unreferenced), used approval records (7d), and approval-key requests (1d past expiry) | Source bytes before double consent (handoff invites store zero code bytes at rest; payloads are nulled on claim, denial, withdrawal, or expiry and flushed from WAL) |
-| Shared sessions: harness, a hashed repository key, an optional repository alias, times, state, goal binding, token usage and estimated cost | A session title: the `align` agent sends none <!-- docs/RETENTION.md --> |
-| File hashes for edits and claims. Work signals add repo-relative paths, branch names, commit subjects and task or claim labels for people who can read the goal. Claims expire at one hour and other activity at 24 hours. | Anything from a session the person did not choose to share |
+| Shared sessions: harness, a hashed repository key, an optional repository alias, times, state, goal binding, token usage and estimated cost; for each commit, once the person accepts a notice about it, its identifier (which can show who wrote the commit to anyone with access to the code), a keyed fingerprint of the change (git patch id), the goal version the agent had in context, the model and the time | A session title: the `align` agent sends none, and the server drops one if sent <!-- lib/v2/sessions.ts --> |
+| File hashes for edits and claims. Hosted Align stores hashes only. On a local server that has switched them on, work signals add repo-relative paths, branch names, commit subjects and task or claim labels for people who can read the goal. Claims expire at one hour and other activity at 24 hours. | Anything from a session the person did not choose to share |
 | Change request evidence: typed links (pull request, CI run, incident, dashboard, document or other) labelled self-reported or agent-reported, and a goal snapshot Align computes itself | Evidence ratings or independent fact checks |
 | Product events: an event name, the workspace, a keyed hash of the person, the time and a few allowlisted properties | Emails, names, titles, URLs or tokens in those events |
 | Audit log: who did what to which object, and when | The content of goals or requests in the audit log |
 
 ## Proposed session sharing choices
 
-Metadata is the default for a shared session. Work signals are a separate choice for a session or folder.
+Metadata is the default for a shared session, and the only thing hosted Align accepts. Everything else in this section
+is off unless the server's operator lists it in `ALIGN_TRANSFER_CAPABILITIES`. The list is empty by default, and a hosted
+server refuses to start with it set. <!-- lib/v2/transfer-release.ts -->
+
+Where file names, findings or excerpts are switched on, only a person can turn them on, signed in to Align in the browser
+within the last 15 minutes. Goal suggestions and limit checks by a model have no such browser choice yet, so the server
+refuses every one of them, listed or not. <!-- lib/v2/transfer-gate.ts -->
+A coding agent holding the machine's sign-in can turn sharing off, never on. File names, findings and excerpts are each
+stored under a single-use permission for exactly that content, and a change to any sharing setting cancels every unused
+permission. <!-- lib/v2/transfer-grants.ts -->
+
+Work signals are a separate choice for each session. They are off again after the session stops, or its person leaves the
+workspace or becomes a viewer. Leaving a workspace also turns off findings and excerpts for each of the person's devices
+that had it. <!-- lib/v2/lifecycle.ts -->
 With hosted Align, derived findings stay on the machine. The proposed option to send them is off by default
 and only works with a local Align server. When a person turns it on, the local server can receive finding,
 binding and limit ids, the goal version, the turn start time, an evidence label and a keyed digest for new

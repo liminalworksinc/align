@@ -60,6 +60,10 @@ export interface Act {
   d?: string;
   /** commit: HEAD's reflog length when the call was seen; only lines logged after it can confirm the commit. */
   rl?: number;
+  /** commit: the goal version this session had in context when the call was seen (absent: not known). */
+  vc?: number;
+  /** ran, for a commit: the one commit its call made, as HEAD's reflog named it at the verdict (LIM-2510). */
+  k?: string;
   /** Recorded from a Claude Code subagent's tool call (A2-local-3). */
   ag?: 1;
   /** edit, commit: the subagent's id (`agent_id`), so only that agent's next hook takes the call as over (A3-local-5). */
@@ -182,7 +186,8 @@ const SHELL_TOOLS = new Set(["Bash", "Shell", "run_command", "run_shell_command"
 
 function shellCommandString(tool: string | undefined, input: Record<string, unknown> | undefined): string | null {
   if (!tool || !SHELL_TOOLS.has(tool) || !input) return null;
-  const cmd = input.command ?? input.CommandLine ?? input.cmd;
+  // The same keys the engine reads (engine/normalize.ts CMD_KEYS): Antigravity also sends commandLine and command_line.
+  const cmd = input.command ?? input.CommandLine ?? input.commandLine ?? input.command_line ?? input.cmd;
   return typeof cmd === "string" && cmd ? cmd : null;
 }
 
@@ -762,6 +767,32 @@ export function crossOverlap(
 }
 
 /**
+ * Environment variables that a coding agent's shell sets and a person's terminal does not. This is the single list:
+ * agentMayRead checks it and the tests' person runner (test/helpers.ts runCliAsPerson) removes every name in it.
+ * Claude Code sets CLAUDECODE; Codex sets CODEX_SANDBOX, CODEX_SANDBOX_NETWORK_DISABLED and CODEX_THREAD_ID; Cursor
+ * sets CURSOR_AGENT; Antigravity sets ANTIGRAVITY_AGENT, ANTIGRAVITY_CONVERSATION_ID and ANTIGRAVITY_PROJECT_ID;
+ * AI_AGENT is set by several agent shells. GEMINI_CLI and OPENCODE are candidates for Gemini CLI and OpenCode that were not seen on a
+ * real machine; the terminal test below still applies to both.
+ */
+export const AGENT_ENV_MARKERS: readonly string[] = Object.freeze([
+  "CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID",
+  "CURSOR_AGENT", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_PROJECT_ID", "AI_AGENT", "GEMINI_CLI", "OPENCODE",
+]);
+/** The same list under the name the earlier modules use. */
+export const AGENT_MARKS = AGENT_ENV_MARKERS;
+
+/**
+ * Whether an agent may be reading a command's output: it is not written to a terminal (agents' shells pipe it), or it
+ * runs inside a coding agent's shell (any name in AGENT_ENV_MARKERS is set to a non-empty value). A mark is a sign, not a
+ * lock: a program can take it out of its own environment.
+ */
+export function agentMayRead(tty: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!tty) return true;
+  for (const name of AGENT_ENV_MARKERS) if (env[name]) return true;
+  return false;
+}
+
+/**
  * Plain-text view of work in flight toward this goal and related ones, for `::align team` (user only) and `align team`.
  * Reads local files only and marks nothing as seen. An agent may still run `align team` itself, so other people appear
  * as they do in model context (first name, letters only; paths only when made of path characters) and their free text
@@ -770,18 +801,6 @@ export function crossOverlap(
  * the in-flight part is cut first (A1-cross-7). `openAsks` false (`align team` where an agent may be reading) leaves
  * the open asks out, so they never reach a model (A2-cross-8).
  */
-/** What the supported coding apps leave in the shells they run commands in. */
-export const AGENT_MARKS = ["CLAUDECODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "CURSOR_AGENT", "GEMINI_CLI", "OPENCODE", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "AI_AGENT"];
-
-/**
- * Whether an agent may be reading a command's output: it is not written to a terminal (agents' shells pipe it), or it
- * carries a mark that a supported coding app leaves in the shells it runs commands in. A mark is a sign, not a lock: a
- * program can take it out of its own environment.
- */
-export function agentMayRead(tty: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
-  return !tty || AGENT_MARKS.some((name) => !!env[name]);
-}
-
 export function podReport(home: string, lid: string | null, ws: string, goalId: string, cwd: string | null, max = 1500, now = Date.now(), everyLocal = false, openAsks = true): string {
   const related = relatedGoals(home, ws, goalId);
   const news = siblingNews(home, lid || "", goalId, {}, cwd, now, ws, everyLocal).summaries;

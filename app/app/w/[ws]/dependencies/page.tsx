@@ -1,7 +1,10 @@
+import type { Metadata } from "next";
 import { Suspense } from "react";
 import { inWorkspace, param, requireUser } from "../../../_ui/server";
 import { NotInWorkspace } from "../../../_ui/missing";
 import Dependencies from "./view";
+
+export const metadata: Metadata = { title: "Goal dependencies" };
 
 export default function Page({ params, searchParams }: PageProps<"/app/w/[ws]/dependencies">) {
   return (

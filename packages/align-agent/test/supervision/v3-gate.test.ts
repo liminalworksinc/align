@@ -325,6 +325,8 @@ test("a launch behind a wrapper option that takes a value is still a launch, and
     "time -f %e codex exec x", "npx -p @synthetic/codex codex exec x", "exec -a synthetic codex exec x", "command codex exec x",
     // The option that takes a value can be the last of a group of short options.
     "sudo -iu synthetic-user codex exec x", "env -iu SYNTHETIC_VAR codex exec x", "timeout -vs KILL 600 codex exec x",
+    // The GNU tools under the names Homebrew gives them.
+    "gnohup codex exec x", "gtimeout -k 5 60 codex exec x", "genv -u SYNTHETIC_VAR codex exec x", "gnice -n 10 codex exec x",
   ];
   for (const command of starts) assert.equal(executorLaunched(command), "codex", command);
   for (const command of ["command -v codex", "command -V claude", "command -v codex >/dev/null && echo ok"]) {

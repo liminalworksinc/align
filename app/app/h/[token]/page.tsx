@@ -1,7 +1,10 @@
+import type { Metadata } from "next";
 import { Suspense } from "react";
 import { isRecentSignIn } from "@/lib/v2/http";
 import { currentUser } from "../../_ui/server";
 import HandoffInviteView from "./view";
+
+export const metadata: Metadata = { title: "Teammate handoff" };
 
 export default function Page({ params }: PageProps<"/app/h/[token]">) {
   return (

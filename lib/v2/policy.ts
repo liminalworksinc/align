@@ -38,6 +38,7 @@ export type PolicyObject =
   | { kind: "pod"; podId: string }
   | { kind: "budget_request"; podId: string; requesterId: string; secondLook: boolean; firstDeciderId: string | null }
   | { kind: "session"; ownerId: string }
+  | { kind: "question"; goalOwnerId: string; askerId: string }
   | { kind: "alignment"; involved: readonly string[] };
 
 /** Workspace-level actions and the roles that hold them. */
@@ -81,6 +82,9 @@ export type Action =
   | "pod.manage_members"
   | "session.manage" // the session's own owner: re-share, epochs, usage, stop sharing, delete
   | "session.stop" // stop/resume its agent: the owner, or a workspace owner
+  | "question.ask" // send a question about one's own shared session to its goal's owner
+  | "question.read" // the goal's owner and the asker, nobody else: not a workspace owner, not a team lead
+  | "question.answer" // the goal's owner, in the browser
   | "alignment.read"
   | "team_budget.manage"
   | "budget_request.create"
@@ -184,6 +188,18 @@ export function authorize(p: PolicyPrincipal, action: Action, obj: PolicyObject)
       if (obj.kind !== "session") return hidden();
       if (obj.ownerId === p.userId || wsCan(p, "session.stop_any")) return ALLOW;
       return hidden();
+
+    case "question.ask":
+      if (obj.kind !== "session" || obj.ownerId !== p.userId) return hidden();
+      return wsCan(p, "session.share") ? ALLOW : roleDenied(p);
+
+    case "question.read":
+    case "question.answer": {
+      if (obj.kind !== "question" || (obj.goalOwnerId !== p.userId && obj.askerId !== p.userId)) return hidden();
+      if (action === "question.read") return ALLOW;
+      if (obj.goalOwnerId !== p.userId) return deny("not_goal_owner", "Only the goal's owner can answer this question.");
+      return p.wsRole === "viewer" ? roleDenied(p) : ALLOW;
+    }
 
     case "team_budget.manage":
     case "budget_request.create": {

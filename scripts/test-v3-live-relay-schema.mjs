@@ -117,10 +117,10 @@ const deliver = (id) => exec("UPDATE v3_handoffs SET state='deliverable', payloa
 const state = (id) => row("SELECT state, payload FROM v3_handoffs WHERE id=?", id);
 
 test("relay and schema ceiling defaults are mode-aware, explicit flags win, and typos fail closed", () => {
-  assert.equal(SCHEMA_VERSION, 40);
+  assert.equal(SCHEMA_VERSION, 44);
   assert.equal(STABLE_SCHEMA_VERSION, 36);
   assert.equal(policy.LIVE_RELAY_SCHEMA, 39);
-  assert.equal(row("PRAGMA user_version").user_version, 40);
+  assert.equal(row("PRAGMA user_version").user_version, 44);
   // Local mode (HOSTED !== "1"): relay on by default, ALIGN_V3_RELAY=0 disables, typos fail closed.
   assert.equal(policy.isV3LiveRelayOn({}), true);
   assert.equal(policy.isV3LiveRelayOn({ ALIGN_V3_RELAY: "" }), true);
@@ -134,7 +134,7 @@ test("relay and schema ceiling defaults are mode-aware, explicit flags win, and 
   assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "0" }), false);
   assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "1" }), true);
   assert.equal(policy.isV3LiveRelayOn({ HOSTED: "1", ALIGN_V3_RELAY: "true" }), false);
-  // Schema ceiling defaults: SCHEMA_VERSION (40) in local mode, STABLE_SCHEMA_VERSION (36) when hosted.
+  // Schema ceiling defaults: SCHEMA_VERSION (44) in local mode, STABLE_SCHEMA_VERSION (36) when hosted.
   assert.equal(defaultSchemaMax({}), SCHEMA_VERSION);
   assert.equal(defaultSchemaMax({ HOSTED: "" }), SCHEMA_VERSION);
   assert.equal(defaultSchemaMax({ HOSTED: "1" }), STABLE_SCHEMA_VERSION);

@@ -1,4 +1,4 @@
-// `align ask`: modular CLI helper for creating zero-bytes-at-rest shareable handoff invites (/app/h/<token>).
+// `align ask`: modular CLI helper for creating zero-bytes-at-rest shareable invite links for a person (/app/h/<token>).
 //
 // Builds a local redacted bundle, hashes it with SHA-256, stores the exact redacted bytes locally under
 // <v3Home>/blobs/<sha256>, and posts metadata ONLY to POST /api/v2/v3/relay/handoff-invites. The background service
@@ -192,7 +192,7 @@ export function prepareLocalHandoffBundle(parsed: Pick<ParsedAskArgs, "action" |
       throw new UsageError(`File cannot be attached because it holds secrets by convention: ${rel}`);
     }
     if (stat.size > MAX_PAYLOAD_BYTES) {
-      throw new UsageError(`File exceeds maximum handoff size (${MAX_PAYLOAD_BYTES} bytes): ${rel}`);
+      throw new UsageError(`File exceeds the maximum size for a shared link (${MAX_PAYLOAD_BYTES} bytes): ${rel}`);
     }
     const rawBytes = fs.readFileSync(canonicalFile);
     if (isBinary(rawBytes)) {
@@ -208,7 +208,7 @@ export function prepareLocalHandoffBundle(parsed: Pick<ParsedAskArgs, "action" |
   const bodyText = sections.join("\n");
   const payloadBytes = Buffer.from(bodyText, "utf8");
   if (payloadBytes.byteLength < 1 || payloadBytes.byteLength > MAX_PAYLOAD_BYTES) {
-    throw new UsageError(`Redacted handoff bundle must be between 1 and ${MAX_PAYLOAD_BYTES} bytes (got ${payloadBytes.byteLength}).`);
+    throw new UsageError(`The redacted files and summary for the link must be between 1 and ${MAX_PAYLOAD_BYTES} bytes (got ${payloadBytes.byteLength}).`);
   }
 
   const payloadDigest = createHash("sha256").update(payloadBytes).digest("hex");
@@ -240,7 +240,7 @@ function pairedRelay(): Relay {
 }
 
 /**
- * Create a zero-bytes-at-rest shareable handoff invite (/app/h/<token>).
+ * Create a zero-bytes-at-rest shareable invite link for a person (/app/h/<token>).
  * Only metadata (summary, action, SHA-256 digest, byte count, expiry) is transmitted to the server.
  */
 export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}): Promise<HandoffInviteCreated> {
@@ -303,7 +303,7 @@ export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}
 
   if (status !== 201 || typeof json !== "object" || json === null) {
     const errObj = json as { message?: string; error?: string } | null;
-    throw new Error(errObj?.message ?? errObj?.error ?? `Could not create handoff invite (${status}).`);
+    throw new Error(errObj?.message ?? errObj?.error ?? `Could not create the shareable link (${status}).`);
   }
 
   const created = json as HandoffInviteCreated;
@@ -370,7 +370,7 @@ export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}
       ),
     );
   } else {
-    write(`Handoff ready (0 bytes uploaded yet).`);
+    write(`Shareable link ready (0 bytes uploaded yet).`);
     write(`  Workspace: ${ws.name} (${ws.id})`);
     write(`  Recipient: ${parsed.recipientEmail}`);
     write(`  Action:    ${created.action}`);
