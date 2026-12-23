@@ -71,6 +71,8 @@ function seedLedger(sup: string): void {
   db.close();
 }
 
+/** What a command says on stderr after the line that the background service is off (record-missed.test.ts checks that line). */
+const afterOffLine = (stderr: string): string => stderr.replace(/^Align's background service is off[^\n]*\n/, "");
 function run(env: NodeJS.ProcessEnv, ...args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [CLI, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -78,7 +80,7 @@ function run(env: NodeJS.ProcessEnv, ...args: string[]): Promise<{ code: number 
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", (d) => (stderr += d));
-    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.on("close", (code) => resolve({ code, stdout, stderr: afterOffLine(stderr) }));
   });
 }
 
