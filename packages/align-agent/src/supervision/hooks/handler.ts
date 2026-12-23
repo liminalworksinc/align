@@ -11,10 +11,12 @@ import { gateCall } from "../v3/gate-local.ts";
 import { unwrapDoubleEncodedArgs } from "../../adapters/shared/hook-wire.ts";
 import { ingestEvent, markIdle, recordPrompt, toolEventRecorder, touchSession, type EventStatus } from "../engine/ingest.ts";
 import { confirmRelayDelivery, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, quotedMessageIds, resolveOpenEscalations, type Mode, type MessageRow } from "../engine/mailbox.ts";
-import { hashFile, isCodeModeScript, normalizeTool, type ToolItem } from "../engine/normalize.ts";
+import { hashFile, isCodeModeScript, normalizeTool, withCommandFolders, type ToolItem } from "../engine/normalize.ts";
+import { checkMission, GUARD_LAYER_LABELS, guardVerifier, releaseGuardApprovals, type GuardResult } from "../engine/mission-guard.ts";
 import { CALL_PAUSE_TEXT } from "../pause.ts";
 import { outputText } from "../engine/outcomes.ts";
 import { safeWakeUrl } from "../endpoint.ts";
+import { claimLaneOwner } from "../engine/lanes.ts";
 import { captureRepoRules, updateSessionSteering, type SourceInput } from "../engine/steering.ts";
 import { ledgerWorkstreamId } from "../engine/workstream-name.ts";
 import { recordSpend } from "../spend/record.ts";
@@ -382,7 +384,7 @@ export function recordSteeringInterrupt(db: Db, input: HookInput, now: number): 
 }
 
 /**
- * Every item a tool call names, as the guardrails check them: normalizeTool's items plus, for a
+ * Every item a tool call names, as the guardrails and the mission guard check them: normalizeTool's items plus, for a
  * Codex code-mode script, each command and file the script names (recorded once, checked in full). `base` is
  * normalizeTool's items when the caller has them already.
  */
@@ -391,7 +393,48 @@ export function toolItems(input: Pick<HookInput, "tool_name" | "tool_input">, cw
   return [...items, ...(isCodeModeScript(input.tool_name, input.tool_input) ? normalizeTool(input.tool_name, input.tool_input, cwd, { expandCodeMode: true }).items : [])];
 }
 
-function preTool(db: Db, home: string | null, input: HookInput, now: number, observeOnly: boolean, deniedReason: string | null, enforceGuardrails: boolean, enforceGate: boolean): HookOutput {
+/**
+ * Filled by handleHook for align-d. `taken`: for a PreToolUse call the mission guard let through, the approvals it took
+ * (GuardResult.taken); align-d gives them back when the answer cannot be delivered to the hook client
+ * (releaseApprovals). `evaluated`: whether align-d decided this call itself, so its reply may carry the
+ * x-align-evaluated header (B4.2) that tells the hook client to skip its offline lock check: false for a call
+ * handleHook did not read (no session id) and for a PreToolUse the mission guard did not check.
+ */
+export interface HookSink { taken: string[]; evaluated: boolean }
+
+/**
+ * handleHook's trailing options (B4.1 as amended by PR 3): what align-d passes besides the positional flags. `sendEnv`: the
+ * variables around the agent's shell that change where a send goes (engine/send-env.ts), null from an older client.
+ */
+export interface HookOptions { sink?: HookSink; sendEnv?: Readonly<Record<string, string>> | null }
+
+/** A tool response that starts by saying the command went on in the background (Antigravity, Cursor wording). */
+const BACKGROUND_TEXT = /^\s*(?:Background command ID:|Command (?:is )?(?:running|started) in (?:the )?background\b)/i;
+
+/**
+ * Whether a shell tool's response says the command was still running in the background when the tool returned, so the
+ * run has not finished and its row must be stored as unconfirmed, not ok. Claude Code sets backgroundTaskId on a Bash
+ * response whenever the command runs in the background and backgroundedByUser when the person moved it. A response text
+ * (or its output, content or result field) that starts with "Background command ID:" or "Command running in
+ * background" counts too. Best effort: other harnesses' wording is not known.
+ */
+function shellResponseBackgrounded(response: unknown): boolean {
+  if (typeof response === "string") return BACKGROUND_TEXT.test(response.slice(0, 400));
+  if (!response || typeof response !== "object" || Array.isArray(response)) return false;
+  const r = response as Record<string, unknown>;
+  const id = r.backgroundTaskId;
+  if ((typeof id === "string" && id.trim() !== "") || typeof id === "number") return true;
+  if (r.backgroundedByUser === true) return true;
+  for (const k of ["output", "content", "result"]) {
+    const v = r[k];
+    if (typeof v === "string" && BACKGROUND_TEXT.test(v.slice(0, 400))) return true;
+  }
+  return false;
+}
+
+function preTool(db: Db, home: string | null, input: HookInput, now: number, observeOnly: boolean, deniedReason: string | null, enforceGuardrails: boolean, enforceGate: boolean,
+  enforceMission: boolean, opts: HookOptions): HookOutput {
+  const { sink } = opts;
   const session = ensureSession(db, input, now);
   captureRulesIfNew(db, input, now);
   const tool = normalizeTool(input.tool_name, input.tool_input, session.cwd);
@@ -424,6 +467,51 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
   // A Codex code-mode script is recorded once (its nested calls fire their own hooks), but every command and file it
   // names is checked, so a blocked git push inside the script stops the whole script.
   const checkItems = toolItems(input, session.cwd, tool.items);
+  // The mission guard (B4.3 step 2): On a Call, tamper, own commands, boundaries, scope modes and Mission Pass. It
+  // runs for every client that reads a denial (enforceMission), whatever the daemon's mode. An allow may have spent the
+  // person's single-use approvals (GuardResult.taken): a later refusal below gives them back, since the call never ran.
+  let allowed: GuardResult | null = null;
+  const refuseAfterGuard = () => {
+    releaseGuardApprovals(db, allowed, now);
+    allowed = null;
+  };
+  if (enforceMission && home) {
+    const cwd = input.cwd ?? session.cwd ?? null;
+    // A shell tool told to run its command in another folder (workdir, directory, Cwd) is read as run there (F1-2).
+    const guard = checkMission(db, home, guardVerifier(), {
+      harness: input.harness, flavor: input.flavor, tool_name: input.tool_name, tool_input: input.tool_input, cwd,
+      items: withCommandFolders(checkItems, cwd), session_id: input.session_id, call_id: input.call_id,
+    }, {
+      session_id: input.session_id, mission_id: session.mission_id ?? null, workstream_id: session.workstream_id, repo_root: session.repo_root ?? null, git_branch: session.git_branch ?? null,
+    }, now, { sendEnv: opts.sendEnv ?? undefined });
+    // The guard decided this call, so the reply may say it was checked. One it failed on is left to the client's offline
+    // check, which reads the lock mirror.
+    if (sink) sink.evaluated = guard.unchecked !== true;
+    if (guard.decision === "deny") {
+      record("denied", GUARD_LAYER_LABELS[guard.layer ?? "error"]);
+      return denyOutput(input.flavor, guard.reason ?? "Align: this call is not allowed by a lock.");
+    }
+    allowed = guard;
+  }
+  // Everything below runs after the guard may have spent the person's approvals. If any of it throws (a database write
+  // that fails: SQLITE_BUSY past the timeout, a full disk), align-d answers without x-align-evaluated and the client's
+  // offline check decides, which refuses a send or push under any lock: the call does not run on this answer, so the
+  // approvals are given back here and the person does not have to approve the same send again. They reach the sink
+  // only once nothing below can fail.
+  try {
+    return afterGuard(db, home, input, now, observeOnly, enforceGuardrails, enforceGate, session, tool, checkItems, record, refuseAfterGuard, () => allowed, sink);
+  } catch (err) {
+    refuseAfterGuard();
+    throw err;
+  }
+}
+
+/** preTool after the mission guard allowed the call: the v3 gate, guardrails, the started row, escalations, advisories. */
+function afterGuard(
+  db: Db, home: string | null, input: HookInput, now: number, observeOnly: boolean, enforceGuardrails: boolean, enforceGate: boolean,
+  session: ReturnType<typeof ensureSession>, tool: ReturnType<typeof normalizeTool>, checkItems: ToolItem[], record: (status: EventStatus, error?: string) => ReturnType<typeof recordToolAttempt>,
+  refuseAfterGuard: () => void, allowed: () => GuardResult | null, sink: HookSink | undefined,
+): HookOutput {
   // The v3 gate: an agent started in a shell is pointed at the Align tools, the directory holding Align's keys is
   // closed, and the commands that widen what Align may do are left to the person. The hook client has applied it
   // already and reported a denial above. This is the same check for a client that asks the daemon to decide. With
@@ -431,6 +519,7 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
   if (enforceGate && home && gateArmed(home)) {
     const gate = gateCall(home, { tool_name: input.tool_name, tool_input: input.tool_input, cwd: input.cwd ?? session.cwd ?? null });
     if (gate) {
+      refuseAfterGuard();
       record("denied", "v3 gate");
       return denyOutput(input.flavor, gate);
     }
@@ -439,6 +528,7 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
     for (const it of checkItems) {
       const check = checkGuardrails(db, { session_id: input.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, cwd: callFolder(input.tool_input, input.cwd ?? session.cwd), harness: input.harness, model: input.model ?? session.model, kind: it.kind, tool_name: input.tool_name, target: it.target });
       if (check.decision === "deny") {
+        refuseAfterGuard();
         record("denied", check.reason ?? "guardrail");
         return denyOutput(input.flavor, `Align guardrail: ${check.reason}. This tool call was not run.`);
       }
@@ -451,9 +541,11 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
     openEscalation(db, { id: input.call_id ? `esc_${input.call_id}` : undefined, session_id: input.session_id, harness: input.harness, workstream_id: session.workstream_id, kind, question: tool.escalation.question, options: tool.escalation.options, context_span_id: rows[0]?.span_id }, now);
   }
   // Context injected into a subagent's call stays inside the subagent, so advisories wait for the main agent.
-  return !observeOnly && (input.flavor === "claude" || input.flavor === "codex") && !input.agent_id
+  const out = !observeOnly && (input.flavor === "claude" || input.flavor === "codex") && !input.agent_id
     ? contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_advisory"], now), peerLabels(db)))
     : input.flavor === "antigravity" || input.flavor === "opencode" || input.flavor === "manifest" ? json({}) : ok();
+  if (sink) sink.taken.push(...(allowed()?.taken ?? []));
+  return out;
 }
 
 function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): HookOutput {
@@ -461,8 +553,8 @@ function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): 
   const tool = normalizeTool(input.tool_name, input.tool_input, session.cwd);
   const code = exitCodeOf(input.tool_response);
   // The raw arguments, as the started row and the transcript reader pass them (tailer.ts): the ledger classifies an MCP
-  // send from them (recipient, subject, payload hash). A Codex code-mode script's arguments are its source text, not a
-  // call's, so they are left out as the tailer does.
+  // send from them (recipient, subject, payload hash), so the result settles the row the hold and approval used. A
+  // Codex code-mode script's arguments are its source text, not a call's, so they are left out as the tailer does.
   const args = isCodeModeScript(input.tool_name, input.tool_input) ? null : input.tool_input;
   const record = toolEventRecorder(db, args, now);
   tool.items.forEach((it, i) => {
@@ -476,6 +568,9 @@ function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): 
     // A file a shell command writes counts by its content, whatever the command's exit status (it may write, then fail).
     if (it.via === "shell") status = before && after && before !== after ? "ok" : "unconfirmed";
     else if (input.event === "post_tool_failure" || failedFlag(input.tool_response) || (code != null && code !== 0)) status = "error";
+    // The command went on in the background (run_in_background, moved there by the person or by a time limit): it has
+    // not finished, so it proved nothing yet. Its arguments may show no background flag, so its answer is read.
+    else if ((it.kind === "shell" || it.kind === "git") && shellResponseBackgrounded(input.tool_response)) status = "unconfirmed";
     else if (it.kind === "file_edit" && input.flavor !== "claude") status = before && after && before === after ? "unconfirmed" : "ok"; // Codex has no success flag: confirm by content
     else if ((it.kind === "shell" || it.kind === "git") && code == null && input.flavor === "codex") status = "unconfirmed";
     else status = "ok";
@@ -544,19 +639,25 @@ function sessionlessDenial(db: Db, input: HookInput): string | null {
 }
 
 export function handleHook(db: Db, home: string | null, input: HookInput, now = Date.now(), observeOnly = false, deniedReason: string | null = null, enforceGuardrails = false,
-  enforceGate = !observeOnly || enforceGuardrails): HookOutput {
+  enforceGate = !observeOnly || enforceGuardrails, enforceMission = enforceGate, opts: HookOptions = {}): HookOutput {
+  const sink = opts.sink;
   if (!input.session_id && input.event === "pre_tool" && enforceGuardrails) {
     const reason = sessionlessDenial(db, input);
     if (reason) return denyOutput(input.flavor, reason);
   }
+  // Not read without a session id, so not checked either: the hook client's offline lock check decides a PreToolUse.
   if (!input.session_id) return input.flavor === "claude" || input.flavor === "codex" ? ok() : json({});
+  // Only a PreToolUse is checked; preTool says so once the mission guard has run.
+  if (sink && input.event !== "pre_tool") sink.evaluated = true;
   switch (input.event) {
     case "ignore":
       return ok();
     case "session_start": {
-      ensureSession(db, input, now);
-      // A compacted session starts again with source "compact": count it. Nothing reads the count yet; it is
-      // kept for a later reader.
+      const session = ensureSession(db, input, now);
+      // A worker that starts inside a lane worktree nobody has claimed becomes the lane's owner (PR 4, lanes.ts).
+      claimLaneOwner(db, input.session_id, input.harness, input.cwd ?? session.cwd ?? null, now);
+      // A compacted session starts again with source "compact": count it. Nothing reads the count yet (the handoff
+      // trigger uses input.source directly, and the audit does not read it); it is kept for a later reader.
       if (input.source === "compact") stmt(db, "UPDATE sessions SET compaction_count = compaction_count + 1 WHERE session_id = ?").run(input.session_id);
       captureRulesIfNew(db, input, now, true);
       if (observeOnly) return contextOutput(input, "");
@@ -589,7 +690,7 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       return contextOutput(input, formatMessages(deliver(db, input, ["next_turn", "mid_turn_advisory"], now), peerLabels(db)));
     }
     case "pre_tool":
-      return preTool(db, home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate);
+      return preTool(db, home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate, enforceMission, opts);
     case "post_tool":
     case "post_tool_failure":
       return postTool(db, input, now, observeOnly);

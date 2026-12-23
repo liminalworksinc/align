@@ -202,13 +202,17 @@ verified loopback local endpoint (such as Ollama, vLLM, or LM Studio). Those req
 direct TLS (or loopback HTTP for local models) after local secret redaction, approval confirmation, and exact-byte
 receipt recording. Neither the hosted nor local Align server makes any model requests.
 
-Local supervision (the background service `align supervise up`) also runs only on the person's machine. Its state stays
-in the supervision home: a folder only the person can open (mode 0700, files 0600) on macOS and Linux, and on Windows a
-folder inside the person's profile or local
+Local Mission Control (part of the background service `align supervise up`) also runs only
+on the person's machine and makes no model call. Its state stays in the supervision home: a folder only the person can
+open (mode 0700, files 0600) on macOS and Linux, and on Windows a folder inside the person's profile or local
 application data folder whose access list is narrowed to the person, then read back for the folder and every file in
 it, and refused if it names any account other than the person, SYSTEM or Administrators. <!-- packages/align-agent/src/supervision/paths.ts; packages/align-agent/src/supervision/platform/perms.ts -->
 The command line and the coding apps' hooks reach the service through a socket file in that folder, or on Windows a
 named pipe whose server must first prove it holds a secret kept in that folder, so only the same user can use it. <!-- packages/align-agent/src/supervision/platform/ipc.ts -->
+Agents can only tighten what their sessions may do. Loosening a lock or approving a held send needs the
+person's confirmation (Touch ID on a Mac, or an approval key in the terminal on Linux), and the background service checks that signed answer itself; Windows has no such
+confirmation yet, so loosening is refused there. <!-- packages/align-agent/src/supervision/engine/confirm.ts -->
+Nothing from Mission Control is sent to [LEGAL ENTITY].
 
 ## How the code is made
 

@@ -169,24 +169,6 @@ export function stripControls(s: string): string {
 
 const EMOJI = /\p{Extended_Pictographic}\uFE0F?|[\u{1F1E6}-\u{1F1FF}]|\u20E3/gu;
 
-/**
- * An agent's words made inert for a status update: controls stripped, secrets scrubbed (scrub.ts), Markdown images
- * and links reduced to their text, HTML tags removed, any leftover link opener broken, emoji dropped, white space
- * folded to single spaces, and clipped to `max` characters ("..." when cut).
- */
-export function plainAgentText(s: string, max: number): string {
-  let t = stripControls(typeof s === "string" ? s : "");
-  t = t
-    .replace(/!\[([^\]\n]*)\]\([^)\n]*\)/g, "$1")
-    .replace(/\[([^\]\n]*)\]\([^)\n]*\)/g, "$1")
-    .replace(/\[([^\]\n]*)\]\[[^\]\n]*\]/g, "$1")
-    .replace(/<\/?[A-Za-z][^>\n]*>/g, " ")
-    .replace(/\]\s*\(/g, "] (");
-  t = scrubText(t).replace(EMOJI, "").replace(/\s+/g, " ").trim();
-  const limit = Number.isFinite(max) && max > 0 ? Math.floor(max) : 0;
-  return clipText(t, limit);
-}
-
 let graphemes: Intl.Segmenter | undefined;
 
 /**
@@ -205,6 +187,24 @@ function clipText(s: string, max: number): string {
     n += k;
   }
   return out.trimEnd() + "...";
+}
+
+/**
+ * An agent's words made inert for a status update: controls stripped, secrets scrubbed (scrub.ts), Markdown images
+ * and links reduced to their text, HTML tags removed, any leftover link opener broken, emoji dropped, white space
+ * folded to single spaces, and clipped to `max` characters ("..." when cut).
+ */
+export function plainAgentText(s: string, max: number): string {
+  let t = stripControls(typeof s === "string" ? s : "");
+  t = t
+    .replace(/!\[([^\]\n]*)\]\([^)\n]*\)/g, "$1")
+    .replace(/\[([^\]\n]*)\]\([^)\n]*\)/g, "$1")
+    .replace(/\[([^\]\n]*)\]\[[^\]\n]*\]/g, "$1")
+    .replace(/<\/?[A-Za-z][^>\n]*>/g, " ")
+    .replace(/\]\s*\(/g, "] (");
+  t = scrubText(t).replace(EMOJI, "").replace(/\s+/g, " ").trim();
+  const limit = Number.isFinite(max) && max > 0 ? Math.floor(max) : 0;
+  return clipText(t, limit);
 }
 
 // ---- Term removal ----------------------------------------------------------------------------------------------------

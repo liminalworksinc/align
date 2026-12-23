@@ -2,7 +2,8 @@
 // Control block (after `align supervise`, before the v3 commands and before ALIGN_HOME is opened), so it imports
 // nothing at load time: each command module is imported only when its command runs.
 //
-// Commands: align audit and align focus.
+// Commands: align audit, align focus and the lock commands align mode, align boundary, align fleet, align
+// approve-action and align deny-action (locks-cli.ts; its LOCK_COMMANDS names the same five).
 
 /** Where a command writes: whole chunks of text, newlines included. */
 export interface McIo {
@@ -10,7 +11,9 @@ export interface McIo {
   err(text: string): void;
 }
 
-export const MC_COMMANDS: ReadonlySet<string> = new Set(["audit", "focus"]);
+export const MC_COMMANDS: ReadonlySet<string> = new Set([
+  "audit", "focus", "mode", "boundary", "fleet", "approve-action", "deny-action",
+]);
 
 /** Command-line words split by parseOptions: positionals, single-value options and flags, by bare name. */
 export interface ParsedOptions {
@@ -57,23 +60,13 @@ export function parseOptions(args: readonly string[], spec: { one?: readonly str
 
 const defaultIo: McIo = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) };
 
-/** What the supervision environment no longer says, for the commands that need it. */
-export interface McOptions {
-  /**
-   * The workspace agent's home (the caller's own ALIGN_HOME, default ~/.align). supervisionEnv replaces ALIGN_HOME with
-   * the supervision home, so a command that needs the workspace's own folder is given the real one here.
-   */
-  workspaceHome?: string;
-}
-
 /**
  * Run one Mission Control command as the real CLI does: `parentEnv` is the caller's own environment. The command gets
- * the supervision environment (supervisionEnv), and the workspace home is read from `parentEnv` before that
- * environment replaces ALIGN_HOME. Everything is imported here, on use.
+ * the supervision environment (supervisionEnv). Everything is imported here, on use.
  */
 export async function mcMain(cmd: string, argv: readonly string[], parentEnv: NodeJS.ProcessEnv, io: McIo = defaultIo): Promise<number> {
-  const [{ supervisionEnv }, { resolvePaths }, path] = await Promise.all([import("./cli.ts"), import("../paths.ts"), import("node:path")]);
-  return mcCommand(cmd, argv, supervisionEnv(parentEnv), io, { workspaceHome: path.resolve(resolvePaths(parentEnv).alignHome) });
+  const { supervisionEnv } = await import("./cli.ts");
+  return mcCommand(cmd, argv, supervisionEnv(parentEnv), io);
 }
 
 /**
@@ -81,7 +74,7 @@ export async function mcMain(cmd: string, argv: readonly string[], parentEnv: No
  * home). Returns the exit code. A command that stops with McStop (for example the person check) prints
  * "align: <message> <hint>" on stderr and returns its code; any other error is thrown to the caller.
  */
-export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJS.ProcessEnv, io: McIo = defaultIo, opts: McOptions = {}): Promise<number> {
+export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJS.ProcessEnv, io: McIo = defaultIo): Promise<number> {
   try {
     switch (cmd) {
       case "audit": {
@@ -91,6 +84,14 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       case "focus": {
         const { focusCommand } = await import("./focus-cli.ts");
         return await focusCommand(argv, env, { io });
+      }
+      case "mode":
+      case "boundary":
+      case "fleet":
+      case "approve-action":
+      case "deny-action": {
+        const { locksCommand } = await import("./locks-cli.ts");
+        return await locksCommand(cmd, argv, env, { out: (t) => io.out(t), err: (t) => io.err(t) });
       }
       default:
         io.err(`align: unknown command "${cmd.replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 40)}"\n`);

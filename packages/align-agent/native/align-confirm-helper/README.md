@@ -74,7 +74,7 @@ was about, and not only the words shown.
 ### The window
 
 One window, in front of other windows. From top to bottom: a title that depends on the
-kind (for `relax`,
+kind (for `relax`, the kind Mission Control uses for every command that loosens a lock,
 "Loosen an Align safety setting?"); the statement as selectable plain text that is never
 treated as markup or links; a "View exact content" button when the challenge has
 `detail`, which reveals it in a monospaced read-only view; the buttons; and one line

@@ -133,7 +133,7 @@ test("align audit on a synthetic ledger: --json and text, read-only, align.db by
   assertNoShimRun();
 });
 
-test("align audit usage errors exit 2: a window over 365 days and options later builds add", async (t) => {
+test("align audit usage errors exit 2: a window over 365 days, options later builds add, and a mission id that is not one", async (t) => {
   const h = makeHome();
   t.after(() => fs.rmSync(h.root, { recursive: true, force: true }));
   seedLedger(h.sup);
@@ -147,10 +147,25 @@ test("align audit usage errors exit 2: a window over 365 days and options later 
     assert.equal(r.code, 2, args.join(" "));
     assert.match(r.stderr, args[0].startsWith("--") && args[0] !== "--window" ? new RegExp(`^align audit: unknown option ${args[0]}\\.\\n`) : /^align audit: /);
   }
+  // --mission (PR 2): an id that is not one is a usage error; a well-formed id the ledger does not hold exits 2 with
+  // the same words as align handoff, and a missing value is a usage error.
+  const bad = await run(h.env, "audit", "--mission", "not-a-mission");
+  assert.equal(bad.code, 2);
+  assert.match(bad.stderr, /^align audit: invalid mission id "not-a-mission": a mission id is ms_ and 16 more characters/);
+  const unknown = await run(h.env, "audit", "--mission", "ms_0000000000000000");
+  assert.equal(unknown.code, 2);
+  assert.equal(unknown.stderr, "No mission with that id. Run align mission list.\n");
+  assert.equal(unknown.stdout, "");
+  const empty = await run(h.env, "audit", "--mission");
+  assert.equal(empty.code, 2);
+  assert.match(empty.stderr, /^align audit: --mission needs a mission id/);
+  const twice = await run(h.env, "audit", "--mission=ms_0000000000000000", "--mission", "ms_0000000000000001");
+  assert.equal(twice.code, 2);
+  assert.match(twice.stderr, /^align audit: /);
   const help = await run(h.env, "audit", "--spend", "--help");
   assert.equal(help.code, 0);
   assert.equal(help.stdout, `${commandHelp("audit")}\n`);
-  assert.match(help.stdout, /^  align audit --spend \[--window 7d\] \[--cold\] \[--json\]\n {31}what your agents spent/);
+  assert.match(help.stdout, /^  align audit --spend \[--window 7d\] \[--cold\] \[--json\] \[--mission <mission id>\]\n {31}what your agents spent/);
 });
 
 test("no ledger: the default audit exits 1 with the exact message; --cold reads transcripts only and exits 0", async (t) => {
@@ -440,7 +455,7 @@ test("help: align --help lists audit, align advanced lists focus, and each comma
   t.after(() => fs.rmSync(h.root, { recursive: true, force: true }));
   const help = await run(h.env, "--help");
   assert.equal(help.code, 0, help.stderr);
-  assert.match(help.stdout, /^  align audit --spend \[--window 7d\] \[--cold\] \[--json\]$/m);
+  assert.match(help.stdout, /^  align audit --spend \[--window 7d\] \[--cold\] \[--json\] \[--mission <mission id>\]$/m);
   assert.match(help.stdout, /^ {31}what your agents spent, where, on which models, and what to change; reads local files only$/m);
   assert.match(help.stdout, /^  align advanced {15}workspace sharing, goals/m, "the advanced line keeps its column");
   // Every description in the default help starts at column 31, on the command's line or the line after it.

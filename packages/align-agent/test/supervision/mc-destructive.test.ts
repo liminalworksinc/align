@@ -5,8 +5,9 @@ import "./mc-support/no-network.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  DEFAULT_PROTECTED_BRANCHES, DEFAULT_RM_ALLOW, TOO_LONG_SEGMENT, destructiveShell, type DestructiveContext, type DestructiveHit, type DestructiveRule,
+  DEFAULT_PROTECTED_BRANCHES, DEFAULT_RM_ALLOW, TOO_LONG_SEGMENT, destructiveShell, dropsTable, type DestructiveContext, type DestructiveHit, type DestructiveRule,
 } from "../../src/supervision/engine/destructive.ts";
+import { limitHere } from "./helpers.ts";
 
 const HOME = "/synthetic/home";
 const REPO = "/synthetic/home/relay-refactor";
@@ -819,4 +820,31 @@ test("sqlite3 DROP TABLE piped from echo or printf is read after the shell decod
     ['echo "SELECT 1;" | sqlite3 app.db'],
     ["printf 'DR%sP TABLE' | sqlite3 app.db"],
   ]);
+});
+
+test("text made to be slow is read at once: joined cmd switches and comments between DROP and TABLE", () => {
+  const cpu = (since?: NodeJS.CpuUsage) => { const u = process.cpuUsage(since); return (u.user + u.system) / 1000; };
+  const fill = (part: string) => part.repeat(Math.ceil(60_000 / part.length));
+  // Each of these took twice as long for every repeat more, so some thirty repeats were enough to stall a check.
+  for (const [name, cmd] of [
+    ["rd switches", `rd "${fill("/a:")} "`],
+    ["cmd switches", `cmd "${fill("/A:")} "`],
+    ["one comment after another", `sqlite3 synthetic.db 'drop/*${fill("*//*")}'`],
+    ["comments left open", `sqlite3 synthetic.db '${fill("drop/*")}'`],
+    ["line comments", `sqlite3 synthetic.db 'drop ${fill("--drop\n")}'`],
+  ] as const) {
+    const from = process.cpuUsage();
+    destructiveShell(cmd, CTX);
+    const ms = cpu(from);
+    assert.ok(ms < limitHere(1000), `${name}: ${ms.toFixed(0)} ms`);
+  }
+});
+
+test("dropsTable: comments and whitespace between the words, in any order, and nothing else", () => {
+  for (const sql of ["drop table x", "DROP\n\tTABLE x", "drop/**/table x", "drop/***/table x", "drop /* a */ /* b */ table x", "drop -- a\n-- b\ntable x", "drop/* -- */table x", "drop -- /*\ntable x", "select 1; drop /* drop */ table x", "drop drop table x", "drop/* a */b; drop/* c */table x"]) {
+    assert.equal(dropsTable(sql), true, sql);
+  }
+  for (const sql of ["droptable x", "drop view x", "drop tables", "airdrop table x", "drop -- table x", "drop /* table x", "drop /* a */ view /* b */ table x", ""]) {
+    assert.equal(dropsTable(sql), false, sql);
+  }
 });

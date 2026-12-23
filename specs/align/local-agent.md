@@ -1597,6 +1597,172 @@ record. Codex hosted tools do not reach `PreToolUse`, so no rule covers them.
 - **WHEN** the same happens with guardrails off, with only an `observe` rule, or in a session no block rule names (test `serial/block-rules` "nothing changes without guardrails, ...")
 - **THEN** the call runs
 
+### Requirement: Reading a command never holds the service
+
+Reading one command of 64 KB SHALL take the service about 250 ms of processor time or less on a developer's Mac. A line
+with more than 2,000 commands or 400 brace lists SHALL count as one Align did not read: while a lock is set it SHALL be
+refused with that reason, and it SHALL NOT be allowed because of the count. An ordinary command with a longer brace list
+(`mkdir -p src/{a,b,...}`) SHALL run with no lock set, unless a word of the list could spell the folder of the approval
+key.
+
+#### Scenario: A long command under a lock
+
+- **WHEN** a repository is gated and an agent writes a source file in a line followed by 64 KB of inline script, brace lists or short commands (test `mc-shared-ledger` "no 64 KB command holds the service long, ...")
+- **THEN** each call is refused, and none takes longer than the limit
+
+### Requirement: A lock that cannot be checked refuses the call
+
+When a check of a lock or a boundary fails with an error (a table that cannot be read, a fault in the check itself), the
+service SHALL NOT treat the call as allowed and SHALL NOT report it as checked. A push, a send or a destructive command
+SHALL be refused by the service. Any other call SHALL go to the offline check, which reads the lock file and refuses
+what a lock it holds does not allow. Reading files SHALL go on.
+
+#### Scenario: The lock tables cannot be read
+
+- **WHEN** a repository is locked to design only, its lock table cannot be read, and an agent deletes a source file, lists a folder and pushes (test `mc-guard-gaps` "lock tables that cannot be read: ...")
+- **THEN** the delete and the push are refused, the listing runs, and the service does not say it checked the delete
+
+### Requirement: An approval covers exactly what is sent and where
+
+A gated lock or an approval boundary SHALL hold a send for approval only when Align reads all of it. Every other send SHALL
+be refused, SHALL NOT wait for approval, and the reason SHALL say what Align could not tell and how to write the command.
+
+These forms can be held. Every flag not listed here is unknown, and an unknown flag SHALL refuse the send.
+
+| Form | Must have | Flags known besides |
+|---|---|---|
+| `git push REMOTE REFSPEC` | both, one refspec, plain names under `refs/heads` or `refs/tags` | `--force`, `--force-with-lease`, `--delete`, `--dry-run`, `--no-verify`, `-u`, `--no-follow-tags`, `--no-recurse-submodules`, and flags that change only what is printed |
+| `gh pr comment`, `create`, `edit`, `review`, `merge`, `close` | a number or full address; `create`: `--title`, `--base`, `--head` and one body; `merge`: `--match-head-commit` with the full commit | `--repo`, `--body` or `--body-file`, title, people, labels, projects, draft, the merge method, `--admin`, `--delete-branch` |
+| `gh issue comment`, `create`, `edit`, `close` | a number or full address; `create`: `--title` and one body | `--repo`, `--body` or `--body-file`, title, people, labels, projects, `--reason` |
+| `gh release create TAG FILE...` | the notes, and `--verify-tag` or `--target` with the full commit; at most 20 named files | `--repo`, `--title`, `--draft`, `--prerelease` |
+| `gh api PATH` | a plain path; `-f` and `-F` fields written in the command | `--method`, `--header`, `--hostname`, `--jq`, `--silent`, `--include` |
+| `curl ADDRESS` | one literal http or https address and at most one body: text or one file | `-q` (first), `-X`, `-H`, `-d`, `--data-binary`, `--data-raw`, `--json`, `-s`, `-S`, `-f`, `-i`, `-v`, `-m`, `-w`, `-o /dev/null` |
+| `npm publish` | the package's own folder, no pack scripts unless `--ignore-scripts`, no workspace | `--access`, `--tag` |
+| `scp FILE... HOST:PATH`, `rsync FILE... HOST:PATH` | named regular files, every option before the first file (macOS reads a later one as a file or a host) | `scp`: `-P`, `-i`, `-p`, `-q`, `-C`; `rsync`: `-a`, `-v`, `-z`, `-t`, `-q`, `--progress`, `--stats` |
+| one call of a connected app's tool (mail, Slack and others) | every file by its full path | every argument is shown |
+
+Around the send, only `cd FOLDER &&` before it (and `git -C FOLDER`), `2>&1`, and a pipe into `cat`, `head` or `tail` are read.
+These refuse the send:
+
+- an unknown flag, a single flag given twice, flags written together (`-sXPOST`, `-Fbody.md`), or a missing part from the table;
+- text the shell fills in (`$NAME`, `$(...)`, backticks, `*.md`), a heredoc, a body from standard input, any redirection;
+- another command in the same call, a second send, a loop, or a program that runs it (`bash -c`, `timeout`, `env`, `xargs`);
+- a variable set for the command, or set around the agent's shell, that moves it (`GH_HOST`, `GH_REPO`, `GH_CONFIG_DIR`,
+  `GIT_*`, `CDPATH`, `CURL_HOME`, `RSYNC_*`, a `HOME` other than the person's; for npm any `npm_config_*` in any letter case that
+  can change a publish, `PREFIX`, `DESTDIR` and `NODE_OPTIONS`): the hook client tells the service which of these are set, and
+  passes on no value that may be private. A proxy variable is shown on the screen instead;
+- a file that can change what is sent or where and that Align cannot read in full (over 1 MB, not readable, or in a form
+  Align does not know): `.curlrc`, `.npmrc`, `package.json`, Git's settings, a `pre-push` hook, a branch file;
+- a branch or tag file Git would not read as one commit. Align SHALL read branches and tags in the repository's common folder
+  only, and SHALL NOT fall back to `packed-refs` when the branch's own file is damaged;
+- a `gh` settings file (`hosts.yml`, `config.yml`) with a line Align does not know, `gh` signed in to several hosts or to another
+  host than the folder's repository when the command names no host, and `http_unix_socket`;
+- a Git `http.*` setting that can lead the connection elsewhere (`curloptResolve`, `followRedirects`, a `Host` header) or that Align
+  does not know. A proxy, an extra header and `sslVerify=false` are shown and covered instead;
+- a header that changes the host or the method (`Host`, `X-Forwarded-Host`, `X-HTTP-Method-Override`);
+- a setting that adds content or a destination: `.curlrc` (unless `curl -q`), `curl -K`, `~/.popt`, `push.default` or
+  `remote.X.push` when the push names one side only, `push.followTags`, `push.pushOption`, `remote.X.mirror`, a conditional include that
+  changes the address, an ssh command other than plain `ssh`, a refspec under `refs/pull`, and npm settings Align does not know. Align
+  SHALL read the settings files npm reads: the folder's, the user's, the global one of the prefix in force, and npm's own. When
+  it cannot tell which npm `PATH` leads to, it SHALL refuse the publish;
+- a path that leads through a link to two places: `cd` reads `..` in the text of the path, a program that opens a file
+  follows the link first. Align SHALL compare both and refuse when they differ;
+- `gh` in a folder with several remotes and no default, more than 20 files, or more than 64 MB;
+- `gh api graphql`, unless its one `query` field is written in the command and holds only queries, which is a read;
+- a send by any other program or subcommand (`gh gist`, `gh secret`, `gh release upload`, `aws s3 cp`, `mail`, `wget`, `nc`, `http` and others).
+
+A refusal SHALL say how to write the send, or that the person can run it. For a token, a header or a part of an address
+that the shell fills in, it SHALL NOT invite writing the value in the command: it SHALL name `gh`, which signs in by itself, or
+the person.
+
+An approval SHALL cover the command, the content of every file it sends, the commit a push takes, and the address after
+`pushurl`, `insteadOf`, `pushInsteadOf`, `gh repo set-default`, the folder's remotes, or the registry settings of npm. For
+`npm publish` it SHALL cover every file of the folder except `.git` and `node_modules`. Align SHALL read these when it holds
+the send and again when the approval is spent. If one of them changed, the send SHALL be held again under a new approval, and
+the old one SHALL stay unspent. An approval SHALL run one send. The text of the files SHALL be checked against blocked terms,
+secrets and local paths as text in the command is.
+
+The approval screen SHALL list every part on a line of its own: the full address, the method, each header's name, each
+option, each body part, each file with its quoted name, size, hash and beginning, the package name, version and
+registry npm would use, and for a push the branch, the commit and the commits it carries that were not on the remote when
+it was last fetched (when Git still keeps them unpacked). Long text SHALL say how many characters are not shown. Control, direction
+and other unseen characters SHALL be written out (`\u{202e}`). Header values, credentials in an address and recognized secrets
+SHALL NOT be shown. A send with more parts than the screen holds SHALL be refused. A `pre-push` hook that is there
+SHALL be named on the screen and covered by the approval.
+
+Under a gated lock, a push or send Align finds in a script, a package script, a `make` target or a Git alias the command
+runs SHALL be refused with the name of the script, with the service running and with it stopped.
+
+What an approval does not cover:
+
+- a file, a setting or a branch changed in the moment after the check and before the program reads it;
+- what programs do that Align does not run or check: a `pre-push` hook (named on the screen), `~/.ssh/config` and DNS (which
+  host a name leads to), `rg --pre`, a program found first on `PATH`, and shell aliases, functions and startup files;
+- the state on the server, who can read it, and the account a program is signed in with;
+- variables around the agent's shell when the hook client is older than the service;
+- the folder an app's tool server reads a relative path in: such a path is refused when its argument names a file;
+- a send in a script under an approval boundary with no gated lock, and what a followed script hides from its text;
+- programs Align does not know as senders, such as `ssh HOST` with standard input or `openssl s_client`;
+- the file of `git commit -F FILE` when a lock holds the commit: only its name is covered.
+
+#### Scenario: The file changes after the approval
+
+- **WHEN** a person approves `gh pr comment 7 --body-file body.md`, the agent changes `body.md` and runs the command, then puts the text back and runs it twice (test `mc-send-seal` "a file that changes after the approval ...")
+- **THEN** the first call is held for a new approval, the second runs, and the third is held
+
+#### Scenario: The remote is repointed after the approval
+
+- **WHEN** a push is approved and then `url`, `pushurl` or `insteadOf` in Git's settings changes, or the branch gets a new commit (test `mc-send-seal` "an approval of a push covers its address and its commit ...")
+- **THEN** the push is held again, and the screen names the new address
+
+#### Scenario: A send Align cannot read in full
+
+- **WHEN** an agent runs `curl -d a -d b URL`, `git push`, `gh pr merge 7 --squash`, `gh pr comment 7 --body "$(cat body.md)"` or a send beside another command (tests `mc-send-seal` "a push is refused ...", "a gh write is refused ...", "a curl, npm or copy send ...", "text the shell fills in ...")
+- **THEN** each is refused, nothing waits for approval, and the reason says how to write it
+
+#### Scenario: A setting Align cannot read in full
+
+- **WHEN** `~/.config/gh/hosts.yml` is in a form Align does not know, `.curlrc` is over 1 MB, the branch's file is damaged, or `NPM_CONFIG_USERCONFIG` is set (tests `mc-send-seal` "gh: a settings file ...", "a .curlrc that cannot be read ...", "the commit of a push ...", "npm: every setting ...")
+- **THEN** the send is refused, and the reason names the file or the variable
+
+#### Scenario: A script that sends under a gated lock
+
+- **WHEN** a session is gated and the agent runs `sh send.sh`, `npm run pr` or `make release` (test `mc-send-seal` "gated: a script, ...")
+- **THEN** each is refused, and the reason names the script and says to make the send itself
+
+### Requirement: Design only and draft only read what a command runs
+
+Under design only and draft only Align SHALL read past the command line, and SHALL refuse a command when what it runs
+pushes, sends, or does something the mode does not allow. It SHALL read shell scripts, package scripts, `make` targets,
+Git aliases, shell functions and the program files they name. The reason SHALL say where Align read it. These also count
+as file changes: `git diff --output`, `git log --output`, `trash`, and `busybox rm`.
+
+Code handed to an interpreter (`python -c`, `node -e`, `perl -e`, `ruby -e`, a heredoc or a pipe into one) SHALL be
+refused unless every call in it is one Align knows to read or print. So SHALL a downloaded script piped into a shell or an
+interpreter (`curl URL | bash`). PHP and other languages count as not known. Python MAY run a literal reading Git command
+through `subprocess` and a literal `select` on an existing SQLite file, and Node MAY import a source file that itself only reads.
+
+Ordinary reading commands, test runs, linters, type checks and builds SHALL run. A followed script MAY write in the
+folders builds and tests make (`dist`, `build`, `coverage`, `node_modules`, `tmp`, caches) and MAY write log files.
+
+Not covered: a program file whose changes Align cannot tell from its text (`node tool.js` that computes a name or calls
+another package), a script that is missing when it is checked, a download inside a script file, what a test
+file in another language does, and commands past the first 400 a call runs. Gated mode reads the command line and, from this list,
+`git diff --output`, `git log --output`, `trash`, and pushes and sends in what the command runs.
+
+Refused though they only read, because Align cannot tell: `for` and `while` loops, `bash -n FILE`, a copy of a source file to
+a folder such as `/tmp`, and a Python or Node call written in any other way than the ones above.
+
+#### Scenario: A script that pushes
+
+- **WHEN** a repository is locked to design only and an agent runs `npm run release`, `make release`, `./deploy.sh` or a Git alias for a push, with the service running and with it stopped (test `mc-strict-followed` "design only and draft only refuse what scripts, ...")
+- **THEN** each is refused, and the reason for `./deploy.sh` names that file
+
+#### Scenario: Reading goes on
+
+- **WHEN** the agent runs `npm test`, `npm run build`, `git diff`, `awk`, `jq`, or `python3 -c` that loads and prints a JSON file (test `mc-strict-followed` "reading commands, test runs, ...")
+- **THEN** each runs
+
 ### Requirement: Block rules read the command an agent wrote
 
 `deny_git_push` SHALL recognize `git push` and `git subtree push` wherever the command line runs them: after assignments and
@@ -4472,7 +4638,7 @@ kind `owner_question`:
   to `active` when its last open escalation closes SHALL ignore `owner_question` rows.
 - A reply marks an escalation `answered` and closed. See the next requirement.
 
-No list or count SHALL say that an `owner_question` waits on the person at this machine. Where a
+No list, count, notice, update or handoff SHALL say that an `owner_question` waits on the person at this machine. Where a
 list needs it, it SHALL read as waiting on the goal's owner.
 
 An `owner_question` SHALL close only by the workspace's final answer, by reaching its `expires_at`, by the developer's

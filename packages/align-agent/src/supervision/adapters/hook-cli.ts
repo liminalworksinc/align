@@ -6,6 +6,7 @@ import { parseHookInput } from "../hooks/handler.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, callPlaces } from "../block-rules.ts";
 import { denyUnreadCall } from "./unread-call.ts";
 import { localPauseReason } from "../pause.ts";
+import { localMissionDenial, offlineRefusal } from "../mission-lock.ts";
 import { gateArmed } from "../v3/armed.ts";
 import { gateCall } from "../v3/gate-local.ts";
 
@@ -42,6 +43,8 @@ export async function adapterHook(home: string, operatorHome: string, args: stri
   }
   const normalized = parseHookInput(id, event, body, manifests)!;
   const preTool = normalized.event === "pre_tool";
+  // A stop or idle asks for the Proof Gate's answer (B4.6 PR 4 row); align-d holds only a main agent's stop.
+  const stopping = normalized.event === "stop" || normalized.event === "idle";
   const recordsCompletion = Object.values(manifest.hooks.events).some((event) => event === "post_tool" || event === "post_tool_failure");
   let output: Record<string, unknown> = {};
   let paused = localPauseReason(home, normalized.session_id);
@@ -52,18 +55,25 @@ export async function adapterHook(home: string, operatorHome: string, args: stri
     () => [...(normalized.cwd ? [normalized.cwd] : []), ...callPlaces(normalized.tool_name, normalized.tool_input, normalized.cwd)]);
   let reply;
   try {
-    reply = await observeHook(state.socket, id, event, raw, paused ? "pause" : gate ? "gate" : null, recordsCompletion, preTool, !paused && !gate,
+    reply = await observeHook(state.socket, id, event, raw, paused ? "pause" : gate ? "gate" : null, recordsCompletion, preTool, !paused && !gate, home, stopping,
       mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined);
   } catch {
     /* An offline supervisor cannot add context to the hook. */
   }
   paused ||= localPauseReason(home, normalized.session_id);
   const unchecked = mustCheck && !reply?.checked ? UNCHECKED_BLOCK_RULE : null;
-  const offer = paused || gate || reply?.denial || unchecked ? undefined : reply?.offer;
-  const denial = gate || reply?.denial || unchecked || ((preTool || normalized.event === "prompt") ? paused : null)
+  // align-d did not answer, or did not check the call: the locks it mirrors decide (B4.6 PR 3 row).
+  const locked = preTool && !paused && !gate && !reply?.denial && !reply?.evaluated
+    ? offlineRefusal(await localMissionDenial(home, id, { session_id: normalized.session_id || null, tool_name: normalized.tool_name, tool_input: normalized.tool_input, cwd: normalized.cwd ?? process.cwd() }), reply?.late)
+    : null;
+  // The gate's hold wins the stop slot over an offer, and never continues a paused session.
+  const stopContinue = stopping && !paused && !gate && !reply?.denial && !locked ? reply?.mission?.stop_continue : undefined;
+  const offer = paused || gate || reply?.denial || unchecked || locked || stopContinue ? undefined : reply?.offer;
+  const denial = gate || reply?.denial || unchecked || locked || ((preTool || normalized.event === "prompt") ? paused : null)
     || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
   const context = (normalized.event === "pre_invocation" ? paused : null) || offer?.text;
   if (denial) output = { decision: "deny", deny: true, reason: denial };
+  else if (stopContinue) output = { decision: "continue", wake_prompt: stopContinue, reason: stopContinue };
   else if (offer?.mode === "stop_gate") output = { decision: "continue", wake_prompt: offer.text, reason: offer.text };
   else if (context) output = { context, append_system: [context] };
   const encoded = JSON.stringify(output);

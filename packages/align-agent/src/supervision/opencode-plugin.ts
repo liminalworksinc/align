@@ -6,7 +6,8 @@
 // - tool.execute.after: records the outcome
 // - experimental.chat.system.transform: captures the exact system prompt and appends pending steering
 // - event session.idle: forwards per-step token usage from client.session.messages() and wakes the idle session with
-//   any stop_gate / next_turn message via client.session.prompt()
+//   any stop_gate / next_turn message via client.session.prompt(), or with the Proof Gate's text when align-d held
+//   the stop (reply.mission, B4.6 PR 4 row)
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -16,6 +17,7 @@ import { safeWakeUrl } from "./endpoint.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, callPlaces } from "./block-rules.ts";
 import { localPauseReason } from "./pause.ts";
 import { ipcEndpoint } from "./platform/ipc.ts";
+import { localMissionDenial, offlineRefusal } from "./mission-lock.ts";
 import { gateArmed, recordedSupervisionHome } from "./v3/armed.ts";
 import { gateCall } from "./v3/gate-local.ts";
 import { acknowledgeSteering, observeHook, type SteeringOffer } from "./workspace-hook.ts";
@@ -70,12 +72,16 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
   const socketPath = ipcEndpoint(supHome);
   /** The Align home whose v3 directory this plugin guards: supervision home (~/.align-local/v3/enabled) with fallback to HOME. */
   const gateHomes = supHome === HOME ? [supHome] : [supHome, HOME];
+  // An idle session is a stop: it asks for the Proof Gate's answer every time (its own counter bounds it), when this
+  // OpenCode can be sent a continuation at all (promptAsync); otherwise a hold would spend a bounce it cannot show.
+  const canPrompt = typeof client.session?.promptAsync === "function";
   const call = async (event: string, body: { session_id: string } & Record<string, unknown>, steering = false, gated = false): Promise<any | null> => {
     let isPaused = localPauseReason(supHome, body.session_id);
     const mustCheck = event === "PreToolUse" && !isPaused && !gated && blockRuleMayApply(supHome, body.session_id, () => [directory, ...callPlaces(body.tool_name as string, body.tool_input, directory)]);
+    const readsMission = event === "Idle" && canPrompt;
     let reply;
     try {
-      reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), isPaused ? "pause" : gated ? "gate" : null, true, event === "PreToolUse", steering && !isPaused && !gated, mustCheck ? BLOCK_RULE_WAIT_MS : undefined);
+      reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), isPaused ? "pause" : gated ? "gate" : null, true, event === "PreToolUse", steering && !isPaused && !gated, supHome, readsMission, mustCheck ? BLOCK_RULE_WAIT_MS : undefined);
     } catch {
       /* The agent keeps working if its collector is down, unless a block rule was left unchecked. */
     }
@@ -87,6 +93,13 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
     }
     if (reply?.denial) return { decision: "deny", reason: reply.denial };
     if (mustCheck && !reply?.checked) return { decision: "deny", reason: UNCHECKED_BLOCK_RULE };
+    // align-d did not answer, or did not check the call: the locks it mirrors decide (B4.6 PR 3 row).
+    if (event === "PreToolUse" && !gated && !reply?.evaluated) {
+      const locked = offlineRefusal(await localMissionDenial(supHome, "opencode", body), reply?.late);
+      if (locked) return { decision: "deny", reason: locked };
+    }
+    // The gate's hold wins the stop slot (align-d makes no offer with it).
+    if (readsMission && reply?.mission?.stop_continue) return { stop_continue: reply.mission.stop_continue };
     if (reply?.offer) return { offer: reply.offer };
     return null;
   };
@@ -168,7 +181,18 @@ function pluginHooks({ client, directory, serverUrl }: PluginContext, observatio
         }
         const continued = skipStopGate.delete(sid);
         const r = await call("Idle", { session_id: sid, cwd: directory, server_url, continuation_active: continued }, canContinue && !continued);
-        if (canContinue && r?.offer?.mode === "stop_gate" && !localPauseReason(supHome, sid)) {
+        // The Proof Gate held the stop: send its text even right after a continuation (no canContinue && !continued
+        // guard; the gate counts its own bounces). Steering keeps its guard: the next idle is marked continued.
+        if (typeof r?.stop_continue === "string" && canPrompt && !localPauseReason(supHome, sid)) {
+          try {
+            const receipt = await client.session.promptAsync({
+              path: { id: sid }, body: { parts: [{ type: "text", text: r.stop_continue }] }, signal: AbortSignal.timeout(1200),
+            });
+            if (receipt?.response?.ok === true) skipStopGate.add(sid);
+          } catch {
+            /* The stop goes through; the next idle asks the gate again. */
+          }
+        } else if (canContinue && r?.offer?.mode === "stop_gate" && !localPauseReason(supHome, sid)) {
           try {
             const receipt = await client.session.promptAsync({
               path: { id: sid }, body: { parts: [{ type: "text", text: r.offer.text }] }, signal: AbortSignal.timeout(1200),
