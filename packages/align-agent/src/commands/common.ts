@@ -66,6 +66,9 @@ export const HELP = `align ${VERSION}: Align local agent
                                list the reviews, edits and teammate requests sent off this machine
                                (alias: align receipt; for shared sessions, align sessions)
   align sent --show <sha256>   print the exact bytes of one transfer
+  align sent --external | --mission <mission id> | --window 24h|7d|30d | --pending [--json]
+                               sends, pushes and drafts your agents made or had held, newest first, with receipts;
+                               --pending shows what waits for your approval and the command that approves it
   align undo [--cwd <dir>]     reverse the most recent change Align applied in a repository
   align limit <dollars>        set the daily spending limit
   align permissions [--json]   list saved permissions for repositories and people
@@ -85,6 +88,8 @@ export const HELP = `align ${VERSION}: Align local agent
                                archive missions; pass lets agents on a gated mission work without asking for a while
   align handoff [<mission id>|<folder>] [--branch <name>] [--format md|json] [--refresh] [--copy]
                                print the verified handoff of this folder's mission (or the one named), to paste into another coding app
+  align lane create|list|land|drop
+                               a folder, branch, ports and files of its own for each agent working side by side
 
   align advanced               workspace sharing, goals, budgets, data-sharing, excerpts, and supervision commands`;
 
@@ -143,6 +148,13 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
   align budget [--team <name>] [--workspace <name|id>]   this folder's monthly team budget and estimates
   align budget request --amount <USD> --reason <text> [--team <name>] [--goal <ref>] [--session <ref> ...] [--workspace <name|id>]
   align supervise --help       local session briefs, spend and execution logs
+  align clean --preview        build cache folders your tools can rebuild, with their sizes; deletes nothing
+  align clean --caches | --archive-to <folder> [--allow-software-key]
+                               --caches deletes the cache folders git ignores and tracks no file in; --archive-to packs
+                               each finished lane folder and each archived mission's folder (a checkout with its .git)
+                               into <folder>, checks the archive, then removes the folder (a person only, with their
+                               approval key; the list is printed first; refused on Windows for now)
+                               Approve only what you started. An agent can run this command too.
   align focus list | set <focus key> <percent> | clear <focus key>
                                the share of agent spend you aim for per focus key; align audit --spend shows the drift
   align mission list [--all] [--json]
@@ -188,6 +200,9 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                resume-all needs a person and their approval key
                                On Windows call on and pause-all are refused, because nothing could end them there yet
                                Approve only what you started. An agent can run this command too.
+  align fleet quiet-hours <HH:MM>-<HH:MM>|off
+                               local hours (a range may cross midnight) when Align shows no desktop notice of medium or
+                               low importance; high ones always show; only a person can set them or turn them off
   align approve-action <held send id> [--allow-software-key]
                                approve one held send (ea_...) so the agent can make the same call again, once (a person
                                only, with their approval key)
@@ -195,10 +210,55 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
   align deny-action <held send id>
                                deny a held send; it does not run
   align mission enable [--allow-spawn] [--allow-software-key]
-                               turn Mission Control on: the mission tools for agents, off until then;
+                               turn Mission Control on: watches, notices, cloud lease checks, the Slack remote and the
+                               mission tools for agents, all off until then;
                                --allow-spawn also lets Align start a worker session in a new lane for a task no open
                                session can take, while Align's background service runs with --wake (a person only,
                                with their approval key)
+                               Approve only what you started. An agent can run this command too.
+  align lane create <name> [--leases "<glob>,<glob>"] [--base <branch>] [--mission <mission id>] [--ports <a-b>]
+             [--verify "<command>"] [--allow-software-key]
+                               a worktree of this repository on branch lane/<name> with its own ports and the only
+                               right to edit the leased files; --verify sets the mission's check command (with your
+                               approval key when you run it yourself), else .align/verify.json on the base branch does;
+                               refused when your session or its workstream is under a design-only or draft-only lock,
+                               and for another mission's lane while this folder's mission is; names starting with dl-
+                               are kept for the lanes Align makes for delegated tasks
+                               Approve only what you started. An agent can run this command too.
+  align lane list [--all] [--json]
+                               live lanes, oldest first; --all adds landed and dropped ones
+  align lane land [<name>] [--all] [--unverified] [--allow-software-key]
+                               move the lane's base branch forward to its work once its check passed there, then remove
+                               the lane (with no name, the lane this folder is in); --all lands every verified lane of
+                               this repository; --unverified, or a lock that holds the base branch or a session that
+                               may be running the command, needs a person and their approval key
+                               Approve only what you started. An agent can run this command too.
+  align lane drop <name> [--force] [--allow-software-key]
+                               remove the lane's folder and keep its branch; --force (a folder with changes) needs a
+                               person and their approval key; under a lock that holds local git commands (design-only,
+                               or gated with no passing check) even a plain drop needs a person
+                               Approve only what you started. An agent can run this command too.
+  align watch add --pid <n> | --pr <n> [--auto-heal] [--heal-session <id>] | --ci <run> | --session <id> [--idle]
+             | --file <path> [--regex <r> | --contains <text>]
+             [--repo <owner/name>] [--label <text>] [--ttl 2h] [--notify desktop,terminal,slack] [--mission <mission id>]
+                               tell you when a process exits, a pull request or CI run changes, a file changes or
+                               shows a text, or a session finishes; Align's background service checks it with no
+                               model call; --auto-heal sends a failed check's log to a session so it can fix it (a
+                               person only, with their approval key; refused on Windows for now)
+                               Approve only what you started. An agent can run this command too.
+  align watch list [--all] [--json] | cancel <watch id> [--allow-software-key]
+                               the watches and when each was last checked; a watch a person set, and one Align keeps
+                               on a cloud VM or a notebook, can only be cancelled by a person, with their approval key
+                               Approve only what you started. An agent can run this command too.
+  align remote slack setup --channel <id> --allow <user-id>[,<user-id>] [--allow-software-key] | status | test | off [--forget]
+                               get alerts, deny held sends and pause sessions from Slack, using a Slack app you
+                               create, and approve a held command its card shows in full (setup: a
+                               person only, with their approval key; it is refused on Windows for now)
+                               Approve only what you started. An agent can run this command too.
+  align mission failover <mission id> [--to <harness>] | --auto on|off [--allow-software-key]
+                               hand a mission whose coding app stopped on a usage limit or on repeated provider
+                               errors to another coding app now, or let Align make that switch without asking
+                               (--auto on: a person only, with their approval key; refused on Windows for now)
                                Approve only what you started. An agent can run this command too.
 
 <session> is a local id, a native session id prefix, or "latest".`;
@@ -219,28 +279,7 @@ export function commandHelp(cmd: string): string {
   return [...linesOut, ...(linesOut.some((l) => l.includes("<session")) ? ["", SESSION_FOOTNOTE] : [])].join("\n");
 }
 
-/**
- * The node binary hooks should call. process.execPath is fully resolved (for Homebrew, a versioned Cellar path that
- * disappears on `brew upgrade`), so prefer the first `node` on PATH that resolves to the same binary.
- */
-export function stableNodePath(env: NodeJS.ProcessEnv): string {
-  let real = process.execPath;
-  try {
-    real = fs.realpathSync(process.execPath);
-  } catch {
-    /* keep execPath */
-  }
-  for (const dir of (env.PATH || "").split(path.delimiter)) {
-    if (!dir) continue;
-    const cand = path.join(dir, "node");
-    try {
-      if (fs.realpathSync(cand) === real) return cand;
-    } catch {
-      /* not here */
-    }
-  }
-  return process.execPath;
-}
+export { stableNodePath } from "../shared/node-path.ts";
 
 export function prepare(ctx: Ctx): void {
   ingestSpool(ctx);

@@ -1599,22 +1599,25 @@ record. Codex hosted tools do not reach `PreToolUse`, so no rule covers them.
 
 ### Requirement: Mission Control starts only when a person turns it on
 
-`align supervise up` and the managed service SHALL NOT offer the mission tools until a person runs
+`align supervise up` and the managed service SHALL NOT start the Mission Control worker, check watches, keep cloud
+leases, run `gh` or `gcloud` for them, show notices, connect to Slack, or offer the mission tools until a person runs
 `align mission enable`. That switch SHALL carry the person's signed approval, and the service SHALL check it itself, so
 a file, an MCP call, a hook or an environment variable written by an agent SHALL NOT turn it on. The service SHALL follow
-the switch both ways without a restart. An MCP client that asks for the mission profile while it is off SHALL get the
+the switch both ways without a restart. `--no-mission-control` and `ALIGN_MISSION_CONTROL=0` SHALL be accepted and SHALL
+keep the worker off while the switch is on. An MCP client that asks for the mission profile while it is off SHALL get the
 default tools, and its instructions and every mission tool call SHALL say that Mission Control is off and that a person
-can turn it on with `align mission enable`. Locks, boundaries, `align audit --spend` and the brief SHALL work either way.
+can turn it on with `align mission enable`. Locks, boundaries, `align audit --spend`, `align lane` and the brief SHALL
+work either way.
 
 #### Scenario: Off by default
 
-- **WHEN** the service starts with no switch, or with one an agent wrote
-- **THEN** it offers no mission tool
+- **WHEN** the service starts with no switch, or with one an agent wrote (test `mc-daemon-mission-control` "while Mission Control is off a watch is not checked, ...")
+- **THEN** it starts no worker, checks no watch, keeps no lease and runs no program
 
 #### Scenario: A person turns it on and off
 
 - **WHEN** a person runs `align mission enable`, and later anyone runs `align mission disable`
-- **THEN** the running service offers the mission tools, and later stops offering them, without a restart
+- **THEN** the running service starts the worker, and later stops it, without a restart
 
 ### Requirement: Reading a command never holds the service
 
@@ -1709,6 +1712,12 @@ and other unseen characters SHALL be written out (`\u{202e}`). Header values, cr
 SHALL NOT be shown. A send with more parts than the screen holds SHALL be refused. A `pre-push` hook that is there
 SHALL be named on the screen and covered by the approval.
 
+A phone card SHALL show file names and sizes and no text of a file. When any part of the send is not on the card in full (the
+address, a file, a body, an option or a header), the card SHALL have no Approve, SHALL name the parts left out, and SHALL say to
+approve it on the computer. Deny and Pause stay. Because a card masks every address and carries no body, this applies to every
+send. A held command or commit message that the card shows in full keeps Approve. Align SHALL refuse an Approve press on a card
+that leaves something out, also from a card an earlier version posted.
+
 Under a gated lock, a push or send Align finds in a script, a package script, a `make` target or a Git alias the command
 runs SHALL be refused with the name of the script, with the service running and with it stopped.
 
@@ -1743,6 +1752,11 @@ What an approval does not cover:
 
 - **WHEN** `~/.config/gh/hosts.yml` is in a form Align does not know, `.curlrc` is over 1 MB, the branch's file is damaged, or `NPM_CONFIG_USERCONFIG` is set (tests `mc-send-seal` "gh: a settings file ...", "a .curlrc that cannot be read ...", "the commit of a push ...", "npm: every setting ...")
 - **THEN** the send is refused, and the reason names the file or the variable
+
+#### Scenario: A held send on the phone
+
+- **WHEN** a held email or push posts its card to Slack (tests `mc-remote-decisions` "a card that leaves out any part ...", `mc-remote-slack` "approvalCard shows ...")
+- **THEN** the card names what it leaves out and has Deny and Pause, and an Approve press on it approves nothing
 
 #### Scenario: A script that sends under a gated lock
 

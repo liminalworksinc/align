@@ -88,6 +88,19 @@ person's machine to the provider they configure: OpenAI (`api.openai.com`), Anth
 user-configured OpenAI-compatible HTTPS or loopback endpoint (such as Ollama, vLLM, or LM Studio). Those providers are
 used under the person's own API key and agreement, not as Align subprocessors.
 
+For watches and phone approvals (`align watch`, `align remote slack`), once the person has turned Mission Control on
+(`align mission enable`), Align's background service on the person's
+machine connects to Slack with a Slack app the person creates: it calls `slack.com` over HTTPS and holds a Socket Mode
+connection to the host under `slack.com` that Slack names. The app's two tokens are kept in a private file on that
+machine and are sent only to Slack. A card for a held send shows its channel, a masked recipient, its subject line and
+which checks held it; an alert shows a short title and summary. Secrets and email addresses are removed from that
+text and home folder paths are masked. A card or alert never carries the body of a held send, text from a watched
+file, or a CI log. Slack is used under the person's own workspace and agreement, not as an Align subprocessor. Watches
+on pull requests and CI runs read GitHub through the person's own `gh` login, and lease checks on cloud virtual
+machines read Google Cloud through the person's own `gcloud` login; Align stores no GitHub or Google Cloud credential
+and changes nothing on either. The hosted server calls no new host for any of this.
+<!-- packages/align-agent/src/supervision/remote/slack.ts, remote/remote-text.ts, platform/gh.ts, platform/gcloud.ts -->
+
 ## Changes to this list
 
 [LEGAL ENTITY] will update this page at least 30 days before a new subprocessor starts processing personal data, and

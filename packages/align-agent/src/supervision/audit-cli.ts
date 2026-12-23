@@ -20,7 +20,8 @@ import { loadManifests } from "./adapters/manifest.ts";
 import { openDbReadOnly, type Db } from "./db/open.ts";
 import { inlineRunner, workerRunner, type ScanRunner } from "./engine/audit-scan.ts";
 import {
-  AUDIT_DELTA_BUDGET_MS, auditMissionOf, renderAuditText, runAudit, type AuditStage,
+  AUDIT_DELTA_BUDGET_MS, auditMissionOf, renderAuditText, runAudit,
+  type AuditStage,
 } from "./engine/audit.ts";
 import { MISSION_ID } from "./engine/missions.ts";
 import type { McIo } from "./mc-cli.ts";
@@ -57,6 +58,7 @@ export const AUDIT_PROGRESS_MS = 5_000;
 export const DEFAULT_AUDIT_WINDOW = "7d";
 /** What align audit --mission prints for an id the ledger does not hold (the same words as align handoff). */
 export const AUDIT_UNKNOWN_MISSION = "No mission with that id. Run align mission list.";
+
 const defaultIo: McIo = { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) };
 const shown = (s: string): string => s.replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 40);
 

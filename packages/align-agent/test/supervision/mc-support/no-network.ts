@@ -11,7 +11,7 @@
 //      program a test starts carries the same destination check. In a child, fetch and WebSocket still reach local
 //      URLs (the CLI talks to local test servers); anything else throws.
 //   4. Puts <this folder>/shims first on process.env.PATH. The shims stand in for gh, gcloud, codex, claude, osascript,
-//      notify-send, powershell, schtasks, launchctl, systemctl, swift and codesign (the approval window build): each
+//      notify-send, powershell, schtasks, launchctl, systemctl, systemd-run, swift and codesign (the approval window build): each
 //      records that it ran and exits 97, so a program that is found on PATH is never the real one. A test that wants
 //      its own fake puts its folder before the shims; mcChildEnv keeps that. A shim cannot stand in for a program
 //      started by an absolute path. The product starts two that way: the macOS notifier (/usr/bin/osascript) and
@@ -52,7 +52,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 export const SUPPORT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const EGRESS_FILE = path.join(SUPPORT_DIR, "no-egress.mjs");
 export const SHIMS_DIR = path.join(SUPPORT_DIR, "shims");
-export const SHIM_NAMES = ["gh", "gcloud", "codex", "claude", "osascript", "notify-send", "powershell", "schtasks", "launchctl", "systemctl", "swift", "codesign"] as const;
+export const SHIM_NAMES = ["gh", "gcloud", "codex", "claude", "osascript", "notify-send", "powershell", "schtasks", "launchctl", "systemctl", "systemd-run", "swift", "codesign"] as const;
 export const SHIM_EXIT_CODE = 97;
 export const SHIM_MARKER_ENV = "ALIGN_MC_SHIM_MARKER";
 

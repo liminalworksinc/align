@@ -479,13 +479,13 @@ test("observation mode: every mission tool is unlisted and refused while mission
   };
 
   assert.deepEqual(await names(), OBSERVE_TOOL_NAMES);
-  for (const [name, args] of [["align_steer", steerArgs], ["align_delegate", delegateArgs], ["align_handoff", { format: "md" }], ["align_mode", { action: "status" }]] as const) {
+  for (const [name, args] of [["align_steer", steerArgs], ["align_delegate", delegateArgs], ["align_handoff", { format: "md" }], ["align_mode", { action: "status" }], ["align_watch", { action: "list" }]] as const) {
     const r = await callTool(name, args);
     assert.deepEqual([r.isError, r.content[0].text], [true, MISSION_OFF_TEXT], name);
   }
   await stillRefused();
   await enableMissionAsPerson(d.ctx.layout.home);
-  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_steer", "align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log"]);
+  assert.deepEqual(await names(), [...OBSERVE_TOOL_NAMES, "align_steer", "align_audit", "align_handoff", "align_delegate", "align_mode", "align_sent_log", "align_watch"]);
   // align_handoff is served from here on; its default target is the x-align-cwd folder.
   const handoff = await callTool("align_handoff", { format: "md" }, { "x-align-cwd": encodeURIComponent(repo.main) });
   assert.equal(handoff.isError, undefined, handoff.content[0].text);

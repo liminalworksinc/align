@@ -54,7 +54,7 @@ export interface DoctorOptions {
   socketPath?: string;
   /** Which platform's rules apply. Default process.platform. */
   platform?: NodeJS.Platform;
-  /** The win32 home verdict. Default platform/perms.ts inspectSupervisionHome (reads only). */
+  /** The win32 home verdict. Default platform/perms.ts inspectSupervisionHome with permsFor (reads only). */
   checkHome?: (home: string) => HomeCheck;
 }
 
@@ -93,7 +93,6 @@ export async function doctor(o: DoctorOptions = {}): Promise<Check[]> {
       if (mode !== 0o600) add("fail", "db permissions", `${f} mode ${mode.toString(8)} (expected 600)`);
     }
   }
-
   try {
     const h = await req(port, "GET", "/health");
     if (h.status === 200 && h.json?.ok) {

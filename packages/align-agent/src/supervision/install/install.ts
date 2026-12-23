@@ -9,6 +9,7 @@
 // harness or the user changed it since (Claude Code rewrites ~/.claude.json constantly), only Align's own entries are
 // removed, so their newer changes survive.
 import { ANTIGRAVITY_HOT } from "../../adapters/hot.ts";
+import { commandHooks, hookCommand, stripCommandHooks as stripHooks } from "../../adapters/shared/command-hooks.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -125,14 +126,8 @@ const MARK_BEGIN = "# >>> align (managed by `align install`; `align uninstall` r
 const MARK_END = "# <<< align <<<";
 const PLUGIN_MARK = "align-local-managed";
 
-const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
 
-function hookCommand(node: string, hookJs: string, harness: string, event: string): string {
-  return `${q(node)} ${q(hookJs)} ${harness} ${event}`;
-}
-
-const TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure", "BeforeTool", "AfterTool"]);
 export const HOOK_EVENTS: Record<"claude" | "codex" | "antigravity" | "cursor" | "gemini-cli", string[]> = {
   claude: ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "Notification"],
   codex: ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"],
@@ -141,43 +136,11 @@ export const HOOK_EVENTS: Record<"claude" | "codex" | "antigravity" | "cursor" |
   "gemini-cli": ["SessionStart", "BeforeAgent", "BeforeTool", "AfterTool", "AfterAgent"],
 };
 
-export function hooksObject(node: string, hookJs: string, harness: "claude" | "codex" | "antigravity" | "cursor" | "gemini-cli", observationHome?: string) {
-  const out: Record<string, { matcher?: string; hooks: { type: string; command: string; timeout: number }[] }[]> = {};
-  for (const ev of HOOK_EVENTS[harness]) {
-    const observation = observationHome ? " --observe " + q(observationHome) : "";
-    const timeout = harness === "gemini-cli" ? 5000 : 5;
-    const handler = { type: "command", command: hookCommand(node, hookJs, harness, ev) + observation, timeout };
-    const matcher = harness === "gemini-cli" && TOOL_EVENTS.has(ev) ? ".*" : TOOL_EVENTS.has(ev) ? "*" : undefined;
-    out[ev] = [matcher ? { matcher, hooks: [handler] } : { hooks: [handler] }];
-  }
-  return out;
+export function hooksObject(node: string, hookJs: string, harness: keyof typeof HOOK_EVENTS, observationHome?: string) {
+  return commandHooks(HOOK_EVENTS[harness], node, hookJs, harness, observationHome);
 }
 
-/** Remove Align's handlers (commands naming our hook.js) from a hooks map. Returns how many were removed. */
-export function stripHooks(hooks: Record<string, any> | undefined, owned: string | ReadonlySet<string>): number {
-  if (!hooks || typeof hooks !== "object") return 0;
-  let removed = 0;
-  for (const ev of Object.keys(hooks)) {
-    if (!Array.isArray(hooks[ev])) continue;
-    const kept: unknown[] = [];
-    for (const g of hooks[ev]) {
-      if (!g || !Array.isArray(g.hooks)) {
-        kept.push(g);
-        continue;
-      }
-      const rest = g.hooks.filter((h: any) => {
-        if (typeof h?.command !== "string") return true;
-        return typeof owned === "string" ? !h.command.includes(owned) : !owned.has(h.command);
-      });
-      removed += g.hooks.length - rest.length;
-      if (rest.length === g.hooks.length) kept.push(g);
-      else if (rest.length) kept.push({ ...g, hooks: rest });
-    }
-    if (kept.length) hooks[ev] = kept;
-    else delete hooks[ev];
-  }
-  return removed;
-}
+export { stripHooks };
 
 function getPath(o: any, keys: string[]): any {
   return keys.reduce((c, k) => (c && typeof c === "object" ? c[k] : undefined), o);

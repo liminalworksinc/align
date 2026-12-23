@@ -202,19 +202,34 @@ verified loopback local endpoint (such as Ollama, vLLM, or LM Studio). Those req
 direct TLS (or loopback HTTP for local models) after local secret redaction, approval confirmation, and exact-byte
 receipt recording. Neither the hosted nor local Align server makes any model requests.
 
-Local Mission Control (part of the background service `align supervise up`) also runs only
-on the person's machine and makes no model call. The mission tools for agents are off until the person
+Local Mission Control (the background service `align supervise up`) also runs only
+on the person's machine and makes no model call. The part that acts on its own (checking watches, asking the person's
+`gcloud` about cloud machines, showing notices, the Slack remote, the mission tools for agents) is off until the person
 runs `align mission enable` and confirms it with their approval key; the service checks that signed answer itself, so an
-agent cannot turn them on, and `align mission disable` turns them off. <!-- packages/align-agent/src/supervision/daemon.ts; packages/align-agent/src/supervision/mission-mode.ts --> Its state stays in the supervision home: a folder only the person can
+agent cannot turn it on, and `align mission disable` stops it. <!-- packages/align-agent/src/supervision/daemon.ts; packages/align-agent/src/supervision/mission-mode.ts --> Its state stays in the supervision home: a folder only the person can
 open (mode 0700, files 0600) on macOS and Linux, and on Windows a folder inside the person's profile or local
 application data folder whose access list is narrowed to the person, then read back for the folder and every file in
 it, and refused if it names any account other than the person, SYSTEM or Administrators. <!-- packages/align-agent/src/supervision/paths.ts; packages/align-agent/src/supervision/platform/perms.ts -->
 The command line and the coding apps' hooks reach the service through a socket file in that folder, or on Windows a
 named pipe whose server must first prove it holds a secret kept in that folder, so only the same user can use it. <!-- packages/align-agent/src/supervision/platform/ipc.ts -->
 Agents can only tighten what their sessions may do. Loosening a lock, approving a held send or granting a pass needs the
-person's confirmation (Touch ID on a Mac, or an approval key in the terminal on Linux), and the background service checks that signed answer itself; Windows has no such
-confirmation yet, so loosening is refused there. <!-- packages/align-agent/src/supervision/engine/confirm.ts -->
-Nothing from Mission Control is sent to [LEGAL ENTITY].
+person's confirmation (Touch ID on a Mac, an approval key in the terminal on Linux, or for a held send or a pass only,
+the optional Slack remote below), and the background service checks that signed answer itself; Windows has no such
+confirmation yet, so loosening is refused there, and the Slack remote cannot be set up there either. <!-- packages/align-agent/src/supervision/engine/confirm.ts -->
+The Slack remote is off until the person runs `align remote slack setup`, which is confirmed with the approval key and
+names the workspace, the channel and the Slack users allowed to answer. After that, a press by one of those users on a
+card the service posted can approve one held send or grant a Mission Pass; it can loosen nothing else (the other
+buttons deny, pause, hold, or move a stopped mission to another coding app). Each card carries a
+single-use code that lasts 5 minutes; the press is turned into a proof signed with a key that lives only in the running
+service's memory, so it stops counting when the service restarts, and it is recorded as the person's decision made
+from Slack. The Slack settings file in the supervision home holds the two Slack tokens, and any program that runs as
+the person, an agent included, can read it: such a program can receive a press in place of the service and can edit a
+card a listed user sees, so a press on one button can be taken as another of that card's answers. Align does not
+detect an edited card. <!-- packages/align-agent/src/supervision/remote/decisions.ts; packages/align-agent/src/supervision/remote/tokens.ts; packages/align-agent/src/supervision/remote/config.ts; packages/align-agent/README.md -->
+Outbound connectors are off until the person turns them on, run from the person's machine under the person's own
+accounts (their GitHub CLI login, their Slack app), and carry scrubbed summaries only: a Slack card shows a masked
+recipient and a subject with secrets and email addresses removed, never the body of a send. Nothing from Mission
+Control is sent to [LEGAL ENTITY]. <!-- packages/align-agent/src/supervision/remote/slack.ts; packages/align-agent/src/supervision/remote/remote-text.ts; packages/align-agent/src/supervision/engine/gh-comment.ts -->
 
 ## How the code is made
 

@@ -487,14 +487,56 @@ test("pruneMissionControl: old person proofs go unless a proof column still name
   db.close();
 });
 
+test("pruneMissionControl: remote tokens go 1 day after they expire, failovers 90 days after their last change", () => {
+  const db = openDb(tmpFile());
+  const now = T0;
+  const MIN = 60_000;
+  const token = (token_hash: string, expires_at: number, o: Record<string, string | number | null> = {}) =>
+    insert(db, "remote_tokens", valid.token({ token_hash, expires_at, created_at: expires_at - 5 * MIN, ...o }));
+  token("tok_live", now + 4 * MIN);
+  token("tok_expired_1h", now - 60 * MIN);
+  token("tok_expired_23h", now - DAY + MIN);
+  token("tok_expired_at_1d", now - DAY);
+  token("tok_expired_25h", now - DAY - 60 * MIN);
+  token("tok_used_recent", now - 2 * MIN, { consumed_at: now - 3 * MIN, consumed_by: "U0000000001", decision: "approve" });
+  token("tok_used_old", now - 2 * DAY, { consumed_at: now - 2 * DAY - MIN, consumed_by: "U0000000001", decision: "deny" });
+  token("tok_retired_old", now - 3 * DAY, { consumed_at: now - 3 * DAY + 60 * MIN, decision: "retired" });
+  const failover = (failover_id: string, created_at: number, o: Record<string, string | number | null> = {}) =>
+    insert(db, "failovers", valid.failover({ failover_id, created_at, ...o }));
+  failover("fo_prompted_old", now - 91 * DAY);
+  failover("fo_prompted_89d", now - 89 * DAY);
+  failover("fo_at_90d", now - 90 * DAY);
+  failover("fo_dispatched_old", now - 120 * DAY, { status: "dispatched", to_harness: "codex", decided_by: "human_cli", decided_at: now - 100 * DAY });
+  failover("fo_decided_recent", now - 91 * DAY, { status: "held", decided_by: "human_remote", decided_via: "slack", decided_at: now - 80 * DAY });
+  failover("fo_recent", now - 60_000);
+
+  const r = pruneMissionControl(db, now);
+  assert.equal(r.remote_tokens, 3);
+  for (const [hash, kept] of [
+    ["tok_live", true], ["tok_expired_1h", true], ["tok_expired_23h", true], ["tok_expired_at_1d", true], ["tok_expired_25h", false],
+    ["tok_used_recent", true], ["tok_used_old", false], ["tok_retired_old", false],
+  ] as const) {
+    assert.equal(has(db, "remote_tokens", "token_hash", hash), kept, hash);
+  }
+  assert.equal(r.failovers, 2);
+  for (const [fid, kept] of [
+    ["fo_prompted_old", false], ["fo_prompted_89d", true], ["fo_at_90d", true], ["fo_dispatched_old", false], ["fo_decided_recent", true], ["fo_recent", true],
+  ] as const) {
+    assert.equal(has(db, "failovers", "failover_id", fid), kept, fid);
+  }
+  const again = pruneMissionControl(db, now);
+  assert.deepEqual([again.remote_tokens, again.failovers], [0, 0], "a second run removes nothing");
+  db.close();
+});
+
 test("pruneStale keeps its return shape, and the 30-second sweep runs pruneMissionControl beside it", () => {
   const db = openDb(tmpFile());
   assert.deepEqual(Object.keys(pruneStale(db, T0)), ["open_calls", "watermarks", "mcp_clients"]);
   // PR 4 adds the external action ledger's counts (actions.ts expireActions) after the PR 1 and PR 2 rules; PR 5 the
-  // queued notifications that expired (notify.ts expireNotifications).
+  // queued notifications that expired (notify.ts expireNotifications), then the remote tokens and the failovers.
   assert.deepEqual(Object.keys(pruneMissionControl(db, T0)), [
     "audit_snapshots", "scope_modes", "notifications", "watches", "human_confirmations", "dispatches", "external_actions", "external_actions_expired",
-    "notifications_expired",
+    "notifications_expired", "remote_tokens", "failovers",
   ]);
   insert(db, "notifications", valid.notification({ notif_id: "nt_sweep", status: "sent", created_at: T0 - 31 * DAY }));
   insert(db, "audit_snapshots", valid.snapshot({ snapshot_id: "au_sweep", window_key: "24h", created_at: T0 - 31 * DAY }));

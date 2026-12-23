@@ -12,7 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import { openDbReadOnly, type Db } from "../../src/supervision/db/open.ts";
 import { setFocusTargets } from "../../src/supervision/engine/attribution.ts";
 import {
-  AUDIT_ACTION_VERBS, AUDIT_SPEND_SLICE_ROWS, fitAudit, renderAuditText, runAudit, spendSlices, type AuditDeps, type AuditReport,
+  AUDIT_ACTION_VERBS, AUDIT_SPEND_SLICE_ROWS, fitAudit, renderAuditReceipt, renderAuditRubric, renderAuditText, runAudit, spendSlices, type AuditDeps, type AuditReport,
   type Leak,
 } from "../../src/supervision/engine/audit.ts";
 import { TEMP_BURN_USD_PER_DAY } from "../../src/supervision/engine/mc-thresholds.ts";
@@ -234,6 +234,57 @@ test("a stored harness an agent wrote never reaches the terminal as escapes, nor
   assert.deepEqual([...presented.coverage.harnesses].sort(), ["claude-code", `<untrusted-text source="audit">${evil}</untrusted-text>`].sort());
 });
 
+test("the audit receipt and review never carry an @name or owner/repo#n that GitHub would act on", async () => {
+  const { db, home } = tmpDb();
+  const sid = repoSession(db, "repo-m");
+  spend(db, { session_id: sid, model: "claude-sonnet-4-5", ts: NOW - HOUR, c: counts(1_000, 100) });
+  rebuildRollups(db);
+  db.close();
+  const r = await audit(home);
+  // A model name is agent-writable (an OTLP attribute, a ledger row) and a folder can be named @scope.
+  const hostile: AuditReport = {
+    ...r,
+    models: r.models.map((m) => ({ ...m, display: "Fix **@octocat** model" })),
+    focus: r.focus.map((f) => ({ ...f, label: "work/@acme-synthetic" })),
+  };
+  for (const text of [renderAuditReceipt(hostile, { title: "relay [@octocat] see other-org/other-repo#45" }), renderAuditRubric(hostile, { title: "cc:@octocat" })]) {
+    const live = text.split("\n").flatMap((line) => [...line.split("`").filter((_, i) => i % 2 === 0).join(" ")
+      .matchAll(/(?:^|[^A-Za-z0-9_])(@[A-Za-z0-9][A-Za-z0-9-]*|[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+#[0-9]+)/g)].map((m) => `${m[1]} in: ${line}`));
+    assert.deepEqual(live, []);
+  }
+  const receipt = renderAuditReceipt(hostile, { title: "relay [@octocat] see other-org/other-repo#45" });
+  assert.ok(receipt.includes("## Align audit: relay [`@octocat`] see `other-org/other-repo#45`"), receipt);
+  assert.ok(receipt.includes("Fix **`@octocat`** model on Claude Code"), receipt);
+  assert.ok(receipt.includes("| `@acme-synthetic` | $0.00 |"), receipt);
+
+  // R2-41: a backslash before the token, emphasis closing right before it, and names written together.
+  const joined: AuditReport = {
+    ...r,
+    models: r.models.map((m) => ({ ...m, display: "cc @first@octocat model" })),
+    focus: r.focus.map((f) => ({ ...f, label: "work/_x_@acme-synthetic" })),
+  };
+  for (const text of [renderAuditReceipt(joined, { title: "Fix \\@octocat see \\other-org/other-repo#45" }), renderAuditRubric(joined, { title: "_x_@octocat" })]) {
+    const live = text.split("\n").flatMap((line) => [
+      ...(/(?:^|[^\\])(?:\\\\)*\\`/.test(line) ? [`escaped backtick in: ${line}`] : []),
+      ...[...line.split("`").filter((_, i) => i % 2 === 0).join(" ")
+        .matchAll(/(?:^|[^A-Za-z0-9])(@[A-Za-z0-9][A-Za-z0-9-]*|[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+#[0-9]+)/g)].map((m) => `${m[1]} in: ${line}`),
+    ]);
+    assert.deepEqual(live, []);
+  }
+  const second = renderAuditReceipt(joined, { title: "Fix \\@octocat see \\other-org/other-repo#45" });
+  assert.ok(second.includes("## Align audit: Fix \\\\`@octocat` see \\\\`other-org/other-repo#45`"), second);
+  assert.ok(second.includes("cc `@first@octocat` model on Claude Code"), second);
+  assert.ok(second.includes("| _x_`@acme-synthetic` | $0.00 |"), second);
+
+  // R3-66: a full issue or pull request URL links this pull request in that repository's timeline as owner/repo#n does.
+  const urls: AuditReport = { ...r, models: r.models.map((m) => ({ ...m, display: "see github.com/other-org/other-repo/pull/7 model" })) };
+  const third = renderAuditReceipt(urls, { title: "relay https://github.com/other-org/other-repo/issues/45 crash" });
+  assert.ok(third.includes("## Align audit: relay `https://github.com/other-org/other-repo/issues/45` crash"), third);
+  assert.ok(third.includes("see `github.com/other-org/other-repo/pull/7` model on Claude Code"), third);
+  const liveUrl = third.split("\n").flatMap((line) => [...line.split("`").filter((_, i) => i % 2 === 0).join(" ").matchAll(/github\.com\/[^\s/]+\/[^\s/]+\/(?:issues|pull)\//g)].map((m) => `${m[0]} in: ${line}`));
+  assert.deepEqual(liveUrl, []);
+});
+
 test("90-day totals equal the raw SUM(cost_micros) over the same window after rebuildRollups", async () => {
   const { db, home } = tmpDb();
   const a = repoSession(db, "repo-a");
@@ -312,6 +363,33 @@ test("polling and repeated edits from raw exec events; a passing test between ed
     const r = await audit(home);
     assert.deepEqual(leaksOf(r, "file_thrash"), [], "a passing test after edit 5 leaves runs of 5 and 1");
     assert.deepEqual(leaksOf(r, "polling"), [], "9 polls is below the alert");
+  }
+});
+
+test("the receipt and the rubric name a leak's place by its last folder, also for a session with no priced spend (no focus row) and nothing shipped", async () => {
+  const { db, home } = tmpDb();
+  const repo = "/syn/clients/acme-synthetic/relay";
+  seedSession(db, { session_id: "s-thrash", cwd: repo, repo_root: repo, workstream_id: "relay@main" });
+  spend(db, { session_id: "s-thrash", model: "claude-sonnet-4-5", ts: NOW - HOUR, force_unpriced: "unknown_model", repo_root: repo });
+  for (let i = 0; i < 6; i++) put(db, { at: NOW - 30 * 60_000 + i * 1000, session_id: "s-thrash", repo_root: repo, cwd: repo, kind: "file_edit", target: `${repo}/src/x.ts` });
+  // Nothing shipped there either: its stretches list no edited file, commit or test (the leak reads the raw edits).
+  db.prepare("UPDATE exec_spans SET files_edited_json = '[]', stats_json = '{}', git_milestones_json = NULL WHERE session_id = 's-thrash'").run();
+  db.close();
+  const r = await audit(home);
+  const [t] = leaksOf(r, "file_thrash");
+  assert.ok(t, JSON.stringify(r.leaks));
+  const label = String(t.evidence.label);
+  assert.ok(/[\\/]/.test(label) && t.text.includes(label), `the leak names a folder path (${label})`);
+  assert.ok(!r.focus.some((f) => f.label === label), "an unpriced session has no focus row");
+  assert.ok(!r.shipped.some((x) => x.label === label), "nothing shipped from that place");
+  const receipt = renderAuditReceipt(r, { title: "relay" });
+  const rubric = renderAuditRubric(r, { title: "relay" });
+  for (const text of [receipt, rubric]) {
+    const line = text.split("\n").find((l) => l.includes("was edited 6 times"));
+    assert.ok(line, text);
+    assert.ok(line.includes("src/x.ts in relay was edited"), line);
+    assert.ok(!line.includes(label), line);
+    assert.doesNotMatch(text, /acme-synthetic|clients\//);
   }
 });
 
@@ -640,12 +718,13 @@ test("the text: the first line, every heading, and no dashes, emoji or internal 
 test("actions: every command starts with `align ` and names a command that exists in this build", async () => {
   const r = await richReport(LOW_DISK);
   const commands = r.actions.map((a) => a.command);
-  assert.ok(commands.length >= 3, commands.join(" | "));
+  assert.ok(commands.length >= 4, commands.join(" | "));
   for (const c of commands) {
     assert.ok(c.startsWith("align "), c);
     const rest = c.slice("align ".length);
     assert.ok(AUDIT_ACTION_VERBS.some((v) => rest === v || rest.startsWith(`${v} `)), c);
   }
+  assert.ok(commands.includes("align clean --preview"));
   assert.ok(commands.includes("align supervise retention status"));
   assert.ok(commands.includes("align audit --window 24h"));
   assert.ok(commands.includes("align audit --window 7d"), "the ledger-only audit points at the command that reads unrecorded transcript data");
