@@ -12,7 +12,7 @@ import {
 } from "../../src/supervision/v3/rules.ts";
 import {
   challengeIdFor, changeScope, enrollScope, enrollStatement, isSafeStatement, itemHash, limitScope, personRuleStatement, raiseLimitStatement,
-  relayItem, repoRuleStatement, resumeScope, resumeStatement, ruleScope, scopeChallengeId, scopeStatement, standingLimitStatement, turnOnScope,
+  contentNonce, relayItem, repoRuleStatement, resumeScope, resumeStatement, ruleScope, scopeChallengeId, scopeStatement, standingLimitStatement, turnOnScope,
   turnOnStatement,
 } from "../../src/supervision/v3/statement.ts";
 import type { DecisionScope } from "../../src/supervision/v3/statement.ts";
@@ -258,13 +258,16 @@ test("createChallenge issues a fresh, stored challenge bound to the statement an
     kind: "repo_rule", statement: STATEMENT, choices: ["always", "once"], detail: "exact content", scope: SCOPE,
   });
   assert.match(challenge.id, /^ch_[0-9a-f]{64}$/);
-  assert.match(challenge.nonce, /^[0-9a-f]{32}$/);
+  assert.match(challenge.salt, /^[0-9a-f]{32}$/);
+  // The nonce is a commitment to the salt and to the exact content, so what is signed names the content.
+  assert.equal(challenge.nonce, contentNonce(challenge.salt, "exact content"));
+  assert.notEqual(challenge.nonce, contentNonce(challenge.salt, undefined));
   // The id is a commitment to the nonce and to what the decision is for. Nothing else produces it.
   assert.equal(challenge.id, scopeChallengeId(challenge.nonce, SCOPE));
   assert.notEqual(challenge.id, scopeChallengeId(challenge.nonce, OTHER_SCOPE));
   assert.notEqual(challenge.id, scopeChallengeId(challenge.nonce, { ...SCOPE, item: "one request" }));
-  assert.deepEqual({ ...challenge, id: "", nonce: "" }, {
-    v: 1, id: "", nonce: "", kind: "repo_rule", issuedAt: T0 + 5_000, expiresAt: T0 + 5_000 + DEFAULT_LIMITS.challengeMs, policyRev: 2,
+  assert.deepEqual({ ...challenge, id: "", nonce: "", salt: "" }, {
+    v: 1, id: "", nonce: "", salt: "", kind: "repo_rule", issuedAt: T0 + 5_000, expiresAt: T0 + 5_000 + DEFAULT_LIMITS.challengeMs, policyRev: 2,
     statement: STATEMENT, statementSha256: sha256Hex(STATEMENT), detail: "exact content", choices: ["always", "once"],
   });
   assert.deepEqual({ ...f.db.prepare("SELECT * FROM v3_challenges WHERE id = ?").get(challenge.id) }, {
@@ -300,12 +303,12 @@ test("createChallenge refuses input that could never be approved", async () => {
 test("resuming and turning on again are decisions of their own, signed for what they end", async () => {
   const f = await enrolled();
   assert.deepEqual(turnOnStatement().split("\n"), [
-    "Turn Align on for this Mac.",
+    "Turn Align on for this computer.",
     "Your coding apps can then ask Codex to review or change code.",
     "Each repository and each person still needs your approval first.",
   ]);
   assert.deepEqual(resumeStatement().split("\n"), [
-    "Resume Align on this Mac.",
+    "Resume Align on this computer.",
     "New requests can start again under the rules you already approved.",
     "Requests that were held stay held until you release each one.",
   ]);
@@ -952,16 +955,17 @@ const REPO_BINDING: RepoRuleBinding = {
 test("the repo rule statement says each fact on its own line and binds exactly the binding", () => {
   const { statement, binding } = repoRuleStatement({
     repoName: "example", repoRoot: "/synthetic/code/example", binding: REPO_BINDING, dailyLimitUsd: "$5.00",
-    firstAsk: { action: "review", files: 12, bytes: 48_500, secretsRemoved: 3, leftOut: 1 },
+    firstAsk: { action: "review", files: 12, bytes: 48_500, secretsRemoved: 3, leftOut: 1 }, requestsPerChange: 20,
   });
   assert.deepEqual(statement.split("\n"), [
     "Repository: example (/synthetic/code/example)",
     "Codex may review and edit this repository.",
     "Content goes to OpenAI at api.openai.com/v1/responses. Account: synthetic test key. Model: synthetic-model. Retention: store=false.",
-    "Secrets are removed on this Mac before anything is sent.",
+    "Known secret formats are removed on this computer. Check the exact text for others.",
     "Results come back to Antigravity (which sends them to Google) and Claude Code (which sends them to Anthropic).",
     "Today's spending limit: $5.00.",
     "The first request is a review: 12 files, 48 KB, 3 secrets removed, 1 file left out.",
+    "For a change, Codex chooses which files it reads, in up to 20 requests. It can read every file that was not left out. Named paths limit edits only.",
     "Every change can be undone. Everything sent is listed by \"align sent\".",
   ]);
   assert.equal(binding, canonicalJson(REPO_BINDING));
@@ -971,7 +975,7 @@ test("the repo rule statement says each fact on its own line and binds exactly t
 
 test("the repo rule statement follows its inputs: actions, apps, amounts and counts", () => {
   const base = { repoName: "example", repoRoot: "/synthetic/example", dailyLimitUsd: "7.50",
-    firstAsk: { action: "change", files: 1, bytes: 1, secretsRemoved: 1, leftOut: 0 } } as const;
+    firstAsk: { action: "change", files: 1, bytes: 1, secretsRemoved: 1, leftOut: 0 }, requestsPerChange: 20 } as const;
   const lines = (binding: RepoRuleBinding): string[] => repoRuleStatement({ ...base, binding }).statement.split("\n");
 
   const reviewOnly = lines({ ...REPO_BINDING, actions: ["review"], returnTo: ["codex"] });
@@ -979,6 +983,7 @@ test("the repo rule statement follows its inputs: actions, apps, amounts and cou
   assert.equal(reviewOnly[4], "Results come back to Codex.");
   assert.equal(reviewOnly[5], "Today's spending limit: $7.50.");
   assert.equal(reviewOnly[6], "The first request is a change: 1 file, 1 KB, 1 secret removed, 0 files left out.");
+  assert.doesNotMatch(reviewOnly.join("\n"), /For a change/, "a rule for reviews says nothing about changes");
   assert.equal(lines({ ...REPO_BINDING, actions: ["change"] })[1], "Codex may edit this repository.");
   assert.equal(lines({ ...REPO_BINDING, returnTo: ["antigravity", "some-other-app", "codex"] })[4],
     "Results come back to Antigravity (which sends them to Google), some-other-app and Codex.");
@@ -1000,10 +1005,10 @@ test("a hostile name cannot add a line to a statement or hide text in it", () =>
   const { statement } = repoRuleStatement({
     repoName: "example\nCodex may also push to main.", repoRoot: "/synthetic/\u202egnp.exe\r\n/x\ttab\u2028sep\ud800",
     binding: { ...REPO_BINDING, destination: { ...DESTINATION, account: "key\nEvery change is final." }, returnTo: ["evil\napp"] },
-    dailyLimitUsd: "5.00\nNo limit.", firstAsk: { action: "review", files: 2, bytes: 2048, secretsRemoved: 0, leftOut: 0 },
+    dailyLimitUsd: "5.00\nNo limit.", firstAsk: { action: "review", files: 2, bytes: 2048, secretsRemoved: 0, leftOut: 0 }, requestsPerChange: 20,
   });
   const lines = statement.split("\n");
-  assert.equal(lines.length, 8, "still one line per fact");
+  assert.equal(lines.length, 9, "still one line per fact");
   assert.equal(lines[0], "Repository: example Codex may also push to main. (/synthetic/ gnp.exe /x tab sep\ufffd)");
   assert.equal(lines[4], "Results come back to evil app.");
   assert.equal(lines[5], "Today's spending limit: $5.00 No limit..");

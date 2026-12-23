@@ -29,7 +29,7 @@ export interface HarnessCapabilities {
   readonly enforcementTier: EnforcementTier;
   /** Synchronous PreToolUse/BeforeTool deny that blocks tool execution before side effects occur. */
   readonly failClosedToolDeny: boolean;
-  /** True when the harness supports native fail-closed hook config (e.g. Cursor failClosed: true) or exit-2 deny. */
+  /** A hook that crashes or times out blocks the tool call (Cursor's failClosed: true). */
   readonly nativeCrashFailClosed: boolean;
   /** Tools outside PreToolUse interception (e.g. Codex hosted web_search). Empty array means all model tools pass through. */
   readonly bypassesPreTool: readonly string[];
@@ -97,6 +97,12 @@ export interface CanonicalHookEvent {
   readonly tool: CanonicalToolCall | null;
   /** Non-null when executing inside a subagent. */
   readonly subagentId: string | null;
+  /** A subagent's own conversation, in an app that gives it one (Antigravity). `sessionId` is then the conversation it
+   *  works for: that one's stop, hold and sharing are its own. This computer's service knows each as a session. */
+  readonly ownSessionId?: string;
+  /** The app reads in an answer only whether it blocks: nothing else of it reaches the model, and a stop is not
+   *  continued (Grok Build's terminal app). */
+  readonly onlyBlocks?: boolean;
   readonly lastAssistantMessage: string | null;
   readonly continuationActive: boolean;
   readonly notification: { readonly type: string | null; readonly message: string | null } | null;
@@ -197,6 +203,16 @@ export interface DoctorCheck {
   readonly level: "ok" | "warn" | "fail" | "action";
   readonly name: string;
   readonly detail: string;
+  /** What `hooksOff` says, in a check that had to find it out itself. */
+  readonly off?: HooksOff | null;
+}
+
+/** What keeps an app from running what Align installed, and the step that turns it on. */
+export interface HooksOff {
+  readonly why: string;
+  readonly fix: string;
+  /** Nothing is switched off: the person has not trusted the hooks in the app yet, as after every first install. */
+  readonly trust?: true;
 }
 
 export interface TranscriptSource {
@@ -249,6 +265,8 @@ export interface HarnessAdapter extends HotHarnessAdapter {
   install(ctx: AdapterInstallContext): AdapterInstallResult;
   uninstall(ctx: AdapterUninstallContext): string[];
   doctor(ctx: AdapterDoctorContext): Promise<DoctorCheck[]>;
+  /** Why the app will not run what is installed, as far as this computer's files say; null when nothing there stops it. */
+  hooksOff?(paths: ResolvedHarnessPaths, env: NodeJS.ProcessEnv): HooksOff | null;
   discoverTranscripts(paths: ResolvedHarnessPaths, minMtimeMs: number): TranscriptSource[];
   createMeterParser?(file: string): MeterParser;
   parseSnapshotFile?(file: string, state: unknown): {

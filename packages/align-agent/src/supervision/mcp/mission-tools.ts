@@ -61,7 +61,7 @@ export type AuditSection = (typeof AUDIT_SECTIONS)[number];
 const SOURCE = "audit";
 /** Coverage note on every result: this tool reads the ledger only. */
 export const MCP_AUDIT_NOTE =
-  "Transcript files were not checked: this summary reads the Align ledger only. align audit in a terminal adds transcript data the background service has not recorded yet.";
+  "Transcript files were not checked: this summary reads the Align ledger only. align audit --spend in a terminal adds transcript data the background service has not recorded yet.";
 
 interface MemoEntry {
   at: number;
@@ -244,7 +244,7 @@ export const alignAudit: Tool = {
   description:
     "Read-only audit of agent spend over a window (default 7d, at most 365d) from the local Align ledger: focus share per project against the person's targets, " +
     "leaks with estimated savings at list prices (temp-folder automation on frontier models, exploration on frontier models, context bloat, polling, " +
-    "repeated edits with no passing test, Antigravity usage not reported), shipped and verified work, models with their tiers, disk space and " +
+    "repeated edits with no passing check, Antigravity usage not reported), shipped work and its last test run, models with their tiers, disk space and " +
     "regenerable caches. sections limits the result to the listed parts. Folder, file and model names come back as untrusted text. At most 6,000 bytes.",
   inputSchema: {
     type: "object",
@@ -334,6 +334,9 @@ export function untrustedPacket(p: HandoffPacketV1): unknown {
       ...s,
       commits: (s.commits ?? []).map((c) => ({ ...c, subject: untrusted(REPO, c.subject) })),
       last_check: s.last_check ? { ...s.last_check, command: env(REPO, s.last_check.command), tail: env(REPO, s.last_check.tail) } : null,
+      ...(s.no_result ? { no_result: env(REPO, s.no_result) } : {}),
+      ...(s.does_not_count ? { does_not_count: env(REPO, s.does_not_count) } : {}),
+      ...(s.checkouts ? { checkouts: { ...s.checkouts, last_check_from: env(REPO, s.checkouts.last_check_from), ...(s.checkouts.other_check ? { other_check: env(REPO, s.checkouts.other_check) } : {}) } } : {}),
       files: (s.files ?? []).map((f) => ({ ...f, path: untrusted(REPO, f.path) })),
       receipts: (s.receipts ?? []).map((r) => ({ ...r, to: untrusted(REPO, r.to) })),
     },
@@ -355,7 +358,7 @@ export function untrustedPacket(p: HandoffPacketV1): unknown {
 export const alignHandoff: Tool = {
   name: "align_handoff",
   description:
-    "The verified handoff packet of a mission (at most 2,400 bytes of JSON, 2,200 characters of Markdown): constraints, what Align checked from the " +
+    "The handoff packet of a mission (at most 2,400 bytes of JSON, 2,200 characters of Markdown): constraints, what Align checked from the " +
     "repository and logs (HEAD, newest commits, last check, edited files), what is still open, and what agents reported (untrusted). Target: " +
     "mission_id, else cwd, else the folder this session works in. refresh rebuilds it; a call rebuilds a mission's packet at most once per 10 seconds.",
   inputSchema: {

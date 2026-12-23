@@ -530,7 +530,7 @@ test("enable writes the switch and rewrites every MCP registration to the missio
     assert.ok(installedBytes.get(f)!.bytes!.equals(now.get(f)!.bytes!), `${f} is back to its installed bytes`);
     assert.equal(installedBytes.get(f)!.mode, now.get(f)!.mode, `${f} keeps its mode`);
   }
-  assert.deepEqual(json(sw), { v: 1, enabled: false, allow_spawn: false, proof_id: null, changed_at: MC_T0 + 60_000 });
+  assert.deepEqual(json(sw), { v: 1, enabled: false, allow_spawn: false, proof_id: null, changed_at: MC_T0 + 60_000, by_agent: false });
   assert.deepEqual(inspectUnified(fx.sup, fx.env)!.filter((c) => !c.present), []);
   assertNoShimRun();
 });

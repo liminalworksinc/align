@@ -26,6 +26,8 @@ export interface SnapshotOptions {
   readonly paths?: readonly string[];
   /** The caller goes on to selectForBudget, so what is read to work the snapshot out is held for it. */
   readonly forSelection?: boolean;
+  /** Take the files as the last commit has them, and nothing that is not committed. */
+  readonly committed?: boolean;
 }
 
 export function buildSnapshot(repoRoot: string, options: SnapshotOptions): Snapshot {
@@ -52,7 +54,8 @@ export function buildSnapshot(repoRoot: string, options: SnapshotOptions): Snaps
     const write = writeEnvFor(objectDir, { GIT_INDEX_FILE: indexFile });
     const filterFlags = disableFilterFlags(top, env);
     const limited = options.paths && options.paths.length > 0 ? [...options.paths] : null;
-    const stale = seedIndex(top, layout, env, indexFile, limited, filterFlags);
+    if (options.committed) git(top, env, ["read-tree", baseCommit]);
+    const stale = options.committed ? [] : seedIndex(top, layout, env, indexFile, limited, filterFlags);
     // A file that usually holds credentials is never read into the cache: not the version that is staged and not the
     // file in the folder. It is left out by its name, as it would be after being read.
     const guarded = (raw: Buffer): boolean => isDenyListed(raw.toString("utf8"));
@@ -90,7 +93,7 @@ export function buildSnapshot(repoRoot: string, options: SnapshotOptions): Snaps
       }
     }
     if (dropped.length > 0) git(top, write, [...filterFlags, "update-index", "--force-remove", "-z", "--stdin"], nulJoin(dropped));
-    const untracked = nulList(git(top, env, ["ls-files", "-z", "--others", "--exclude-standard", "--", ...paths]));
+    const untracked = options.committed ? [] : nulList(git(top, env, ["ls-files", "-z", "--others", "--exclude-standard", "--", ...paths]));
     for (const raw of untracked) {
       if (raw[raw.length - 1] === 47) continue;
       const relative = raw.toString("utf8");
@@ -102,7 +105,7 @@ export function buildSnapshot(repoRoot: string, options: SnapshotOptions): Snaps
         excluded.set(relative, "too_large");
       }
     }
-    git(top, write, [...filterFlags, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], nulJoin([...pathspecs, ...skipped]));
+    if (!options.committed) git(top, write, [...filterFlags, "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], nulJoin([...pathspecs, ...skipped]));
     // Every path whose content or mode differs from the last commit, before anything is left out.
     const rawChanges = parseRawDiff(git(top, env, [...filterFlags, "diff-index", "--cached", "--raw", "--no-renames", "-z", "HEAD", "--"]));
     const differing = new Set(rawChanges.map((entry) => entry.path));

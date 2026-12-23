@@ -307,6 +307,22 @@ CREATE TABLE IF NOT EXISTS question_waits (
   PRIMARY KEY (epoch_id, limit_id)
 );
 CREATE TABLE IF NOT EXISTS gaps (reason TEXT PRIMARY KEY, n INTEGER NOT NULL);
+-- Sessions whose files (src/hot.ts) are not written yet for what these rows say now. The change itself notes them, in its
+-- own transaction, and writing the files clears them, so a stop or a resume whose process ended in between (a crash, a
+-- kill, a power cut) is not lost: the next pass writes them (renderDue).
+CREATE TABLE IF NOT EXISTS render_due (local_id TEXT PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS latches_added AFTER INSERT ON latches BEGIN INSERT OR IGNORE INTO render_due VALUES (NEW.local_id); END;
+CREATE TRIGGER IF NOT EXISTS latches_changed AFTER UPDATE ON latches BEGIN INSERT OR IGNORE INTO render_due VALUES (NEW.local_id); END;
+CREATE TRIGGER IF NOT EXISTS latches_gone AFTER DELETE ON latches BEGIN INSERT OR IGNORE INTO render_due VALUES (OLD.local_id); END;
+CREATE TRIGGER IF NOT EXISTS holds_added AFTER INSERT ON holds BEGIN INSERT OR IGNORE INTO render_due VALUES (NEW.local_id); END;
+CREATE TRIGGER IF NOT EXISTS holds_changed AFTER UPDATE ON holds BEGIN INSERT OR IGNORE INTO render_due VALUES (NEW.local_id); END;
+CREATE TRIGGER IF NOT EXISTS holds_gone AFTER DELETE ON holds BEGIN INSERT OR IGNORE INTO render_due VALUES (OLD.local_id); END;
+CREATE TRIGGER IF NOT EXISTS shares_added AFTER INSERT ON shares BEGIN INSERT OR IGNORE INTO render_due VALUES (NEW.local_id); END;
+CREATE TRIGGER IF NOT EXISTS shares_changed AFTER UPDATE OF state, goal_id, goal_json, binding_epoch, binding_goal ON shares BEGIN INSERT OR IGNORE INTO render_due VALUES (NEW.local_id); END;
+CREATE TRIGGER IF NOT EXISTS shares_gone AFTER DELETE ON shares BEGIN INSERT OR IGNORE INTO render_due VALUES (OLD.local_id); END;
+CREATE TRIGGER IF NOT EXISTS bindings_added AFTER INSERT ON pending_bindings BEGIN INSERT OR IGNORE INTO render_due VALUES (NEW.local_id); END;
+CREATE TRIGGER IF NOT EXISTS bindings_changed AFTER UPDATE ON pending_bindings BEGIN INSERT OR IGNORE INTO render_due VALUES (NEW.local_id); END;
+CREATE TRIGGER IF NOT EXISTS bindings_gone AFTER DELETE ON pending_bindings BEGIN INSERT OR IGNORE INTO render_due VALUES (OLD.local_id); END;
 `;
 
 export type Db = DatabaseSync;
@@ -367,6 +383,8 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ["analysis_copies", "server", "TEXT"],
   // The goal's limits when the epoch opened: only one unchanged since may be asked about (src/questions.ts).
   ["epochs", "limits", "TEXT"],
+  // The speed a request ran at when not the standard one, for a price it gets later. Not in `source`, which goes up.
+  ["requests", "speed", "TEXT"],
 ];
 
 function addColumns(db: Db): void {

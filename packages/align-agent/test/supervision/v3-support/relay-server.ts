@@ -8,7 +8,7 @@
 // scripts/test-v3-live-relay.mjs tests the real routes.
 import { createHash, randomBytes } from "node:crypto";
 import {
-  approvalKeyId, checkPersonDecision, orderedActions, personLabel, personRuleStatement, personSubject, relayItem, sha256Hex, workspaceLabel,
+  approvalKeyId, checkPersonDecision, inviteeLabel, inviteePerson, orderedActions, personLabel, personRuleStatement, personSubject, relayItem, sha256Hex, workspaceLabel,
 } from "../../../../../lib/v2/v3-approval.mts";
 import type { RelayWire } from "../../../src/supervision/v3/relay-client.ts";
 
@@ -37,6 +37,11 @@ class Refuse extends Error {
 }
 const notFound = (): Refuse => new Refuse(404, "not_found", "Not found");
 const OPEN: readonly State[] = ["pending_consent", "accepted", "deliverable"];
+/** A link from `align ask`. It is gone once it is withdrawn, declined or removed, and keeps its row once accepted. */
+interface Link {
+  id: string; ws: string; sender: string; sender_device: string; email: string; correlation: string; action: Action; summary: string;
+  digest: string; bytes: number; created_at: number; expires_at: number; accepted: boolean;
+}
 const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
 const HOUR = 3_600_000;
 
@@ -68,6 +73,9 @@ export class FakeRelayServer {
   readonly accounts = new Map<string, Account>();
   readonly rules: Rule[] = [];
   readonly handoffs: Handoff[] = [];
+  readonly links: Link[] = [];
+  /** False: this server is an older one, which makes links and has no way to list them or take one back. */
+  linksEnd = true;
   readonly usedDecisions = new Set<string>();
   /** One-time decisions signed on a device, by request: who signed and with which key. A replaced key ends them. */
   readonly #onceBy = new Map<string, { user: string; key_id: string }[]>();
@@ -148,6 +156,10 @@ export class FakeRelayServer {
         this.#revokeRule(rule);
       },
       accept: (ws: string, id: string) => this.#decide({ via: "browser", user }, ws, id, "accept"),
+      /** The invited person answers a link on its page. */
+      answerLink: (id: string, decision: "accept" | "decline"): void => { this.#answerLink(user, id, decision); },
+      /** The sender takes a link back on the inbox page, or an owner removes it on the People page. */
+      endLink: (id: string): void => { this.#dropLink(this.#link(l => l.id === id)); },
       setAccount: (ws: string, change: { opted_in?: boolean; held?: boolean }) => this.#setAccount(user, ws, change),
       /** How the server names a person and a workspace in a statement, from its own records. */
       label: (person: string): string => this.#labels(this.#anyWorkspace(user), person).person,
@@ -205,6 +217,23 @@ export class FakeRelayServer {
       if (method === "POST" && item && !item[2]) return ok(this.#decide(by, ws(), item[1], b.decision as string));
       if (method === "POST" && item && item[2] === "/upload") return ok(this.#upload(device.user, deviceId, ws(), item[1], b));
       if (method === "POST" && item && item[2] === "/claim") return ok(this.#claim(device.user, ws(), item[1]));
+      if (at === "/handoff-invites") {
+        if (method === "POST") return { status: 201, json: this.#makeLink(device.user, deviceId, ws(), b) };
+        if (!this.linksEnd) return { status: 405, json: null };
+        const w = ws();
+        const mine = (l: Link): boolean => l.ws === w && l.sender === device.user;
+        if (method === "GET") {
+          return ok({ links: this.links.filter(l => mine(l) && !l.accepted && l.expires_at > this.now()).map(l => ({ id: l.id, email: l.email })) });
+        }
+        if (method === "DELETE") {
+          const link = this.#link(l => mine(l) && l.id === b.id);
+          if (!link.accepted) this.#dropLink(link);
+          else if (!this.#close(this.handoffs.find(h => h.ws === w && h.correlation === link.correlation)!, "withdrawn")) {
+            throw new Refuse(409, "relay_conflict", "This request is no longer waiting for that.");
+          }
+          return ok({ id: link.id, state: "withdrawn" });
+        }
+      }
       if (method === "GET" && at === "/poll") return ok(this.#poll(device.user, deviceId, Number(url.searchParams.get("cursor") ?? "0")));
       throw notFound();
     } catch (error) {
@@ -301,7 +330,7 @@ export class FakeRelayServer {
     return {
       id: h.id, workspace_id: h.ws, role: sender ? "sender" : "recipient", state, held: h.held,
       held_by_you: sender ? h.held_sender : h.held_recipient, held_by_other: sender ? h.held_recipient : h.held_sender,
-      person: { id: peer.id, label: personLabel(peer) }, action: h.action, summary: h.summary, digest: h.digest, bytes: h.bytes,
+      person: { id: peer.id, label: personLabel(peer), email: peer.email }, action: h.action, summary: h.summary, digest: h.digest, bytes: h.bytes,
       reply_to: h.reply_to, created_at: h.created_at, expires_at: h.expires_at, seq: h.seq,
       ...(sender ? { correlation_id: h.correlation } : { draft_branch: h.draft_branch }),
       ...(g && !g.consumed && !g.voided && !h.held ? { grant_id: g.id } : {}),
@@ -449,6 +478,46 @@ export class FakeRelayServer {
     if (onceKey !== null) this.#noteOnce(h.id, sender, onceKey);
     if (theirs.held) { h.held = true; h.held_recipient = true; } else this.#acceptUnderRule(h);
     return this.#view(h, sender);
+  }
+  #link(wanted: (l: Link) => boolean): Link {
+    const link = this.links.find(wanted);
+    if (!link) throw notFound();
+    return link;
+  }
+  #dropLink(link: Link): void { this.links.splice(this.links.indexOf(link), 1); }
+  #makeLink(sender: string, deviceId: string, ws: string, b: Record<string, unknown>) {
+    const action = b.action as Action, email = String(b.recipient_email), correlation = String(b.correlation_id);
+    const shown = personRuleStatement({ person: inviteeLabel(email), workspace: workspaceLabel(this.workspaces.get(ws)!), direction: "send",
+      actions: [action], draftBranch: false });
+    this.#consumeSigned(deviceId, b.signed, [shown], personSubject(ws, inviteePerson(email), "send"),
+      this.#itemOf("send", correlation, { action, digest: String(b.payload_digest), bytes: Number(b.payload_bytes) }), "once");
+    const link: Link = { id: `hi_${randomBytes(8).toString("hex")}`, ws, sender, sender_device: deviceId, email, correlation, action,
+      summary: String(b.summary), digest: String(b.payload_digest), bytes: Number(b.payload_bytes), created_at: this.now(),
+      expires_at: Number(b.expires_at), accepted: false };
+    this.links.push(link);
+    const token = randomBytes(32).toString("base64url");
+    return { id: link.id, invite_id: `inv_${link.id}`, workspace_id: ws, correlation_id: correlation, action, summary: link.summary,
+      payload_digest: link.digest, payload_bytes: link.bytes, expires_at: link.expires_at, created_at: link.created_at, token, path: `/app/h/${token}` };
+  }
+  /** An answer turns the link into a request: accepted, or already denied, which is how the sender hears of a decline. */
+  #answerLink(user: string, id: string, decision: "accept" | "decline"): void {
+    const link = this.#link(l => l.id === id);
+    if (link.accepted) throw new Refuse(409, "invite_used", "This handoff invite has already been used.");
+    if (link.expires_at <= this.now()) throw new Refuse(409, "invite_expired", "This handoff invite has expired.");
+    if (this.users.get(user)!.email !== link.email) throw new Refuse(403, "email_mismatch", "This handoff invite is for a different email address.");
+    const h: Handoff = {
+      id: `ho_${randomBytes(8).toString("hex")}`, ws: link.ws, sender: link.sender, recipient: user, sender_device: link.sender_device,
+      correlation: link.correlation, action: link.action, summary: decision === "decline" ? "" : link.summary, digest: link.digest, bytes: link.bytes, reply_to: null,
+      state: "pending_consent", held: false, held_sender: false, held_recipient: false, sender_authority: "once", sender_rule: null,
+      recipient_authority: null, recipient_rule: null, draft_branch: false, payload: null, seq: this.#next(), created_at: this.now(),
+      expires_at: link.expires_at, grant: null,
+    };
+    this.handoffs.push(h);
+    if (decision === "decline") { this.#dropLink(link); this.#close(h, "denied"); return; }
+    link.accepted = true;
+    this.workspaces.get(link.ws)!.members.add(user);
+    this.#account(link.ws, user).opted_in = true;
+    this.#issueGrant(h, "browser", null);
   }
   #decide(by: { via: "browser"; user: string } | { via: "device"; user: string; device: string; signed: unknown }, ws: string, id: string, decision: string) {
     if (by.via === "browser" && !this.workspaces.get(ws)?.members.has(by.user)) throw notFound();

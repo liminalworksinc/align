@@ -319,6 +319,8 @@ describe("E2E cycle 3: times on the server's clock", () => {
     fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
     fs.writeFileSync(path.join(dir, ".git", "config"), '[remote "origin"]\n\turl = https://github.example.edu/lab/c3.git\n');
   };
+  /** An edit and the app's word that it ran, as the hooks write them. */
+  const ranEdit = (t: TestEnv, lid: string, at: string, p: string) => record(t.home, lid, [{ t: "edit", at, p, u: "call-1" }, { t: "ran", at, u: "call-1" }]);
 
   test("C3-4: with a clock 10 minutes ahead that Align doesn't know about yet, activity and steering lines are refused once as clock_skew, the offset is learned, and they go up on the server's clock (none lost)", async () => {
     const { fake, t, cwd, lid } = await sharedWorld();
@@ -329,7 +331,7 @@ describe("E2E cycle 3: times on the server's clock", () => {
     saveCredentials(t.home, c);
     fake.noDate = true; // only a refusal says the server's time
     const local = new Date(Date.now() + 10 * 60_000).toISOString();
-    record(t.home, lid, [{ t: "edit", at: local, p: path.join(cwd, "fast.txt") }]);
+    ranEdit(t, lid, local, path.join(cwd, "fast.txt"));
     touch(path.join(cwd, "fast.txt"), new Date(Date.parse(local) + 100)); // written on that (fast) clock
     queueSteering(t.home, { local_id: lid, workspace_id: "ws_acme", goal_id: "g_ship", suggested_goal_id: "g_perf", share: 58, target: 10, at: local });
     const r = await runCli(t, ["sync"], skew);
@@ -349,7 +351,7 @@ describe("E2E cycle 3: times on the server's clock", () => {
     gitRepo(cwd);
     fake.sessions.delete(skey); // the server no longer has the share
     queueSteering(t.home, { local_id: lid, workspace_id: "ws_acme", goal_id: "g_ship", suggested_goal_id: "g_perf", share: 58, target: 10, at: nowIso() });
-    record(t.home, lid, [{ t: "edit", at: nowIso(), p: path.join(cwd, "a.txt") }]);
+    ranEdit(t, lid, nowIso(), path.join(cwd, "a.txt"));
     touch(path.join(cwd, "a.txt"));
     await runCli(t, ["sync"]);
     const log = fs.readFileSync(path.join(layout.logs(t.home), "align.log"), "utf8");
@@ -450,10 +452,11 @@ describe("E2E cycle 3: a refused edit", () => {
     const { fake, t, SID, cwd } = await sharedWorld();
     fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
     fs.writeFileSync(path.join(cwd, ".git", "config"), '[remote "origin"]\n\turl = https://github.example.edu/lab/c3.git\n');
-    // Session A: one shell write the user refuses (the file never appears), one edit that runs.
+    // Session A: one shell write the user refuses (the file never appears), one edit that runs before the turn ends.
     runHook(t, "claude", "PreToolUse", { session_id: SID, cwd, tool_name: "Bash", tool_input: { command: "echo skew-one > s1.txt" } });
     runHook(t, "claude", "PreToolUse", { session_id: SID, cwd, tool_name: "Write", tool_input: { file_path: path.join(cwd, "ran.txt") } });
     touch(path.join(cwd, "ran.txt"));
+    runHook(t, "claude", "Stop", { session_id: SID, cwd });
     // A sibling toward the same goal starts in the folder.
     const SID2 = "c3c3c3c3-9999-2222-3333-444444444444";
     runHook(t, "claude", "SessionStart", { session_id: SID2, source: "startup", cwd });
@@ -529,6 +532,53 @@ describe("E2E cycle 2: sign-out, sharing and workspaces", () => {
     assert.equal(r.code, 0, r.stderr);
     assert.match(r.stdout, /Signed in as Sean/);
     assert.equal(fake.devices.size, 1);
+  });
+
+  const LOST = ["nothing", "half", "502"] as const;
+
+  test("the answer to an approved code is lost twice (no answer, half of it, a proxy's 502): `align login` asks again and is signed in, with one device", async () => {
+    for (const lostAs of LOST) {
+      const fake = new FakeServer();
+      await fake.start();
+      cleanups.push(() => fake.stop());
+      Object.assign(fake, { loseSignIns: 2, lostAs });
+      const t = makeEnv({ ALIGN_SERVER: fake.url, ...FAST });
+      cleanups.push(() => t.cleanup());
+      const r = await runCli(t, ["login", "--name", "Test Mac"]);
+      assert.equal(r.code, 0, `${lostAs}: ${r.stderr}`);
+      assert.match(r.stdout, /Signed in as Sean/);
+      assert.deepEqual([...fake.devices.values()].map((d) => [d.name, d.revoked]), [["Test Mac", false]], lostAs);
+      assert.equal((await runCli(t, ["sync"])).code, 0, "with the sign-in it was given last");
+    }
+  });
+
+  test("a server that answers a code once (up to 0.5.0): `align login` says the answer was lost, not that the code expired, and the next one names the device left behind", async () => {
+    for (const lostAs of LOST) {
+      const fake = new FakeServer();
+      await fake.start();
+      cleanups.push(() => fake.stop());
+      Object.assign(fake, { answersCodesOnce: true, loseSignIns: 1, lostAs });
+      const t = makeEnv({ ALIGN_SERVER: fake.url, ...FAST });
+      cleanups.push(() => t.cleanup());
+      const lost = await runCli(t, ["login", "--name", "Test Mac"]);
+      assert.equal(lost.code, 1);
+      assert.match(lost.stderr, /align: the connection dropped while the server was answering, so the approval did not reach this computer; run `align login --server http:\/\/127\.0\.0\.1:\d+` again/, lostAs);
+      assert.doesNotMatch(lost.stderr, /expired/);
+      const next = await runCli(t, ["login", "--name", "Test Mac"]);
+      assert.equal(next.code, 0, next.stderr);
+      assert.match(next.stdout, /Your account has 1 other paired device: Test Mac \(dv_/);
+    }
+  });
+
+  test("a code whose time is over expired, also when an answer was lost before", async () => {
+    // The first poll is approved and its answer lost; the second comes after the code's two seconds.
+    const fake = new FakeServer({ approveAfterPolls: 1, slowDownFirst: false });
+    await fake.start();
+    cleanups.push(() => fake.stop());
+    Object.assign(fake, { answersCodesOnce: true, loseSignIns: 1, codeTtl: 2 });
+    const t = makeEnv({ ALIGN_SERVER: fake.url, ALIGN_DEVICE_POLL_SCALE_MS: "1200" });
+    cleanups.push(() => t.cleanup());
+    assert.match((await runCli(t, ["login", "--name", "Test Mac"])).stderr, /align: the code expired; run `align login --server http:\/\/127\.0\.0\.1:\d+` again/);
   });
 
   test("N8 + N9 + asks: after logout and login, `::align share confirm` shares toward the goal the session had; status names the person as the server says now", async () => {

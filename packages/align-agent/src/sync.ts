@@ -34,8 +34,8 @@ import {
 } from "./api.ts";
 import { LEGACY_OUTBOX_SQL, bumpGap, nowIso, tx } from "./db.ts";
 import { endEpochs, ensureSession, epochFor, getSession, recordRootTurn } from "./ledger.ts";
-import { addNotice, addShareNotice, catchUpOtherBuilds, getShare, renderHot, snapshot, stopOutlivesShare } from "./hot.ts";
-import { clean, otherWorkspaceWords, outOfReachWords, requestShortId } from "./shared/envelope.ts";
+import { addNotice, addShareNotice, catchUpOtherBuilds, getShare, renderDue, renderHot, snapshot, stopOutlivesShare } from "./hot.ts";
+import { clean, otherWorkspaceWords, outOfReachWords, requestShortId, whoCanShareOn } from "./shared/envelope.ts";
 import { refreshSessionBudgets } from "./budgets.ts";
 import { collectStamps, uploadStamps } from "./stamps.ts";
 import { applyShare, bind, endedUnread, endShareRemoved, endShareSignedOutByServer, endShareStoppedByPerson, endSharesIfSignedOut, enqueue, forgetShare, markStopped, notePriorShare, planShare, SHARE_UNREAD_WORDS, sharedBefore, stopSharing, stoppedByPerson } from "./share.ts";
@@ -50,7 +50,7 @@ import { computeUnsharedDigest, uploadSteering } from "./allocation.ts";
 import { layout, listSpool, localId } from "./shared/layout.ts";
 import { readJson, writeJsonAtomic } from "./shared/fsx.ts";
 import { STOP_HOLDS_NO_SHARE, type ShareFacts } from "./shared/ended.ts";
-import type { GoalSnapshot, SpoolRecord } from "./shared/types.ts";
+import type { GoalSnapshot, InjectedState, SpoolRecord } from "./shared/types.ts";
 
 // ---------- spool ----------
 export function ingestSpool(ctx: Ctx): number {
@@ -173,9 +173,12 @@ function applySpool(ctx: Ctx, r: SpoolRecord): string | null {
     case "epoch_open": {
       const lid = r.local_id;
       recordRootTurn(ctx.db, r.harness, r.native_id, r.root_turn || `ts:${r.starts_at}`, r.starts_at, null, true);
-      const share = getShare(ctx, lid);
-      if (!share || share.state === "stopped" || share.state === "error") return lid;
-      const pending = ctx.db.prepare("SELECT * FROM pending_bindings WHERE local_id=?").get(lid) as { id: string; goal_json: string | null } | undefined;
+      const live = () => {
+        const s = getShare(ctx, lid);
+        return s && s.state !== "stopped" && s.state !== "error" ? s : null;
+      };
+      const before = live();
+      if (!before) return lid;
       // Opened with a binding the server cancelled meanwhile (LIM-2441): the server would refuse the epoch, so the session
       // pauses, as for any loss of its binding, rather than switching, until its person picks a goal. An unread notice that
       // it would keep its goal is no longer true.
@@ -184,13 +187,17 @@ function applySpool(ctx: Ctx, r: SpoolRecord): string | null {
         ctx.db.prepare("UPDATE shares SET state='suspended', suspended_at=? WHERE local_id=? AND state IN ('shared','pending','suspended')").run(nowIso(), lid);
         ctx.db.prepare("DELETE FROM notices WHERE id=?").run(`${lid}/susp_${cancelled.directive_id}`);
         kvSet(ctx.db, `epoch_cancelled:${lid}`, r.epoch_id);
-        addNotice(ctx, lid, `susp_cancelled_${r.pending_id}`, pauseNotice(ctx, share.workspace_id, r.goal_id, cancelled.cause));
+        addNotice(ctx, lid, `susp_cancelled_${r.pending_id}`, pauseNotice(ctx, before.workspace_id, r.goal_id, cancelled.cause));
         renderHot(ctx, lid);
         return lid;
       }
       tx(ctx.db, () => {
         const exists = ctx.db.prepare("SELECT 1 FROM epochs WHERE epoch_id=?").get(r.epoch_id);
-        if (exists) return;
+        // Read here, under the write lock: a newer version of the goal that another process just stored must not be
+        // written over with the one before it.
+        const share = live();
+        if (exists || !share) return;
+        const pending = ctx.db.prepare("SELECT * FROM pending_bindings WHERE local_id=?").get(lid) as { id: string; goal_json: string | null } | undefined;
         ctx.db
           .prepare("INSERT INTO epochs(epoch_id, local_id, workspace_id, goal_id, starts_at, root_turn, cause, origin, created_at) VALUES(?,?,?,?,?,?,?,?,?)")
           .run(r.epoch_id, lid, share.workspace_id, r.goal_id, r.starts_at, r.root_turn, r.cause, r.origin ?? null, nowIso());
@@ -251,7 +258,7 @@ function applyCommand(ctx: Ctx, r: Extract<SpoolRecord, { type: "command" }>): s
       const share = getShare(ctx, lid);
       if (!share) throw new Error("this session is not shared");
       const goal = r.arg ? resolveGoal(loadFeed(ctx.home, share.workspace_id), r.arg) : null;
-      if (goal && !goal.bindable) throw new Error(`goal "${goal.title}" needs an approved alignment before it can be bound`);
+      if (goal && !goal.bindable) throw new Error(`you can't share sessions on "${goal.title}": ${whoCanShareOn(goal, loadMe(ctx.home), share.workspace_id)}`);
       // The hook already applied this binding at a prompt (same id): don't queue it a second time, and drop a pending
       // binding recorded before this command, which the developer replaced (N1).
       if (!r.pending_id || kvGet(ctx.db, `binding_consumed:${lid}`) !== r.pending_id) bind(ctx, lid, goal, r.origin ?? null, r.pending_id);
@@ -289,7 +296,7 @@ function applyCommand(ctx: Ctx, r: Extract<SpoolRecord, { type: "command" }>): s
       }
       if (!ws) throw new Error(r.workspace ? `${r.rule_dir ? "the folder rule's" : "that"} workspace is no longer available on this device` : "no default workspace; run `align share --latest --workspace <name>` in a terminal");
       const goal = r.arg ? resolveGoal(loadFeed(ctx.home, ws.id), r.arg) : null;
-      if (goal && !goal.bindable) throw new Error(`goal "${goal.title}" needs an approved alignment before it can be bound`);
+      if (goal && !goal.bindable) throw new Error(`you can't share sessions on "${goal.title}": ${whoCanShareOn(goal, loadMe(ctx.home), ws.id)}`);
       // A folder rule never shares again a session its person stopped sharing (or whose history was deleted): only an
       // explicit share does (C6-1).
       if (r.rule_dir && stoppedByPerson(ctx, lid)) {
@@ -416,6 +423,15 @@ async function wireBody(ctx: Ctx, item: OutboxRow, p: any, field: "started_at" |
   return p.wire;
 }
 
+/** The version of this goal that is in the session's context as its period is sent, by the hooks' own record: null when
+ *  its agent was given none (shared from a terminal, or a past session). Without it the server would count the goal's
+ *  newest version as told. */
+function versionTold(ctx: Ctx, lid: string, goalId: string | null): { in_context?: number | null } {
+  if (!goalId) return {};
+  const inj = readJson<Partial<InjectedState>>(layout.injected(ctx.home, lid));
+  return { in_context: inj?.goal_id === goalId ? (inj.goal_version ?? null) : null };
+}
+
 /**
  * The server refused a time as `clock_skew` (this computer's clock runs ahead and Align did not know yet when it put
  * the time on the server's clock): save the offset to its `server_time` (the answer's Date header may already have).
@@ -449,6 +465,13 @@ function shareFacts(ctx: Ctx, lid: string, e: ShareFacts["e"]): ShareFacts {
 function shareErr(ctx: Ctx, lid: string, id: string, text: string): void {
   const s = getShare(ctx, lid);
   addShareNotice(ctx, lid, id, { e: "share_err", ws: s?.workspace_name ?? "", goal: null, text });
+}
+
+/** The server refused to count a session toward a goal that is not this person's or their team's: why, and who can change it. */
+function refusedGoal(ctx: Ctx, lid: string, goalId: string | null): string {
+  const ws = getShare(ctx, lid)?.workspace_id;
+  const goal = ws ? loadFeed(ctx.home, ws)?.goals.find((g) => g.id === goalId) : undefined;
+  return goal ? `you can't share sessions on "${clean(goal.title, 100)}": ${whoCanShareOn(goal, loadMe(ctx.home), ws!)}` : "you can't share sessions on that goal: only its owner and its team can.";
 }
 
 /** Why the server refused a session's share, and what to do, for its notice (N5). */
@@ -524,8 +547,9 @@ async function perform(ctx: Ctx, item: OutboxRow): Promise<void> {
       throw new HttpError(r.status, r.json?.error ?? null, r.json);
     }
     case "post_epoch": {
-      let r = await api(ctx, "POST", `${base}/epochs`, { body: await wireBody(ctx, item, p, "starts_at") });
-      if (await learnClock(ctx, r, p)) r = await api(ctx, "POST", `${base}/epochs`, { body: await wireBody(ctx, item, p, "starts_at", true) });
+      const post = async (again: boolean) => api(ctx, "POST", `${base}/epochs`, { body: { ...(await wireBody(ctx, item, p, "starts_at", again)), ...versionTold(ctx, lid, p.body.goal_id) } });
+      let r = await post(false);
+      if (await learnClock(ctx, r, p)) r = await post(true);
       if (r.status === 200) {
         const origin = r.json?.origin ?? null;
         ctx.db.prepare("UPDATE epochs SET synced=1, goal_version_at_start=?, wire_offset=?, origin=? WHERE epoch_id=?")
@@ -540,7 +564,7 @@ async function perform(ctx: Ctx, item: OutboxRow): Promise<void> {
           lid,
           `epoch_err_${p.body.epoch_id}`,
           r.json?.error === "alignment_required"
-            ? "Align: that goal needs an approved alignment before this session can count toward it. Usage for this period stays private."
+            ? `Align: ${refusedGoal(ctx, lid, p.body.goal_id)} Usage for this period stays private.`
             : r.json?.error === "read_only"
               ? "Align: you are a viewer in this workspace, so this session's usage stays private from this turn on. Once you are a member again, type `::align bind <goal>` here to count it again."
               : r.json?.error === "clock_skew"
@@ -921,6 +945,8 @@ export async function syncOnce(ctx: Ctx, opts: { tailBudgetMs: number; refreshFe
     if (!stillBound(ctx)) throw new DeviceChanged("pairing changed during the pass");
   };
   try {
+    // First what an earlier pass saved and did not get to write out: a stop in it has to hold from now.
+    renderDue(ctx);
     // A device this machine signed out of while the server was unreachable is revoked before anything else.
     res.revoked = await revokePending(ctx).catch(() => ({ revoked: [], already: [], pending: [] }));
     pruneContextCost(ctx.home);

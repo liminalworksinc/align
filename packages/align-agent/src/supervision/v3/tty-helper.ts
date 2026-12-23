@@ -14,6 +14,7 @@ import path from "node:path";
 import tty from "node:tty";
 import { agentMayRead } from "../../hooks/siblings.ts";
 import { canonicalJson } from "./canonical.ts";
+import { SENT_TEXT, contentNonce, unseenNote } from "./statement.ts";
 import type {
   Challenge, DecisionChoice, EnrollOutcome, HelperOutcome, HelperPort, SignedDecision, WindowTiming,
 } from "./types.ts";
@@ -41,6 +42,8 @@ const DECISION_CHOICES: readonly DecisionChoice[] = ["always", "once"];
 
 export interface TtySession {
   readonly isTTY: boolean;
+  /** How wide the terminal is, when it says so. */
+  readonly columns?: number;
   write(text: string): void;
   readLine(options?: { readonly hidden?: boolean; readonly signal?: AbortSignal }): Promise<string | null>;
   close(): void;
@@ -344,6 +347,7 @@ export function openDevTty(): TtySession | null {
 
   return {
     isTTY: true,
+    columns: writeStream.columns,
     write(text: string): void {
       if (!closed) writeStream.write(text, "utf8");
     },
@@ -414,14 +418,18 @@ export function openDevTty(): TtySession | null {
 
 // ---- Statement sanitization, formatting and signing ------------------------------------------------------------
 
-function sanitizeDetail(text: string): string {
+/** Text that may hold anything, made safe to print in a terminal. Its words and line breaks stay. */
+export function sanitizeDetail(text: string): string {
   return text.toWellFormed().replace(/\r\n?/g, "\n").replace(UNSAFE_IN_DETAIL, "");
 }
 
 function challengeValid(challenge: Challenge): boolean {
   return typeof challenge === "object" && challenge !== null && challenge.v === 1 &&
     typeof challenge.id === "string" && challenge.id.length > 0 &&
-    typeof challenge.nonce === "string" && challenge.nonce.length > 0 &&
+    // The exact content may have reached this terminal through a file. The nonce that is signed says which content the
+    // service issued, so other content is never shown or signed.
+    typeof challenge.salt === "string" && (challenge.detail === undefined || typeof challenge.detail === "string") &&
+    challenge.nonce === contentNonce(challenge.salt, challenge.detail) &&
     Number.isSafeInteger(challenge.issuedAt) && Number.isSafeInteger(challenge.expiresAt) &&
     Number.isSafeInteger(challenge.policyRev) && challenge.policyRev >= 0 &&
     typeof challenge.statement === "string" && challenge.statement.length > 0 &&
@@ -431,7 +439,43 @@ function challengeValid(challenge: Challenge): boolean {
     challenge.choices.every(c => DECISION_CHOICES.includes(c));
 }
 
-function renderPromptBox(challenge: Challenge, code: string): string {
+/** Content up to this long is printed with the question. Longer content would push the question's words off the screen. */
+const SHOWN_LINES = 40;
+const SHOWN_CHARS = 3_000;
+
+/** How many columns a text takes, at least as many as any terminal gives it. */
+const cells = (text: string): number => [...text].reduce((sum, ch) => sum + (ch === "\t" ? 8 : ch.codePointAt(0)! < 0x1100 ? 1 : 2), 0);
+
+/**
+ * Text that may hold anything, in rows that each start with a mark, so that nothing in it can pass for a line of the
+ * approval. A long line is broken here, between words where it can be: the terminal would go on in a row without the mark.
+ */
+function marked(text: string, columns: number): string {
+  const room = Math.max(20, columns - 3);
+  const rows: string[] = [];
+  for (const line of sanitizeDetail(text).split("\n")) {
+    let row = "", width = 0;
+    for (const ch of line) {
+      while (width + cells(ch) > room) {
+        const end = /^.*\S /su.exec(row)?.[0].length ?? row.length;
+        rows.push(row.slice(0, end));
+        row = row.slice(end);
+        width = cells(row);
+      }
+      row += ch;
+      width += cells(ch);
+    }
+    rows.push(row);
+  }
+  return rows.map(row => `| ${row}`).join("\n");
+}
+
+function exactContent(detail: string, columns: number): string {
+  const unseen = unseenNote(detail);
+  return `--- Exact content ---\n${marked(detail, columns)}\n--- End exact content ---${unseen ? `\n${unseen}` : ""}`;
+}
+
+function renderPromptBox(challenge: Challenge, code: string, columns: number): string {
   const choicesText = challenge.choices.join(" | ");
   const exampleChoice = challenge.choices.includes("once") ? "once" : challenge.choices[0];
   const lines = [
@@ -444,7 +488,13 @@ function renderPromptBox(challenge: Challenge, code: string): string {
     "----------------------------------------------------------------",
   ];
   if (challenge.detail !== undefined) {
-    lines.push("Type 'v' to view exact content.");
+    const { detail } = challenge, long = detail.split("\n").length, unseen = unseenNote(detail);
+    if (long <= SHOWN_LINES && detail.length <= SHOWN_CHARS) lines.push(exactContent(detail, columns));
+    else {
+      // What a request to a person is, how large, and which files are in it is on the screen before anything is typed.
+      if (challenge.kind === "person_rule") lines.push(marked(detail.split(SENT_TEXT, 1)[0], columns));
+      lines.push(`Type 'v' to view exact content (${long} lines).${unseen ? ` ${unseen}` : ""}`);
+    }
   }
   lines.push(`Choices: ${choicesText} | cancel`);
   lines.push(`Confirmation code: ${code}`);
@@ -487,8 +537,6 @@ export function signSoftwareDecision(
     challenge_id: challenge.id,
     nonce: challenge.nonce,
     statement_sha256: challenge.statementSha256,
-    // The exact content may have reached this terminal through a file. The service compares it with what it issued.
-    ...(challenge.detail === undefined ? {} : { detail_sha256: sha256Hex(challenge.detail) }),
     decision,
     device_id: deviceId,
     policy_rev: challenge.policyRev,
@@ -525,7 +573,8 @@ export function ttySoftwareHelper(options: TtySoftwareHelperOptions): HelperPort
     challenge: Challenge,
     mode: "enroll" | "decide",
   ): Promise<{ readonly status: "approved"; readonly choice: DecisionChoice; readonly session: TtySession; readonly signal: AbortSignal; readonly window: WindowTiming } |
-    { readonly status: "cancelled" | "timeout" | "unavailable"; readonly window?: WindowTiming }> {
+    { readonly status: "cancelled" | "timeout" | "unavailable"; readonly window?: WindowTiming; readonly reason?: "no_terminal" }> {
+    const noTerminal = { status: "unavailable", reason: "no_terminal" } as const;
     if (!challengeValid(challenge)) return { status: "unavailable" };
     if (mode === "enroll" && (challenge.kind !== "enroll" || challenge.choices.length !== 1 || challenge.choices[0] !== "always")) {
       return { status: "unavailable" };
@@ -534,13 +583,13 @@ export function ttySoftwareHelper(options: TtySoftwareHelperOptions): HelperPort
     if (remaining <= 0) return { status: "timeout" };
 
     // Refuse agent-controlled shells before even prompting.
-    if (agentMayRead(true, env)) return { status: "unavailable" };
+    if (agentMayRead(true, env)) return noTerminal;
 
     const session = openTty();
-    if (!session) return { status: "unavailable" };
+    if (!session) return noTerminal;
     if (agentMayRead(session.isTTY, env)) {
       session.close();
-      return { status: "unavailable" };
+      return noTerminal;
     }
 
     const shownAt = now();
@@ -553,11 +602,11 @@ export function ttySoftwareHelper(options: TtySoftwareHelperOptions): HelperPort
     }, Math.min(remaining, MAX_WINDOW_MS));
     timer.unref?.();
 
-    const code = generateCode();
+    const code = generateCode(), columns = session.columns || 80;
     let invalidAttempts = 0;
 
     try {
-      session.write(renderPromptBox(challenge, code));
+      session.write(renderPromptBox(challenge, code, columns));
       while (!timedOut) {
         if (challenge.expiresAt - now() <= 0) {
           timedOut = true;
@@ -572,7 +621,7 @@ export function ttySoftwareHelper(options: TtySoftwareHelperOptions): HelperPort
         const parsed = parseConfirmationInput(line, challenge.choices, code);
         if (parsed.action === "view") {
           if (challenge.detail !== undefined) {
-            session.write(`\n--- Exact content ---\n${sanitizeDetail(challenge.detail)}\n--- End exact content ---\n> `);
+            session.write(`\n${exactContent(challenge.detail, columns)}\n> `);
           } else {
             session.write("No additional content for this challenge.\n> ");
           }
@@ -673,7 +722,7 @@ export function ttySoftwareHelper(options: TtySoftwareHelperOptions): HelperPort
           const delegated = await options.onHeadless(challenge, "decide");
           if (delegated && delegated.status !== "enrolled") return delegated;
         }
-        return { status: prompt.status, ...(prompt.window ? { window: prompt.window } : {}) };
+        return { status: prompt.status, ...(prompt.window ? { window: prompt.window } : {}), ...(prompt.reason ? { reason: prompt.reason } : {}) };
       }
       const { choice, session, signal, window } = prompt;
       try {

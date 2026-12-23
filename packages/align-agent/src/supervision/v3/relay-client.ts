@@ -79,12 +79,14 @@ export class RelayPausedError extends Error {
   }
 }
 
-/** Stop/hold calls that remain allowed while Align is paused so the server learns of the pause or stop. */
+/** Stop/hold calls that remain allowed while Align is paused so the server learns of the pause or stop, and the two
+ *  reads that show a person which permissions there are to end. */
 function allowWhilePaused(method: "GET" | "POST" | "DELETE", path: string, body: unknown): boolean {
+  if (method === "GET" && /^\/api\/v2\/v3\/relay\/(?:rules|directory)\?/.test(path)) return true;
   if (method === "POST" && path === "/api/v2/v3/relay/account" && rec(body)) {
     return body.held === true || body.opted_in === false;
   }
-  if (method === "DELETE" && path === "/api/v2/v3/relay/rules") return true;
+  if (method === "DELETE" && (path === "/api/v2/v3/relay/rules" || path === "/api/v2/v3/relay/handoff-invites")) return true;
   if (method === "POST" && /^\/api\/v2\/v3\/relay\/requests\/[^/]+$/.test(path) && rec(body)) {
     return body.decision === "deny" || body.decision === "withdraw";
   }
@@ -189,10 +191,10 @@ export class RelayClient {
         return { ok: false, status: 0, code: "paused", message: "Align is paused." };
       }
       if (error instanceof DeviceChanged) {
-        return { ok: false, status: 401, code: "device_changed", message: "This Mac's Align pairing changed." };
+        return { ok: false, status: 401, code: "device_changed", message: "This computer's Align pairing changed." };
       }
       if (error instanceof SignedOut) {
-        return { ok: false, status: 401, code: "signed_out", message: "This Mac is signed out of Align." };
+        return { ok: false, status: 401, code: "signed_out", message: "This computer is signed out of Align." };
       }
       return UNREACHABLE;
     }
@@ -265,6 +267,18 @@ export class RelayClient {
 
   revokeRule(workspace: string, ruleId: string): Promise<RelayAnswer<{ id: string }>> {
     return this.#call("DELETE", "/rules", { workspace_id: workspace, id: ruleId }, v => rec(v) && id(v.id) && v.revoked === true ? { id: v.id } : null);
+  }
+
+  /** The ids of the links this person made in a workspace that still wait for an answer. */
+  openLinks(workspace: string): Promise<RelayAnswer<string[]>> {
+    return this.#call("GET", `/handoff-invites?workspace_id=${encodeURIComponent(workspace)}`, undefined,
+      v => rec(v) && Array.isArray(v.links) && v.links.every(l => rec(l) && id(l.id)) ? v.links.map(l => (l as { id: string }).id) : null);
+  }
+
+  /** Take a link back: it stops working, and a request it already became is withdrawn while it was not delivered. */
+  withdrawLink(workspace: string, linkId: string): Promise<RelayAnswer<{ id: string }>> {
+    return this.#call("DELETE", "/handoff-invites", { workspace_id: workspace, id: linkId },
+      v => rec(v) && id(v.id) && v.state === "withdrawn" ? { id: v.id } : null);
   }
 
   /** Propose a request: metadata only, never the bytes. */

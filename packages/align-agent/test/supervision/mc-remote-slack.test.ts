@@ -656,6 +656,10 @@ test("approvalCard shows the channel, a masked recipient, a scrubbed subject and
   const text = JSON.stringify(c);
   assert.ok(!text.includes("person@example.test") && !text.includes("SYNTHETIC BODY"), "no full address and no body");
 
+  // The channel and what is done there, each once.
+  const title = (channel: ActionRow["channel"], operation: string) => approvalCard(actionRow({ channel, operation }), TOKEN, []).title;
+  assert.deepEqual([title("github_push", "git_push"), title("github_pr", "pr_comment")], ["Approval needed: Git push", "Approval needed: GitHub pull request comment"]);
+
   // The subject is scrubbed for egress: an address, a secret-shaped value, a home path and a long dash do not leave.
   const dirty = approvalCard(actionRow({
     mission_id: "ms_0123456789abcdef", subject_or_summary: `Send to other@example.test \u2014 key sk-ant-api03-${"A1b2C3d4".repeat(8)} in /Users/sampleuser/notes.txt\u001b[31m`,

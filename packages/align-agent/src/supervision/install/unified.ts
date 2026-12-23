@@ -18,6 +18,7 @@ import { readMissionMode } from "../mission-mode.ts";
 import { ensureIpcSalt, probeIpc } from "../platform/ipc.ts";
 import { checkSupervisionHome, checkSupervisionHomePlace, permsFor, type HomeCheck, type RunSync } from "../platform/perms.ts";
 import { isPrivateDirStat, isPrivateFileStat } from "../platform/private-file.ts";
+import { UP_FLAGS } from "../up-flags.ts";
 import { servicePortFor, writeTaskRunFiles } from "./service.ts";
 
 const NAME = "align-supervise";
@@ -463,6 +464,28 @@ export function installedServiceWake(home: string): boolean | null {
     const text = regular(file)?.toString("utf8");
     if (typeof text !== "string") return null;
     return /(^|[\s>"'])--wake(?=[\s<"']|$)/m.test(text);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The service this home's install wrote: its file, whether it starts when the person signs in, and the flags it gives
+ * `align supervise up`. Null without an install, or when its file is no longer the one that was written. Reads only.
+ */
+export function installedService(home: string, platform: NodeJS.Platform = process.platform): { file: string; atLogin: boolean; flags: string[] } | null {
+  try {
+    const record = readManagedInstall(home);
+    const bytes = record?.service ? regular(record.service.file) : null;
+    if (!record?.service || !bytes || sha(bytes) !== record.service.sha256) return null;
+    // On Windows the task runs a launcher, which holds the command line.
+    const text = platform === "win32" ? bytes.toString("utf16le") : bytes.toString("utf8");
+    const line = platform === "win32" ? (regular(record.cli.replace(/[^\\/]+$/, "align-d-launch.mjs"))?.toString("utf8") ?? "") : text;
+    return {
+      file: record.service.file,
+      atLogin: /<key>RunAtLoad<\/key><true\/>|^\[Install\]$|<LogonTrigger>/m.test(text),
+      flags: UP_FLAGS.filter((flag) => new RegExp(`(^|[\\s>"'])${flag}(?=[\\s<"']|$)`, "m").test(line)),
+    };
   } catch {
     return null;
   }

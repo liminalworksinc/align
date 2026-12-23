@@ -47,7 +47,9 @@ export function makeEnv(extra: NodeJS.ProcessEnv = {}): TestEnv {
     ALIGN_SERVER: "http://127.0.0.1:3100",
     ...extra,
   };
-  return { root, env, home: env.ALIGN_HOME as string, claudeDir, codexHome, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+  // A background step a hook started may still be writing here for a moment.
+  const cleanup = () => fs.rmSync(root, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
+  return { root, env, home: env.ALIGN_HOME as string, claudeDir, codexHome, cleanup };
 }
 
 export function ctxFor(t: TestEnv): Ctx {

@@ -6,7 +6,7 @@ import { after, describe, test } from "node:test";
 import { applyEvents, basisFor, ensureSession, epochFor, recordRootTurn, repriceRequests } from "../src/ledger.ts";
 import { deviceSecret, repoKey, requestKey, sessionKey } from "../src/keys.ts";
 import { layout, localId } from "../src/shared/layout.ts";
-import { picoToMicros, PRICE_TABLE_VERSION, priceRequest, priceRow } from "../src/spend/prices.ts";
+import { parsePriceFile, picoToMicros, PRICE_TABLE_VERSION, priceRequest, priceRow, type Fast } from "../src/spend/prices.ts";
 import { tailFile } from "../src/tailer.ts";
 import { promoteSettled } from "../src/sync.ts";
 import {
@@ -270,6 +270,65 @@ describe("codex rollout", () => {
     assert.equal(g.est_list_usd_micros, null);
   });
 
+  test("a Codex request is priced at the speed its log names, and at the standard price where the model has none for that speed", () => {
+    const { t, ctx } = sandbox();
+    const at = "2026-12-22T10:00:00.000Z";
+    const speed = (service_tier?: string, thread_id = T) => ({ timestamp: at, type: "event_msg", payload: { type: "thread_settings_applied", thread_id, thread_settings: { model: "gpt-6.2-sol", model_provider_id: "openai", service_tier } } });
+    const ask = (id: string) => codexTur(id, T, T, "turn1", tok(100_000, 0, 10_000), at);
+    const file = path.join(t.codexHome, "sessions", "2026", "12", "22", `rollout-z-${T}.jsonl`);
+    writeLines(file, [
+      codexMeta(T, T),
+      codexTurnContext("turn1", "gpt-6.2-sol", at),
+      ask("resp_1"),
+      ...[speed("priority"), ask("resp_2"), speed("ultrafast"), ask("resp_3")],
+      ...[speed("default", "another-thread"), ask("resp_4"), speed(), ask("resp_5")],
+      codexTurnContext("turn2", "gpt-6.1-terra", at),
+      ...[speed("flex"), ask("resp_6"), speed("ultrafast"), ask("resp_7")],
+    ]);
+    tailFile(ctx, file, "codex");
+    const cost = (id: string) => rows(ctx).find((x) => x.request_key === requestKey(ctx.secret, "openai", `resp:${id}`))?.est_list_usd_micros;
+    assert.deepEqual([1, 2, 3, 4, 5, 6, 7].map((n) => cost(`resp_${n}`)), [300_000, 600_000, 900_000, 900_000, 300_000, 75_000, 150_000]);
+  });
+
+  test("a request whose model gets a price later is priced at the speed it ran at", () => {
+    const { t, ctx } = sandbox();
+    const at = "2026-12-22T10:00:00.000Z";
+    const file = path.join(t.codexHome, "sessions", "2026", "12", "22", `rollout-s-${T}.jsonl`);
+    writeLines(file, [
+      codexMeta(T, T),
+      codexTurnContext("turn1", "gpt-6-astra", at),
+      ...["default", "priority", "ultrafast", "flex"].flatMap((service_tier) => [
+        { timestamp: at, type: "event_msg", payload: { type: "thread_settings_applied", thread_id: T, thread_settings: { model: "gpt-6-astra", service_tier } } },
+        codexTur(service_tier, T, T, "turn1", tok(100_000, 0, 10_000), at),
+      ]),
+    ]);
+    tailFile(ctx, file, "codex");
+    ctx.db.prepare("UPDATE requests SET est_list_usd_micros=NULL, unpriced='unknown_model', price_table_version='older'").run();
+    assert.equal(repriceRequests(ctx), 4);
+    const cost = (id: string) => rows(ctx).find((x) => x.request_key === requestKey(ctx.secret, "openai", `resp:${id}`))?.est_list_usd_micros;
+    assert.deepEqual(["default", "priority", "ultrafast", "flex"].map(cost), [1_500_000, 3_000_000, 9_000_000, 750_000]);
+  });
+
+  test("an automatic approval review in the log of the session that asked for it counts once, without a price", () => {
+    const { t, ctx } = sandbox();
+    const dir = path.join(t.codexHome, "sessions", "2026", "12", "22");
+    const main = path.join(dir, `rollout-p-${T}.jsonl`);
+    const own = path.join(dir, "rollout-q-guard.jsonl");
+    const review = { timestamp: "2026-12-22T10:00:03.000Z", type: "event_msg", payload: { type: "raw_response_completed", response_id: "resp_g1", guardian: { parent_turn_id: "turn1", model: "codex-auto-review", incomplete_error: false }, token_usage: tok(20_000, 5_000, 300), usage_metadata: null } };
+    writeLines(main, [codexMeta(T, T), codexTurnContext("turn1", "gpt-6.1-sol"), codexTur("resp_m1", T, T, "turn1", tok(100, 0, 10)), review]);
+    writeLines(own, [
+      codexMeta("guard-thread", "guard-thread", { parent: T, threadSource: "guardian_review", source: { subagent: { other: "guardian" } } }),
+      codexTur("resp_g1", "guard-thread", "guard-thread", "g1", tok(20_000, 5_000, 300)),
+    ]);
+    tailFile(ctx, main, "codex");
+    const seen = () => rows(ctx).filter((x) => x.model === "codex-auto-review").map((x) => [x.local_id, x.query_source, x.input, x.cache_read, x.output, x.root_turn, x.est_list_usd_micros, x.unpriced]);
+    const once = [[localId("codex", T), "auxiliary", 15_000, 5_000, 300, "turn1", null, "auto_review_unpriced"]];
+    assert.deepEqual(seen(), once);
+    tailFile(ctx, own, "codex");
+    assert.deepEqual(seen(), once);
+    assert.equal(rows(ctx).length, 2);
+  });
+
   test("OpenAI input above 272K uses the published second rate card, and stays unpriced for a model without one", () => {
     const c = { input: 200_000, output: 10_000, cache_read: 100_000, cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: 0 };
     // 200K x $4 + 100K x $0.20 + 10K x $15 = 0.80 + 0.02 + 0.15
@@ -327,11 +386,62 @@ describe("keys, prices, epochs", () => {
   });
 
   // [input, output, cache read, cache write] in micro-USD per million tokens at a time.
-  const ratesOn = (model: string, d: string) => {
+  const ratesOn = (model: string, d: string, fast?: Fast, prompt = 1) => {
     const M = 1_000_000;
     const zero = { input: 0, output: 0, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: 0 };
-    return (["input", "output", "cache_read", "cache_write_unsplit"] as const).map((k) => priceRequest(model, { ...zero, [k]: M }, 1, { at: Date.parse(d) }).est_list_usd_micros! / M);
+    return (["input", "output", "cache_read", "cache_write_unsplit"] as const).map((k) => priceRequest(model, { ...zero, [k]: M }, prompt, { at: Date.parse(d), fast }).est_list_usd_micros! / M);
   };
+
+  test("OpenAI's Fast, Ultrafast and Flex cost what the price page says, and GPT-6.2 Ultrafast doubles on March 1, 2027, Pacific time", () => {
+    const day = "2026-12-23";
+    const long = 300_000;
+    assert.deepEqual(ratesOn("gpt-6.2-sol", day, true), [4, 20, 0.2, 5]);
+    assert.deepEqual(ratesOn("gpt-6.2-sol", day, true, long), [8, 30, 0.4, 10]);
+    assert.deepEqual(ratesOn("gpt-6.2-sol", "2027-03-01T07:59:59Z", "ultrafast"), [6, 30, 0.3, 7.5]);
+    assert.deepEqual(ratesOn("gpt-6.2-sol", "2027-03-01T08:00:00Z", "ultrafast"), [12, 60, 0.6, 15]);
+    assert.deepEqual(ratesOn("gpt-6.2-astra", day, "ultrafast", long), [48, 180, 2.4, 60]);
+    assert.deepEqual(ratesOn("gpt-6-astra", day, "ultrafast"), [60, 300, 6, 75]);
+    assert.deepEqual(ratesOn("gpt-6.1-sol", day, "ultrafast"), [12, 60, 0.6, 15]);
+    assert.deepEqual(ratesOn("gpt-6.1-terra", day, "flex"), [0.5, 2.5, 0.025, 0.625]);
+    assert.deepEqual(ratesOn("gpt-5.5", day, true), [12.5, 75, 1.25, 12.5]);
+    assert.deepEqual(ratesOn("gpt-4o-mini", day, true), [0.25, 1, 0.125, 0.25]);
+    // No price at that speed is published: the standard one.
+    assert.deepEqual(ratesOn("gpt-5.5", day, true, long), [10, 45, 1, 10]);
+    assert.deepEqual(ratesOn("gpt-6.2-sol", day, "flex"), [2, 10, 0.1, 2.5]);
+    assert.deepEqual(ratesOn("gpt-6.3-astra", day, "ultrafast"), [8, 40, 0.4, 10]);
+  });
+
+  test("specialised and older OpenAI models, Grok models and Gemini's custom tools name have the published price", () => {
+    // Read from the price pages 2026-12-23; where no cache-write price is published those tokens cost what input costs.
+    for (const [model, short, long] of [
+      ["gpt-6.2-cyber", [40, 200, 2, 50], [80, 300, 4, 100]], ["gpt-6-cyber", [20, 100, 2, 25], [40, 150, 4, 50]],
+      ["gpt-5.6-cyber", [12.5, 75, 1.25, 15.625]], ["gpt-5.5-cyber-preview", [12.5, 75, 1.25, 12.5]],
+      ["gpt-6-rosalind", [10, 50, 1, 12.5], [20, 75, 2, 25]], ["gpt-rosalind-research", [5, 25, 0.5, 5]], ["gpt-rosalind-discovery", [5, 25, 0.5, 5]],
+      ["gpt-6.3-astra-law", [8, 40, 0.4, 10], [16, 60, 0.8, 20]], ["gpt-6.2-astra-law", [8, 40, 0.4, 10], [16, 60, 0.8, 20]], ["gpt-6-astra-law", [10, 50, 1, 10], [20, 75, 2, 20]],
+      ["gpt-6.3-astra-healthcare", [8, 40, 0.4, 10], [16, 60, 0.8, 20]], ["gpt-6.2-astra-healthcare", [8, 40, 0.4, 10], [16, 60, 0.8, 20]],
+      ["gpt-6.2-sol-healthcare", [2, 10, 0.1, 2.5], [4, 15, 0.2, 5]], ["gpt-6-astra-healthcare", [10, 50, 1, 10], [20, 75, 2, 20]], ["gpt-6.1-sol-healthcare", [2, 10, 0.1, 2], [4, 15, 0.2, 4]],
+      ["gpt-6.1-terra-healthcare", [1, 5, 0.05, 1.25], [2, 7.5, 0.1, 2.5]], ["gpt-6-luna-healthcare", [0.1, 0.5, 0.01, 0.125], [0.2, 0.75, 0.02, 0.25]],
+      ["chat-latest", [5, 30, 0.5, 5]], ["gpt-5.2-pro", [21, 168, 21, 21]], ["gpt-4.1", [2, 8, 0.5, 2]], ["gpt-4.1-mini", [0.4, 1.6, 0.1, 0.4]], ["gpt-4o", [2.5, 10, 1.25, 2.5]], ["gpt-4o-mini", [0.15, 0.6, 0.075, 0.15]],
+    ] as [string, number[], number[]?][]) {
+      assert.deepEqual(ratesOn(model, "2026-12-23"), short, model);
+      if (long) assert.deepEqual(ratesOn(model, "2026-12-23", undefined, 300_000), long, model);
+      else assert.equal(priceRequest(model, { input: 1, output: 0, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: 0 }, 300_000).unpriced, "long_context_unmodeled", model);
+    }
+    const ask = (model: string, input: number) => priceRequest(model, { input, output: 10_000, cache_read: 90_000, cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: 0 }).est_list_usd_micros;
+    // Under 200,000 prompt tokens, then from 200,000.
+    for (const [model, under, from] of [
+      ["grok-4.7", 305_000, 650_000], ["grok-4.6", 305_000, 650_000], ["grok-4.5", 287_000, 614_000], ["grok-4.3", 168_000, 361_000],
+      ["grok-4.20-multi-agent-0309", 168_000, 361_000], ["grok-4.20-0309-reasoning", 168_000, 361_000], ["grok-4.20-0309-non-reasoning", 168_000, 361_000],
+    ] as const) assert.deepEqual([ask(model, 100_000), ask(model, 110_000)], [under, from], model);
+    assert.deepEqual([ask("gemini-3.1-pro-preview-customtools", 100_000), ask("gemini-3.1-pro-preview-customtools", 200_000)], [ask("gemini-3.1-pro-preview", 100_000), ask("gemini-3.1-pro-preview", 200_000)]);
+    assert.equal(ask("gemini-3.1-pro-preview-customtools", 100_000), 338_000);
+  });
+
+  test("a price file can price an xAI model; a provider Align does not know is named", () => {
+    const { rows: own, errors } = parsePriceFile(JSON.stringify({ "grok-next": { provider: "xai", input: 1, output: 2, cache_read: 0.1 }, other: { provider: "elsewhere", input: 1, output: 2, cache_read: 0.1 } }));
+    assert.equal(own["grok-next"]?.input, 1_000_000);
+    assert.deepEqual(errors, ['other.provider must be "anthropic", "openai", "google" or "xai"']);
+  });
 
   test("Gemini 4 Carbon and Argon cost half until November 30, 2026, cached input included", () => {
     for (const model of ["gemini-4-carbon", "gemini-4-argon", "gemini-4-carbon-high"]) {

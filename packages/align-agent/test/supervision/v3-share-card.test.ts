@@ -7,6 +7,7 @@ import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { cmdAsk, parseAskArgs, prepareLocalHandoffBundle } from "../../src/commands/ask.ts";
+import { UsageError } from "../../src/commands/common.ts";
 import type { Ctx } from "../../src/context.ts";
 import { v3Command } from "../../src/supervision/v3/cli.ts";
 import { readExactBlob, recordTransfer } from "../../src/supervision/v3/receipts.ts";
@@ -293,6 +294,40 @@ test("buildShareCardFromDb reads only metadata and never leaks blob contents or 
   }
 });
 
+test("`align ask --files a b` is refused with the form that takes both files, so no file is dropped unnoticed", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "align-ask-files-"));
+  try {
+    for (const name of ["a.ts", "b.ts", "$(touch c).ts", "LICENSE"]) fs.writeFileSync(path.join(dir, name), "export {};\n");
+    fs.mkdirSync(path.join(dir, "docs"));
+    const parse = (...rest: string[]) => parseAskArgs(["bo@example.invalid", "--cwd", dir, ...rest]);
+    const named = (err: unknown): boolean => err instanceof UsageError &&
+      /^"b\.ts" is a file, and it was given without --files, .* give each file its own flag: --files a\.ts --files b\.ts\. /.test(err.message);
+    assert.throws(() => parse("--files", "a.ts", "b.ts", "Please review both"), named);
+    assert.throws(() => parse("--files", "a.ts", "Please review both", "b.ts"), named);
+    assert.throws(() => parse("--files", "a.ts", "b.ts", "$(touch c).ts", "Please review all"), /: --files a\.ts --files b\.ts --files '\$\(touch c\)\.ts'\. /, "every one of them, quoted for a shell");
+    assert.throws(() => parse("Please", "review", "a.ts"), /To only name it in the summary, put the whole summary in quotes and write more than the name\./);
+    assert.throws(() => parse("--files", "a.ts", "LICENSE"), /"LICENSE" is a file, and it was given without --files/);
+    assert.throws(() => parse("--files", "a.ts", "docs", "Please review"), /"docs" is a folder, .* A folder cannot be attached\. Give each file in it its own --files\. /);
+    for (const typo of ["bb.ts", "src/b", ".env"]) {
+      assert.throws(() => parse("--files", "a.ts", typo, "Please review"), (err: unknown) => err instanceof UsageError &&
+        err.message.startsWith(`"${typo}" looks like a file, but there is none with that name here, and it was given without --files, `));
+    }
+    assert.throws(() => parse("--files", "a.ts", ""), /Provide a short summary/);
+
+    const both = parse("--files", "a.ts", "--files", "b.ts", "Please review both");
+    assert.deepEqual([both.files, both.summary], [["a.ts", "b.ts"], "Please review both"]);
+    assert.equal(parse("--files", "a.ts", "Compare it with b.ts").summary, "Compare it with b.ts", "a quoted summary may name a file");
+    assert.equal(parse("Please", "review", "docs").summary, "Please review docs", "words without quotes still make a summary");
+    assert.equal(parse("Please", "try", "Node.js").summary, "Please try Node.js", "nobody asked to attach a file");
+    assert.equal(parse("--files", "a.ts", "Please", "review", "v1.2.").summary, "Please review v1.2.");
+    assert.equal(parse("--message", "LICENSE").summary, "LICENSE", "a message of one word may be the name of a file");
+    assert.equal(parse("--message", "\u3042".repeat(200)).summary.length, 200, "a summary that is too long for a file name is still a summary");
+    assert.throws(() => parse("x".repeat(300)), /Summary must be at most 200 characters\./);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("cmdAsk waits for the sender's approval, then stores the redacted blob locally and sends metadata only", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "align-ask-cmd-"));
   try {
@@ -439,11 +474,10 @@ test("cmdAsk waits for the sender's approval, then stores the redacted blob loca
     assert.equal(prepareLocalHandoffBundle({ action: "review", summary: "check", files: ["r\u00e9sum\u00e9 notes.md"], cwd: repoDir }).fileCount, 1);
 
     const rendered = lines.join("\n");
-    assert.match(rendered, /0 bytes uploaded yet/);
     assert.match(rendered, /https:\/\/app\.align\.dev\/app\/h\/T{43}/);
     assert.equal(rendered.includes("\u2014"), false);
     // `align handoff` is the mission handoff now: align ask's own messages call its result a shareable link.
-    assert.match(rendered, /^Shareable link ready \(0 bytes uploaded yet\)\./);
+    assert.match(rendered, /^Shareable link ready\. The Align server has the summary now, and anyone who has the link can read it\. The files stay/);
     assert.doesNotMatch(rendered, /handoff/i);
     const big = "relay notes line\n".repeat(20_000);
     fs.writeFileSync(path.join(repoDir, "big.log"), big);
@@ -592,7 +626,7 @@ test("top-level CLI wires `align ask`, lists `ask` and `--share-card` in help, a
     const ver = run("--version");
     assert.equal(ver.status, 0, ver.stderr);
     assert.equal(ver.stdout.trim(), VERSION);
-    assert.equal(VERSION, "0.5.0");
+    assert.equal(VERSION, JSON.parse(fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version);
 
     const help = run("--help");
     assert.equal(help.status, 0, help.stderr);
@@ -602,7 +636,7 @@ test("top-level CLI wires `align ask`, lists `ask` and `--share-card` in help, a
 
     const askHelp = run("ask", "--help");
     assert.equal(askHelp.status, 0, askHelp.stderr);
-    assert.match(askHelp.stdout, /align ask <email>/);
+    assert.match(askHelp.stdout, /align ask <email>.* \[--files <path> --files <path>\.\.\.\] <summary>/);
     assert.match(askHelp.stdout, /\/app\/h\/<token>/);
 
     // Top-level `align ask` with invalid args hits cmdAsk usage error (exit 2), not "unknown command".

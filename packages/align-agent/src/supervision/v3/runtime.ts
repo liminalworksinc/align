@@ -6,7 +6,7 @@ import path from "node:path";
 import { clearHandoffs, terminalHandoff } from "./approval-handoff.ts";
 import { Broker } from "./broker.ts";
 import type { BrokerPorts } from "./broker.ts";
-import { keyFingerprint, loadV3Config, readProviderKey } from "./config.ts";
+import { keyFingerprint, loadV3Config, readProviderKey, v3EnabledAt } from "./config.ts";
 import { closeAllOpen } from "./conversations.ts";
 import { consumeGrant, loadOrCreateIssuerKey } from "./grants.ts";
 import type { IssuerKeys } from "./grants.ts";
@@ -39,8 +39,10 @@ export interface V3Runtime {
   readonly broker: Broker;
   /** Posts one quiet desktop notification the first time it is called with a key, and nothing after that. */
   readonly notifyOnce: (key: string, title: string, text: string) => void;
-  /** True while `align v3 pause` is in effect. Checked before every send and before every result is released. */
+  /** True while `align v3 pause` is in effect. */
   readonly paused: () => boolean;
+  /** Why nothing may be sent now: Align is off or paused. Asked again right before every send and before every result is released. */
+  readonly stopped: () => "v3_off" | "paused" | null;
   /** True when a provider key is configured. Never returns the key. */
   readonly hasKey: () => boolean;
   /** A fingerprint of the configured provider key, read now, or null when there is none. Never any part of the key. */
@@ -179,6 +181,7 @@ export function createRuntime(options: RuntimeOptions = {}): V3Runtime {
   };
   const notify = options.notify ?? desktopNotification;
   const notified = new Set<string>();
+  const paused = (): boolean => fs.existsSync(pauseMarker(cfg));
   let runner: Runner | null = options.runner ?? null;
   const cache = new Map<string, unknown>();
   return Object.freeze({
@@ -189,7 +192,8 @@ export function createRuntime(options: RuntimeOptions = {}): V3Runtime {
       notified.add(key);
       try { notify(title, text); } catch { /* A notification is a courtesy. */ }
     },
-    paused: () => fs.existsSync(pauseMarker(cfg)),
+    paused,
+    stopped: () => !v3EnabledAt(path.dirname(cfg.home), env) ? "v3_off" as const : paused() ? "paused" as const : null,
     hasKey: () => options.transport !== undefined || !provider.requiresKey || readKey() !== null,
     keyId: () => {
       // A rule is bound to the key its requests go out with. A supplied transport that sends with a key of its own

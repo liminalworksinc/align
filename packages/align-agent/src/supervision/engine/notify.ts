@@ -42,7 +42,7 @@ import { stmt, tx, type Db } from "../db/open.ts";
 import { layout } from "../paths.ts";
 import { isPrivateFileStat } from "../platform/private-file.ts";
 import { callHoldsAlerts, localMinutes, quietHoursActive, readQuietHours } from "./fleet.ts";
-import { PENDING_TTL_MS } from "./mc-thresholds.ts";
+import { needsYou, needsYouCounts } from "./needs-you.ts";
 import { maskUser, pathContext, redactSecrets, replaceEmDashes, stripUnsafeText, type PathContext } from "./text-checks.ts";
 
 // The desktop notifier, for align-d's drain loop and PR 6's platform ports (pr5.md:103). This module never runs it.
@@ -351,15 +351,16 @@ export function markSuppressed(db: Db, notif_id: string, reason: SuppressReason,
 
 /**
  * The person has seen or handled a notice: set acked_at on every row not yet acknowledged that matches the filter
- * (both given: rows matching both). Returns how many rows changed. With neither an action id nor a dedupe key nothing
- * is acknowledged (never everything). A row acknowledged while still queued is not delivered (planDelivery, acked).
+ * (more than one given: rows matching all of them). Returns how many rows changed. With neither an action id nor a dedupe
+ * key nothing is acknowledged (never everything). A row acknowledged while still queued is not delivered (planDelivery, acked).
  */
-export function ackNotifications(db: Db, filter: { action_id?: string | null; dedupe_key?: string | null }, now: number): number {
+export function ackNotifications(db: Db, filter: { action_id?: string | null; dedupe_key?: string | null; created_at?: number }, now: number): number {
   const action = typeof filter?.action_id === "string" && filter.action_id ? filter.action_id : null;
   const key = typeof filter?.dedupe_key === "string" && filter.dedupe_key ? filter.dedupe_key : null;
   if ((!action && !key) || !Number.isFinite(now)) return 0;
-  const res = stmt(db, "UPDATE notifications SET acked_at = ? WHERE acked_at IS NULL AND (? IS NULL OR action_id = ?) AND (? IS NULL OR dedupe_key = ?)")
-    .run(now, action, action, key, key);
+  const at = filter.created_at ?? null;
+  const res = stmt(db, "UPDATE notifications SET acked_at = ? WHERE acked_at IS NULL AND (? IS NULL OR action_id = ?) AND (? IS NULL OR dedupe_key = ?) AND (? IS NULL OR created_at = ?)")
+    .run(now, action, action, key, key, at, at);
   return Number(res.changes);
 }
 
@@ -540,26 +541,15 @@ export function statusFile(home: string): string {
 }
 
 /**
- * What the badge counts at `now`:
- *   - needs_call: held sends waiting for the person's approval (external_actions 'pending_approval' queued within
- *     PENDING_TTL_MS, the ones still live) plus failover prompts waiting for an answer (failovers 'prompted' within the
- *     same 24 hours);
- *   - high: high notices not acknowledged, queued in the last 24 hours, with a terminal row that was delivered or is
- *     still queued. A row a call holds is counted too: the badge is a count and fixed words, so it shows nothing a
- *     shared screen should not, and the person is never told "nothing needs you" while a high alert waits. A notice
- *     queued without a terminal row (a held send's desktop row) is counted in needs_call instead.
+ * What the badge counts at `now`, from the one list the page and `align top` show (needs-you.ts needsYou):
+ *   - needs_call: open questions and permission prompts, coding apps that stopped at a limit and wait for a choice, and
+ *     held sends, a later attempt of the same send counted once;
+ *   - high: alert rows, one for each session (or watch, or notice). An alert a call holds is counted too: the badge is a
+ *     count and fixed words, so it shows nothing a shared screen should not, and the person is never told "nothing needs
+ *     you" while a high alert waits.
  */
 export function badgeCounts(db: Db, now: number): { needs_call: number; high: number } {
-  const sends = Number((stmt(db, "SELECT COUNT(*) AS n FROM external_actions WHERE status = 'pending_approval' AND ts > ?").get(now - PENDING_TTL_MS) as { n: number }).n);
-  const prompts = Number((stmt(db, "SELECT COUNT(*) AS n FROM failovers WHERE status = 'prompted' AND created_at > ?").get(now - PENDING_TTL_MS) as { n: number }).n);
-  const high = Number((stmt(
-    db,
-    `SELECT COUNT(*) AS n FROM (SELECT 1 FROM notifications
-       WHERE acked_at IS NULL AND created_at > ? AND severity = 'high' AND channel = 'terminal'
-         AND status IN ('sent', 'queued')
-       GROUP BY dedupe_key, created_at)`,
-  ).get(now - OPEN_ALERTS_WINDOW_MS) as { n: number }).n);
-  return { needs_call: sends + prompts, high };
+  return needsYouCounts(needsYou(db, now));
 }
 
 const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;

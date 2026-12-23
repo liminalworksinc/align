@@ -4,21 +4,23 @@ import path from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
-import { bindDevice, loadCredentials, signedIn } from "../api.ts";
+import { bindDevice, loadCredentials, rawRequest, signedIn } from "../api.ts";
 import type { Ctx } from "../context.ts";
-import { loadFeed, loadMe, refreshFeed, refreshMe, resolveGoal, resolveWorkspace } from "../goals.ts";
+import { findGoal, loadFeed, loadMe, refreshFeed, refreshMe, resolveWorkspace } from "../goals.ts";
 import { agentMayRead } from "../hooks/siblings.ts";
 import { claudeHookState, hookEvents, pluginHooksFile, POST_FLAG, sha256File, type InstallRecord } from "../install.ts";
 import { willUpload, type PendingRow } from "../ledger.ts";
 import { gitInfo } from "../shared/anchors.ts";
-import { clean } from "../shared/envelope.ts";
+import { clean, whoCanShareOn } from "../shared/envelope.ts";
 import { feedHold } from "../shared/feedhold.ts";
 import { readJson } from "../shared/fsx.ts";
 import { layout } from "../shared/layout.ts";
 import type { Goal } from "../shared/types.ts";
+import { allowTerminalCodes, terminalText } from "../supervision/terminal-text.ts";
 import { flushOutbox, ingestSpool, uploadUsage } from "../sync.ts";
 import { tailAll } from "../tailer.ts";
 import { VERSION } from "../version.ts";
+import { ASK_MS, unreadWords, whichGoal, whichWorkspace } from "./choices.ts";
 
 export const out = (s = ""): void => {
   process.stdout.write(s + "\n");
@@ -47,7 +49,8 @@ export const HELP = `align ${VERSION}: Align local agent
 
   align start                  start the local Align web app and open your browser
   align login [--server <url> | --dev] [--name <device name>]
-  align install [--all] [--claude] [--codex] [--antigravity] [--cursor] [--gemini] [--opencode] [--dry-run]
+  align install [--claude] [--codex] [--antigravity] [--cursor] [--gemini] [--opencode] [--dry-run]
+                               add Align's hooks to the coding apps found on this computer, or only to the ones named
   align status [--json]        pairing, hooks, local coordination (v3), inbox, and service status
   align doctor [--online] [--fix] [--json]
                                check Node, all 3 local state stores, hooks, v3 readiness, and service
@@ -58,9 +61,12 @@ export const HELP = `align ${VERSION}: Align local agent
                                turn on model reviews, sandbox edits and teammate requests from your coding app
                                (provider: openai unless you say; on Linux add --allow-software-key)
   align off [--forget-keys]    turn Align off, end saved permissions and stop containers
-  align inbox [--json]         requests from teammates, requests you sent, and saved teammate permissions
-  align approve <request id>   open the approval window for a request waiting for you
-  align drafts <name or email> on|off
+  align inbox [<id>] [--json]  requests from teammates, requests you sent, and saved teammate permissions;
+                               with an id, print that request's text (a person only)
+  align approve [<id>]         answer a teammate's request (ho_...), or sign the approval a coding app is waiting for on
+                               Linux or over SSH (ap_...); with no id, list the ones waiting for this terminal
+  align withdraw <request id>  take back a request or a link you sent
+  align drafts <name or email> on [--repo <folder>] | off
                                draft change requests from a teammate on a new branch without touching your working files
   align sent [--since <hours>h|<days>d] [--conversation <id>] [--json]
                                list the reviews, edits and teammate requests sent off this machine
@@ -69,17 +75,17 @@ export const HELP = `align ${VERSION}: Align local agent
   align sent --external | --mission <mission id> | --window 24h|7d|30d | --pending [--json]
                                sends, pushes and drafts your agents made or had held, newest first, with receipts;
                                --pending shows what waits for your approval and the command that approves it
-  align undo [--cwd <dir>]     reverse the most recent change Align applied in a repository
+  align undo [--cwd <dir>]     reverse the newest change Align applied in a repository; again, the one before it
   align limit <dollars>        set the daily spending limit
-  align permissions [--json]   list saved permissions for repositories and people
+  align permissions [--json]   list saved permissions for repositories and people, also those given in the browser
   align permissions remove <folder|person> | --person <name or email> | --all
                                end a saved permission (alias: align revoke)
   align audit --spend [--window 7d] [--cold] [--json] [--mission <mission id>]
                                what your agents spent, where, on which models, and what to change; reads local files only
-  align audit [--last <n> | --days <n>] [--show-text] [--json]
-                               read your own recent coding sessions on this machine and print what you keep
-                               repeating and where you may have corrected the agent, with one change to try
-                               (nothing is sent or written)
+  align audit [--days <n> | --last <n>] [--show-text] [--json]
+                               read your own coding sessions of the last 30 days on this machine and print what your
+                               agents used, what you keep repeating and where you may have corrected them, with one
+                               thing to try (nothing is sent or written)
   align audit --since <YYYY-MM-DD> [--days <n>] [--rule "<instruction>"] [--json]
                                compare equal periods before and after the day you changed something, to see
                                whether you repeat an instruction less
@@ -87,15 +93,17 @@ export const HELP = `align ${VERSION}: Align local agent
                                turn mission mode on or off (enable is for a person only), or show it; list, show and
                                archive missions; pass lets agents on a gated mission work without asking for a while
   align handoff [<mission id>|<folder>] [--branch <name>] [--format md|json] [--refresh] [--copy]
-                               print the verified handoff of this folder's mission (or the one named), to paste into another coding app
+                               print the handoff of this folder's mission (or the one named), to paste into another coding app
   align lane create|list|land|drop
                                a folder, branch, ports and files of its own for each agent working side by side
+  align brief [--window 2h|24h|7d|30d] [--group-by project|workstream|repo|harness] [--json]
+                               what your agents did, what needs you and what it cost, one block for each project
   align top [--once] [--json] [--interval <n>s] [--ascii] [--no-color] [--offline]
-                               Mission Control in this terminal: what needs your call, active missions, today's
+                               Mission Control in this terminal: what needs your call, your missions, today's
                                external receipts and resources (served by the background service)
   align open [--print] [--stop]
-                               open Mission Control in your browser (served by the background service; not the web
-                               app that align start runs)
+                               open Mission Control in your browser: your agents on this computer and what they need
+                               from you; starts the background service if it is not running
   align update <mission> --for cofounder|team|pr|jira [--window 24h|7d|30d] [--post-pr <n>] [--json] [--redact-blocked]
                                write a status update for a mission from what Align recorded, for a cofounder, a team,
                                a pull request or a Jira review; it does not update Align. --post-pr posts the pull
@@ -111,9 +119,10 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
   align uninstall [--purge]
   align sync                   (hooks also run this in the background, one pass each)
   align pause                  stop new requests, running work and containers at once
-  align resume                 allow new requests again (asks you in a window on this Mac)
+  align resume                 allow new requests again (asks you in a window or in your terminal)
   align decline <request id>   decline a request you received
-  align withdraw <request id>  take back a request you sent
+  align sandbox [status|setup]
+                               where sandbox edits run on this computer; setup gets the sealed container ready
   align sessions [--all] [--json]
   align goals [--workspace <name|id>] [--refresh] [--json]
   align share --dir [<folder>] --workspace <name|id> --goal <ref|none> [--signals] [--yes]   share every new session started in a folder
@@ -149,7 +158,7 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
   align data-sharing excerpts on|off
   align excerpt readers <session>
   align excerpt preview|share <session> --turn <id> --file <path> --reader <id> --purpose <text> --hours <n>
-    For share, include --confirm <preview code>. Repeat --reader to add a reader.
+                               share also needs --confirm <preview code>; repeat --reader to add a reader
   align requests [--all] [--json] [--session <session>]   requests from people who can approve your sessions' goals
   align requests accept|decline <id> [--session <session>]
   align latch status           stop latches and goal holds
@@ -234,6 +243,11 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                --allow-spawn also lets Align start a worker session in a new lane for a task no open
                                session can take, while Align's background service runs with --wake (a person only,
                                with their approval key)
+                               Approve only what you started. An agent can run this command too.
+  align mission check <mission id> ["<command>"] [--allow-software-key]
+                               show, set or change the one command that decides whether a mission's checks pass and
+                               its lanes may land, for example "npm test" (setting it: a person only, with their
+                               approval key)
                                Approve only what you started. An agent can run this command too.
   align lane create <name> [--leases "<glob>,<glob>"] [--base <branch>] [--mission <mission id>] [--ports <a-b>]
              [--verify "<command>"] [--allow-software-key]
@@ -396,12 +410,15 @@ export function realpath(p: string): string {
 export async function confirm(question: string, yes: boolean): Promise<boolean> {
   if (yes) return true;
   if (!process.stdin.isTTY) return false;
+  // Node's line editor moves the cursor with terminal codes while the person types.
+  const codesOff = allowTerminalCodes();
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
-    const a = await rl.question(`${question} [y/N] `);
+    const a = await rl.question(terminalText(`${question} [y/N] `));
     return /^y(es)?$/i.test(a.trim());
   } finally {
     rl.close();
+    codesOff();
   }
 }
 
@@ -444,6 +461,18 @@ export async function needLogin(ctx: Ctx): Promise<void> {
   if (!signedIn(ctx.home)) throw new UsageError("not signed in; run `align login` (local metering keeps working without it)");
 }
 
+/** The database version each of these needs on the server (lib/v2/migrations). */
+const NEEDS_SCHEMA = { commits: 41, questions: 43 };
+
+/** The address of the Align server this machine is signed in to, when it is too old for `feature`; null when it has it, or
+ *  does not say. A server gives its database version at /api/v2/health. */
+export async function serverWithout(ctx: Ctx, feature: keyof typeof NEEDS_SCHEMA): Promise<string | null> {
+  if (!signedIn(ctx.home)) return null;
+  const server = (loadCredentials(ctx.home)?.server_url || ctx.config.server_url).replace(/\/$/, "");
+  const schema: unknown = (await rawRequest(server, "GET", "/api/v2/health", { timeoutMs: 1500 }).catch(() => null))?.json?.schemaVersion;
+  return typeof schema === "number" && schema < NEEDS_SCHEMA[feature] ? server : null;
+}
+
 export async function tryFlush(ctx: Ctx): Promise<void> {
   // One device's flush, like a sync pass: a login committing meanwhile stops it rather than sending as the new device.
   const unbind = bindDevice(ctx);
@@ -483,7 +512,7 @@ export async function workspaceOrExplain(ctx: Ctx, ref: string): Promise<{ id: s
 export function unknownWorkspace(ctx: Ctx, ref: string): UsageError {
   const q = ref.toLowerCase();
   const other = (loadMe(ctx.home)?.other_workspaces || []).find((w) => w.id === ref || w.name.toLowerCase() === q);
-  if (!other) return new UsageError(`unknown workspace "${ref}"`);
+  if (!other) return new UsageError(whichWorkspace(ctx, ref));
   const server = (loadCredentials(ctx.home)?.server_url || ctx.config.server_url).replace(/\/$/, "");
   return new UsageError(
     `this device has not been given the workspace ${clean(other.name, 80)}: you are a member, but this device was not ticked when you joined it. Give it this workspace on your Devices page (${server}/app/devices, "Give this device the workspace"), then run \`align goals --refresh\`.`,
@@ -503,17 +532,21 @@ export function feedHolds(ctx: Ctx): { local_id: string; harness: string; goal_t
   });
 }
 
-export async function goalFor(ctx: Ctx, wsId: string, ref: string): Promise<Goal | null> {
+/** The goal `ref` names in `ws`, as the server has it now, else as saved on this computer. When the server did not answer
+ *  and the goal is not saved here, it is asked once more. A goal left out or not found is refused with the ones there
+ *  are; `command` is the command to run again, with that goal in it. */
+export async function goalFor(ctx: Ctx, ws: { id: string; name: string }, ref: string | undefined, command?: (goalWord: string) => string): Promise<Goal | null> {
   if (ref === "none") return null;
-  try {
-    await refreshFeed(ctx, wsId);
-  } catch {
-    /* use the cache */
-  }
-  const goal = resolveGoal(loadFeed(ctx.home, wsId), ref);
+  let unread: string | null = null;
+  const look = async (deadline?: number) => {
+    unread = await refreshFeed(ctx, ws.id, deadline).then(() => null, unreadWords);
+    return ref ? findGoal(loadFeed(ctx.home, ws.id), ref) : null;
+  };
+  const goal = (await look()) ?? (unread === null ? null : await look(Date.now() + ASK_MS));
+  if (!goal) throw new UsageError(`${whichGoal(ctx, ws, ref, command)}${unread === null ? "" : `\nThese are the goals saved on this computer: ${unread}.`}`);
   // Bindable means the person's own goal or their team's. An approved alignment moves the sessions it lists by itself
   // (binding_changed); it never makes the goal one this person binds.
-  if (!goal.bindable) throw new UsageError(`goal "${goal.title}" isn't one you can bind: only your own goals and your team's goals. An approved alignment moves the sessions it lists by itself`);
+  if (!goal.bindable) throw new UsageError(`you can't share sessions on "${goal.title}": ${whoCanShareOn(goal, loadMe(ctx.home), ws.id)}`);
   return goal;
 }
 

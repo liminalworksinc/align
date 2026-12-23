@@ -10,13 +10,15 @@ import { startDaemon, type DaemonOptions } from "./daemon.ts";
 import type { ApprovalPort } from "./engine/confirm.ts";
 import { doctor, formatChecks } from "./install/doctor.ts";
 import { layout } from "./paths.ts";
+import { NO_MISSION_CONTROL_FLAG, noteUpFlags, UP_FLAGS } from "./up-flags.ts";
 import { VERSION } from "./version.ts";
 
 export const SUPERVISE_USAGE = `usage: align supervise <command>
 
   up [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--no-mission-control]
-                             run the local supervisor in the foreground. Mission Control (watches, alerts, the Slack
-                             remote, the mission tools) is off until a person runs align mission enable;
+                             run the local supervisor in the foreground (align open starts it in the background and
+                             shows it in your browser). Mission Control's active parts (watches, alerts, the Slack
+                             remote, the mission tools) are off until a person runs align mission enable;
                              --no-mission-control keeps its worker off even then
   stop                       stop it, in the foreground or as a background service; keeps the ledger and your rules
   install --dry-run          inspect the existing supervision install and ledger
@@ -40,6 +42,7 @@ export const SUPERVISE_USAGE = `usage: align supervise <command>
                              pause, resume or cancel a session's queued steering; resuming a session paused at its
                              task budget needs a person and their approval key
   retention status           raw-event retention windows, rows per class, and where raw history is complete from
+  replace-ledger             when the ledger file is damaged: move it aside and start a new one; deletes nothing
   compact                    checkpoint the write-ahead log and rewrite the database to return free space
   mcp-stdio [--harness <id>] [--profile mission]
                              stdio MCP shim for clients without HTTP MCP support; --profile mission adds the mission tools
@@ -53,12 +56,6 @@ An agent can run this command too.
 
 Supervision state lives in ALIGN_SUPERVISION_HOME (default ~/.align-local), separate from ALIGN_HOME (~/.align).
 `;
-/**
- * Keeps the Mission Control worker (watches, alerts, the Slack remote) off for a service, even while mission mode is on:
- * on `up`, and on `install` for the managed service. Without mission mode it is off anyway, and the flag changes nothing.
- */
-export const NO_MISSION_CONTROL_FLAG = "--no-mission-control";
-const ACTIVE_FLAGS = ["--guardrails", "--steering", "--wake", "--proxy", "--otlp", NO_MISSION_CONTROL_FLAG];
 
 type SuperviseOverride = "supervise_uninstall" | "supervise_rollback_legacy" | "supervise_install_change";
 
@@ -256,7 +253,8 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
       process.stderr.write(`align: ${err.message}${err.hint ? ` ${err.hint}` : ""}\n`);
       return err.code;
     }
-    throw err;
+    const home = argv.at(-2) === "--home" ? argv.at(-1) : supervisionEnv(parentEnv).ALIGN_HOME;
+    throw (await import("./install/replace-ledger.ts")).ledgerErrorText(err, layout(home).db);
   }
 }
 
@@ -288,7 +286,7 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
         const count = retireLegacyRegistrations(lay.home, env);
         process.stdout.write("Retired " + count + " recorded legacy files. The supervision ledger stays in " + lay.home + "\n");
       } else {
-        if (rest.some((flag) => !["--start", "--no-mcp", ...ACTIVE_FLAGS].includes(flag))) {
+        if (rest.some((flag) => !["--start", "--no-mcp", ...UP_FLAGS].includes(flag))) {
           throw new Error("Usage: align supervise install [--no-mcp] [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--no-mission-control] [--start] [--allow-software-key] or --dry-run or --retire-legacy");
         }
         // The install record (supervise-install.json) keeps the MCP registrations and the service file's path and
@@ -335,6 +333,12 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
       process.stdout.write((await stopSupervision(lay.home, env)).join("\n") + "\n");
       return 0;
     }
+    case "replace-ledger": {
+      if (rest.length) throw new Error("Usage: align supervise replace-ledger");
+      const { replaceLedger } = await import("./install/replace-ledger.ts");
+      process.stdout.write((await replaceLedger(lay.home, env, deps.personPresent === undefined ? {} : { personPresent: deps.personPresent })).join("\n") + "\n");
+      return 0;
+    }
     case "rollback-legacy": {
       if (rest.length) throw new Error("Usage: align supervise rollback-legacy [--allow-software-key]");
       await confirmWhileLocked(lay.home, env, "supervise_rollback_legacy", installRecord(lay.home) ?? "", deps, allowSoftwareKey);
@@ -344,7 +348,10 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
       return 0;
     }
     case "up": {
-      if (rest.some((flag) => !ACTIVE_FLAGS.includes(flag))) throw new Error("Usage: align supervise up [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--no-mission-control]");
+      if (rest.some((flag) => !UP_FLAGS.includes(flag))) throw new Error("Usage: align supervise up [--guardrails] [--steering] [--wake] [--proxy] [--otlp] [--no-mission-control]");
+      if (await (await import("./socket.ts")).isListening(lay.socket)) {
+        throw new Error("Align's background service is already running. See your agents with `align open`. To start it with other options, run `align supervise stop` first.");
+      }
       const enableWake = rest.includes("--wake");
       // Mission Control (watches, notifications, the Slack remote) runs inside align-d only while the person's signed
       // mission mode switch is on (daemon.ts). --no-mission-control (which the managed service can carry in its
@@ -363,6 +370,11 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
       // The endpoint startDaemon listened on: on Windows the pipe name it worked out after ipc-salt existed, which a
       // layout() taken before the first start would give as the "unset" name.
       process.stdout.write("Align supervision is listening at " + (d.socketPath ?? lay.socket) + "\n");
+      process.stdout.write("See your agents with `align open` (in your browser) or `align top` (in another terminal).\n");
+      noteUpFlags(lay.home, rest);
+      const { hookedApps, hooksMissingText } = await import("./ui/workspace.ts");
+      const missing = hooksMissingText(hookedApps({ ...env, ALIGN_HOME: workspaceHome }, lay.home));
+      if (missing) process.stdout.write(missing + "\n");
       await new Promise<void>((resolve, reject) => {
         const signals = upStopSignals(process.platform);
         const stop = () => {
@@ -435,7 +447,7 @@ async function superviseCommand(argv: string[], parentEnv: NodeJS.ProcessEnv, de
       return result.isError ? 1 : 0;
     }
     case "doctor": {
-      const checks = await doctor({ env, socketPath: lay.socket });
+      const checks = await doctor({ env, socketPath: lay.socket, workspaceHome });
       process.stdout.write(formatChecks(checks) + "\n");
       return checks.some((c) => c.level === "fail") ? 1 : 0;
     }

@@ -8,6 +8,9 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { after, beforeEach, describe, test } from "node:test";
+import { Worker } from "node:worker_threads";
+import { holdRecords, settleRecords } from "../src/hooks/delivery.ts";
+import { preToolUse, userPromptSubmit } from "../src/hooks/handlers.ts";
 import { blockRecordFile } from "../src/supervision/block-rules.ts";
 import { steer } from "../src/supervision/engine/mailbox.ts";
 import { parseHookInput } from "../src/supervision/hooks/handler.ts";
@@ -143,6 +146,32 @@ describe("a tool call whose output is replaced", () => {
     });
   }
 
+  test("the server's message about a version the agent already has is confirmed at the next tool call, with nothing told", async () => {
+    await session("claude-code", "claude", ["SessionStart", { session_id: sid, source: "startup" }], sid, (hot) => {
+      hot.pending_directives = ["dir_v3"];
+    });
+    pause(sid);
+    await hook("claude", "PreToolUse", call);
+    assert.deepEqual(applied(), [], "a refused call confirms nothing");
+    resume(sid);
+    assert.deepEqual(await hook("claude", "PreToolUse", call), {});
+    assert.deepEqual(applied(), ["dir_v3"]);
+    assert.deepEqual(await hook("claude", "PreToolUse", call), {});
+    assert.deepEqual(applied(), ["dir_v3"], "once");
+  });
+
+  test("a move to another goal is confirmed by the prompt that makes it, never by news of the goal the agent is still on", async () => {
+    const both = (hot: HotState) => (newVersion(hot), switched(hot), hot.pending_directives.push("dir_move"));
+    await session("claude-code", "claude", ["SessionStart", { session_id: sid, source: "startup" }], sid, both);
+    assert.match(contextOf(await hook("claude", "PreToolUse", call)), CHANGE);
+    assert.deepEqual(applied(), ["dir_v4"]);
+    await hook("claude", "PreToolUse", call);
+    assert.match(contextOf(await hook("claude", "SessionStart", { session_id: sid, source: "compact" })), /Ship the v2 onboarding flow/);
+    assert.deepEqual(applied(), ["dir_v4"], "still on the old goal, in full after a compact");
+    assert.match(contextOf(await hook("claude", "UserPromptSubmit", { session_id: sid, prompt_id: "p1", cwd: "/tmp/synthetic-repo", prompt: "go on" })), /counts toward goal "Cut the build time"/);
+    assert.deepEqual(applied(), ["dir_v4", "dir_move"]);
+  });
+
   test("an advisory steering message is added to the change, which is told", async () => {
     await session("claude-code", "claude", ["SessionStart", { session_id: sid, source: "startup" }], sid, newVersion);
     await service({ stdout: "", offer: { token: "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f", mode: "mid_turn_advisory", text: "Mind the tests." } });
@@ -192,6 +221,52 @@ describe("a prompt whose output is replaced", () => {
       assert.equal(contextOf(await hook("claude", "UserPromptSubmit", prompt(3))), "", "told once");
     });
   }
+});
+
+describe("a prompt beside a tool call of the running turn, both with news to tell", () => {
+  const sid = "beside";
+  const lid = localId("claude-code", sid);
+  const prompt = () => userPromptSubmit(t.home, "claude-code", { session_id: sid, prompt_id: "p1", cwd: "/tmp/synthetic-repo", prompt: "go on" });
+  const call = () => preToolUse(t.home, "claude-code", { session_id: sid, cwd: "/tmp/synthetic-repo", tool_name: "Bash", tool_input: { command: "true" }, tool_use_id: "call" });
+  const start = () => session("claude-code", "claude", ["SessionStart", { session_id: sid, source: "startup" }], sid, newVersion);
+  const lock = () => `${layout.injected(t.home, lid)}.lock`;
+
+  test("the prompt is first: the tool call leaves it to the prompt", async () => {
+    await start();
+    holdRecords();
+    try {
+      assert.match(contextOf(prompt()), CHANGE);
+      assert.equal(call(), null);
+    } finally {
+      settleRecords({ context: true, message: true });
+    }
+    assert.deepEqual(applied(), ["dir_v4"]);
+    assert.equal(fs.existsSync(lock()), false);
+    assert.equal(call(), null, "told once");
+  });
+
+  test("the tool call is first: the prompt waits for it and does not say it again", async () => {
+    await start();
+    fs.mkdirSync(lock());
+    const told = { ...injected(lid), goal_version: V4.version, goal_measures: undefined, applied: ["dir_v4"] };
+    const other = new Worker(
+      `const { workerData: w } = require("node:worker_threads"), fs = require("node:fs");
+       setTimeout(() => { fs.writeFileSync(w.file, w.told); fs.rmdirSync(w.lock); }, 30);`,
+      { eval: true, workerData: { file: layout.injected(t.home, lid), told: JSON.stringify(told), lock: lock() } },
+    );
+    await once(other, "online");
+    assert.doesNotMatch(contextOf(prompt() ?? {}), /is now v4/);
+    await once(other, "exit");
+  });
+
+  test("the tool call takes too long: the prompt says it, since a prompt never leaves without news", async () => {
+    await start();
+    fs.mkdirSync(lock());
+    const from = performance.now();
+    assert.match(contextOf(prompt()), CHANGE);
+    assert.ok(performance.now() - from < 1_000);
+    assert.equal(fs.existsSync(lock()), true, "the other's lock is left alone");
+  });
 });
 
 describe("coding apps that do not show a prompt hook's context", () => {

@@ -1,15 +1,20 @@
 // Reading the person's own Claude Code and Codex session records for `align audit`.
-// Files only: no network, no child process. Nested subagent logs (<session>/subagents/) are never opened, and
-// symbolic links are not followed. Each log is read a line at a time and only its timestamps, working folder and
-// human turns are kept, so a very large log costs time, not memory. A file or folder that cannot be read is counted
-// in the diagnostics and skipped; it never stops the run. Every log is read on every run: which sessions are recent
-// is decided by the person's own turns recorded inside them, never by file times, which a copy or a restore changes.
+// Files only: no network, no child process, and symbolic links are not followed. Each log is read a line at a time and
+// only its timestamps, working folder and human turns are kept, so a very large log costs time, not memory. A file or
+// folder that cannot be read is counted in the diagnostics and skipped; it never stops the run. Every log is read on
+// every run: which sessions are recent is decided by the person's own turns recorded inside them, never by file times,
+// which a copy or a restore changes.
+//
+// With `spend`, the same pass also counts what the sessions used (usage.ts), and it opens the logs that hold no turn of
+// the person's for their token counts only: subagent logs, automated runs and Codex's subagent threads.
 
 import { createHash } from "node:crypto";
-import { closeSync, openSync, readdirSync, readSync, type Dirent } from "node:fs";
-import { basename, join } from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync, type Dirent } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { zstdDecompressSync } from "node:zlib";
+import { AUDIT_LINE_MAX_BYTES } from "../supervision/engine/mc-thresholds.ts";
 import { classifyClaudeLine, classifyCodexLine, codexSessionMeta, type HumanTurn, type LineClass } from "./human-turns.ts";
+import { spendOf, usageLog, type Requests, type Spend, type UsageLog } from "./usage.ts";
 
 export interface Session {
   /** sha256 of the tool's own session id (or of the file path when the log has none, or when another log with the
@@ -26,9 +31,12 @@ export interface Session {
   turns: SessionTurn[];
   /** Every valid timestamp in the file, ascending: the activity timeline the cost window is measured on. */
   activity: number[];
+  /** The session its requests are counted under. Only with `spend`. */
+  usageOf?: string;
 }
 
-export type SessionTurn = HumanTurn & { at: number; borrowed?: true; first: boolean; afterAgent: boolean };
+/** `agentAsked`: the agent's last message before the turn ended in an offer or a choice, which a plain "no" answers. */
+export type SessionTurn = HumanTurn & { at: number; borrowed?: true; first: boolean; afterAgent: boolean; agentAsked?: true };
 
 export interface ReadDiagnostics {
   /** Logs opened, or found but not openable. */
@@ -44,56 +52,48 @@ export interface ReadDiagnostics {
   untimedTurns: number;
   /** Log folders that exist but could not be listed (for example permission denied). */
   unreadableFolders: number;
+  /** The oldest timestamp in any log read: before it these logs say nothing. Null when no log has one. */
+  oldest: number | null;
 }
 
-/** A single line longer than this is not parsed: it is counted as unreadable and the rest of the log is still read. */
-export const MAX_LINE_CHARS = 32 * 1024 * 1024;
+/** A compressed log is unpacked whole, so one that grows past this is counted as unreadable instead. */
+const MAX_UNPACKED_BYTES = 512 * 1024 * 1024;
 const DAY = 86_400_000;
 
 const hashId = (p: string) => createHash("sha256").update(p).digest("hex").slice(0, 12);
 const skip = (diag: ReadDiagnostics, why: string) => { diag.skipped[why] = (diag.skipped[why] ?? 0) + 1; };
 const absent = (e: unknown) => ["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException)?.code ?? "");
 
-/** Call `onLine` for each line of a file without holding the file in memory. `onLine` returns false to stop early.
- *  A line longer than MAX_LINE_CHARS is never held: it is dropped as it is read and reported as `null`. Returns false
- *  when the file cannot be opened or read to the point it was needed. */
-function eachLine(path: string, onLine: (line: string | null) => boolean | void): boolean {
-  let fd: number;
-  try { fd = openSync(path, "r"); } catch { return false; }
+/** A file's bytes a piece at a time. A log that Codex has compressed comes unpacked, in one piece. */
+function* pieces(path: string): Generator<Buffer> {
+  if (path.endsWith(".zst")) { yield zstdDecompressSync(readFileSync(path), { maxOutputLength: MAX_UNPACKED_BYTES }); return; }
+  const fd = openSync(path, "r");
   try {
     const buf = Buffer.allocUnsafe(1 << 20);
-    const decoder = new StringDecoder("utf8");
-    let carry = "";
-    let dropping = false; // inside a line already known to be too long
-    for (;;) {
-      const n = readSync(fd, buf, 0, buf.length, null);
-      if (n <= 0) break;
-      const parts = decoder.write(buf.subarray(0, n)).split("\n");
-      for (let i = 0; i < parts.length; i++) {
-        const last = i === parts.length - 1; // the piece after the final newline: a line still being read
-        if (dropping) {
-          if (last) continue;
-          dropping = false;
-          if (onLine(null) === false) return true;
-          continue;
-        }
-        carry += parts[i];
-        if (carry.length > MAX_LINE_CHARS) { carry = ""; if (last) dropping = true; else if (onLine(null) === false) return true; continue; }
-        if (last) continue;
-        const line = carry;
-        carry = "";
-        if (onLine(line) === false) return true;
+    for (let n; (n = readSync(fd, buf, 0, buf.length, null)) > 0;) yield buf.subarray(0, n);
+  } finally { closeSync(fd); }
+}
+
+/** Call `onLine` for each line of a file without holding the file in memory. `onLine` returns false to stop early.
+ *  A line longer than AUDIT_LINE_MAX_BYTES is never held: it is dropped as it is read and reported as `null`. Returns false
+ *  when the file cannot be opened or read to the point it was needed. */
+function eachLine(path: string, onLine: (line: string | null) => boolean | void): boolean {
+  let held: Buffer[] = []; // the start of a line that goes on in the next piece
+  let size = 0; // its length so far, also when it grew too long to be held
+  const add = (part: Buffer) => { size += part.length; if (size > AUDIT_LINE_MAX_BYTES) held = []; else held.push(part); };
+  const end = () => { const line = size > AUDIT_LINE_MAX_BYTES ? null : Buffer.concat(held).toString("utf8"); held = []; size = 0; return onLine(line); };
+  try {
+    for (const piece of pieces(path)) {
+      let from = 0;
+      for (let at; (at = piece.indexOf(10, from)) !== -1; from = at + 1) {
+        if (size || at - from > AUDIT_LINE_MAX_BYTES) add(piece.subarray(from, at));
+        if ((size ? end() : onLine(piece.toString("utf8", from, at))) === false) return true;
       }
+      if (from < piece.length) add(Buffer.from(piece.subarray(from)));
     }
-    carry += decoder.end();
-    if (dropping) onLine(null);
-    else if (carry) onLine(carry);
+    if (size) end();
     return true;
-  } catch {
-    return false;
-  } finally {
-    try { closeSync(fd); } catch { /* nothing to do */ }
-  }
+  } catch { return false; }
 }
 
 type RawTurn = SessionTurn & { line: number };
@@ -108,15 +108,29 @@ function agentLine(l: Record<string, unknown>): boolean {
   return payload.type === "message" ? payload.role === "assistant" : typeof payload.type === "string";
 }
 
+/** "Does this look right?" asks about the work, so a "no" to it rejects the work. */
+const ASKS_ABOUT_ITS_WORK = /\b(?:is|are|does|do) (?:this|that|it|these|those|they)\b[^?]*\b(?:right|correct|better|good|look|read|land|sound|what you|make sense|match)\b(?! to\b)[^?]*\?/i;
+
+/** Whether an agent line's text ends in an offer or a choice: its last line holds a question. Null when the line has no
+ *  text, as a tool call has not. The text itself is not kept. */
+function endsInQuestion(l: Record<string, unknown>): boolean | null {
+  const content = ((l.type === "assistant" ? l.message : l.payload) as Record<string, unknown> | undefined)?.content;
+  const text = typeof content === "string" ? content : Array.isArray(content) ? content.map((c) => (c && (c.type === "text" || c.type === "output_text") && typeof c.text === "string" ? c.text : "")).filter((x) => x.trim()).at(-1) : undefined;
+  if (!text?.trim()) return null;
+  const last = text.trimEnd().split("\n").at(-1)!;
+  return /\?(?=[\s"')\]*_`]|$)/.test(last) && !ASKS_ABOUT_ITS_WORK.test(last);
+}
+
 /** One pass over a log: classify each object line and keep only timestamps, the working folder and human turns.
  *  `onFirst` sees the first object line and may return a reason to stop reading (a Codex rollout to skip). */
-function scan(path: string, classify: (l: Record<string, unknown>) => LineClass, latest: number, diag: ReadDiagnostics, onFirst?: (l: Record<string, unknown>) => string | null): Scan | null {
+function scan(path: string, classify: (l: Record<string, unknown>) => LineClass, latest: number, diag: ReadDiagnostics, usage: UsageLog | null, onFirst?: (l: Record<string, unknown>) => string | null): Scan | null {
   const out: Scan = { turns: [], lineTimes: [], automated: 0, cwd: null, stopped: null, nativeId: null };
   let payloadCwd: string | null = null;
   let bad = 0;
-  let agentSince = false;
+  let agentSince = false, asked = false;
   const time = (v: unknown) => { const n = typeof v === "string" ? Date.parse(v) : NaN; return Number.isFinite(n) && n <= latest ? n : NaN; };
   const ok = eachLine(path, (line) => {
+    if (out.stopped) { if (line) usage?.line(line); return; }
     if (line === null) { bad++; return; }
     if (!line.trim()) return;
     let l: Record<string, unknown>;
@@ -126,8 +140,11 @@ function scan(path: string, classify: (l: Record<string, unknown>) => LineClass,
       l = v;
     } catch { bad++; return; }
     const i = out.lineTimes.length;
-    if (i === 0 && onFirst) { out.stopped = onFirst(l); if (out.stopped) return false; }
-    out.lineTimes.push(time(l.timestamp));
+    usage?.line(line, l);
+    if (i === 0 && onFirst) { out.stopped = onFirst(l); if (out.stopped) return usage !== null; }
+    const at = time(l.timestamp);
+    out.lineTimes.push(at);
+    if (at < (diag.oldest ?? Infinity)) diag.oldest = at;
     if (out.nativeId === null) {
       const meta = l.type === "session_meta" ? (l.payload as Record<string, unknown> | undefined) : undefined;
       const id = meta ? (meta.id ?? meta.session_id) : l.sessionId;
@@ -137,8 +154,8 @@ function scan(path: string, classify: (l: Record<string, unknown>) => LineClass,
     const pc = (l.payload as Record<string, unknown> | undefined)?.cwd;
     if (payloadCwd === null && typeof pc === "string") payloadCwd = pc;
     const k = classify(l);
-    if (k.kind === "turn") { out.turns.push({ ...k.turn, at: time(k.turn.ts), line: i, first: out.turns.length === 0, afterAgent: agentSince }); agentSince = false; }
-    else if (agentLine(l)) agentSince = true;
+    if (k.kind === "turn") { out.turns.push({ ...k.turn, at: time(k.turn.ts), line: i, first: out.turns.length === 0, afterAgent: agentSince, ...(agentSince && asked ? { agentAsked: true as const } : {}) }); agentSince = asked = false; }
+    else if (agentLine(l)) { agentSince = true; asked = endsInQuestion(l) ?? asked; }
     if (k.kind === "automated") out.automated++;
   });
   if (!ok) return null;
@@ -180,16 +197,16 @@ type Read = Session & { pathId: string };
 /** Whether `a`'s turns are the start of `b`'s: same times, in order. */
 const startsWith = (b: Session, a: Session) => a.turns.length <= b.turns.length && a.turns.every((t, i) => t.at === b.turns[i].at);
 
-function readClaude(path: string, projectDir: string, latest: number, diag: ReadDiagnostics): Read | null {
-  const s = scan(path, (l) => classifyClaudeLine(l), latest, diag);
+function readClaude(path: string, projectDir: string, latest: number, diag: ReadDiagnostics, usage: UsageLog | null): Read | null {
+  const s = scan(path, (l) => classifyClaudeLine(l), latest, diag, usage);
   if (!s) { skip(diag, "unreadable"); return null; }
   if (!s.turns.length) { skip(diag, s.automated ? "automated" : "no_human_turns"); return null; }
   if (!placeTurns(s)) { skip(diag, "no_timestamps"); return null; }
   return finish(path, "claude", s, projectDir.replace(/^-Users-[^-]+-/, ""));
 }
 
-function readCodex(path: string, latest: number, diag: ReadDiagnostics): Read | null {
-  const s = scan(path, classifyCodexLine, latest, diag, (first) => codexSessionMeta(first)?.skip ?? null);
+function readCodex(path: string, latest: number, diag: ReadDiagnostics, usage: UsageLog | null): Read | null {
+  const s = scan(path, classifyCodexLine, latest, diag, usage, (first) => codexSessionMeta(first)?.skip ?? null);
   if (!s) { skip(diag, "unreadable"); return null; }
   if (s.stopped) { skip(diag, s.stopped); return null; }
   if (!s.turns.length) { skip(diag, "no_human_turns"); return null; }
@@ -204,54 +221,69 @@ function list(dir: string, diag: ReadDiagnostics): Dirent[] {
   try { return readdirSync(dir, { withFileTypes: true }); } catch (e) { if (!absent(e)) diag.unreadableFolders++; return []; }
 }
 
-/** Rollouts under the Codex sessions folder. Symbolic links are not followed, so a link cannot make a session count twice. */
-function walkCodex(dir: string, out: Candidate[], diag: ReadDiagnostics, depth = 0): void {
+/** The files under a folder. Symbolic links are not followed, so a link cannot make a session count twice. */
+function walk(dir: string, diag: ReadDiagnostics, onFile: (path: string, name: string) => void, depth = 0): void {
   if (depth > 8) return;
   for (const e of list(dir, diag)) {
-    if (e.isDirectory()) walkCodex(join(dir, e.name), out, diag, depth + 1);
-    else if (e.isFile() && e.name.startsWith("rollout-") && e.name.endsWith(".jsonl")) out.push({ path: join(dir, e.name), tool: "codex", project: "codex" });
+    if (e.isDirectory()) walk(join(dir, e.name), diag, onFile, depth + 1);
+    else if (e.isFile()) onFile(join(dir, e.name), e.name);
   }
 }
 
+/** When a file was last written: before that time it can hold nothing newer. */
+const written = (path: string) => { try { return statSync(path).mtimeMs; } catch { return -Infinity; } };
+
 export interface ReadOptions {
-  /** `<claude config dir>/projects` and `<codex home>/sessions`, from resolvePaths(), so overrides and tests apply. */
+  /** `<claude config dir>/projects` and `<codex home>/sessions`, from resolvePaths(), so overrides and tests apply. The
+   *  sessions a person archived in Codex sit in `archived_sessions` beside the second one and are read too. */
   claudeProjects: string;
   codexSessions: string;
   /** Either a window in days, or the most recent `last` sessions that have a human turn in them. */
   days?: number;
   last?: number;
   now?: number;
+  /** Also count what the agents used in the same days, or in the sessions `last` keeps. */
+  spend?: boolean;
 }
 
 const lastTurn = (s: Session) => s.turns.reduce((m, t) => Math.max(m, t.at), -Infinity);
 
-/** Sessions from Claude Code (top level of each project only: nested subagent logs are never opened) and Codex.
+/** The person's sessions from Claude Code (the top level of each project: a subagent's log holds none) and Codex.
  *  With `days`, the ones with human turns inside the window, cut to those turns. With `last`, the ones whose latest
  *  human turn is most recent, each read whole. Copies of one session count once: two files are copies only when they
  *  carry the same tool and session id and the turns of one are the start of the other's, and the longer is kept. Two
  *  files that share an id and then differ (a fork, or a new session that opens with an earlier one's line) are two
  *  sessions. Timestamps more than a day ahead of `now` are invalid. */
-export function readSessions(opts: ReadOptions): { sessions: Session[]; diagnostics: ReadDiagnostics } {
+export function readSessions(opts: ReadOptions): { sessions: Session[]; diagnostics: ReadDiagnostics; spend: Spend | null } {
   const now = opts.now ?? Date.now();
   const since = opts.days ? now - opts.days * DAY : 0;
   const latest = now + DAY;
-  const diag: ReadDiagnostics = { filesSeen: 0, sessionsRead: 0, skipped: {}, partiallyRead: 0, malformedLines: 0, untimedTurns: 0, unreadableFolders: 0 };
+  const diag: ReadDiagnostics = { filesSeen: 0, sessionsRead: 0, skipped: {}, partiallyRead: 0, malformedLines: 0, untimedTurns: 0, unreadableFolders: 0, oldest: null };
   const files: Candidate[] = [];
+  const subagents: { path: string; session: string }[] = [];
   for (const proj of list(opts.claudeProjects, diag)) {
     if (!proj.isDirectory()) continue;
     const dir = join(opts.claudeProjects, proj.name);
-    for (const f of list(dir, diag)) if (f.isFile() && f.name.endsWith(".jsonl")) files.push({ path: join(dir, f.name), tool: "claude", project: proj.name });
+    for (const f of list(dir, diag)) {
+      if (f.isFile() && f.name.endsWith(".jsonl")) files.push({ path: join(dir, f.name), tool: "claude", project: proj.name });
+      else if (opts.spend && f.isDirectory()) walk(join(dir, f.name, "subagents"), diag, (path, name) => { if (/^agent-.*\.jsonl$/.test(name)) subagents.push({ path, session: `claude:${f.name}` }); });
+    }
   }
-  walkCodex(opts.codexSessions, files, diag);
+  for (const dir of [opts.codexSessions, join(dirname(opts.codexSessions), "archived_sessions")]) walk(dir, diag, (path, name) => {
+    if (/^rollout-.*\.jsonl(?:\.zst)?$/.test(name)) files.push({ path, tool: "codex", project: "codex" });
+  });
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)); // a fixed order, so ties break the same way every run
 
   // Group by the tool's own session id, then keep the longest first: a log whose turns are the start of one already
   // kept is a copy of it. Logs that share an id and then differ are separate sessions (their shared opening turns
   // are counted in each), and all but the longest take an id from their file path.
   const groups = new Map<string, Read[]>();
+  const requests: Requests = new Map();
   for (const f of files) {
     diag.filesSeen++;
-    const s = f.tool === "claude" ? readClaude(f.path, f.project, latest, diag) : readCodex(f.path, latest, diag);
+    const usage = opts.spend ? usageLog(f.tool, f.path, written(f.path), requests) : null;
+    const s = f.tool === "claude" ? readClaude(f.path, f.project, latest, diag, usage) : readCodex(f.path, latest, diag, usage);
+    if (s && usage) s.usageOf = `${f.tool}:${usage.session()}`;
     if (s) groups.set(s.id, [...(groups.get(s.id) ?? []), s]);
   }
   const all: Session[] = [];
@@ -280,5 +312,13 @@ export function readSessions(opts: ReadOptions): { sessions: Session[]; diagnost
   }
   for (const s of sessions) diag.untimedTurns += s.turns.filter((t) => t.borrowed).length;
   diag.sessionsRead = sessions.length;
-  return { sessions, diagnostics: diag };
+
+  const typed = new Set(sessions.flatMap((s) => s.usageOf ?? []));
+  for (const f of subagents) {
+    const at = written(f.path);
+    if (opts.last ? !typed.has(f.session) : at < since) continue;
+    const usage = usageLog("claude", f.path, at, requests);
+    if (!eachLine(f.path, (line) => { if (line) usage.line(line); })) skip(diag, "unreadable");
+  }
+  return { sessions, diagnostics: diag, spend: spendOf(requests, (at, session) => (opts.last ? typed.has(session) : at >= since && at <= now), typed) };
 }

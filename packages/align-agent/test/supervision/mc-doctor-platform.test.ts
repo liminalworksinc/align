@@ -9,7 +9,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { doctor, type Check } from "../../src/supervision/install/doctor.ts";
+import { pluginHooksFile } from "../../src/install.ts";
 import { inspectLocalTopologySync } from "../../src/local-topology.ts";
+import { resolvePaths } from "../../src/paths.ts";
 import { platformPorts } from "../../src/supervision/platform/index.ts";
 import { PIPE_PREFIX } from "../../src/supervision/platform/ipc.ts";
 import type { RunSync } from "../../src/supervision/platform/perms.ts";
@@ -91,6 +93,29 @@ test("win32 doctor does not fail a home or ledger on mode bits Windows does not 
   // A failing verdict is a failure, with the refusal align-d would print.
   const refused = await doctor({ env, socketPath: noSocket(root), platform: "win32", ports, checkHome: () => ({ ok: false, message: "Align cannot use it: synthetic reason." }) });
   assert.deepEqual(named(refused, "align home"), [{ level: "fail", name: "align home", detail: "Align cannot use it: synthetic reason." }]);
+});
+
+test("doctor says which coding apps run Align's hooks, and how to install them where none does", posixOnly, async () => {
+  const { root, home, env } = wideHome();
+  const user = path.join(root, "hooks-user");
+  const align = path.join(user, ".align");
+  fs.mkdirSync(path.join(user, ".claude"), { recursive: true });
+  const of = async (over: { workspaceHome?: string }) =>
+    named(await doctor({ env: { ...env, HOME: user, PATH: "/nowhere", CODEX_HOME: path.join(user, ".codex") }, socketPath: noSocket(root), ...over }), "hooks");
+  assert.deepEqual(await of({}), [], "asked only where the Align home is known");
+  const [none] = await of({ workspaceHome: align });
+  assert.equal(none.level, "warn");
+  assert.match(none.detail, /^Claude Code does not run Align's hooks yet, so Align only reads their logs.*`align install`/);
+  const plugin = pluginHooksFile(resolvePaths({ HOME: user, ALIGN_HOME: align }));
+  fs.mkdirSync(path.dirname(plugin), { recursive: true });
+  fs.writeFileSync(plugin, JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: `node ${path.join(align, "bin", "current", "hook.js")}` }] }] } }));
+  assert.deepEqual(await of({ workspaceHome: align }), [{ level: "ok", name: "hooks", detail: "Claude Code" }]);
+  assert.ok(home);
+  // A stopped service is one plain sentence with the command, not a socket error.
+  const checks = await doctor({ env, socketPath: noSocket(root) });
+  assert.deepEqual([...named(checks, "align-d"), ...named(checks, "mcp")].map((c) => c.detail), [
+    "not running. Start it with `align open` (in the background) or `align supervise up` (in this terminal).", "not checked, because the service is not running",
+  ]);
 });
 
 test("win32 doctor's default home check is the D41 place check plus the read-back, never the icacls grant", posixOnly, async () => {

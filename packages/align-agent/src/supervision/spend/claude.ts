@@ -1,4 +1,4 @@
-// Ported from align-agent src/spend/claude.ts, plus tool_use/tool_result extraction for sessions without hooks.
+// Ported from align-agent src/spend/claude.ts, plus tool_use/tool_result extraction (workers/tailer.ts exec).
 // Claude Code transcript parser (~/.claude/projects/<proj>/<session>.jsonl and <session>/subagents/**/agent-*.jsonl).
 // Ported rules from liminal-desktop session_reader.rs:
 // - One line per content block repeats the message usage, so a request is keyed by requestId (else message.id) and
@@ -7,12 +7,14 @@
 // - Cache writes keep their 5m/1h tier; an untyped cache-write total is kept as cache_write_unsplit (priced as unpriced).
 import path from "node:path";
 import type { Counts } from "./prices.ts";
-import { count, isConnectionCode, isoOrNull, MIN_ASSISTANT_CHARS, providerCode, providerRef, type ParsedEvent, type ProviderErrorEvent } from "./events.ts";
+import { count, isConnectionCode, isoOrNull, MIN_ASSISTANT_CHARS, providerCode, providerRef, type GapEvent, type ParsedEvent, type ProviderErrorEvent, type UsageEvent } from "./events.ts";
 
 export interface ClaudeFileState {
   session_id: string | null;
   prompt_id: string | null;
   subagent: boolean;
+  /** The subagent whose log this is, from its file name (agent-<id>.jsonl), which is the id its hooks send. */
+  agent_id?: string | null;
   cwd: string | null;
   /** Other working folders later lines named (at most 8), so a session that left its folder is known to have. */
   other_cwds?: string[];
@@ -23,7 +25,7 @@ export interface ClaudeFileState {
 export function initClaudeState(file: string): ClaudeFileState {
   const parts = file.split(path.sep);
   const i = parts.lastIndexOf("subagents");
-  if (i > 0) return { session_id: parts[i - 1], prompt_id: null, subagent: true, cwd: null };
+  if (i > 0) return { session_id: parts[i - 1], prompt_id: null, subagent: true, agent_id: /^agent-([\w-]+)\.jsonl$/.exec(parts[parts.length - 1])?.[1] ?? null, cwd: null };
   return { session_id: path.basename(file, ".jsonl"), prompt_id: null, subagent: false, cwd: null };
 }
 
@@ -88,6 +90,7 @@ export function parseClaudeLine(line: string, st: ClaudeFileState): ParsedEvent[
   const session = st.session_id;
   if (!session) return out;
   const type = row.type;
+  const main = !st.subagent && row.isSidechain !== true;
   // A model call the provider refused or failed (a usage limit, an overload, a sign-in problem): one provider_error and
   // nothing else from the line. Its message is text Claude Code wrote itself (model "<synthetic>"), not a reply.
   if (type === "assistant" && row.isApiErrorMessage === true) {
@@ -103,7 +106,9 @@ export function parseClaudeLine(line: string, st: ClaudeFileState): ParsedEvent[
       const m = row.message && typeof row.message === "object" ? (row.message as Record<string, unknown>) : null;
       const c = m?.content;
       const text = typeof c === "string" ? c : Array.isArray(c) ? (c as any[]).filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n") : "";
-      if (text.trim()) out.push({ kind: "prompt", harness: "claude-code", native_session_id: session, ts: isoOrNull(row.timestamp), text });
+      // No hook reports an interrupted turn: this line is the only sign that the agent stopped.
+      if (/^\s*\[Request interrupted by user/.test(text)) out.push(turnEnd(row, session, true));
+      else if (text.trim()) out.push({ kind: "prompt", harness: "claude-code", native_session_id: session, ts: isoOrNull(row.timestamp), text });
     }
     const pid = str(row.promptId);
     if (pid && !st.subagent && pid !== st.prompt_id && row.isSidechain !== true) {
@@ -115,24 +120,30 @@ export function parseClaudeLine(line: string, st: ClaudeFileState): ParsedEvent[
   }
   if (type !== "assistant") return out;
   const m = row.message && typeof row.message === "object" ? (row.message as Record<string, unknown>) : null;
+  if (m && main && m.stop_reason === "end_turn") out.push(turnEnd(row, session));
   // What the main agent said: its text blocks (thinking and tool calls are not prose for the user).
-  if (m && !st.subagent && row.isSidechain !== true && Array.isArray(m.content)) {
+  if (m && main && Array.isArray(m.content)) {
     const text = (m.content as any[]).filter((b) => b?.type === "text" && typeof b.text === "string" && b.text.trim()).map((b) => b.text.trim()).join("\n\n");
     if (text.length >= MIN_ASSISTANT_CHARS && str(m.model) !== "<synthetic>") out.push({ kind: "assistant_text", harness: "claude-code", native_session_id: session, ts: isoOrNull(row.timestamp), text, final: m.stop_reason === "end_turn" });
   }
-  if (!m || !m.usage) return out;
+  const request = claudeRequest(row, session, st.subagent, st.prompt_id);
+  if (request) out.push(request);
+  return out;
+}
+
+/** The request an assistant line holds the usage of. Null when it holds none, a gap when nothing in it names the request. */
+export function claudeRequest(row: Record<string, unknown>, session: string, subagentLog: boolean, rootTurn: string | null): UsageEvent | GapEvent | null {
+  const m = row.message && typeof row.message === "object" ? (row.message as Record<string, unknown>) : null;
+  if (!m || !m.usage) return null;
   const model = str(m.model);
-  if (!model || model === "<synthetic>") return out;
+  if (!model || model === "<synthetic>") return null;
   const reqId = str(row.requestId) || str(row.request_id);
   const msgId = str(m.id);
   const uuid = str(row.uuid);
   const providerId = reqId ? reqId : msgId ? `msg:${msgId}` : uuid ? `uuid:${uuid}` : null;
-  if (!providerId) {
-    out.push({ kind: "gap", reason: "unkeyed_request" });
-    return out;
-  }
-  const subagent = st.subagent || row.isSidechain === true;
-  out.push({
+  if (!providerId) return { kind: "gap", reason: "unkeyed_request" };
+  const subagent = subagentLog || row.isSidechain === true;
+  return {
     kind: "request",
     harness: "claude-code",
     provider: "anthropic",
@@ -143,12 +154,20 @@ export function parseClaudeLine(line: string, st: ClaudeFileState): ParsedEvent[
     query_source: subagent ? "subagent" : "main",
     counts: claudeCounts(m.usage),
     ...((m.usage as Record<string, unknown>).speed === "fast" ? { fast: true } : {}),
+    ...((m.usage as Record<string, unknown>).inference_geo === "us" ? { us_only: true } : {}),
     finalized: typeof m.stop_reason === "string" && m.stop_reason.length > 0,
-    root_turn: subagent ? str(row.promptId) : st.prompt_id,
+    root_turn: subagent ? str(row.promptId) : rootTurn,
     source: "transcript",
-  });
-  return out;
+  };
 }
+
+const turnEnd = (row: Record<string, unknown>, session: string, interrupted = false): ParsedEvent => ({ kind: "turn_end", harness: "claude-code", native_session_id: session, ts: isoOrNull(row.timestamp), interrupted });
+
+/**
+ * The result text of a call that never ran: the person refused it, permission was missing, or a hook denied it. Claude
+ * Code marks these as errors, as it does a command that ran and failed, whose text begins with its exit code.
+ */
+const NEVER_RAN = /^(?:The user doesn't want to (?:proceed with this tool use|take this action)|\[Request interrupted by user for tool use\]|Permission to use \S+ |Permission for this (?:action|command|tool)\b|Claude requested permissions? to |This command requires approval|(?:Hook )?PreToolUse:\S+ (?:hook error|denied)|Align(?: guardrail)?: )/;
 
 /** A reset time in ms since the epoch from a log value in seconds (or already in ms); null when it is neither. */
 export function resetMs(v: unknown): number | null {
@@ -191,24 +210,32 @@ function claudeProviderError(row: Record<string, unknown>, session: string): Pro
 function claudeTools(row: Record<string, unknown>, session: string, st: ClaudeFileState): ParsedEvent[] {
   const m = row.message && typeof row.message === "object" ? (row.message as Record<string, unknown>) : null;
   const content = m && Array.isArray(m.content) ? (m.content as Record<string, unknown>[]) : [];
-  const ts = isoOrNull(row.timestamp);
   const out: ParsedEvent[] = [];
+  // Where the call was made: the line's own folder and branch, since a session can move between checkouts.
+  const branch = str(row.gitBranch);
+  const at = {
+    kind: "exec" as const, harness: "claude-code", native_session_id: session, ts: isoOrNull(row.timestamp), cwd: str(row.cwd) ?? st.cwd,
+    ...(branch && branch !== "HEAD" ? { git_branch: branch } : {}), ...(st.agent_id ? { subagent_id: st.agent_id } : {}),
+  };
   for (const b of content) {
     if (!b || typeof b !== "object") continue;
     if (b.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string") {
       st.tools = { ...(st.tools ?? {}), [b.id]: { name: b.name, input: b.input } };
       const keys = Object.keys(st.tools);
       if (keys.length > 200) delete st.tools[keys[0]];
-      out.push({ kind: "exec", harness: "claude-code", native_session_id: session, ts, call_id: b.id, tool_name: b.name, tool_input: b.input, status: "started", cwd: st.cwd });
+      out.push({ ...at, call_id: b.id, tool_name: b.name, tool_input: b.input, status: "started" });
     } else if (b.type === "tool_result" && typeof b.tool_use_id === "string") {
       const call = st.tools?.[b.tool_use_id];
       if (!call) continue;
       const text = typeof b.content === "string" ? b.content : Array.isArray(b.content) ? (b.content as any[]).map((c) => (typeof c?.text === "string" ? c.text : "")).join("\n") : "";
       const code = /Exit code (\d+)/.exec(text);
       const failed = b.is_error === true;
+      const result = (row.toolUseResult && typeof row.toolUseResult === "object" ? row.toolUseResult : {}) as Record<string, unknown>;
+      const refused = failed && (row.toolUseResult === "User rejected tool use" || NEVER_RAN.test(text));
       out.push({
-        kind: "exec", harness: "claude-code", native_session_id: session, ts, call_id: b.tool_use_id, tool_name: call.name, tool_input: call.input,
-        status: failed ? "error" : "ok", exit_code: code ? Number(code[1]) : null, error: failed ? text.slice(0, 500) : null, cwd: st.cwd,
+        ...at, call_id: b.tool_use_id, tool_name: call.name, tool_input: call.input,
+        status: refused ? "denied" : failed ? "error" : "ok", exit_code: code ? Number(code[1]) : null, error: failed ? text.slice(0, 500) : null,
+        ...(result.backgroundTaskId || result.backgroundedByUser === true ? { background: true } : {}),
         output_text: text.length > 16_384 ? text.slice(-16_384) : text,
       });
       delete st.tools![b.tool_use_id];

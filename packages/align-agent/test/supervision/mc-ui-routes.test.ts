@@ -16,12 +16,14 @@ import path from "node:path";
 import { daemon, request, tmpDb } from "./helpers.ts";
 import { MC_T0, fakeApprovalPort, fakeClock, fakeVerifier, seedEvent } from "./mc-support/fixtures.ts";
 import { HANDOFF_HEADER } from "../../src/supervision/engine/handoff.ts";
+import { markIdle } from "../../src/supervision/engine/ingest.ts";
 import { slackConfig } from "./mc-support/fake-slack.ts";
-import { fakeConfirm, fakeRun, seedMission, seedPendingSend, seedSession } from "./mc-support/ui-fixtures.ts";
+import { fakeConfirm, fakeRun, seedEscalation, seedMission, seedNotification, seedPausedSession, seedPendingSend, seedSession } from "./mc-support/ui-fixtures.ts";
 import { startDaemon, type DaemonContext, type DaemonOptions } from "../../src/supervision/daemon.ts";
-import { AGENT_CALL_TITLE, callHoldsAlerts, callOn, FLEET_WIN32_TEXT, readFleet, UI_CALL_BODY, UI_CALL_TITLE } from "../../src/supervision/engine/fleet.ts";
+import { AGENT_CALL_TITLE, callHoldsAlerts, callOn, FLEET_RESUMED_TEXT, FLEET_WIN32_TEXT, readFleet, UI_CALL_BODY, UI_CALL_TITLE } from "../../src/supervision/engine/fleet.ts";
 import { AGENT_MODE_ROWS_MAX, AGENT_MODE_TTL_DEFAULT_MS } from "../../src/supervision/engine/mc-thresholds.ts";
 import { readLockMirror } from "../../src/supervision/mission-lock.ts";
+import { pauseFile } from "../../src/supervision/pause.ts";
 import { permsFor } from "../../src/supervision/platform/perms.ts";
 import { approvedSteerText } from "../../src/supervision/remote/remote-text.ts";
 import {
@@ -546,10 +548,13 @@ test("a tightening from /ui is a program's, not a person's: a call holds no aler
   assert.deepEqual([joined.json.holds_alerts, joined.json.summary], [true, "On a call. Paused 0 sessions doing network-heavy work."]);
   assert.equal(callHoldsAlerts(db), true);
 
-  // A pause from here is recorded as an agent's.
+  // A pause from here is recorded as an agent's, with the place it was pressed: what every view says of it.
   const pause = await call("POST", `/ui/mission/${id}/pause`, {});
   assert.equal(pause.status, 200, pause.text);
+  assert.equal(pause.json.summary, "Paused 1 session. Align blocks its next tool call.");
   assert.equal((db.prepare("SELECT paused_by FROM sessions WHERE session_id = ?").get(live.session_id) as { paused_by: string }).paused_by, "agent_cli");
+  const card = (await call("GET", "/ui/state")).json.missions.find((x: any) => x.id === id);
+  assert.deepEqual(card.paused.map((p: any) => [p.paused_by_label, p.at, p.resume]), [["paused in align top", MC_T0, null]]);
 
   // Locks from here end, and a loop of them stops at the agents' row cap: none is the person's permanent lock.
   // (Each row gets a reason after it is made, so the next request is not the same lock set again.)
@@ -567,6 +572,126 @@ test("a tightening from /ui is a program's, not a person's: a call holds no aler
   assert.equal(rows.length, AGENT_MODE_ROWS_MAX);
   assert.ok(rows.every((r) => r.set_by === "agent_cli" && r.expires_at !== null), JSON.stringify(rows));
   assert.equal((db.prepare("SELECT COUNT(*) AS n FROM scope_modes WHERE set_by LIKE 'human%'").get() as { n: number }).n, 0);
+});
+
+test("Resume ends the ordinary pauses of a mission and tells its sessions; a call's, pause-all's and a budget's pause stay, with their commands", posixOnly, async (t) => {
+  const clock = fakeClock();
+  const { db, sup, call } = await uiDaemon(t, { ui: { confirm: fakeConfirm({ mode: "terminal" }), now: clock.now } });
+  const id = String(seedMission(db, { title: "relay-refactor-resume" }).mission_id);
+  const card = async () => (await call("GET", "/ui/state")).json.missions.find((x: any) => x.id === id);
+  const live = String(seedSession(db, { mission_id: id, last_active_at: MC_T0 }).session_id);
+  assert.deepEqual((await card()).actions.map((a: any) => a.id).slice(0, 2), ["handoff", "pause"]);
+  assert.equal((await call("POST", `/ui/mission/${id}/pause`, {})).json.paused, 1);
+  assert.equal(fs.existsSync(pauseFile(sup, live)), true, "the hooks see the pause");
+  assert.deepEqual((await card()).actions.map((a: any) => a.id).slice(0, 2), ["handoff", "resume"], "Resume stands where Pause was");
+  // Pauses of other kinds beside it: each has its own way out, which its line names.
+  const others = [["on_a_call", "human_cli", "on a call"], ["fleet_all", "human_cli", "paused with every session"], ["breaker", "auto_policy", "Reached its $5.00 task budget (dispatch dp_synthetic)."]] as const;
+  const rows = others.map(([origin, by, reason], i) => String(seedPausedSession(db, { mission_id: id, origin, by, reason, at: MC_T0 - (i + 1) * MINUTE }).session_id));
+  clock.advance(MINUTE);
+  assert.deepEqual((await card()).paused.map((p: any) => p.resume), [
+    null, "align fleet call off", "align fleet resume-all", `align supervise control '{"session_id":"${rows[2]}","action":"resume","reason":"go on past the budget"}'`,
+  ]);
+  const r = await call("POST", `/ui/mission/${id}/resume`, {});
+  assert.deepEqual([r.status, r.json], [200, { summary: "Resumed 1 session. 3 stay paused; the command that resumes each is listed next to it.", resumed: 1, kept: 3 }], r.text);
+  const status = (s: string) => (db.prepare("SELECT status FROM sessions WHERE session_id = ?").get(s) as { status: string }).status;
+  assert.deepEqual([status(live), ...rows.map(status)], ["active", "paused", "paused", "paused"]);
+  assert.equal(fs.existsSync(pauseFile(sup, live)), false, "and see that it is over");
+  // The session is told at its next turn that it may go on.
+  const told = db.prepare("SELECT body FROM mailbox_messages WHERE to_session_id = ?").all(live) as { body: string }[];
+  assert.deepEqual(told.map((m) => m.body), [FLEET_RESUMED_TEXT]);
+  // Nothing left that Resume ends, and a mission nobody knows.
+  assert.equal((await call("POST", `/ui/mission/${id}/resume`, {})).json.summary, "No session of this mission was resumed. 3 stay paused; the command that resumes each is listed next to it.");
+  assert.equal((await card()).actions.some((a: any) => a.id === "resume"), false);
+  assert.equal((await call("POST", "/ui/mission/ms_00000000000000ff/resume", {})).status, 404);
+});
+
+test("Pause names the sessions it does not stop, Resume the ones whose turn had ended; a session is paused once one of its hooks reached align-d", posixOnly, async (t) => {
+  const clock = fakeClock();
+  const { db, sup, base, call } = await uiDaemon(t, { ui: { confirm: fakeConfirm({ mode: "terminal" }), now: clock.now } });
+  const id = String(seedMission(db, { title: "relay-codex" }).mission_id);
+  const press = async (what: "pause" | "resume") => {
+    const r = await call("POST", `/ui/mission/${id}/${what}`, {});
+    assert.equal(r.status, 200, r.text);
+    return r.json;
+  };
+  assert.deepEqual(await press("pause"), { summary: "No running session of this mission to pause.", paused: 0 });
+  // Align's hooks do not run in this one: its log is all Align has of it.
+  const log = String(seedSession(db, { session_id: "ses_synthetic_codex", mission_id: id, harness: "codex", capture_tier: "watcher", last_active_at: MC_T0 }).session_id);
+  assert.deepEqual(await press("pause"), { summary: "Nothing was paused. 1 session goes on: Align only reads its log and cannot stop it.", paused: 0 });
+  assert.equal(fs.existsSync(pauseFile(sup, log)), false);
+  const hooked = String(seedSession(db, { mission_id: id, last_active_at: MC_T0 }).session_id);
+  assert.deepEqual(await press("pause"), { summary: "Paused 1 session. Align blocks its next tool call. 1 session goes on: Align only reads its log and cannot stop it.", paused: 1 });
+
+  // The agent's next call was refused and it ended its turn: no pause holds it any more, and nothing makes it go on.
+  clock.advance(MINUTE);
+  markIdle(db, hooked, clock.now());
+  clock.advance(MINUTE);
+  assert.deepEqual(await press("resume"), { summary: "Resumed 1 session. Its turn had ended: write to it in its own window to go on.", resumed: 1, kept: 0 });
+  assert.equal((await call("GET", "/ui/state")).json.missions.find((x: any) => x.id === id).now.word, "working", "the other session is at work");
+
+  // A hook of the Codex session reaches align-d. Its ledger row still says `watcher`: those hooks report no results.
+  const hook = await call("POST", "/hook/codex/PreToolUse?legacy=1", { session_id: log, cwd: base, tool_name: "shell", tool_input: { command: "ls" } });
+  assert.equal(hook.status, 200, hook.text);
+  assert.equal((db.prepare("SELECT capture_tier FROM sessions WHERE session_id = ?").get(log) as { capture_tier: string }).capture_tier, "watcher");
+  assert.deepEqual(await press("pause"), { summary: "Paused 2 sessions. Align blocks their next tool call.", paused: 2 });
+  assert.equal(fs.existsSync(pauseFile(sup, log)), true);
+  // Of the two, one had finished before this pause.
+  assert.deepEqual(await press("resume"), { summary: "Resumed 2 sessions. The turn of 1 of them had ended: write to it in its own window to go on.", resumed: 2, kept: 0 });
+});
+
+test("with active push on, Resume does not say an agent has to be written to; On a Call says which sessions go on", posixOnly, async (t) => {
+  const clock = fakeClock();
+  const wake = {
+    env: { PATH: "/nowhere" }, run: async () => ({ code: 1, stdout: "", stderr: "synthetic" }), start: async () => ({ ok: false, note: "synthetic" }), post: async () => ({ status: 404 }),
+  } as unknown as NonNullable<DaemonOptions["wake"]>;
+  const { db, call } = await uiDaemon(t, { wake, enableWake: true, ui: { confirm: fakeConfirm({ mode: "terminal" }), now: clock.now } });
+  const id = String(seedMission(db, { title: "relay-wake" }).mission_id);
+  const live = String(seedSession(db, { mission_id: id, last_active_at: MC_T0 }).session_id);
+  await call("POST", `/ui/mission/${id}/pause`, {});
+  clock.advance(MINUTE);
+  markIdle(db, live, clock.now());
+  assert.equal((await call("POST", `/ui/mission/${id}/resume`, {})).json.summary, "Resumed 1 session. Its turn had ended. If it does not go on, write to it in its own window.");
+
+  // Network-heavy work in a session Align only reads the log of: the call counts it, and says that it goes on.
+  const log = String(seedSession(db, { harness: "codex", capture_tier: "watcher", last_active_at: clock.now() }).session_id);
+  seedEvent(db, { session_id: log, harness: "codex", kind: "git", target: "git fetch origin", ts: clock.now(), cmd_prefix: null, is_test: 0, is_verify: 0 });
+  assert.match((await call("POST", "/ui/fleet/call", { on: true })).json.summary, /^On a call\. Paused 1 session doing network-heavy work\. It goes on: Align only reads its log and cannot stop it\. /);
+});
+
+test("Dismiss takes an alert, or a question left for days, off the list for good; a held send and an open question stay", posixOnly, async (t) => {
+  const clock = fakeClock();
+  const { db, call } = await uiDaemon(t, { ui: { confirm: fakeConfirm({ mode: "terminal" }), now: clock.now } });
+  const alert = seedNotification(db, { dedupe_key: "wt:wt_00000000000000ab:1", created_at: MC_T0 - 2 * MINUTE });
+  const newer = seedNotification(db, { dedupe_key: "wt:wt_00000000000000ab:2", created_at: MC_T0 - MINUTE });
+  const other = seedNotification(db, { dedupe_key: "synthetic:other", created_at: MC_T0 - 3 * MINUTE });
+  const held = seedPendingSend(db, { ts: MC_T0 - MINUTE });
+  const open = seedEscalation(db, { session_id: "ses_synthetic_asks", created_at: MC_T0 - MINUTE });
+  const old = seedEscalation(db, { session_id: "ses_synthetic_left", created_at: MC_T0 - 80 * HOUR });
+  seedSession(db, { session_id: "ses_synthetic_asks", status: "waiting_for_input", last_active_at: MC_T0 - MINUTE });
+  seedSession(db, { session_id: "ses_synthetic_left", status: "waiting_for_input", last_active_at: MC_T0 - 80 * HOUR });
+  const listed = async () => {
+    const s = (await call("GET", "/ui/state")).json;
+    return [s.needs_call.map((n: any) => [n.kind, n.id, n.actions.some((a: any) => a.id === "dismiss")]), s.badge];
+  };
+  assert.deepEqual(await listed(), [[
+    ["question", open.escalation_id, false], ["send_approval", held.action_id, false], ["alert", newer.notif_id, true], ["alert", other.notif_id, true], ["question", old.escalation_id, true],
+  ], { needs_call: 2, high: 2 }]);
+  const dismiss = (kind: string, id: unknown) => call("POST", "/ui/dismiss", { kind, id });
+  const gone = await dismiss("alert", newer.notif_id);
+  assert.deepEqual([gone.status, gone.json], [200, { summary: "Dismissed. A new alert shows up here again." }]);
+  assert.deepEqual((await dismiss("question", old.escalation_id)).json, { summary: "Dismissed." });
+  assert.deepEqual(await listed(), [[["question", open.escalation_id, false], ["send_approval", held.action_id, false], ["alert", other.notif_id, true]], { needs_call: 2, high: 1 }], "the next read, at the same instant");
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM notifications WHERE notif_id IN (?, ?) AND acked_at IS NOT NULL").get(alert.notif_id as string, newer.notif_id as string) as { n: number }).n, 2, "the older notice about the same watch goes with it");
+  // What waits for an answer is answered, never dismissed; an id that is not on the list says so.
+  for (const [kind, id] of [["question", open.escalation_id], ["alert", held.action_id], ["question", held.action_id], ["alert", "nt_unknown"]] as const) {
+    const r = await dismiss(kind, id);
+    assert.deepEqual([r.status, r.json], [404, { error: "That is not on the list any more, or it waits for an answer and cannot be dismissed." }], `${kind} ${id}`);
+  }
+  assert.equal((await listed())[1].needs_call, 2);
+  for (const bad of [{ kind: "send", id: held.action_id }, { kind: "alert" }, { kind: "alert", id: "" }, { kind: "alert", id: 7 }, { kind: "alert", id: "x".repeat(201) }, { kind: "alert", id: "nt_x", by: "human_cli" }]) {
+    assert.equal((await call("POST", "/ui/dismiss", bad)).status, 400, JSON.stringify(bad));
+  }
+  assert.equal((await call("GET", "/ui/dismiss")).status, 405);
 });
 
 test("GET /ui/mission/:id/handoff on the socket: 200 with the packet for a mission with work, 404 for an unknown mission", posixOnly, async (t) => {
@@ -743,6 +868,7 @@ test("a body that names who decided or when a pass ends, an hours value out of r
     [`/ui/mission/${id}/mode`, { mode: "lenient" }],
     [`/ui/mission/${id}/mode`, { mode: "gated", expires_at: null }],
     [`/ui/mission/${id}/pause`, { actor: "human_cli" }],
+    [`/ui/mission/${id}/resume`, { actor: "human_cli" }],
     [`/ui/action/${held.action_id}/decision`, { decision: "approve", approved_by: "human_cli" }],
     [`/ui/action/${held.action_id}/decision`, { decision: "maybe" }],
     ["/ui/fleet/call", { on: true, actor: "human_cli" }],
@@ -782,7 +908,7 @@ async function windowsUi(t: test.TestContext, o: { slack?: boolean; platform?: N
   const platform = o.platform ?? "win32";
   const ctx = {
     db, layout: { home }, verifier: fakeVerifier(), platform, service: { guardrails: true, steering: true, wake: false },
-    track: <T>(p: Promise<T>) => p, ui: null,
+    track: <T>(p: Promise<T>) => p, ui: null, missionOff: () => null,
   } as unknown as DaemonContext;
   ctx.ui = createUiRuntime({ confirm: o.confirm ?? daemonConfirmPort(ctx, platform, { now: clock.now }), home, perms: permsFor(process.platform), now: clock.now });
   const server = http.createServer((req, res) => void handleUi(req, res, new URL(req.url ?? "/", "http://127.0.0.1"), ctx, "socket"));

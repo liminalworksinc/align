@@ -11,9 +11,11 @@ import { openDbReadOnly } from "../../src/supervision/db/open.ts";
 import {
   inlineRunner, mergeScanResults, scanFile, settleScanRows, splitBySize, workerRunner, type ScanFile, type ScanResult, type ScanRunner,
 } from "../../src/supervision/engine/audit-scan.ts";
+import { AUDIT_LINE_MAX_BYTES } from "../../src/supervision/engine/mc-thresholds.ts";
 import { AUDIT_DELTA_BUDGET_MS, renderAuditReceipt, renderAuditRubric, runAudit } from "../../src/supervision/engine/audit.ts";
 import { rebuildRollups } from "../../src/supervision/engine/rollup.ts";
 import { platformAdapter } from "../../src/supervision/platform/os.ts";
+import { repriceUnknown } from "../../src/supervision/spend/record.ts";
 import { Tailer } from "../../src/supervision/workers/tailer.ts";
 import { transcriptPatterns, zstdAvailable, type ParserState } from "../../src/supervision/workers/transcripts.ts";
 import { tmpDb, tmpHome } from "./helpers.ts";
@@ -218,14 +220,41 @@ test("the delta read stops 12,000 ms after the audit starts by default, budgetMs
   assert.ok(r.coverage.notes.some((n) => n.includes("not read within the time limit")), r.coverage.notes.join(" | "));
 });
 
-test("a line over 512 KiB is skipped as one gap and the other lines still count", async () => {
+test("the spend in a line over 512 KiB counts; a line over 32 MB is skipped, and the report says that its spend is not counted", async () => {
   const base = tmpHome();
   const sid = "syn-big";
-  const huge = JSON.stringify({ type: "user", sessionId: sid, timestamp: at(5), message: { role: "user", content: "x".repeat(600 * 1024) } });
-  const f = claudeFile(base, sid, [user(sid, "/synthetic/repo-a", at(6)), asst(sid, at(6), "b1"), huge, asst(sid, at(4), "b2")]);
+  const long = asst(sid, at(5), "b2");
+  long.message.content[0].text = "x".repeat(700 * 1024);
+  const f = claudeFile(base, sid, [user(sid, "/synthetic/repo-a", at(6)), asst(sid, at(6), "b1"), long, asst(sid, at(4), "b3")]);
   const scan = await scanFile(fileOf(f), Infinity, new Map());
-  assert.equal(scan.gaps, 1);
-  assert.deepEqual(keys(scan), ["claude-code:b1", "claude-code:b2"]);
+  assert.deepEqual([scan.gaps, keys(scan)], [0, ["claude-code:b1", "claude-code:b2", "claude-code:b3"]]);
+
+  fs.appendFileSync(f, `${JSON.stringify({ ...asst(sid, at(3), "b4"), pad: "x".repeat(AUDIT_LINE_MAX_BYTES) })}\n${jsonl([asst(sid, at(2), "b5")])}`);
+  const r = await runAudit({ window: "7d", now: NOW, cold: true }, { db: null, pricesFile: "", roots: roots(base), platform: pa });
+  assert.equal(r.models.reduce((n, m) => n + m.requests, 0), 4);
+  assert.ok(r.coverage.notes.includes("1 transcript line skipped: longer than 32 MB or not readable. Spend in them is not counted."), r.coverage.notes.join(" | "));
+});
+
+test("fast mode and US-only inference are in the price with no ledger, as they are with one", async () => {
+  const base = tmpHome();
+  const sid = "syn-priced";
+  const row = (req: string, over: object) => { const r = asst(sid, at(5), req, 100_000, 10_000); return { ...r, message: { ...r.message, model: "claude-opus-5-6", usage: { ...r.message.usage, ...over } } }; };
+  const lines = [user(sid, "/synthetic/repo-a", at(6)), row("p1", {}), row("p2", { speed: "fast" }), row("p3", { inference_geo: "us" }), row("p4", { inference_geo: "us", speed: "fast" }), row("p5", { inference_geo: "global", speed: "standard" })];
+  const f = claudeFile(base, sid, lines);
+  // $0.40 in and $0.20 out; fast mode costs twice that, US-only inference 1.1 times.
+  const want = { p1: 600_000, p2: 1_200_000, p3: 660_000, p4: 1_320_000, p5: 600_000 };
+  const costs = (rows: { request_key: string; cost_micros: number | null }[]) => Object.fromEntries(rows.map((r) => [r.request_key.split(":")[1], r.cost_micros]).sort());
+  assert.deepEqual(costs(settleScanRows(null, await scanFile(fileOf(f), Infinity, new Map()), WIN, NOW)), want);
+
+  const { db } = tmpDb();
+  new Tailer(db, roots(base)).poll(NOW);
+  const stored = () => costs(db.prepare("SELECT request_key, cost_micros FROM spend_events").all() as { request_key: string; cost_micros: number }[]);
+  assert.deepEqual(stored(), want);
+  // A row whose model gets its price later is given the same one.
+  db.prepare("UPDATE spend_events SET cost_micros = NULL, pricing_basis = 'unpriced', unpriced_reason = 'unknown_model'").run();
+  assert.equal(repriceUnknown(db, ["claude-opus-5-6"]), 5);
+  assert.deepEqual(stored(), want);
+  db.close();
 });
 
 test("a symlinked transcript and a file owned by another user are refused", { skip: process.platform === "win32" ? "POSIX only" : false }, async () => {

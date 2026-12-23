@@ -14,6 +14,7 @@ import { gitPlace, gitPlaceOf, type GitPlace } from "../block-rules.ts";
 import { codeActions, type Language } from "./code-text.ts";
 import { configFor, inForce, type Config } from "./git-config.ts";
 import { makeRecipes, packageScripts, scriptsRunBy } from "./task-files.ts";
+import { PS_COPIERS, PS_DELETERS, PS_MOVERS, psWriterName, psWrittenPaths } from "./tree-writers.ts";
 
 /** Stands for text Align cannot know (a variable, a command's output, a wildcard). It never occurs in a real path. */
 export const UNKNOWN = "\uE000";
@@ -1982,7 +1983,7 @@ const READERS: Record<string, Options> = {
   cat: {}, tac: {}, more: {}, less: { short: "bhjkoPptTxyz" }, most: {}, view: {}, nl: { short: "bdfhilnsvw" }, bat: { short: "lrHm", long: ["language", "line-range", "theme", "style"] },
   head: { short: "nc", long: ["lines", "bytes"] }, tail: { short: "ncbs", long: ["lines", "bytes", "pid"] }, wc: {}, sort: { short: "kTtSo", long: ["key", "output"] },
   uniq: { short: "fsw" }, cut: { short: "dfcb" }, paste: { short: "d" }, od: { short: "ANjt" }, xxd: { short: "lcsgo" }, hexdump: { short: "nsef" }, strings: { short: "nt" },
-  base64: { short: "ow" }, diff: { short: "UCxI" }, cmp: { short: "in" }, comm: {}, md5: {}, md5sum: {}, shasum: { short: "a" }, sha256sum: {}, cksum: {}, rev: {}, zcat: {}, source: {}, ".": {},
+  base64: { short: "ow" }, diff: { short: "UCxI" }, cmp: { short: "in" }, comm: {}, md5: {}, md5sum: {}, shasum: { short: "a" }, sha256sum: {}, cksum: {}, rev: {}, zcat: {}, source: {}, ".": {}, "get-content": {},
 };
 /** Programs whose first operand is a pattern or a program, unless one of `given` supplies it; the rest are read. */
 const FILTERS: Record<string, Options & { given: string[]; tree?: true }> = {
@@ -2143,7 +2144,8 @@ export function fileUses(c: ShellCommand): FileUse[] {
       out.push({ op, tree: true, path: p, pattern: null, named: !below });
     }
   }
-  const name = entry(SAME_AS, c.name) ?? c.name;
+  // PowerShell's own commands, by their full names in any case.
+  const name = /^[a-z]+-[a-z]+$/i.test(c.name) ? c.name.toLowerCase() : entry(SAME_AS, c.name) ?? c.name;
 
   const reader = entry(READERS, name);
   const filter = entry(FILTERS, name);
@@ -2170,6 +2172,10 @@ export function fileUses(c: ShellCommand): FileUse[] {
     }
     if (formatter.shows && !hasOption(p, ...(formatter.edit ?? [])) && !hasOption(p, ...(formatter.not ?? []))) all("read", p.rest);
     add("edit", name === "eslint" ? valueOf(p, "o", "output-file") : undefined);
+  } else if (psWriterName(name, false)) {
+    const paths = psWrittenPaths(name, c.args.map((w) => w.text));
+    paths.forEach((text, i) => add("edit", c.args.find((w) => w.text === text) ?? word(text), PS_DELETERS.has(name) || (PS_MOVERS.has(name) && i < paths.length - 1)));
+    if (PS_COPIERS.has(name)) all("read", c.args.filter((w) => w.text[0] !== "-" && !paths.includes(w.text)), true);
   } else if (name === "patch") {
     const p = parseOptions(c.args, { short: "BDdFgioprVYz", long: ["directory", "input", "output", "strip", "reject-file", "fuzz", "suffix", "prefix"] });
     const at = valueOf(p, "d", "directory");

@@ -185,7 +185,7 @@ function alignOwn(args: readonly string[]): string | null {
 /**
  * The command in a command line that only the person may run while a lock is live, as a short label, or null: the
  * relaxing `align` commands (own-args.ts LOCK_OWN: `mode off|unrestricted`, `boundary remove`, `approve-action`,
- * `mission pass <id> <n>h`, `mission enable`, `mission failover --auto on`, `fleet call off`, `fleet resume-all`,
+ * `mission pass <id> <n>h`, `mission enable`, `mission check <id> "<command>"`, `mission failover --auto on`, `fleet call off`, `fleet resume-all`,
  * `fleet quiet-hours <range>`, `remote slack setup`, `watch add --auto-heal`, `lane land --unverified`, `lane drop
  * --force`), `align supervise uninstall|rollback-legacy|install`, and service control: `kill`/`pkill`/`killall`
  * naming align-d, `supervise up` or

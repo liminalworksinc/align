@@ -7,9 +7,9 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { CAUTION_SENTENCES, CHANCE, CORRECTIONS_UNTESTED, NOT_A_CAUSE, RESULT_SENTENCES, chanceOfGap, compare, countRules, fullDaysSince, inPeriod, parseDay, periodsAround } from "../src/audit/compare.ts";
+import { CAUTION_SENTENCES, CHANCE, CORRECTIONS_UNTESTED, NOT_A_CAUSE, RESULT_SENTENCES, chanceOfGap, compare, countRules, daysCovered, daysToTell, fullDaysSince, inPeriod, parseDay, periodsAround } from "../src/audit/compare.ts";
 import type { Session, SessionTurn } from "../src/audit/read.ts";
-import { STANDING_LABELS } from "../src/audit/target.ts";
+import { LABELS, TOOL_LABELS } from "../src/audit/statements.ts";
 import { makeEnv, runCli, type TestEnv } from "./helpers.ts";
 
 const PKG = path.resolve(import.meta.dirname, "..");
@@ -140,6 +140,28 @@ test("cautions: a drop for a named instruction, other projects, other tools, oth
   assert.deepEqual([moved(2), moved(3), moved(5)], [false, true, true], "a quarter of the sessions elsewhere is said");
 });
 
+test("the wait the report advises is one after which a drop would show, and none is advised when it would not", () => {
+  // 30 days of evenly spread sessions, `stating` of them with the instruction, then the same pace without it.
+  const at = (d: number) => new Date(2026, 5, 15, 12).getTime() + d * 86_400_000;
+  const result = (stating: number, n: number, days: number) => {
+    const earlier = Array.from({ length: n }, (_, i) => session(turn(at(-30 + ((i + 0.5) * 30) / n), Math.floor(((i + 1) * stating) / n) > Math.floor((i * stating) / n) ? STATES : PLAIN)));
+    const later = Array.from({ length: n }, (_, i) => session(turn(at(1 + ((i + 0.5) * 30) / n), PLAIN)));
+    return compare([session(turn(at(-31), PLAIN)), ...earlier, ...later], periodsAround(CHANGE, days), VERIFY).result;
+  };
+  for (const [stating, n, wait] of [[24, 24, 7], [40, 60, 7], [12, 24, 14], [18, 18, 14]]) {
+    assert.equal(daysToTell(stating, n, 30, 31), wait, `${stating} of ${n}`);
+    assert.equal(result(stating, n, wait), "less", `${stating} of ${n}`);
+    if (wait === 14) assert.notEqual(result(stating, n, 7), "less", `${stating} of ${n} after a week`);
+  }
+  // Five sessions a month, one in eight, or one in seven of many.
+  for (const [stating, n] of [[4, 5], [3, 24], [6, 40]]) {
+    assert.equal(daysToTell(stating, n, 30, 31), null, `${stating} of ${n}`);
+    for (const days of [7, 14]) assert.notEqual(result(stating, n, days), "less", `${stating} of ${n}`);
+  }
+  assert.equal(daysToTell(12, 12, 7, 7), null, "no log from before the earlier period");
+  assert.equal(daysToTell(12, 12, 7, 8), 7);
+});
+
 test("a smaller share never claims the gap is beyond chance without saying how the instruction was chosen", () => {
   assert.doesNotMatch(RESULT_SENTENCES.less, /bigger than chance/);
   assert.match(RESULT_SENTENCES.less, /chosen in advance.*picked because it was coming up a lot/);
@@ -150,6 +172,22 @@ test("a log last used on the earlier period's first day does not cover it, and a
   assert.equal(compare([session(turn(on(5), PLAIN)), ...rest], P, VERIFY).result, "logs_start_too_late");
   const c = compare([{ ...covering(), tool: "codex" }, ...rest], P, VERIFY);
   assert.deepEqual([c.result, c.leftOut], ["logs_start_too_late", []]);
+});
+
+test("both periods are as long as the logs cover, for the coding tools that leave the most sessions to compare", () => {
+  const daily = (from: number, to: number, each = 1) => Array.from({ length: to - from + 1 }, (_, i) => many(each, 0, on(from + i))).flat();
+  // Two sessions a day for the 30 days up to June 30: the 1st holds the oldest logs, so an earlier period can begin on the 2nd.
+  const month = daily(1, 30, 2);
+  const at = (d: number) => new Date(2026, 5, d);
+  assert.deepEqual([20, 16, 15, 11, 6, 3].map((d) => daysCovered(month, at(d), 30 - d)), [10, 14, 13, 9, 4, 1]);
+  assert.equal(compare(month, periodsAround(at(11), daysCovered(month, at(11), 19)), VERIFY).result, "too_close_to_call");
+  // Nothing before the change, or nothing after it: the days asked for stay, and the result says why there is none.
+  assert.deepEqual([daysCovered(month, at(1), 25), daysCovered(daily(1, 9), at(10), 15), daysCovered([], at(10), 15)], [25, 15, 15]);
+  // Codex's logs go back further. With a few sessions they do not decide; with more than Claude Code's they do.
+  const codex = (sessions: Session[]) => sessions.map((s) => ({ ...s, tool: "codex" as const }));
+  const old = codex(daily(-30, -30)); // May 1
+  assert.equal(daysCovered([...month, ...old, ...codex(daily(5, 5)), ...codex(daily(20, 20))], at(11), 19), 9);
+  assert.equal(daysCovered([...month, ...old, ...codex(daily(-7, 30, 5))], at(11), 19), 19);
 });
 
 test("the chance calculation matches known values and is symmetric", () => {
@@ -244,6 +282,29 @@ test("--since says so when the logs do not reach back, and when there are no log
   } finally { t.cleanup(); }
 });
 
+test("--since shortens both periods to what the logs cover, and says so", async () => {
+  const t = midday();
+  try {
+    // Claude Code's usual 30 days of logs: two sessions a day, the rule in each until the change 20 days ago.
+    const proj = path.join(t.claudeDir, "projects", `-work-${FOLDER}`);
+    fs.mkdirSync(proj, { recursive: true });
+    for (let d = 1; d <= 30; d++) for (const k of [0, 1]) fs.writeFileSync(path.join(proj, `d${d}-${k}.jsonl`), [userLine(FOLDER, noon(-d) + k * 60_000, d > 20 ? STATES : PLAIN), agentLine(noon(-d) + k * 60_000)].join("\n") + "\n");
+    for (const args of [[], ["--days", "12"]]) {
+      const asked = args.length ? 12 : 19;
+      const r = await runCli(t, ["audit", "--since", ymd(noon(-20)), ...args]);
+      assert.ok(r.stdout.includes(`\nEach period is 9 days. The logs here do not go back far enough for ${asked}. The day of the change is left out`), r.stdout);
+      assert.ok(r.stdout.includes(`\nBefore, ${ymd(noon(-29))} to ${ymd(noon(-21))}: you said it in 18 of 18 sessions`), r.stdout);
+      assert.ok(r.stdout.includes(`\nAfter, ${ymd(noon(-19))} to ${ymd(noon(-11))}: you said it in 0 of 18 sessions`), r.stdout);
+      assert.ok(r.stdout.includes(`\nResult: ${RESULT_SENTENCES.less}`), r.stdout);
+      const j = JSON.parse((await runCli(t, ["audit", "--since", ymd(noon(-20)), ...args, "--json"])).stdout);
+      assert.deepEqual([j.days_in_each_period, j.shortened_from_days, j.result], [9, asked, "less"]);
+    }
+    const covered = await runCli(t, ["audit", "--since", ymd(noon(-20)), "--days", "7"]);
+    assert.ok(covered.stdout.includes("\nEach period is 7 days. The day of the change is left out"), covered.stdout);
+    assert.equal(JSON.parse((await runCli(t, ["audit", "--since", ymd(noon(-20)), "--days", "7", "--json"])).stdout).shortened_from_days, null);
+  } finally { t.cleanup(); }
+});
+
 test("--since usage errors exit 2 and print no result", async () => {
   const t = midday();
   try {
@@ -254,7 +315,19 @@ test("--since usage errors exit 2 and print no result", async () => {
       assert.equal(r.stdout, "");
       assert.match(r.stderr, /usage: align audit/);
     }
-    for (const label of STANDING_LABELS) assert.equal((await runCli(t, ["audit", "--since", ok, "--rule", label])).code, 0, label);
+    // One tool stands for all the "use <tool>" labels, which take the same path.
+    for (const label of LABELS.filter((l) => !TOOL_LABELS.includes(l) || l === "use pnpm")) assert.equal((await runCli(t, ["audit", "--since", ok, "--rule", label])).code, 0, label);
+  } finally { t.cleanup(); }
+});
+
+test("--since --rule takes a name that 0.5.0 printed, and answers under the present one", async () => {
+  const t = midday();
+  try {
+    for (const old of ["verify before relying on it", "ask before acting", "keep AI attribution out of commits and PRs", "don't send, post or push without a go", "no em dashes or AI-sounding writing", "work from the sources I gave you", "a plan means a plan, not an implementation"]) {
+      const r = await runCli(t, ["audit", "--since", SINCE(), "--rule", old]);
+      assert.equal(r.code, 0, `${old}: ${r.stderr}`);
+      assert.ok(LABELS.some((l) => r.stdout.includes(`\nInstruction: "${l}"`)), r.stdout);
+    }
   } finally { t.cleanup(); }
 });
 

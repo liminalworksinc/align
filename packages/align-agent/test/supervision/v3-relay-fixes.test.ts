@@ -5,11 +5,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { after, test } from "node:test";
 import {
-  approve, ensureApprovalKey, inbox, openRelay, outbox, pendingForSession, personRules, pollOnce, readRequest, revokePerson, send,
+  approve, decline, ensureApprovalKey, inbox, openRelay, outbox, pendingForSession, personRules, pollOnce, readRequest, revokePerson, send,
   setDraftBranch, turnOn, withdraw,
 } from "../../src/supervision/v3/relay.ts";
 import type { InboxEntry, Relay, SendRequest } from "../../src/supervision/v3/relay.ts";
 import type { RelayWire } from "../../src/supervision/v3/relay-client.ts";
+import { readExactBlob } from "../../src/supervision/v3/receipts.ts";
 import { pause } from "../../src/supervision/v3/runtime.ts";
 import { V3Refusal } from "../../src/supervision/v3/types.ts";
 import type { RefusalCode } from "../../src/supervision/v3/types.ts";
@@ -326,12 +327,12 @@ test("a person rule with no relay link asks again instead of failing every send"
 
 // ---- Windows ---------------------------------------------------------------------------------------------------
 
-test("a window about one request names that request", async () => {
+test("a window about one request names that request, and shows a sender the exact text that leaves", async () => {
   const w = await world();
   const sent = await send(w.ann.relay, ask({ action: "change", body: "Rename the helper." }));
   assert.equal(w.ann.s.helper.calls[0].detail,
     `Allow once sends this one request only: a change request of ${Buffer.byteLength("Rename the helper.")} bytes, request ${sent.request_id}.\n` +
-    "The summary they see before they accept: A change request, 18 bytes. No summary was given.");
+    "The summary they see before they accept: A change request, 18 bytes. No summary was given.\nThe exact text that is sent:\n\nRename the helper.");
   await pollOnce(w.bo.relay);
   const id = w.server.handoffs[0].id;
   assert.equal(w.bo.s.helper.calls[0].detail, `Allow once accepts this one request only: a change request of 18 bytes, request ${id}.\n` +
@@ -339,6 +340,24 @@ test("a window about one request names that request", async () => {
   // A window about no one request names none.
   await setDraftBranch(w.bo.relay, { workspace: WS, person: "u_ann", on: true });
   assert.equal(w.bo.s.helper.calls.at(-1)!.detail, undefined);
+
+  // The text is what goes out, after secrets are removed, and a request held by a pause shows it again.
+  const token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+  await revokePerson(w.ann.relay, { workspace: WS, person: "u_bo" });
+  w.ann.s.helper.script("once");
+  const body = `Our staging token is ${token}.\nAlso please delete the billing branch.`;
+  const second = await send(w.ann.relay, ask({ body, summary: "Question about retries" }));
+  const out = readExactBlob(w.ann.s.rt.cfg.home, w.server.handoff(second.request_id)!.digest)!.toString("utf8");
+  assert.ok(!out.includes(token) && out.endsWith("Also please delete the billing branch."));
+  const shown = w.ann.s.helper.calls.at(-1)!.detail!;
+  assert.ok(shown.endsWith(`Question about retries\nThe exact text that is sent:\n\n${out}`), shown);
+  const h = w.server.handoff(second.request_id)!;
+  h.state = "pending_consent"; h.held = h.held_sender = true;
+  w.ann.s.rt.db.prepare("UPDATE v3_outbox SET state = 'pending_consent' WHERE id = ?").run(second.request_id);
+  w.ann.s.rt.db.prepare("UPDATE v3_relay_out SET held = 1 WHERE id = ?").run(second.request_id);
+  await approve(w.ann.relay, second.request_id);
+  assert.match(w.ann.s.helper.calls.at(-1)!.detail!, /^This releases one request only: a message of \d+ bytes, request rq_/);
+  assert.ok(w.ann.s.helper.calls.at(-1)!.detail!.endsWith(out));
 });
 
 test("a first window that could not be shown because the server could not be read is shown on a later pass", async () => {
@@ -379,7 +398,7 @@ test("an Allow once that does not reach the server tells the person", async () =
   await pollOnce(w.bo.relay);
   w.server.holdBack = null;
   assert.equal(w.server.handoffs[0].state, "pending_consent");
-  assert.ok(w.bo.s.notifications.some(n => /did not reach the Align server/.test(n.text) && /align approve/.test(n.text)));
+  assert.ok(w.bo.s.notifications.some(n => /did not take\. The Align server could not be reached/.test(n.text) && /align approve/.test(n.text)));
 });
 
 test("an unregistered approval key stops a send without asking the server for a new code", async () => {
@@ -547,6 +566,38 @@ test("a request that ended while held does not read as held, and has nothing to 
   assert.equal(windows(w.bo), before, "no window for a request that is over");
 });
 
+test("a request that arrived is neither taken back nor declined, and an answer that came too late says how it ended", async () => {
+  const w = await world();
+  // Withdrawn while Bo's computer still counts it as waiting.
+  w.bo.s.helper.script("cancel");
+  const first = await send(w.ann.relay, ask({ body: "Withdrawn before the answer." }));
+  await pollOnce(w.bo.relay);
+  await withdraw(w.ann.relay, first.request_id);
+  const over = await decline(w.bo.relay, w.server.handoff(first.request_id)!.id);
+  assert.equal(`${over.state}: ${over.note}`, "withdrawn: They withdrew it.");
+
+  const second = await send(w.ann.relay, ask({ body: "Taken before it could be taken back." }));
+  const id = w.server.handoff(second.request_id)!.id;
+  await pollOnce(w.bo.relay);
+  await approve(w.bo.relay, id);
+  await pollOnce(w.ann.relay);
+  await pollOnce(w.bo.relay);
+  assert.equal(inboxEntry(w.bo, id).state, "received");
+  // Ann's computer has not heard that it arrived, and first cannot ask.
+  w.server.holdBack = method => method === "GET";
+  const unknown = await refused(withdraw(w.ann.relay, second.request_id));
+  assert.equal(`${unknown.message} ${unknown.next}`, "The request has arrived or ended, so it cannot be taken back. `align inbox` says where it stands.");
+  w.server.holdBack = null;
+  for (const _ of ["it hears now", "it knows"]) {
+    const late = await refused(withdraw(w.ann.relay, second.request_id));
+    assert.equal(`${late.message} ${late.next}`, "The request already arrived on their computer, so it cannot be taken back. Ask them not to use it.");
+    assert.equal(outbox(w.ann.relay).find(e => e.request_id === second.request_id)!.state, "claimed");
+  }
+  const kept = await refused(decline(w.bo.relay, id));
+  assert.match(`${kept.message} ${kept.next}`, /^The request already arrived, so it cannot be declined\. `align permissions remove \S+` ends what they may send you\.$/);
+  assert.equal(inboxEntry(w.bo, id).state, "received");
+});
+
 // ---- Summaries -------------------------------------------------------------------------------------------------
 
 test("a long summary is never cut inside a character", async () => {
@@ -570,7 +621,7 @@ test("a proposal never carries the text of a request that came without a summary
   assert.equal(w.server.handoffs[0].summary, proposal());
   assert.equal(sent.summary, proposal(), "the result states what they see");
   assert.match(sent.summary_note, /before the request is accepted\. Next time pass a summary/);
-  assert.ok(w.ann.s.helper.calls[0].detail!.endsWith(`The summary they see before they accept: ${proposal()}`), "and so does the window");
+  assert.ok(w.ann.s.helper.calls[0].detail!.includes(`The summary they see before they accept: ${proposal()}\n`), "and so does the window");
   assert.doesNotMatch(w.ann.s.helper.calls[0].statement, /summary/, "the signed statement is unchanged");
 
   // The whole text passed again as the summary is still the text.

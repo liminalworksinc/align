@@ -4,6 +4,7 @@
 // Node built-ins only, and with no record a hook takes one look at one path.
 import fs from "node:fs";
 import path from "node:path";
+import { readableCommand } from "../adapters/shared/hook-wire.ts";
 import { commandText, normalizeTool } from "./engine/normalize.ts";
 import { shellPlaces } from "./engine/shell-actions.ts";
 import { gitDirFor, resolveRepo, workstreamId } from "./workstream.ts";
@@ -78,7 +79,7 @@ export function callPlaces(tool: string | null | undefined, input: unknown, cwd:
     if (text && text.length > MAX_COMMAND) return [ACTS_ON];
     const items = normalizeTool(tool, input, cwd, { expandCodeMode: true }).items;
     const dir = callFolder(input, cwd);
-    return [...new Set(items.flatMap((it) => itemPlaces(it.kind, it.target, dir) ?? [""]))].map((p) => ACTS_ON + p);
+    return [...new Set(items.flatMap((it) => itemPlaces(it.kind, it.target && readableCommand(tool, it.target), dir) ?? [""]))].map((p) => ACTS_ON + p);
   } catch {
     return [ACTS_ON]; // somewhere
   }

@@ -5,6 +5,7 @@ import { acknowledgeSteering, observeHook } from "../workspace-hook.ts";
 import { parseHookInput } from "../hooks/handler.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, callPlaces } from "../block-rules.ts";
 import { denyUnreadCall } from "./unread-call.ts";
+import { missedWhat, noteMissed } from "../missed-calls.ts";
 import { localPauseReason } from "../pause.ts";
 import { localMissionDenial, offlineRefusal } from "../mission-lock.ts";
 import { gateArmed } from "../v3/armed.ts";
@@ -54,12 +55,14 @@ export async function adapterHook(home: string, operatorHome: string, args: stri
   const mustCheck = preTool && !paused && !gate && blockRuleMayApply(home, normalized.session_id,
     () => [...(normalized.cwd ? [normalized.cwd] : []), ...callPlaces(normalized.tool_name, normalized.tool_input, normalized.cwd)]);
   let reply;
+  let taken: boolean | null = null;
   try {
     reply = await observeHook(state.socket, id, event, raw, paused ? "pause" : gate ? "gate" : null, recordsCompletion, preTool, !paused && !gate, home, stopping,
-      mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined);
+      mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined, (t) => (taken = t));
   } catch {
     /* An offline supervisor cannot add context to the hook. */
   }
+  if (!taken) noteMissed(home, { app: id, what: missedWhat(normalized.event, recordsCompletion, !!normalized.agent_id), session: normalized.session_id, call: normalized.call_id, cwd: normalized.cwd, unsent: taken === false });
   paused ||= localPauseReason(home, normalized.session_id);
   const unchecked = mustCheck && !reply?.checked ? UNCHECKED_BLOCK_RULE : null;
   // align-d did not answer, or did not check the call: the locks it mirrors decide (B4.6 PR 3 row).

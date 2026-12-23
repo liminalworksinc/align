@@ -67,6 +67,8 @@ const directiveGets = (fake: FakeServer) => fake.log.filter((l) => l.method === 
 describe("E2E findings: server side of the agent", () => {
   test("B1: a regressed cursor moves past stored directives and honours next_cursor; a stop after them is enforced; the count is what was processed", async () => {
     const { fake, t, SID, skey, lid } = await sharedWorld();
+    // The share's own: the goal's version, which a session shared from a terminal has not been told yet.
+    assert.match((await runCli(t, ["sync"])).stdout, /, 1 directives,/);
     for (let i = 0; i < 110; i++) fake.pushDirective({ ws: "ws_acme", kind: i % 2 ? "resume" : "stop", session_keys: [skey], goal: null, binding: null });
     const first = await runCli(t, ["sync"]);
     assert.equal(first.code, 0, first.stderr);

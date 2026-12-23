@@ -2,6 +2,7 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { ensureHome, lockFile } from "../paths.ts";
+import { ledgerFaultOf, ledgerFaultText, noteLedgerFault } from "./ledger-fault.ts";
 import { ADDED_COLUMNS, POST_MIGRATION, SCHEMA, SCHEMA_VERSION } from "./schema.ts";
 import { commandPrefix, isTestCommand, isVerifyCommand } from "../engine/commands.ts";
 import { isCodeFile } from "../engine/codefiles.ts";
@@ -64,6 +65,8 @@ function openChecked(file: string, readOnly: boolean): Db {
     } catch {
       // Preserve the ownership or migration error that prevented opening.
     }
+    const fault = ledgerFaultOf(error);
+    if (fault === "damaged" || (fault && !readOnly)) throw Object.assign(new Error(ledgerFaultText(fault, file), { cause: error }), { errcode: (error as { errcode?: number }).errcode });
     throw error;
   }
 }
@@ -236,6 +239,21 @@ export function stmt(db: Db, sql: string): StatementSync {
     m.set(sql, st);
   }
   return st;
+}
+
+const LACKS = new WeakMap<Db, Map<string, RegExp | null>>();
+
+/** stmt for readers: in a store that a newer align-d has not opened yet (openDbReadOnly), a column it lacks reads as null. */
+export function readStmt(db: Db, table: "exec_events" | "sessions", sql: string): StatementSync {
+  let m = LACKS.get(db);
+  if (!m) LACKS.set(db, (m = new Map()));
+  let lacks = m.get(table);
+  if (lacks === undefined) {
+    const has = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name));
+    const names = ADDED_COLUMNS.filter((c) => c.table === table && !has.has(c.column)).map((c) => c.column);
+    m.set(table, (lacks = names.length ? new RegExp(`(?<!AS )\\b(${names.join("|")})\\b`, "g") : null));
+  }
+  return stmt(db, lacks ? sql.replace(lacks, "NULL") : sql);
 }
 
 /** v3: test/verify flags and command prefixes ignore heredoc bodies; recompute them for stored shell events. */
@@ -419,7 +437,9 @@ export function tx<T>(db: Db, fn: () => T): T {
     db.exec("COMMIT");
     return out;
   } catch (err) {
-    db.exec("ROLLBACK");
+    noteLedgerFault(db, err);
+    // After a full disk or a disk error SQLite has already rolled back, and a second one would hide the error.
+    if (db.isTransaction) db.exec("ROLLBACK");
     throw err;
   }
 }

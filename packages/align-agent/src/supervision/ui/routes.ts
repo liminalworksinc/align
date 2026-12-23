@@ -11,9 +11,12 @@
 //   GET  /ui/mission/:id/handoff      both       { md, updated_at } of the mission's handoff packet
 //   POST /ui/fleet/call {on}          both       on: callOn (tightening); off: the confirmation path
 //   POST /ui/mission/:id/pass {hours} both       0: revokePass (tightening); 1..24: the confirmation path
-//   POST /ui/mission/:id/pause {}     both       pauseMission (pause_origin manual), by agent_cli
+//   POST /ui/mission/:id/pause {}     both       pauseMission (pause_origin manual), by agent_cli, with where it was pressed;
+//                                                a session without Align's hooks is left out, and the reply says so
+//   POST /ui/mission/:id/resume {}    both       resumeMission: only pauses anybody may end (pause_origin manual)
 //   POST /ui/mission/:id/mode {mode}  both       stricter: setMode by agent_cli (it ends); looser: the confirmation path
 //   POST /ui/action/:id/decision      both       deny: denyAction; approve: the confirmation path
+//   POST /ui/dismiss {kind, id}       both       an alert row, or a question left for 72 hours, leaves the list
 //   GET  /ui/confirm/:id              both       a confirmation's status and message (never what it signs)
 //
 // Ids are checked by pattern before any read. A body is at most UI_BODY_MAX bytes of JSON and is checked with
@@ -36,14 +39,16 @@
 import { randomBytes } from "node:crypto";
 import type http from "node:http";
 import type { DaemonContext } from "../daemon.ts";
+import { ledgerTrouble } from "../db/ledger-fault.ts";
 import { denyAction, getAction } from "../engine/actions.ts";
 import { recordConfirmation, type RelaxRequest } from "../engine/confirm.ts";
-import { callHoldsAlerts, callOn, pauseMission, readFleet } from "../engine/fleet.ts";
+import { callHoldsAlerts, callOn, pauseMission, readFleet, resumeMission, UI_PAUSE_REASON, type LiveSession } from "../engine/fleet.ts";
 import { materializeHandoff, readPacket } from "../engine/handoff.ts";
 import { writeLockMirror } from "../engine/lock-mirror.ts";
 import { steer } from "../engine/mailbox.ts";
 import { getMission, MISSION_ID } from "../engine/missions.ts";
 import { planModeRelax, revokePass, setMode, type ModeName } from "../engine/modes.ts";
+import { dismissAlert, dismissQuestion } from "../engine/needs-you.ts";
 import { applyRelaxAction, relaxRequestFor, type RelaxAction } from "../engine/relax.ts";
 import { stripUnsafeText } from "../engine/text-checks.ts";
 import { readBody, sendHtml, sendJson, UI_HEADERS } from "../http-io.ts";
@@ -55,6 +60,7 @@ import { commandText, confirmModeText, terminalCommand, UI_CONFIRM_BUSY_TEXT, UI
 import { LAUNCH_CODE_TTL_MS, listenUi, newLaunch, redeemLaunchCode, UI_IDLE_MS, type LaunchCode, type UiListener } from "./server.ts";
 import { cachedUiState, localDayStart, type UiStateCacheSlot, type UiStateV1 } from "./state.ts";
 import { POPOVER_CSP, POPOVER_HTML } from "./web-popover.ts";
+import { goesOnText, pauseStops, workspaceReader, type UiWorkspace } from "./workspace.ts";
 
 export type UiVia = "socket" | "web";
 
@@ -101,6 +107,10 @@ export interface UiRuntime {
   userHome: string | null;
   /** Where handoff packets are built from (engine/handoff.ts packetHome). */
   packetHome: string;
+  /** What the Align home next to this one knows (ui/workspace.ts). */
+  workspace: UiWorkspace | null;
+  /** align-d runs as the installed service (UiStateInput.installed). */
+  installed: boolean;
   perms: PermsPort;
   /** Wake the sessions of messages a loosening queued (a call that ended, an approved send). */
   wakeMessages: (ids: readonly string[], now: number) => void;
@@ -118,6 +128,9 @@ export interface UiRuntimeOptions {
   perms: PermsPort;
   userHome?: string | null;
   packetHome?: string;
+  /** The environment of the Align home (ALIGN_HOME is ~/.align); without it the state names no hook, plan or goal. */
+  workspaceEnv?: NodeJS.ProcessEnv;
+  installed?: boolean;
   idleMs?: number;
   codeTtlMs?: number;
   random?: (n: number) => Buffer;
@@ -148,6 +161,7 @@ const SCHEMAS = {
   pass: object({ hours: { type: "integer", minimum: 0, maximum: 24 } }, ["hours"]),
   mode: object({ mode: { type: "string", enum: [...MODES] } }, ["mode"]),
   decision: object({ decision: { type: "string", enum: ["approve", "deny"] } }, ["decision"]),
+  dismiss: object({ kind: { type: "string", enum: ["alert", "question"] }, id: { type: "string", minLength: 1, maxLength: 200 } }, ["kind", "id"]),
 } as const;
 
 export function createUiRuntime(o: UiRuntimeOptions): UiRuntime {
@@ -166,6 +180,8 @@ export function createUiRuntime(o: UiRuntimeOptions): UiRuntime {
     home: o.home,
     userHome: o.userHome ?? null,
     packetHome: o.packetHome ?? o.home,
+    workspace: o.workspaceEnv ? workspaceReader(o.workspaceEnv, o.home, o.now) : null,
+    installed: o.installed ?? false,
     perms: o.perms,
     wakeMessages: o.wakeMessages ?? (() => {}),
     opening: null,
@@ -188,6 +204,10 @@ export function uiState(ctx: DaemonContext, now: number): UiStateV1 {
     confirm: rt ? rt.confirm.mode() : "none",
     gauges: null,
     verifier: ctx.verifier,
+    workspace: rt?.workspace ?? null,
+    installed: rt?.installed ?? false,
+    mission_off: ctx.missionOff(now),
+    ledger: ledgerTrouble(ctx.db, ctx.layout.db, now),
   });
 }
 
@@ -356,22 +376,22 @@ function relax(ctx: DaemonContext, rt: UiRuntime, via: UiVia, res: http.ServerRe
 
 /** The path forms of the table, with their methods and where they are served. */
 type Route =
-  | { kind: "page" | "state" | "open" | "close" | "session" | "fleet" }
-  | { kind: "handoff" | "pass" | "pause" | "mode"; mission: string }
+  | { kind: "page" | "state" | "open" | "close" | "session" | "fleet" | "dismiss" }
+  | { kind: "handoff" | "pass" | "pause" | "resume" | "mode"; mission: string }
   | { kind: "decision"; action: string }
   | { kind: "confirm"; id: string };
 
 const METHOD: Record<Route["kind"], "GET" | "POST"> = {
-  page: "GET", state: "GET", open: "POST", close: "POST", session: "POST", fleet: "POST",
-  handoff: "GET", pass: "POST", pause: "POST", mode: "POST", decision: "POST", confirm: "GET",
+  page: "GET", state: "GET", open: "POST", close: "POST", session: "POST", fleet: "POST", dismiss: "POST",
+  handoff: "GET", pass: "POST", pause: "POST", resume: "POST", mode: "POST", decision: "POST", confirm: "GET",
 };
 const ONLY: Partial<Record<Route["kind"], UiVia>> = { page: "web", open: "socket", close: "socket", session: "web" };
 
 function match(pathname: string): Route | "bad_id" | null {
-  const fixed: Record<string, Route["kind"]> = { "/ui": "page", "/ui/state": "state", "/ui/open": "open", "/ui/close": "close", "/ui/session": "session", "/ui/fleet/call": "fleet" };
+  const fixed: Record<string, Route["kind"]> = { "/ui": "page", "/ui/state": "state", "/ui/open": "open", "/ui/close": "close", "/ui/session": "session", "/ui/fleet/call": "fleet", "/ui/dismiss": "dismiss" };
   if (Object.hasOwn(fixed, pathname)) return { kind: fixed[pathname] } as Route;
-  let m = /^\/ui\/mission\/([^/]+)\/(handoff|pass|pause|mode)$/.exec(pathname);
-  if (m) return MISSION_ID.test(m[1]) ? { kind: m[2] as "handoff" | "pass" | "pause" | "mode", mission: m[1] } : "bad_id";
+  let m = /^\/ui\/mission\/([^/]+)\/(handoff|pass|pause|resume|mode)$/.exec(pathname);
+  if (m) return MISSION_ID.test(m[1]) ? { kind: m[2] as "handoff" | "pass" | "pause" | "resume" | "mode", mission: m[1] } : "bad_id";
   m = /^\/ui\/action\/([^/]+)\/decision$/.exec(pathname);
   if (m) return ACTION_ID.test(m[1]) ? { kind: "decision", action: m[1] } : "bad_id";
   m = /^\/ui\/confirm\/([^/]+)$/.exec(pathname);
@@ -471,11 +491,23 @@ async function serve(req: http.IncomingMessage, res: http.ServerResponse, route:
         const n = r.paused.length;
         // A person's call (from their terminal) keeps holding alerts when this one joins it (fleet.ts callOn).
         const held = callHoldsAlerts(ctx.db);
-        const summary = `On a call. Paused ${n} session${n === 1 ? "" : "s"} doing network-heavy work.${held ? "" : ` ${UI_CALL_NOT_HELD_TEXT}`}`;
+        const logs = r.paused.filter((id) => {
+          const s = ctx.db.prepare("SELECT session_id, harness, capture_tier FROM sessions WHERE session_id = ?").get(id) as unknown as LiveSession;
+          return !pauseStops(rt.workspace, s);
+        }).length;
+        const summary = [`On a call. Paused ${n} session${n === 1 ? "" : "s"} doing network-heavy work.`, logs && goesOnText(n === 1 ? "It" : `${logs} of them`, logs), !held && UI_CALL_NOT_HELD_TEXT].filter(Boolean).join(" ");
         return reply(res, via, 200, { summary, paused: n, since: r.since, holds_alerts: held });
       }
       if (!readFleet(ctx.db).on_a_call) return reply(res, via, 409, { error: "No call is on." });
       return relax(ctx, rt, via, res, { kind: "fleet_resume", scope: "call_off" }, now);
+    }
+    case "dismiss": {
+      const b = await body<{ kind: "alert" | "question"; id: string }>(req, SCHEMAS.dismiss);
+      const now = rt.now();
+      const gone = b.kind === "alert" ? dismissAlert(ctx.db, b.id, now) > 0 : dismissQuestion(ctx.db, b.id, now);
+      changed(rt);
+      if (!gone) return reply(res, via, 404, { error: "That is not on the list any more, or it waits for an answer and cannot be dismissed." });
+      return reply(res, via, 200, { summary: b.kind === "alert" ? "Dismissed. A new alert shows up here again." : "Dismissed." });
     }
     case "pass": {
       const b = await body<{ hours: number }>(req, SCHEMAS.pass);
@@ -496,8 +528,14 @@ async function serve(req: http.IncomingMessage, res: http.ServerResponse, route:
       const now = rt.now();
       if (!getMission(ctx.db, route.mission)) return reply(res, via, 404, { error: "No mission with that id." });
       let ids: string[];
+      let logs = 0;
+      const stops = (s: LiveSession): boolean => {
+        const can = pauseStops(rt.workspace, s);
+        if (!can) logs += 1;
+        return can;
+      };
       try {
-        ids = pauseMission(ctx.db, ctx.layout.home, route.mission, now, UI_TIGHTEN_ACTOR);
+        ids = pauseMission(ctx.db, ctx.layout.home, route.mission, now, UI_TIGHTEN_ACTOR, UI_PAUSE_REASON[via], stops);
       } catch (err) {
         return reply(res, via, 409, { error: plain(err) });
       }
@@ -505,7 +543,35 @@ async function serve(req: http.IncomingMessage, res: http.ServerResponse, route:
         mirror(ctx, now);
         changed(rt);
       }
-      return reply(res, via, 200, { summary: ids.length ? `Paused ${ids.length} session${ids.length === 1 ? "" : "s"}.` : "No running session of this mission to pause.", paused: ids.length });
+      const n = ids.length;
+      const summary = [
+        n ? `Paused ${n} session${n === 1 ? "" : "s"}. Align blocks ${n === 1 ? "its" : "their"} next tool call.` : logs ? "Nothing was paused." : "No running session of this mission to pause.",
+        logs && goesOnText(`${logs} session${logs === 1 ? "" : "s"}`, logs),
+      ].filter(Boolean).join(" ");
+      return reply(res, via, 200, { summary, paused: n });
+    }
+    case "resume": {
+      await body(req, SCHEMAS.empty);
+      const now = rt.now();
+      if (!getMission(ctx.db, route.mission)) return reply(res, via, 404, { error: "No mission with that id." });
+      const r = resumeMission(ctx.db, ctx.layout.home, route.mission, now);
+      const n = r.resumed.length;
+      if (n) {
+        mirror(ctx, now);
+        changed(rt);
+        try {
+          rt.wakeMessages(r.messages.map((m) => m.message_id), now);
+        } catch {
+          /* the messages wait for the session's next turn */
+        }
+      }
+      const ended = r.waiting.length;
+      const whose = ended === n ? (n === 1 ? "Its turn" : "Their turns") : `The turn${ended === 1 ? "" : "s"} of ${ended} of them`;
+      const at = ended === 1 ? "it in its own window" : "them in their own windows";
+      // With active push on Align sends the message that lets an agent go on; it cannot reach every app.
+      const turn = ended ? ` ${whose} had ended${ctx.service.wake ? `. If ${ended === 1 ? "it does" : "they do"} not go on, write to ${at}.` : `: write to ${at} to go on.`}` : "";
+      const kept = r.kept ? ` ${r.kept} ${r.kept === 1 ? "stays" : "stay"} paused; the command that resumes ${r.kept === 1 ? "it is" : "each is"} listed next to it.` : "";
+      return reply(res, via, 200, { summary: `${n ? `Resumed ${n} session${n === 1 ? "" : "s"}.` : "No session of this mission was resumed."}${turn}${kept}`, resumed: n, kept: r.kept });
     }
     case "mode": {
       const b = await body<{ mode: ModeName }>(req, SCHEMAS.mode);

@@ -242,4 +242,22 @@ describe("Multi-harness transcript discovery and metering honesty", () => {
     });
     assert.equal(rows.some((r) => r.harness === "cursor"), false, "zero fabricated Cursor rows");
   });
+
+  test("Gemini CLI: a subagent's requests count to the session its log's folder names", () => {
+    const t = makeEnv();
+    envs.push(t);
+    const ctx = ctxFor(t);
+    const chats = path.join(t.env.HOME!, ".gemini", "tmp", "projhash1", "chats");
+    fs.mkdirSync(path.join(chats, "gem-main"), { recursive: true });
+    for (const [file, sessionId, kind] of [["session-2026-12-22T10-00-gem-main.jsonl", "gem-main", "main"], ["gem-main/gem-sub.jsonl", "gem-sub", "subagent"]]) {
+      fs.writeFileSync(path.join(chats, file), [
+        { sessionId, projectHash: "projhash1", startTime: new Date().toISOString(), kind },
+        { id: `m-${kind}`, type: "gemini", timestamp: new Date().toISOString(), model: "gemini-3.8-flash", tokens: { input: 1000, output: 100, cached: 0 } },
+      ].map((l) => JSON.stringify(l)).join("\n") + "\n");
+    }
+    tailAll(ctx);
+    const rows = ctx.db.prepare("SELECT s.native_id AS session, r.query_source AS source FROM requests r JOIN sessions s ON s.local_id = r.local_id ORDER BY source").all().map((x) => ({ ...x }));
+    assert.deepEqual(rows, [{ session: "gem-main", source: "main" }, { session: "gem-main", source: "subagent" }]);
+    assert.equal((ctx.db.prepare("SELECT COUNT(*) AS n FROM sessions").get() as { n: number }).n, 1);
+  });
 });

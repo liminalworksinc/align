@@ -26,7 +26,7 @@ registerHooks({
   load(url, context, next) {
     const loaded = next(url, context);
     if (mode === "deadline" && url.endsWith("/hooks/autostart.js")) {
-      return { ...loaded, source: "export async function kickSync() { await new Promise(() => {}); }" };
+      return { ...loaded, source: "export const PLAN_WAIT_MS = 0; export async function readPlan() {} export async function kickSync() { await new Promise(() => {}); }" };
     }
     if (mode === "failure" && url.endsWith("/hooks/handlers.js")) {
       const source = String(loaded.source);

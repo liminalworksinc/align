@@ -10,7 +10,7 @@ import { pipeline } from "node:stream";
 import zlib from "node:zlib";
 import type { Manifest } from "../adapters/manifest.ts";
 import { pick } from "../adapters/manifest.ts";
-import { parseGeminiJsonlLine, type GeminiMeterState } from "../../adapters/gemini-cli.ts";
+import { initGeminiState, parseGeminiJsonlLine } from "../../adapters/gemini-cli.ts";
 import { initAntigravityState, parseAntigravityLine } from "../spend/antigravity.ts";
 import { initClaudeState, parseClaudeLine } from "../spend/claude.ts";
 import { initCodexState, parseCodexLine } from "../spend/codex.ts";
@@ -79,6 +79,8 @@ export function transcriptPatterns(roots: TranscriptRoots, opts: { audit?: boole
     [path.join(geminiDir, "antigravity", "brain", "*", "transcript.jsonl"), "antigravity"],
     [path.join(geminiDir, "antigravity", "*", "transcript.jsonl"), "antigravity"],
     [path.join(geminiDir, "tmp", "*", "chats", "*.jsonl"), "gemini-cli"],
+    // A subagent's log, in a folder named after the session it works for.
+    [path.join(geminiDir, "tmp", "*", "chats", "*", "*.jsonl"), "gemini-cli"],
     [path.join(cursorDir, "projects", "*", "agent-transcripts", "*.jsonl"), "cursor"],
   );
   for (const m of roots.manifests.values()) for (const g of m.transcript?.globs ?? []) out.push([g, `manifest:${m.id}`]);
@@ -124,16 +126,7 @@ export function initParserState(file: string, parser: ParserId): ParserState {
   if (parser === "claude") return { p: initClaudeState(source), pending: {} };
   if (parser === "codex") return { p: initCodexState(`codex:${source}`), pending: {} };
   if (parser === "antigravity") return { p: initAntigravityState(source), pending: {} };
-  if (parser === "gemini-cli") {
-    const p: GeminiMeterState = {
-      session_id: path.basename(source).replace(/\.jsonl$/i, "") || "gemini-session",
-      cwd: null,
-      model: null,
-      announced: false,
-      seen_ids: [],
-    };
-    return { p, pending: {} };
-  }
+  if (parser === "gemini-cli") return { p: initGeminiState(source), pending: {} };
   if (parser === "cursor") {
     const p: CursorTailState = {
       session_id: path.basename(source).replace(/\.jsonl$/i, "") || "cursor-session",
@@ -204,7 +197,7 @@ export interface TranscriptLine {
   line: string;
   /** Byte offset just past this line's newline (in the decompressed bytes for a .zst file): where the next read starts. */
   end: number;
-  /** The line was TRANSCRIPT_LINE_MAX_BYTES or longer and was skipped; count it as a gap. */
+  /** The line was too long to read and was skipped; count it as a gap. */
   oversize?: true;
 }
 
@@ -256,13 +249,14 @@ async function* zstdChunks(file: string, z: ZstdModule): AsyncGenerator<Buffer> 
 
 /**
  * The complete lines of a transcript from byte offset fromOffset, with the offset just past each one. Same rules as
- * the tailer: empty lines are skipped; a line of TRANSCRIPT_LINE_MAX_BYTES or more is not decoded but reported once as
+ * the tailer: empty lines are skipped; a line of opts.maxLine (the tailer's TRANSCRIPT_LINE_MAX_BYTES) or more is not decoded but reported once as
  * { oversize: true } so the caller counts a gap; in a plain file the trailing unterminated line is left for a later read
  * (the harness may still be writing it), and only bytes present when the file was opened are read. A ".zst" file is a
  * finished transcript: it is decompressed (fromOffset counts decompressed bytes) and its last line is returned even
  * without a newline. Reading a ".zst" file when zstdAvailable() is false throws. A symlink is refused (POSIX).
  */
-export async function* openTranscriptLines(file: string, fromOffset = 0, opts: { zlib?: ZstdModule } = {}): AsyncGenerator<TranscriptLine> {
+export async function* openTranscriptLines(file: string, fromOffset = 0, opts: { zlib?: ZstdModule; maxLine?: number } = {}): AsyncGenerator<TranscriptLine> {
+  const maxLine = opts.maxLine ?? TRANSCRIPT_LINE_MAX_BYTES;
   const compressed = /\.zst$/i.test(file);
   const start = Number.isFinite(fromOffset) && fromOffset > 0 ? Math.floor(fromOffset) : 0;
   const source = compressed ? zstdChunks(file, opts.zlib ?? zlib) : plainChunks(file, start);
@@ -291,7 +285,7 @@ export async function* openTranscriptLines(file: string, fromOffset = 0, opts: {
         if (!dropping && i < chunk.length) {
           parts.push(chunk.subarray(i));
           // Already too long to keep: stop holding its bytes and only look for where it ends.
-          if (base + chunk.length - lineStart >= TRANSCRIPT_LINE_MAX_BYTES) {
+          if (base + chunk.length - lineStart >= maxLine) {
             dropping = true;
             parts = [];
           }
@@ -300,7 +294,7 @@ export async function* openTranscriptLines(file: string, fromOffset = 0, opts: {
       }
       const end = base + nl + 1;
       const len = base + nl - lineStart;
-      if (dropping || len >= TRANSCRIPT_LINE_MAX_BYTES) yield { line: "", end, oversize: true };
+      if (dropping || len >= maxLine) yield { line: "", end, oversize: true };
       else if (len > 0) yield { line: (parts.length ? Buffer.concat([...parts, chunk.subarray(i, nl)]) : chunk.subarray(i, nl)).toString("utf8"), end };
       parts = [];
       dropping = false;
@@ -310,7 +304,7 @@ export async function* openTranscriptLines(file: string, fromOffset = 0, opts: {
     base += chunk.length;
   }
   if (compressed && lineStart < base) {
-    if (dropping || base - lineStart >= TRANSCRIPT_LINE_MAX_BYTES) yield { line: "", end: base, oversize: true };
+    if (dropping || base - lineStart >= maxLine) yield { line: "", end: base, oversize: true };
     else yield { line: Buffer.concat(parts).toString("utf8"), end: base };
   }
 }

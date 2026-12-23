@@ -1,6 +1,6 @@
 // Governance commands: data-sharing consents, local config, stop latches/goal holds, and goal requests.
 import fs from "node:fs";
-import { signalsAllowed } from "../activity.ts";
+import { namesHeldLines, signalsAllowed } from "../activity.ts";
 import { analysisSharingAllowed, configuredModelCheck, modelConsentPreview, refreshResultsChoice, setGoalSuggestionConsent, setModelChecks, turnResultsOff } from "../analysis.ts";
 import { api, bindDevice, loadCredentials, signedIn } from "../api.ts";
 import { saveConfig, type Ctx } from "../context.ts";
@@ -31,6 +31,7 @@ import {
   parseSessionArgs,
   personPresent,
   resolveSession,
+  serverWithout,
   shortTime,
   tryFlush,
   UsageError,
@@ -55,9 +56,10 @@ export async function cmdDataSharing(ctx: Ctx, args: string[]): Promise<void> {
   if (!args.length) {
     if (signedIn(ctx.home)) await Promise.all([refreshResultsChoice(ctx), refreshExcerptChoice(ctx)]).catch(() => undefined);
     const server = loadCredentials(ctx.home)?.server_url ?? ctx.config.server_url;
-    out(`0  Metadata. Sharing a session sends usage counts, model, estimates, binding details and hashes to Align at ${server}. Use align stop-sharing <session> to stop.`);
+    out(`0  Metadata. Sharing a session sends usage counts, model, estimates, binding details, and hashes of the repository and of the files the agent changes or claims, to Align at ${server}. These are plain hashes: someone who can read the workspace's activity and guesses a repository and a path can check the guess. Use align stop-sharing <session> to stop.`);
     out(`   Commits. Off until you accept it for a workspace${ws ? `; ${commitsAccepted(ctx.home, ws.id) === null ? "off" : "on"} for ${ws.name}` : ""}. ${COMMITS_PREVIEW} Use align data-sharing commits on|off.`);
-    out("1  Work signals. Off unless chosen for a session or folder. Repo-relative paths, commit subjects, task or claim labels and branch names go to Align and people who can read the goal. Use align data-sharing signals <session> off for a session, or replace a folder rule without --signals for future sessions. Turn off work signals separately for each existing session.");
+    out("1  Work signals. Off unless chosen for a session or folder. Repo-relative paths, commit subjects if you accepted the notice about commits, task or claim labels and branch names go to Align and people who can read the goal. Use align data-sharing signals <session> off for a session, or replace a folder rule without --signals for future sessions. Turn off work signals separately for each existing session.");
+    for (const line of namesHeldLines(ctx)) out(`   File names: ${line}.`);
     out(`2  Derived results (proposed). ${analysisSharingAllowed(ctx, 2) ? "On" : "Off"} on this machine. Only a local Align server (local mode) can receive finding ids, binding and limit ids, goal versions, turn start times, evidence labels and keyed digests. Only the sharing device can read them and they expire after 30 days. Findings stay on this machine with hosted Align. You turn it on in your browser: align data-sharing results on prints the page. Use align data-sharing results off to turn it off.`);
     out(`3  Session question (proposed). ${suggestionConsent(ctx, "session") ? "On" : "Off"}. A fork can send eligible goal ids and titles and use tokens only when the original provider and account are known and can be kept for the fork. Turn off with align data-sharing session-question off.`);
     const choices = (loadMe(ctx.home)?.workspaces ?? []).flatMap(({ id, name }) => {
@@ -117,6 +119,8 @@ export async function cmdDataSharing(ctx: Ctx, args: string[]): Promise<void> {
     if (ref !== "off") {
       out(COMMITS_PREVIEW);
       out(COMMITS_LIMITS);
+      const server = await serverWithout(ctx, "commits");
+      if (server) out(`The Align server at ${server} can't keep these records yet, so nobody else sees them. They stay on this computer (\`align stamp <commit>\` shows one) and are sent once that server is updated.`);
     }
     if (!ref) {
       const now = commitsAccepted(ctx.home, ws.id) !== null ? "On" : commitsUnanswered(ctx.home, ws.id) ? "Not answered, so nothing is recorded" : "Off";
@@ -220,11 +224,14 @@ export async function cmdConfig(ctx: Ctx, argv: string[]): Promise<void> {
   if (key === "questions") {
     if (value === "on") needPerson("Asking goal owners");
     saveConfig(ctx.home, { questions: value === "on" });
-    return out(
+    out(
       value === "on"
         ? "Questions on: when a shared session's work may conflict with a limit of its goal, Align may ask the goal's owner once. It sends which limit, how it was found, counts and times, and nothing the agent wrote, no file names and no paths. It asks only where the workspace allows it and the local supervisor runs with steering on. `align questions` lists what was sent."
         : "Questions off: Align asks goal owners nothing from this machine. `align questions withdraw <id>` takes back one that is waiting.",
     );
+    const server = value === "on" && await serverWithout(ctx, "questions");
+    if (server) out(`The Align server at ${server} can't take questions yet, so nothing is asked until that server is updated.`);
+    return;
   }
   saveConfig(ctx.home, { drift: value === "on" });
   out(

@@ -69,10 +69,18 @@ export function unwrapDoubleEncodedArgs(args: unknown): Record<string, unknown> 
   return out;
 }
 
+/** A command as Align's shell readers take it: PowerShell separates folders with `\`, which they would read as an escape. */
+export function readableCommand(tool: string | null | undefined, command: string): string {
+  return tool?.toLowerCase() === "powershell" ? command.replaceAll("\\", "/") : command;
+}
+
 /** Single-quote a shell token safely for POSIX /bin/sh hook commands. */
 export function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
+
+/** `s` as one word of a command to paste: as it is when it is plain, else quoted. */
+export const shellWord = (s: string): string => (/^[A-Za-z0-9_.\/:@%+=-]+$/.test(s) ? s : shellQuote(s));
 
 /** Cap injected model context to stay safely below each harness's character limit. */
 export function truncateContext(text: string, maxChars: number): string {

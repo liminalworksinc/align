@@ -2,6 +2,9 @@
 //
 //   { "v": 1, "enabled": <bool>, "allow_spawn": <bool>, "proof_id": <string|null>, "changed_at": <ms> }
 //
+// and, written by `align mission disable`, "by_agent": whether its shell carried a coding agent's marker. A switch that is
+// off without it was changed without the command.
+//
 // Mission mode is the one switch of Mission Control: the mission MCP profile in Align's MCP registrations (mission-cli.ts
 // rewrites them), and in align-d the worker, cloud leases and the mission tools. align-d also reads it on the hook path
 // through missionEnabled(), so this module imports node builtins only. A missing,
@@ -16,7 +19,9 @@
 // writes its "hc_" id here. Inside align-d a check registered with setMissionModeCheck (D33 verify on read, the pinned
 // verifier) decides whether that proof still holds: missionEnabled and spawnAllowed read a switch whose proof does not
 // verify, or that has none (written before PR 3), as off. Without a registered check (the CLI, tests) the file alone
-// decides, as before. Disabling writes proof_id null and needs no confirmation (it only tightens).
+// decides, as before. Disabling writes proof_id null and needs no confirmation. It stops the notices the person relies
+// on, so align-d sends one last notice unless the person ran it (missionStoppedNotice), and every view says that it is
+// off for as long as it is (missionOffText).
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -27,6 +32,8 @@ export interface MissionModeV1 {
   allow_spawn: boolean;
   proof_id: string | null;
   changed_at: number;
+  /** Set by `align mission disable`: whether its shell carried a coding agent's marker (hooks/siblings.ts AGENT_ENV_MARKERS). */
+  by_agent?: boolean;
 }
 
 /** Writes a file atomically with the given mode. Injectable so callers can test a failed write. */
@@ -79,7 +86,10 @@ export function readMissionMode(home: string, opts: MissionModeReadOptions = {})
     if (doc.v !== 1 || typeof doc.enabled !== "boolean" || typeof doc.allow_spawn !== "boolean") return null;
     if (doc.proof_id !== null && !(typeof doc.proof_id === "string" && PROOF_ID.test(doc.proof_id))) return null;
     if (typeof doc.changed_at !== "number" || !Number.isSafeInteger(doc.changed_at) || doc.changed_at < 0) return null;
-    return { v: 1, enabled: doc.enabled, allow_spawn: doc.allow_spawn, proof_id: doc.proof_id as string | null, changed_at: doc.changed_at };
+    return {
+      v: 1, enabled: doc.enabled, allow_spawn: doc.allow_spawn, proof_id: doc.proof_id as string | null, changed_at: doc.changed_at,
+      ...(!doc.enabled && typeof doc.by_agent === "boolean" ? { by_agent: doc.by_agent } : {}),
+    };
   } catch {
     return null;
   }
@@ -140,9 +150,10 @@ export function setMissionMode(
   write: MissionModeWriter = writeAtomic,
   proof_id: string | null = null,
   allow_spawn = false,
+  by_agent = false,
 ): MissionModeV1 {
   const proof = enabled && typeof proof_id === "string" && PROOF_ID.test(proof_id) ? proof_id : null;
-  const mode: MissionModeV1 = { v: 1, enabled, allow_spawn: proof !== null && allow_spawn === true, proof_id: proof, changed_at: Math.trunc(now) };
+  const mode: MissionModeV1 = { v: 1, enabled, allow_spawn: proof !== null && allow_spawn === true, proof_id: proof, changed_at: Math.trunc(now), ...(enabled ? {} : { by_agent }) };
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   write(missionModeFile(home), Buffer.from(JSON.stringify(mode) + "\n"), 0o600);
   cache.delete(home);
@@ -195,6 +206,48 @@ function onMode(home: string, now: number, opts: MissionModeReadOptions): Missio
  */
 export function missionEnabled(home: string, now: number = Date.now(), opts: MissionModeReadOptions = {}): boolean {
   return onMode(home, now, opts) !== null;
+}
+
+/**
+ * What the page, `align top`, the brief and `align status` say for as long as Mission Control is off on a computer where
+ * it was on: the switch file exists only there. Null while it is `on`, and where it never was.
+ */
+export function missionOffText(home: string, now: number = Date.now(), on: boolean = missionEnabled(home, now)): string | null {
+  const file = fs.lstatSync(missionModeFile(home), { throwIfNoEntry: false });
+  if (on || !file) return null;
+  const mode = readMissionMode(home);
+  // Changed without the command, the file can still hold the time of an earlier change: then its own time is the one.
+  const how = !mode ? "" : mode.enabled ? ", because its approval does not verify"
+    : ` since ${new Date(mode.by_agent === undefined ? file.mtimeMs : mode.changed_at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}${mode.by_agent ? ", turned off from an agent's shell" : ""}`;
+  return `Mission Control's notices are off${how}: Align sends none and checks no watches. Locks and held sends still apply. ${MISSION_ON_HOW}`;
+}
+
+/** What the same views say while the switch is on and the service that runs was started without the notices. */
+export function missionKeptOffText(installed: boolean): string {
+  return `Mission Control's notices are off, because Align's background service was started without them (--no-mission-control or ALIGN_MISSION_CONTROL=0): Align sends none and checks no watches. Locks and held sends still apply. To turn them on, run ${installed
+    ? "`align supervise uninstall` (it keeps your rules and history), then `align supervise install --start`" : "`align supervise stop`, then `align supervise up`"}.`;
+}
+
+/** The last notice for a switch that went off; null when the person turned it off with the command. */
+export function missionStoppedNotice(home: string): { title: string; body: string } | null {
+  const mode = readMissionMode(home);
+  if (mode?.by_agent === false) return null;
+  const how = mode?.by_agent ? "`align mission disable` ran in an agent's shell."
+    : mode?.enabled ? "Its approval does not verify any more." : "Its switch was changed or removed without `align mission disable`.";
+  return {
+    title: "Mission Control was turned off",
+    body: `${how} This is the last notice: Align sends no more and checks no watches. Locks and held sends still apply. ${MISSION_ON_HOW}`,
+  };
+}
+
+/** Write a switch file that was removed back as off, so that every view goes on saying so (missionOffText). Never over a file that is there. */
+export function keepMissionOff(home: string, now: number = Date.now()): void {
+  const off: MissionModeV1 = { v: 1, enabled: false, allow_spawn: false, proof_id: null, changed_at: now };
+  try {
+    fs.writeFileSync(missionModeFile(home), JSON.stringify(off) + "\n", { mode: 0o600, flag: "wx" });
+  } catch {
+    // The file is there, or the home is gone.
+  }
 }
 
 /** Whether starting worker sessions is allowed: mission mode is on and the person opted in to spawning (PR 4). */

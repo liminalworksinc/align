@@ -1,92 +1,47 @@
-// Discovering the rules a person keeps restating, from their own words:
-// a fixed rule list only finds rules it already knows. Short directive sentences from human turns (the
-// DIRECTIVE gate isolates them) are normalized and grouped by token overlap across sessions; a group seen in three or
-// more sessions is a restated rule, whatever its topic. The fixed list in rules.ts only labels groups it recognizes.
-// Used only by `align audit`.
+// Discovering the instructions a person keeps restating, from their own words. Each turn is read clause by clause
+// (statements.ts); statements that say the same about the same thing are one instruction, and one stated in three or more
+// sessions is repeated. Used only by `align audit`.
 
 import type { Session } from "./read.ts";
-import { DIRECTIVE, RULE_LABELS, detectRules, stripPasteBlocks } from "./rules.ts";
+import { THING_LABELS, statements, type Says, type Statement } from "./statements.ts";
 
-// Imperatives that open an instruction but that DIRECTIVE (written for corrections) does not list.
-const IMPERATIVE = /^(?:always|never|check|verify|confirm|make sure|ensure|keep|don'?t|dont|do not|no\b|only|stop|avoid|use|read|ask|wait|write|draft|show|tell|say|cite|include|lead with|start with)\b/i;
-
-const STOP = new Set(["the", "a", "an", "to", "of", "and", "or", "in", "on", "for", "it", "this", "that", "is", "are", "be", "me", "my", "i", "you", "u", "your", "we", "with", "at", "as", "so", "if", "then", "just", "please", "pls", "plz", "n", "all", "any", "from", "by", "into", "about", "what", "when", "before", "after", "up", "out", "its", "has", "have", "do", "will", "can", "should", "would", "also", "too", "very", "really", "here", "there", "them", "they", "he", "she", "him", "her", "our", "us"]);
-// Negation is part of a rule's meaning: "send" and "don't send" are opposite rules.
-const NEG = /\b(?:don'?t|dont|do not|never|no|not|stop|avoid|without)\b/i;
-
+const STOP = new Set(["the", "a", "an", "to", "of", "and", "or", "in", "on", "for", "it", "this", "that", "is", "are", "be", "me", "my", "i", "you", "u", "your", "we", "with", "at", "as", "so", "if", "then", "just", "please", "pls", "plz", "n", "all", "any", "from", "by", "into", "about", "what", "when", "before", "after", "up", "out", "its", "has", "have", "do", "will", "can", "should", "would", "also", "too", "very", "really", "here", "there", "them", "they", "he", "she", "him", "her", "our", "us", "dont", "not", "never", "no", "stop", "avoid", "without"]);
 // Crude but consistent: "quote", "quoted", "quotes" and "quoting" all reduce to "quot".
 const stem = (w: string) => (w.length > 4 ? w.replace(/(?:ing|ed|es|s)$/, "").replace(/e$/, "") : w) || w;
+const contentWords = (sentence: string): Set<string> =>
+  new Set(sentence.toLowerCase().replace(/['’]/g, "").replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length > 2 && !STOP.has(w)).map(stem));
 
-/** The content tokens of a directive sentence, with a NOT marker when it is a prohibition. */
-export function ruleTokens(sentence: string): Set<string> {
-  const words = sentence.toLowerCase().replace(/['’]/g, "").replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
-  const tokens = new Set(words.filter((w) => !STOP.has(w) && !/^(?:dont|do|not|never|no|stop|avoid|without)$/.test(w) && w.length > 2).map(stem));
-  if (NEG.test(sentence)) tokens.add("NOT");
-  return tokens;
-}
-
-const jaccard = (a: Set<string>, b: Set<string>) => {
+/** How much of an instruction's own words a later correction holds ("nope, you quoted a refund amount again"). */
+const touches = (rule: Set<string>, correction: Set<string>) => {
   let inter = 0;
-  for (const x of a) if (b.has(x)) inter++;
-  return inter / (a.size + b.size - inter || 1);
+  for (const x of rule) if (correction.has(x)) inter++;
+  return inter / Math.max(1, Math.min(rule.size, correction.size)) >= 0.6;
 };
 
-/** Overlap of the smaller set: a correction ("nope, you quoted a refund amount again") carries extra words that dilute
- *  Jaccard, but still contains the rule's core. Used for breaks only, not for grouping statements. */
-const containment = (a: Set<string>, b: Set<string>) => {
-  let inter = 0;
-  const core = [...a].filter((x) => x !== "NOT");
-  for (const x of core) if (b.has(x)) inter++;
-  return inter / Math.max(1, Math.min(core.length, [...b].filter((x) => x !== "NOT").length));
-};
-export const BREAK_OVERLAP = 0.6;
-
-const SENTENCES = (t: string) => t.split(/(?<=[.!?])\s+|\n+|;\s+/).map((s) => s.replace(/^[-*•\d.)\s]+/, "").trim()).filter(Boolean);
-
-/** A standing rule, not a one-off task: a prohibition, or an always / never / make sure / before / only / until
- *  clause. "Check my emails" is a task and does not count; "don't edit the lockfile" and "verify before merging" do. */
-const RULE_SHAPED = /^(?:always|never|make sure|ensure|only|until|before\b)|\bbefore (?:any|anything|you|merging|sending|claiming|acting|editing|you act)\b|\b(?:don'?t|dont|do not|never|no)\b/i;
-
-/** Generic working-habit families: the same discipline asked for about different objects, which word overlap cannot
- *  group. A sentence that opens with the family's verb joins it, whatever its object. Labels are the person-facing
- *  names. Not person-specific: these are habits operators ask of any agent. */
-export const FAMILIES: { label: string; re: RegExp; breakRe: RegExp }[] = [
-  {
-    label: "verify before relying on it",
-    re: /^(?:before anything:\s*)?(?:verify|confirm|double[- ]?check|check (?:that|whether|if)|cite)\b/i,
-    breakRe: /\b(?:verif(?:y|ied)|did (?:u|you) (?:check|verify|confirm)|double[- ]?check|is (?:that|this) (?:true|right|verified)|unverified|not verified|source\?)\b/i,
-  },
-  {
-    label: "ask before acting",
-    re: /^(?:ask|check with) me (?:first|before)\b|\bwait for my (?:go|ok|word)\b/i,
-    breakRe: /\b(?:did (?:u|you) (?:send|push|merge|post)|without asking|i didn'?t (?:say|ask)|who told (?:u|you))\b/i,
-  },
-];
-
-/** Directive sentences of a turn worth grouping: 3 to 20 words, and either in a habit family or rule-shaped with at
- *  least two content tokens besides NOT. */
-export function directives(text: string): { sentence: string; tokens: Set<string>; family: string | null }[] {
-  const out: { sentence: string; tokens: Set<string>; family: string | null }[] = [];
-  for (const s of SENTENCES(stripPasteBlocks(text))) {
-    const words = s.split(/\s+/).length;
-    if (words < 3 || words > 20) continue;
-    const family = FAMILIES.find((f) => f.re.test(s))?.label ?? null;
-    if (!family && !((DIRECTIVE.test(s) || IMPERATIVE.test(s)) && RULE_SHAPED.test(s))) continue;
-    const tokens = ruleTokens(s);
-    if (!family && [...tokens].filter((t) => t !== "NOT").length < 2) continue;
-    out.push({ sentence: s, tokens, family });
-  }
-  return out;
-}
-
-export const SIMILAR = 0.5;
 export const MIN_SESSIONS = 3;
 
+const within = (a: string[], b: string[]) => a.length > 0 && a.every((x) => b.includes(x));
+const sameSet = (a: string[], b: string[]) => a.length === b.length && within(a, b);
+const sameAct = (a: string, b: string) => a === b || a === "*" || b === "*";
+
+/** Whether two statements say the same about the same thing. A prohibition must name the same thing, not only share a
+ *  verb: "don't change the header" and "don't change the colours" are two instructions. */
+export function agree(a: Says, b: Says): boolean {
+  if (a.not !== b.not) { const [no, use] = a.not ? [a, b] : [b, a]; return sameAct(no.act, "use") && sameSet(no.thing, use.instead); }
+  if (!sameAct(a.act, b.act)) return false;
+  if (!a.thing.length || !b.thing.length) return !a.thing.length && !b.thing.length && a.act === b.act;
+  if (!a.not) return within(a.thing, b.thing) || within(b.thing, a.thing);
+  const shared = a.thing.filter((x) => b.thing.includes(x)).length;
+  return a.thing.at(-1) === b.thing.at(-1) && shared / new Set([...a.thing, ...b.thing]).size >= 0.5;
+}
+
 export interface DiscoveredRule {
-  /** A short label: the habit family's or a known rule's label when the group matches one, else the group's shortest
-   *  sentence, clipped (the person's own words). */
+  /** The code-written label when there is one, else the shortest clause that states it, clipped (the person's own
+   *  words). */
   label: string;
   known: boolean;
+  /** Up to three of the sentences that state it, newest first: the person's own words, for --show-text only. */
+  examples: string[];
   sessions: number;
   statements: number;
   /** Possible corrections (see corrections() in measures.ts) that touch the rule after its first statement. A
@@ -96,56 +51,75 @@ export interface DiscoveredRule {
   sessionIds: string[];
 }
 
-interface Group { tokens: Set<string>; family: string | null; sentences: string[]; sessions: Map<string, number>; statements: number }
+interface Said extends Statement { session: string; at: number }
 
-/** Group directive sentences across sessions. `isCorrection(sessionId, turnIndex)` marks the turns that are possible
- *  corrections (from measures.ts), so they are counted separately from the rule's statements. */
+/** The instructions stated in three or more sessions. `isCorrection(sessionId, turnIndex)` marks the turns that are
+ *  possible corrections (from measures.ts), so they are counted separately from the rule's statements. */
 export function discoverRules(sessions: Session[], isCorrection: (sessionId: string, index: number) => boolean): DiscoveredRule[] {
-  const groups: Group[] = [];
-  const hits: { group: Group; session: string; at: number; correction: boolean }[] = [];
-  for (const s of sessions) {
-    s.turns.forEach((t, i) => {
-      for (const d of directives(t.detectText)) {
-        let best: Group | null = null, score = 0;
-        if (d.family) best = groups.find((g) => g.family === d.family) ?? null, score = best ? 1 : 0;
-        else for (const g of groups) { if (g.family) continue; const j = jaccard(d.tokens, g.tokens); if (j > score) { score = j; best = g; } }
-        if (!best || score < SIMILAR) { best = { tokens: new Set(d.tokens), family: d.family, sentences: [], sessions: new Map(), statements: 0 }; groups.push(best); }
-        best.sentences.push(d.sentence);
-        best.statements++;
-        if (!best.sessions.has(s.id) || best.sessions.get(s.id)! > t.at) best.sessions.set(s.id, t.at);
-        hits.push({ group: best, session: s.id, at: t.at, correction: false });
-      }
-    });
+  const said: Said[] = sessions.flatMap((s) => s.turns.flatMap((t) => statements(t.detectText).map((d) => ({ ...d, session: s.id, at: t.at }))));
+  const count = (of: Said[]) => new Set(of.map((x) => x.session)).size;
+  const groups: { label: string | null; of: Said[] }[] = [];
+
+  const labelled = new Map<string, Said[]>();
+  const open: Said[] = [];
+  for (const x of said) if (x.label) labelled.set(x.label, [...(labelled.get(x.label) ?? []), x]); else if (x.says) open.push(x);
+  // The rest by what they say. Each instruction is gathered around one clear statement of it, the one most others agree
+  // with, so a chain of near matches cannot join two different ones.
+  const byWord = new Map<string, Said[]>();
+  const key = (s: Says) => (s.thing.length ? s.thing : [`(${s.act})`]);
+  for (const x of open) for (const w of new Set([...key(x.says!), ...x.says!.instead])) byWord.set(w, [...(byWord.get(w) ?? []), x]);
+  // A plain request joins a labelled thing: "install it with pnpm" next to "use pnpm, not npm".
+  const taken = new Set<Said>();
+  for (const [label, of] of labelled) {
+    const named = THING_LABELS.includes(label) ? of[0].says! : null;
+    const more = named ? (byWord.get(named.thing[0]) ?? []).filter((x) => sameSet(x.says!.thing, named.thing) && agree(x.says!, named)) : [];
+    for (const x of more) taken.add(x);
+    groups.push({ label, of: [...of, ...more] });
   }
-  // A possible correction that touches a rule, whether or not it restates it. Family rules by the family's
-  // words anywhere in the correction; other rules by token overlap with any sentence of the correction.
-  for (const s of sessions) {
-    s.turns.forEach((t, i) => {
-      if (!isCorrection(s.id, i)) return;
-      const text = stripPasteBlocks(t.detectText);
-      const sentenceTokens = SENTENCES(text).map(ruleTokens);
-      for (const g of groups) {
-        const touches = g.family
-          ? FAMILIES.find((f) => f.label === g.family)!.breakRe.test(text)
-          : sentenceTokens.some((tk) => containment(g.tokens, tk) >= BREAK_OVERLAP);
-        if (touches) hits.push({ group: g, session: s.id, at: t.at, correction: true });
+  for (;;) {
+    let best: Said[] = [];
+    const tried = new Set<string>();
+    for (const seed of open) {
+      if (!seed.strong || taken.has(seed)) continue;
+      const id = JSON.stringify(seed.says);
+      if (tried.has(id)) continue;
+      tried.add(id);
+      const near = [...new Set(key(seed.says!).concat(seed.says!.instead).flatMap((w) => byWord.get(w) ?? []))].filter((x) => !taken.has(x) && agree(seed.says!, x.says!));
+      // Around "leave the config alone", one kind of action only: "don't log it" and "don't commit it" are not one rule.
+      const acts = seed.says!.act === "*" ? [...new Set(near.map((x) => x.says!.act))] : [seed.says!.act];
+      for (const act of acts) {
+        const of = near.filter((x) => sameAct(x.says!.act, act));
+        if (count(of) > count(best) || (count(of) === count(best) && of.length > best.length)) best = of;
       }
-    });
+    }
+    if (count(best) < MIN_SESSIONS) break;
+    for (const x of best) taken.add(x);
+    // "Use X" and "use X for the tests" share a word. That is one instruction only when X alone is what several of them
+    // name, or when three of them name more than X.
+    const alone = best.filter((x) => x.says!.thing.length <= 1);
+    if (best[0].says!.not || alone.length >= 2 || count(best.filter((x) => !alone.includes(x))) >= MIN_SESSIONS) groups.push({ label: null, of: best });
   }
+
+  const wrong = sessions.flatMap((s) => s.turns.flatMap((t, i) => (isCorrection(s.id, i) ? [{ at: t.at, text: t.detectText }] : [])));
   const out: DiscoveredRule[] = [];
-  for (const g of groups) {
-    if (g.sessions.size < MIN_SESSIONS) continue;
-    const first = Math.min(...g.sessions.values());
-    const breaks = hits.filter((h) => h.group === g && h.correction && h.at > first);
-    const known = [...new Set(g.sentences.flatMap((s) => detectRules(s)))];
-    const shortest = [...g.sentences].sort((a, b) => a.length - b.length)[0];
+  for (const { label, of } of groups) {
+    // At least two of them clear and, in the person's own words, about the same place: "don't use the logo with the
+    // shadow" and "don't use a logo in the email" are two requests.
+    const strong = of.filter((x) => x.strong);
+    const places = label === null ? [...new Set(strong.map((x) => x.place))].map((at) => strong.filter((x) => x.place === at)) : [strong];
+    if (count(of) < MIN_SESSIONS || Math.max(...places.map(count)) < 2) continue;
+    const first = Math.min(...of.map((x) => x.at));
+    const shortest = strong.map((x) => x.clause).sort((a, b) => a.length - b.length)[0];
+    const words = [...new Set(label === null ? [shortest] : of.map((x) => x.clause))].map(contentWords);
+    const about = (text: string) => text.split(/(?<=[.!?])\s+|\n+/).some((x) => { const w = contentWords(x); return words.some((rule) => touches(rule, w)); });
     out.push({
-      label: g.family ?? (known.length ? RULE_LABELS[known[0]] : shortest.length > 70 ? `${shortest.slice(0, 67)}...` : shortest),
-      known: !!g.family || known.length > 0,
-      sessions: g.sessions.size,
-      statements: g.statements,
-      laterCorrections: breaks.length,
-      sessionIds: [...g.sessions.keys()],
+      label: label ?? (shortest.length > 70 ? `${shortest.slice(0, 67)}...` : shortest),
+      known: label !== null,
+      examples: [...new Set([...of].sort((a, b) => b.at - a.at).map((x) => (x.sentence.length > 160 ? x.clause : x.sentence)))].slice(0, 3),
+      sessions: count(of),
+      statements: of.length,
+      laterCorrections: wrong.filter((c) => c.at > first && about(c.text)).length,
+      sessionIds: [...new Set(of.map((x) => x.session))],
     });
   }
   return out.sort((a, b) => b.statements - a.statements || b.sessions - a.sessions);

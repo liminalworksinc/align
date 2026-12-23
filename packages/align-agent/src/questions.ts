@@ -15,6 +15,7 @@ import { addNotice, getShare, renderHot } from "./hot.ts";
 import { takeLease } from "./lease.ts";
 import { enqueue } from "./share.ts";
 import type { AnalysisNotice, Evidence } from "./shared/analysis.ts";
+import { commitCounts } from "./shared/commits-notice.ts";
 import { clean, endSentence, LIMIT_WORDS, personName, quoted } from "./shared/envelope.ts";
 import { readJson } from "./shared/fsx.ts";
 import { layout } from "./shared/layout.ts";
@@ -148,15 +149,16 @@ function mayAsk(ctx: Ctx, lid: string, about: { epoch: string; goal: string; lim
 }
 
 /** The session's findings no question covers yet, under 24 hours old, oldest first: not one marked wrong, nor a reply-only
- *  one that was never shown. */
-function openFindings(ctx: Ctx, lid: string, epoch: string, goal: string): Finding[] {
+ *  one that was never shown, nor one about a commit when the person had not accepted the notice about commits. */
+function openFindings(ctx: Ctx, lid: string, ws: string, epoch: string, goal: string): Finding[] {
   const since = new Date(Date.now() - DAY_MS).toISOString();
   const wrong = new Set((ctx.db.prepare("SELECT version, digest FROM analysis_feedback WHERE local_id=? AND kind='wrong'").all(lid) as { version: number; digest: string }[]).map((f) => `${f.version}:${f.digest}`));
-  const rows = ctx.db.prepare("SELECT ended_at, result FROM analysis_results WHERE local_id=? AND ended_at>? ORDER BY ended_at, rowid").all(lid, since) as { ended_at: string; result: string }[];
-  return rows.flatMap(({ ended_at, result }) => {
+  const rows = ctx.db.prepare("SELECT started_at, ended_at, result FROM analysis_results WHERE local_id=? AND ended_at>? ORDER BY ended_at, rowid").all(lid, since) as { started_at: string; ended_at: string; result: string }[];
+  return rows.flatMap(({ started_at, ended_at, result }) => {
     const r = JSON.parse(result) as Result;
     if (r.goal?.id !== goal || r.goal.epoch !== epoch) return [];
-    return r.findings.filter((f) => !f.question && (r.notices || f.evidence !== "wording") && !wrong.has(`${f.version}:${f.digest}`)).map((f) => ({ ...f, ended_at }));
+    return r.findings.filter((f) => !f.question && (r.notices || f.evidence !== "wording") && !wrong.has(`${f.version}:${f.digest}`)
+      && (f.evidence !== "git" || commitCounts(ctx.home, ws, started_at))).map((f) => ({ ...f, ended_at }));
   });
 }
 
@@ -197,7 +199,7 @@ function recheck(ctx: Ctx, lid: string, q: Queued): { limit: Limit; owner: strin
   const share = getShare(ctx, lid);
   if (!ok || share?.workspace_id !== q.ws || share.session_key !== q.key || loadCredentials(ctx.home)?.device_id !== q.device) return null;
   const ids = new Set(q.findings);
-  const stretch = openFindings(ctx, lid, about.epoch, about.goal).filter((f) => ids.has(f.id));
+  const stretch = openFindings(ctx, lid, q.ws, about.epoch, about.goal).filter((f) => ids.has(f.id));
   return stretch.length === q.findings.length ? { ...ok, stretch } : null;
 }
 
@@ -216,7 +218,7 @@ async function propose(ctx: Ctx, deadline: number): Promise<void> {
   const device = loadCredentials(ctx.home)?.device_id;
   for (const s of sessions) {
     if (Date.now() >= deadline || !device) return;
-    const findings = openFindings(ctx, s.local_id, s.binding_epoch, s.binding_goal);
+    const findings = openFindings(ctx, s.local_id, s.workspace_id, s.binding_epoch, s.binding_goal);
     for (const limitId of new Set(findings.map((f) => f.limit.id))) {
       const ok = mayAsk(ctx, s.local_id, { epoch: s.binding_epoch, goal: s.binding_goal, limit: limitId });
       if (!ok) continue;

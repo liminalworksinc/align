@@ -1,7 +1,7 @@
 import { stmt } from "../db/open.ts";
 // Deterministic attention detectors. Each returns bounded rows; nothing here calls a model.
 import type { Db } from "../db/open.ts";
-import { iso, MIN, type ResolvedWindow } from "../time.ts";
+import { DAY, HOUR, iso, MIN, type ResolvedWindow } from "../time.ts";
 import { untrusted } from "../untrusted.ts";
 import { isConnectionCode, PROVIDER_ERROR_TOOL } from "../spend/events.ts";
 import { CWD_SESSIONS, cwdArgs, filterSql, normalizeDir, type Filter } from "./filter.ts";
@@ -202,14 +202,26 @@ export function guardrailViolations(db: Db, win: ResolvedWindow, f: Filter | und
   }));
 }
 
+/** Sessions caught in a loop, one item each: the newest looping span, with the events and spend of all of them. */
 export function spinLoops(db: Db, win: ResolvedWindow, f: Filter | undefined, cfg: DetectorConfig): Attention[] {
   const w = filterSql(f);
   const rows = stmt(db,
       `SELECT span_id, session_id, workstream_id, started_at, ended_at, waste_reason, cost_micros, pricing_basis, event_count
-       FROM exec_spans WHERE is_waste = 1 AND ended_at >= ? AND started_at < ?${w.sql} ORDER BY ended_at DESC LIMIT ?`,
+       FROM exec_spans WHERE is_waste = 1 AND ended_at >= ? AND started_at < ?${w.sql} ORDER BY ended_at DESC LIMIT 1000`,
     )
-    .all(win.from, win.to, ...w.args, cfg.per_detector_limit) as any[];
-  return rows.map((r) => ({
+    .all(win.from, win.to, ...w.args) as any[];
+  const bySession = new Map<string, any>();
+  for (const r of rows) {
+    const s = bySession.get(r.session_id);
+    if (!s) bySession.set(r.session_id, { ...r, spans: 1 });
+    else {
+      s.spans++;
+      s.event_count += r.event_count;
+      if (r.cost_micros != null) s.cost_micros = (s.cost_micros ?? 0) + r.cost_micros;
+      if (r.pricing_basis === "unpriced") s.pricing_basis = "unpriced";
+    }
+  }
+  return [...bySession.values()].slice(0, cfg.per_detector_limit).map((r) => ({
     type: "spin_loop",
     severity: "high",
     ts: iso(r.ended_at),
@@ -221,6 +233,7 @@ export function spinLoops(db: Db, win: ResolvedWindow, f: Filter | undefined, cf
       events: r.event_count,
       cost_usd: r.cost_micros == null ? null : r.cost_micros / 1e6,
       pricing_basis: r.pricing_basis,
+      ...(r.spans > 1 ? { spans: r.spans } : {}),
     },
   }));
 }
@@ -630,21 +643,71 @@ export function quotaOrOverload(db: Db, session_id: string, now: number): Attent
   };
 }
 
-/** quotaOrOverload for every candidate session (quotaCandidateSessions), within the filter. */
+/** How far back a limit can still hold (a weekly one resets within seven days). */
+const LIMIT_LOOKBACK_MS = 8 * DAY;
+/** A limit whose reset time no log gave is taken to hold this long, the length of the usual window. */
+const LIMIT_UNKNOWN_MS = 5 * HOUR;
+
+export interface LimitHold {
+  session_id: string;
+  /** When the provider last refused the session. */
+  at: number;
+  resets_at: number | null;
+}
+
+/**
+ * Sessions a usage limit holds now, newest first: the limit has not reset, and the session made no call and got no
+ * answer from its model since it was refused.
+ */
+export function limitedSessions(db: Db, now: number, f?: Filter): LimitHold[] {
+  const w = filterSql(f);
+  const rows = stmt(db,
+    `SELECT session_id, ts, tool_name, error_summary, args_redacted FROM exec_events INDEXED BY ev_control_err
+      WHERE kind = 'control' AND status = 'error' AND ts >= ? AND ts <= ?${PROVIDER_TOOL_SQL}${w.sql} ORDER BY ts DESC LIMIT 1000`,
+  ).all(now - LIMIT_LOOKBACK_MS, now + QUOTA_AHEAD_MS, ...PROVIDER_ERROR_TOOLS, ...w.args) as { session_id: string; ts: number; tool_name: string | null; error_summary: string | null; args_redacted: string | null }[];
+  const held = new Map<string, LimitHold>();
+  for (const r of rows) {
+    if (classifyProviderError(r.tool_name, r.error_summary) !== "usage_limit") continue;
+    const h = held.get(r.session_id) ?? { session_id: r.session_id, at: r.ts, resets_at: null };
+    // The hook and the log line of one refusal are two rows, and only the log line has the time.
+    if (h.at - r.ts < QUOTA_COLLAPSE_MS) h.resets_at ??= resetsAtOf(r.args_redacted);
+    held.set(r.session_id, h);
+  }
+  return [...held.values()].filter((h) => now < (h.resets_at ?? h.at + LIMIT_UNKNOWN_MS) && !workedSince(db, h.session_id, h.at));
+}
+
+/** A subagent's call or answer may have been on its way when the session was refused, so it counts only a moment later. */
+function workedSince(db: Db, session_id: string, at: number): boolean {
+  const args = [session_id, at, at + QUOTA_COLLAPSE_MS];
+  return stmt(db, "SELECT 1 FROM spend_events WHERE session_id = ? AND ts > ? AND (query_source = 'main' OR ts > ?) LIMIT 1").get(...args) !== undefined
+    || stmt(db, "SELECT 1 FROM exec_events INDEXED BY ev_session_ts WHERE session_id = ? AND ts > ? AND (subagent_id IS NULL OR ts > ?) AND kind NOT IN ('control','steer_delivered') LIMIT 1").get(...args) !== undefined;
+}
+
+/**
+ * quotaOrOverload for every candidate session (quotaCandidateSessions), within the filter. A usage limit stays listed,
+ * at medium severity after the first minutes, until the session works again or the limit resets.
+ */
 export function quotaOrOverloadItems(db: Db, now: number, f: Filter | undefined, cfg: DetectorConfig): Attention[] {
+  const held = limitedSessions(db, now, f);
   const out: Attention[] = [];
   for (const id of quotaCandidateSessions(db, now, f)) {
     const item = quotaOrOverload(db, id, now);
-    if (item) out.push(item);
-    if (out.length >= cfg.per_detector_limit) break;
+    if (item && (item.detail.reason !== "usage_limit" || held.some((h) => h.session_id === id))) out.push(item);
   }
-  return out;
+  for (const h of held) {
+    const item = out.some((o) => o.session_id === h.session_id) ? null : quotaOrOverload(db, h.session_id, h.at);
+    if (item) out.push({ ...item, severity: "medium" });
+  }
+  return out.slice(0, cfg.per_detector_limit);
 }
 
 export function allAttention(db: Db, win: ResolvedWindow, f: Filter | undefined, now: number, cfg = detectorConfig()): Attention[] {
+  const refused = quotaOrOverloadItems(db, now, f, cfg);
+  // A job that `claude agents` calls held by a limit is one item: the one that knows when the limit resets.
+  const limited = new Set(refused.filter((a) => a.detail.reason === "usage_limit").map((a) => a.session_id));
   const items = [
     ...waitingForInput(db, f, cfg, now),
-    ...blockedSessions(db, now, f, cfg),
+    ...blockedSessions(db, now, f, cfg).filter((a) => a.detail.kind !== "blocked_limit" || !limited.has(a.session_id)),
     ...guardrailViolations(db, win, f, cfg),
     ...spinLoops(db, win, f, cfg),
     ...fileCollisions(db, win, f, cfg),
@@ -653,7 +716,7 @@ export function allAttention(db: Db, win: ResolvedWindow, f: Filter | undefined,
     ...spendSpikes(db, win, f, cfg),
     ...(f?.session_id ? [] : promoteToAsset(db, now, cfg, f)),
     // Last, so a ledger with no control errors gives the same list in the same order as before.
-    ...quotaOrOverloadItems(db, now, f, cfg),
+    ...refused,
   ];
   return items.sort((a, b) => SEV[a.severity] - SEV[b.severity] || (b.ts ?? "").localeCompare(a.ts ?? ""));
 }

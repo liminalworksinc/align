@@ -9,13 +9,16 @@ import path from "node:path";
 import type { Db } from "../../src/supervision/db/open.ts";
 import { tx } from "../../src/supervision/db/open.ts";
 import {
-  BREAKER_COOLDOWN_MS, bloatTokens, breakerKey, breakerSafely, checkContextBloat, pollTrip, resetBreakerMemory, shownFile, thrashTrip, tripBreaker, updateBreakers,
+  BREAKER_COOLDOWN_MS, bloatTokens, breakerKey, breakerSafely, checkContextBloat, pollTrip, resetBreakerMemory, setBreakerMessages, shownFile, thrashTrip, tripBreaker, updateBreakers,
 } from "../../src/supervision/engine/breakers.ts";
 import { ingestEvent, recentEditCount, recordContextTokens, type ExecEventInput } from "../../src/supervision/engine/ingest.ts";
 import { BLOAT_TOKENS, BLOAT_TRANSCRIPT_BYTES, POLL_ALERT, POLL_NUDGE, POLL_WINDOW_MS, THRASH_ALERT, THRASH_NUDGE } from "../../src/supervision/engine/mc-thresholds.ts";
 import { TRANSCRIPT_BYTES_EVERY_MS, Tailer, type TailerRoots } from "../../src/supervision/workers/tailer.ts";
 import { MC_T0, fakeClock, localDateOf, seedEvent, seedMission, seedSession, seedSpan, writeRollout } from "./mc-support/fixtures.ts";
 import { tmpDb, tmpDir } from "./helpers.ts";
+
+// As a service with --steering runs; loops.test.ts covers one that sends nothing.
+setBreakerMessages(true);
 
 const NOW = MC_T0;
 const MIN = 60_000;
@@ -56,8 +59,8 @@ test("thrashTrip and pollTrip fire exactly at their thresholds", () => {
   assert.equal(levels((n) => pollTrip("ses_t", n)), "-,-,-,-,-,nudge,-,-,-,-,alert,-");
   const texts = [thrashTrip("ses_t", CORE, 4, "src/core.ts")!, thrashTrip("ses_t", CORE, 6, "src/core.ts")!, pollTrip("ses_t", 5)!, pollTrip("ses_t", 10)!].map((t) => t.text);
   assert.deepEqual(texts, [
-    "Align: you have edited src/core.ts 4 times with no passing test. Run the test that covers it before editing again.",
-    "Align: you have edited src/core.ts 6 times with no passing test. Stop and explain the problem before the next edit.",
+    "Align: you have edited src/core.ts 4 times with no passing check in between. Run the test or type check that covers it before editing again.",
+    "Align: you have edited src/core.ts 6 times with no passing check in between. Stop and explain the problem before the next edit.",
     "Align: this session has waited with sleep 5 times. Ask the person to set up a watch instead of polling.",
     "Align: this session has waited with sleep 10 times in 15 minutes. Stop polling and ask the person to set up a watch.",
   ]);
@@ -84,7 +87,7 @@ test("thrash: a nudge at the 4th edit and an alert at the 6th, each with a notic
   assert.deepEqual(channelsOf(db, nudge.dedupe_key), ["desktop", "terminal"], "a medium notice: desktop and terminal");
   assert.deepEqual(channelsOf(db, alert.dedupe_key), ["desktop", "slack", "terminal"], "a high notice: desktop, terminal and slack");
   assert.match(nudge.title, /Codex session keeps editing src\/core\.ts/);
-  assert.match(nudge.body, /edited src\/core\.ts 4 times in 15 minutes with no passing test/);
+  assert.match(nudge.body, /edited src\/core\.ts 4 times in 15 minutes with no passing check in between\. Align has a message waiting for it: run the check that covers the file first\./);
   assert.equal(alert.severity, "high");
   assert.equal(alert.dedupe_key, breakerKey({ kind: "thrash", level: "alert", session_id: sid, key: CORE }));
   assert.match(alert.body, /6 times/);
@@ -95,7 +98,7 @@ test("thrash: a nudge at the 4th edit and an alert at the 6th, each with a notic
   assert.equal(m[0].origin, null, "Align's own message");
   assert.equal(m[0].expires_at - m[0].created_at, 30 * MIN);
   assert.match(m[0].body, /edited src\/core\.ts 4 times/);
-  assert.match(m[1].body, /6 times with no passing test\. Stop and explain/);
+  assert.match(m[1].body, /6 times with no passing check in between\. Stop and explain/);
   for (const r of [...notes(db), ...m]) assert.doesNotMatch(`${"title" in r ? r.title : ""} ${r.body}`, /[\u2013\u2014]/);
 });
 

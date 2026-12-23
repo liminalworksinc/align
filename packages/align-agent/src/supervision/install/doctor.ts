@@ -20,6 +20,8 @@ import { DEFAULT_PORT } from "../version.ts";
 import { alignHomeFor, harnessPaths, readRecord } from "./install.ts";
 import { sha256File } from "./fsx.ts";
 import { toolsFor } from "../mcp/server.ts";
+import { ledgerFaultText } from "../db/ledger-fault.ts";
+import { ledgerDamaged } from "./replace-ledger.ts";
 import { ingestNote, readerFault } from "../workers/tailer-health.ts";
 import { DAY } from "../time.ts";
 import { platformPorts, type PlatformPorts } from "../platform/index.ts";
@@ -61,6 +63,8 @@ export interface DoctorOptions {
   env?: NodeJS.ProcessEnv;
   port?: number;
   socketPath?: string;
+  /** The Align home of the coding apps' hooks (~/.align): whether they are installed is looked up when it is given. */
+  workspaceHome?: string;
   /** Which platform's rules apply. Default process.platform. */
   platform?: NodeJS.Platform;
   /** The platform ports for the per-port lines. Default platformPorts(platform) with an opener that starts nothing. */
@@ -141,7 +145,7 @@ export async function doctor(o: DoctorOptions = {}): Promise<Check[]> {
   } catch {
     homeExists = false;
   }
-  if (!homeExists) add("fail", "align home", `${alignHome} does not exist; run align supervise install`);
+  if (!homeExists) add("fail", "align home", `${alignHome} does not exist yet; \`align open\` makes it and starts the service`);
   else if (platform === "win32") {
     // Mode bits mean nothing on Windows: report what align-d checks at start (D41, D42), reading only.
     const verdict = (o.checkHome ?? ((home: string) => inspectSupervisionHome(home, platform, ports.perms, env)))(alignHome);
@@ -165,12 +169,20 @@ export async function doctor(o: DoctorOptions = {}): Promise<Check[]> {
     }
   }
   portChecks(ports, alignHome, serviceRecorded, add);
+  if (o.workspaceHome) {
+    const { hookedApps, hooksMissingText, listed } = await import("../ui/workspace.ts");
+    const apps = hookedApps({ ...env, ALIGN_HOME: o.workspaceHome }, alignHome);
+    const missing = hooksMissingText(apps);
+    add(missing ? "warn" : "ok", "hooks", missing ?? `${listed(apps.hooked)}${apps.unhooked.length ? `; not in ${listed(apps.unhooked, "or")} (align install)` : ""}`);
+  }
 
+  let down = false;
   try {
     const h = await req(port, "GET", "/health");
     if (h.status === 200 && h.json?.ok) {
       add("ok", "align-d", `running (pid ${h.json.pid}, version ${h.json.version}) on ${endpointName(port)}`);
       add(h.json.journal_mode === "wal" ? "ok" : "fail", "database", `journal_mode ${h.json.journal_mode}`);
+      if (h.json.ledger) add("fail", "ledger", h.json.ledger);
       const fault = readerFault(h.json.tailer);
       const loading = fault ? null : ingestNote(h.json.tailer, Date.now() - 7 * DAY);
       add(fault ? (h.json.tailer ? "fail" : "warn") : "ok", "logs", fault ?? loading ?? `${h.json.tailer.files} log files read`);
@@ -193,7 +205,15 @@ export async function doctor(o: DoctorOptions = {}): Promise<Check[]> {
         }
     } else add("fail", "align-d", `unexpected /health response (${h.status})`);
   } catch (err) {
-    add("fail", "align-d", `not reachable on ${endpointName(port)} (${(err as Error).message}); start it with \`align supervise up\` or reinstall the service`);
+    down = (await import("../ui/tui.ts")).isServiceDown(err);
+    // A running service says what is wrong with its ledger. This reads the whole file, seconds for a large one.
+    try {
+      const damaged = fs.existsSync(lay.db) && ledgerDamaged(lay.db);
+      if (damaged) add("fail", "ledger", ledgerFaultText("damaged", lay.db));
+    } catch (e) {
+      add("fail", "ledger", `${lay.db}: ${(e as Error).message}`);
+    }
+    add("fail", "align-d", down ? "not running. Start it with `align open` (in the background) or `align supervise up` (in this terminal)." : `did not answer on ${endpointName(port)} (${(err as Error).message})`);
   }
 
   try {
@@ -204,7 +224,7 @@ export async function doctor(o: DoctorOptions = {}): Promise<Check[]> {
     add(init.status === 200 && n === toolsFor("supervisor", !!o.socketPath).length ? "ok" : "fail", "mcp", `${endpointName(port)} answers initialize and lists ${n} supervisor tools`);
     if (sid) await req(port, "DELETE", "/mcp", undefined, { "mcp-session-id": sid });
   } catch (err) {
-    add("fail", "mcp", `MCP endpoint not reachable (${(err as Error).message})`);
+    add("fail", "mcp", down ? "not checked, because the service is not running" : `did not answer (${(err as Error).message})`);
   }
 
   if (o.socketPath && !rec) {

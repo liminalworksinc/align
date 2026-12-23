@@ -659,7 +659,7 @@ test("statement helpers surface honest execution_tier labels and pass isSafeStat
       key: "abc123def456",
     },
     dailyLimitUsd: "5.00",
-    firstAsk: { action: "change", files: 2, bytes: 2048, secretsRemoved: 1, leftOut: 0 },
+    firstAsk: { action: "change", files: 2, bytes: 2048, secretsRemoved: 1, leftOut: 0 }, requestsPerChange: 20,
     executionTier: "patch_worktree",
   });
   assert.equal(isSafeStatement(ruleWithTier.statement), true);

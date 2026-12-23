@@ -1,9 +1,9 @@
 {
   "name": "@liminal/align-agent",
-  "version": "0.5.0",
+  "version": "0.5.1-dev",
   "private": false,
   "license": "MIT",
-  "description": "Align local agent: CLI, daemon, multi-harness hooks, local metering, sandboxed reviews, and Teammate Inbox.",
+  "description": "Align local agent: CLI, daemon, multi-harness hooks, local metering, sandboxed reviews, and teammate requests.",
   "homepage": "https://github.com/liminalworksinc/align#readme",
   "bugs": {
     "url": "https://github.com/liminalworksinc/align/issues"

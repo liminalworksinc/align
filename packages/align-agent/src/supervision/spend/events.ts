@@ -1,7 +1,7 @@
-// Ported from align-agent src/spend/events.ts. `exec` events are new here: tool calls read from transcripts, used
-// only for sessions without native hooks.
+// Ported from align-agent src/spend/events.ts. `exec` events are new here: tool calls read from transcripts. They are
+// the record of a session without native hooks, and fill in what the hooks of any other session did not deliver.
 export type Harness = string;
-import type { Counts } from "./prices.ts";
+import type { Counts, Fast } from "./prices.ts";
 
 export type QuerySource = "main" | "subagent" | "auxiliary" | "unknown";
 export type UsageSource = "transcript" | "rollout" | "manifest";
@@ -20,8 +20,10 @@ export interface UsageEvent {
   counts: Counts | null;
   /** Provider's full input count when it differs from fresh input (OpenAI includes cached tokens). */
   total_input?: number;
-  /** The provider served it in fast mode, which has its own price. */
-  fast?: boolean;
+  /** The speed it ran at when not the standard one, which has its own price: true is fast mode. */
+  fast?: Fast;
+  /** Asked for with US-only inference, which costs more (prices.ts usOnlyPrice). */
+  us_only?: boolean;
   finalized: boolean;
   root_turn: string | null;
   source: UsageSource;
@@ -68,13 +70,32 @@ export interface ExecFromLog {
   call_id: string;
   tool_name: string;
   tool_input?: unknown;
-  /** "started" for a tool call; "ok" / "error" for its result; "unconfirmed" when the log never says. */
-  status: "started" | "ok" | "error" | "unconfirmed";
+  /**
+   * "started" for a tool call; "ok" / "error" for its result; "denied" when it never ran (the person or a hook refused
+   * it); "unconfirmed" when the log never says.
+   */
+  status: "started" | "ok" | "error" | "denied" | "unconfirmed";
   exit_code?: number | null;
   error?: string | null;
   cwd?: string | null;
+  /** The branch the log names for this line; absent when it names none. */
+  git_branch?: string | null;
+  /** The subagent that made the call, as the hooks name it. */
+  subagent_id?: string | null;
   /** Tool output text (capped), for outcomes that need it (Codex code-mode scripts). */
   output_text?: string | null;
+  /** The command went on in the background: this result came before it finished. */
+  background?: boolean;
+}
+
+/** The main agent's turn ended: it finished, the person interrupted it, or the provider refused to go on. */
+export interface TurnEndEvent {
+  kind: "turn_end";
+  harness: Harness;
+  native_session_id: string;
+  ts: string | null;
+  /** The person stopped it. */
+  interrupted?: boolean;
 }
 
 /** Text the user typed (wrappers are filtered later by cleanPrompt). */
@@ -159,7 +180,7 @@ export function providerErrorText(ev: Pick<ProviderErrorEvent, "code" | "http_st
   return `${providerCode(ev.code)} ${ev.http_status ?? "-"} ${ev.quota ? "quota" : "transient"}`;
 }
 
-export type ParsedEvent = UsageEvent | RootTurnEvent | SessionEvent | GapEvent | RetractEvent | ExecFromLog | PromptEvent | AssistantTextEvent | ProviderErrorEvent;
+export type ParsedEvent = UsageEvent | RootTurnEvent | SessionEvent | GapEvent | RetractEvent | ExecFromLog | TurnEndEvent | PromptEvent | AssistantTextEvent | ProviderErrorEvent;
 
 export function isoOrNull(v: unknown): string | null {
   if (typeof v !== "string" || !v) return null;

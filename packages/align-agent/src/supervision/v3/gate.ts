@@ -18,7 +18,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { redirectWords, scanHeredocs, shellLeadEnd } from "../engine/commands.ts";
+import { dropRedirects, redirectWords, scanHeredocs, shellLeadEnd } from "../engine/commands.ts";
 import { lockOwnCommand, PACKAGE_RUNNERS, packageRunnerAt, runnerScriptAt } from "../engine/own-args.ts";
 import { backtickText, caseOp, caseWord, decodeShellEscapes, dollarQuoteEnd, expansionEnd, funsubAt, funsubText, nestedCommands, newCaseTrack, WORD_BREAK, type CaseTrack } from "../engine/shell-unwrap.ts";
 
@@ -327,9 +327,13 @@ export function ownCommand(command: string): string | null {
     if (sub === "drafts" && rest.includes("on")) return `${prefix} drafts`;
     if (sub === "sandbox" && rest[0] === "setup") return `${prefix} sandbox setup`;
     if ((sub === "sent" || sub === "receipt") && rest.some(arg => arg === "--show" || arg.startsWith("--show="))) return `${prefix} ${sub} --show`;
-    // The plain listing has no word of the sender's. The JSON one carries each request's summary.
-    // Top-level `align requests --json` is the separate workspace-directives command, not the teammate inbox.
-    if ((sub === "inbox" || (legacy && sub === "requests")) && rest.includes("--json")) return `${prefix} ${sub} --json`;
+    // The plain listing has no word of the sender's when no person is at the terminal. The JSON one carries each
+    // request's summary, and with an id the command prints the whole text.
+    // Top-level `align requests --json` is the separate workspace-directives command, not the list of teammate requests.
+    if (sub === "inbox" || (legacy && sub === "requests")) {
+      if (rest.includes("--json")) return `${prefix} ${sub} --json`;
+      if (dropRedirects([...rest]).some(arg => !arg.startsWith("-"))) return `${prefix} ${sub} <id>`;
+    }
   }
   return null;
 }
@@ -604,7 +608,7 @@ const CLOSED_SEARCH = "Align: this search would read every file in the directory
   "Search a folder that does not hold it. This tool call was not run.";
 const TOO_DEEP = "Align: this tool call is nested too deeply for Align to check it for the directory where Align keeps its approval key " +
   "and provider key. This tool call was not run.";
-const OWN = (command: string): string => `Align: \`${command}\` is for the person at this Mac to run, in their own terminal. Ask them to run it. This tool call was not run.`;
+const OWN = (command: string): string => `Align: \`${command}\` is for the person at this computer to run, in their own terminal. Ask them to run it. This tool call was not run.`;
 
 /**
  * Why this tool call is stopped, or null. `kind` and `target` are the hook handler's normalized form: for a shell

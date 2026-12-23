@@ -1,4 +1,5 @@
 import { HOT_ADAPTERS } from "../adapters/hot.ts";
+import { shellWord } from "../adapters/shared/hook-wire.ts";
 import { invalidatePastOffer, suggestionsQuiet } from "../shared/goal-suggestions.ts";
 import { takeGoalSuggestion } from "./goal-suggestions.ts";
 import type { AnalysisTurn } from "../shared/analysis.ts";
@@ -11,22 +12,21 @@ import { countOutput } from "../shared/context-cost.ts";
 import path from "node:path";
 import { gitInfo, matchAnchors } from "../shared/anchors.ts";
 import {
-  boundLimits,
   clean,
   collisionsReason,
   crossNote,
   endSentence,
+  goalNote,
   holdReason,
   LIMIT_WORDS,
-  limitChange,
   limitsSeen,
   measuresSeen,
+  nameInCommand,
   renderAsksDelta,
   renderAsksGone,
   renderFollowedAsksEnded,
   renderCard,
   renderContextDelta,
-  renderDelta,
   renderEnvelope,
   quoted,
   boundContextNote,
@@ -36,25 +36,27 @@ import {
   requestNotice,
   requestWithdrawnNotice,
   SAFE_REQUESTS,
+  whoCanShareOn,
   type DeltaKind,
+  type GoalSeen,
 } from "../shared/envelope.ts";
 import { readAsks, teamAsks } from "../shared/asks.ts";
 import { crossingDigest, exampleCrossings, lastReply } from "../shared/drift.ts";
 import { feedHold, feedHoldReason } from "../shared/feedhold.ts";
 import { endedWhyWords, latchWayOut, noneTold, SHARE_CHANGED, shareNotice, shareRetell, toldSituation, type ReleaseReaches, type ShareAgain, type ShareFacts, type ShareTold } from "../shared/ended.ts";
 import { contextGoals } from "../shared/goaltree.ts";
-import { randomId, readJson, readJsonStrict, removeFile, writeJsonAtomic } from "../shared/fsx.ts";
+import { diskFull, randomId, readJson, readJsonStrict, removeFile, writeJsonAtomic } from "../shared/fsx.ts";
 import { commitCounts, COMMITS_ASK, commitsUnanswered } from "../shared/commits-notice.ts";
 import { layout, localId, spoolWrite } from "../shared/layout.ts";
 import { isShareStateNotice, noticeKind, resumedButHeld } from "../shared/notices.ts";
-import { matchRule, readRules, realDir } from "../shared/rules.ts";
+import { byWorktree, matchRule, readRules, realDir, ruleWithoutWorktree } from "../shared/rules.ts";
 import { queueSteering, steeringLine, unsharedNote, type UnsharedDigest } from "../shared/steering.ts";
 import { budgetNotes, claimBudgetNotes } from "../shared/budget-notes.ts";
 import type { DriftFile, FeedFile, GoalSnapshot, Harness, HoldLatch, HotRequest, HotState, InjectedState, Latch, MeFile, ShareState, TeamAsks } from "../shared/types.ts";
 import { collisions, commitSubject, crossOverlap, display, editedPaths, liveGoalId, rawActs, readPaths, record, shellWrites, siblingChanges, siblingNews, activityHot, type Act, type StartingShare } from "./siblings.ts";
 import { changedSince, changedSinceToolStart, COMMIT, commitMade, commitVerdict, expectations, explainer, reflogMark, settle, shows, type SettleBy } from "./evidence.ts";
 import { markPrivate } from "./private.ts";
-import { telling, whenSettled, whenTold } from "./delivery.ts";
+import { sendSoon, telling, whenSettled, whenTold } from "./delivery.ts";
 import {
   commandUncounted,
   driftOn,
@@ -99,12 +101,13 @@ function markInjected(inj: InjectedState, goal: GoalSnapshot | null, shareState:
   inj.goal_version = goal ? goal.version : null;
   inj.goal_status = goal ? goal.status : null;
   inj.share_state = shareState;
+  inj.title_seen = goal?.title;
   inj.limits_seen = limitsSeen(goal);
   if (goal) inj.context_measures = { ...(inj.context_measures || {}), [goal.id]: measuresSeen(goal) };
 }
 
-/** What changed in the bound goal's measures is told against the ones last put into context for it. */
-const measuresBefore = (inj: InjectedState, goal: GoalSnapshot | null): string[] | undefined => (goal && inj.goal_id === goal.id ? inj.context_measures?.[goal.id] : undefined);
+/** The bound goal's title, limits and measures last put into this session's context: what a new version is told against. */
+const goalSeen = (inj: InjectedState, goal: GoalSnapshot | null): GoalSeen => ({ title: inj.title_seen, limits: inj.limits_seen, measures: goal && inj.goal_id === goal.id ? inj.context_measures?.[goal.id] : undefined });
 
 /** The accepted asks put into context with an envelope; a fresh envelope replaces whatever context held before. */
 function markAsks(inj: InjectedState, ta: TeamAsks | null): void {
@@ -205,8 +208,8 @@ function takeDrift(home: string, lid: string, hot: HotState | null, inj: Injecte
   inj.drift_count = count;
   inj.drift_seen = [...seen];
   delete inj.drift_shown;
-  const quote = (i: DriftFile["items"][number]) => `${LIMIT_WORDS[i.type] ?? "Must"} "${clean(i.text, 160)}" (${i.limit_id})`;
-  const what = named.length === 1 ? `a limit on goal "${clean(file.goal_title, 80)}": ${quote(named[0])}` : `${named.length} limits on goal "${clean(file.goal_title, 80)}": ${named.map(quote).join("; ")}`;
+  const quote = (i: DriftFile["items"][number]) => `${LIMIT_WORDS[i.type] ?? "Must"} ${quoted(i.text, 160)} (${i.limit_id})`;
+  const what = named.length === 1 ? `a limit on goal ${quoted(file.goal_title, 80)}: ${quote(named[0])}` : `${named.length} limits on goal ${quoted(file.goal_title, 80)}: ${named.map(quote).join("; ")}`;
   const feedback = notice.length ? " Type `::align drift wrong` to mark this notice as a false alarm, or add a limit id to mark one." : "";
   return `${endSentence(`Align: the agent's last reply may conflict with ${what}`)} The reply check ran on this machine. The reply stays here.${feedback} \`align config drift off\` turns it off.`;
 }
@@ -217,12 +220,20 @@ function sameAsInjected(inj: InjectedState, goal: GoalSnapshot | null, shareStat
   return inj.goal_id === goal.id && inj.goal_version === goal.version && inj.goal_status === goal.status;
 }
 
+/** The directives that being told the session's goal as it is now confirms. A move to another goal is not among them: it
+ *  is made, and told, at the next prompt. */
+const goalTold = (hot: HotState): string[] => hot.pending_directives.filter((id) => id !== hot.pending_binding?.directive_id);
+
 /** Spool `applied` for directives whose effect is in context once this hook's output is out, once each. */
 function reportApplied(home: string, lid: string, inj: InjectedState, ids: (string | null | undefined)[]): void {
   const fresh = [...new Set(ids.filter((x): x is string => !!x && !inj.applied.includes(x)))];
   if (!fresh.length) return;
   inj.applied.push(...fresh);
-  whenTold(() => spoolWrite(home, { type: "applied", local_id: lid, directive_ids: fresh, ts: new Date().toISOString() }));
+  whenTold(() => {
+    spoolWrite(home, { type: "applied", local_id: lid, directive_ids: fresh, ts: new Date().toISOString() });
+    // Whoever launched the version is watching it arrive.
+    sendSoon();
+  });
 }
 
 /** The notices a prompt (or a session start) would tell now, which notice ids that marks as seen, and what the session is
@@ -329,6 +340,16 @@ function takeNotices(hot: HotState | null, inj: InjectedState, held: () => Block
     .join("\n");
 }
 
+/** Nothing a pass reads can be saved then, and the session would look as if nobody had changed anything. */
+const DISK_FULL = "Align: this computer's disk is full, so a stop, a hold or a new plan may not reach this session. Free some disk space.";
+const fullNote = (home: string, share: ShareState | undefined): string[] => (share === "shared" && diskFull(home) ? [DISK_FULL] : []);
+
+/** The same for a prompt or session start that failed because nothing at all could be written. */
+export function fullDiskOutput(home: string, harness: Harness, sid: string): HookOutput {
+  const [note] = fullNote(home, readHot(home, localId(harness, sid))?.share?.state);
+  return note ? { systemMessage: note } : null;
+}
+
 const STILL_STOPPED = "This session is still stopped from its Align workspace, so its tools stay blocked until it is resumed there.";
 
 /** The session's stop latch says it is stopped now (an unreadable one counts: it blocks tools too). */
@@ -393,14 +414,14 @@ function autoShare(home: string, harness: Harness, sid: string, cwd: string | nu
     messages.push(`Align: this folder is shared with ${rule.workspace_name}, but this machine is signed out of Align, so this session stays private. Run \`align login\` in a terminal, then type \`::align share\` here.`);
     return null;
   }
-  // The cached goals already say the rule's goal can't be bound by this person (it needs an approved alignment): the
+  // The cached goals already say this person can't share sessions on the rule's goal (they left its team, say): the
   // sync would refuse the share, so the session stays private and is told so now, never "shared ... for <goal>" first
   // (cycle 9).
   const cached = rule.goal_id ? readJson<FeedFile>(layout.feed(home, rule.workspace_id))?.goals.find((x) => x.id === rule.goal_id) : undefined;
   if (cached && !cached.bindable) {
     inj.notices_shown.push("anchor");
     messages.push(
-      `Align: this folder's rule shares sessions with ${rule.workspace_name} for "${clean(cached.title, 100)}" (folder rule for ${rule.dir}), but that goal needs an approved alignment before a session of yours can count toward it, so this session stays private. Once it has one, type \`::align share ${clean(cached.title, 100)}\` here; \`align rules\` shows the rule.`,
+      `Align: this folder's rule shares sessions with ${rule.workspace_name} for ${quoted(cached.title, 100)} (folder rule for ${rule.dir}), but you can't share sessions on that goal: ${whoCanShareOn(cached, readJson<MeFile>(layout.me(home)), rule.workspace_id)} This session stays private. ${cached.status === "active" ? `Once you can, type \`::align share ${clean(cached.title, 100)}\` here; ` : ""}\`align rules\` shows the rule.`,
     );
     return null;
   }
@@ -437,7 +458,7 @@ function autoShare(home: string, harness: Harness, sid: string, cwd: string | nu
   // A goal the cached feed says is held: its tools are blocked from the first call, so the start says so (cycle 11,
   // section 5), as `::align share` toward it does.
   messages.push(
-    `Align: shared with ${rule.workspace_name}${goal ? ` for "${goal.title}"` : rule.goal_title ? ` for "${rule.goal_title}"` : ""} (folder rule for ${rule.dir}).${cached ? heldNote(cached) : ""} Type \`::align unshare\` to keep this session private.`,
+    `Align: shared with ${rule.workspace_name}${goal ? ` for "${goal.title}"` : rule.goal_title ? ` for "${rule.goal_title}"` : ""} (folder rule for ${rule.dir}${byWorktree(rule, cwd) ? "; this is a git worktree of a repository there" : ""}).${cached ? heldNote(cached) : ""} Type \`::align unshare\` to stop sharing this session.`,
   );
   return epochId;
 }
@@ -543,6 +564,17 @@ export function sessionStartUncounted(home: string, harness: Harness, input: Hoo
   return telling(() => sessionStartOutput(home, harness, input, env));
 }
 
+/** The plan this session follows, for a read of it before the hook answers: null for a private session, `feed` (the
+ *  workspace) for one that a folder rule shares at this start, whose goal comes from that workspace's cached goals. */
+export function planFollowed(home: string, harness: Harness, input: HookInput, starting: boolean): { feed?: string } | null {
+  if (typeof input.session_id !== "string" || !input.session_id) return null;
+  const share = readHot(home, localId(harness, input.session_id))?.share;
+  if (share) return share.state === "shared" || share.state === "suspended" ? {} : null;
+  if (!starting || !["startup", "clear"].includes(input.source || "startup") || signedOut(home)) return null;
+  const rule = matchRule(readRules(home), input.cwd || null);
+  return rule?.goal_id ? { feed: rule.workspace_id } : null;
+}
+
 function sessionStartOutput(home: string, harness: Harness, input: HookInput, env: NodeJS.ProcessEnv): HookOutput {
   const sid = input.session_id;
   if (!sid) return null;
@@ -587,7 +619,7 @@ function sessionStartOutput(home: string, harness: Harness, input: HookInput, en
       markAsks(inj, ta);
       markContext(inj, hot.context_goals);
       inj.context_epoch++;
-      reportApplied(home, lid, inj, hot.pending_directives);
+      reportApplied(home, lid, inj, goalTold(hot));
     }
     const due = dueExpectationNote(home, hot.share.workspace_id, hot.goal.id);
     if (due) context = context ? `${context}\n${due}` : due;
@@ -632,11 +664,17 @@ function sessionStartOutput(home: string, harness: Harness, input: HookInput, en
     if (source === "startup" && cwd && !inj.notices_shown.includes("anchor") && !suggestionsQuiet(home, cwd)
       && !readJson<MeFile>(layout.me(home))?.signed_out) {
       const info = gitInfo(cwd);
-      if (info) {
+      const left = info?.worktreeOf ? ruleWithoutWorktree(readRules(home), cwd) : null;
+      if (left) {
+        // A rule from before worktrees counted as their repository's folder: its person agreed to the folder only.
+        const leftGoal = readJson<FeedFile>(layout.feed(home, left.workspace_id))?.goals.find((x) => x.id === left.goal_id && x.bindable);
+        messages.push(`Align: this git worktree belongs to a repository you share with ${clean(left.workspace_name, 80)} (folder rule for ${left.dir}), but it lies outside that folder, so this session is private. Type \`::align share${leftGoal ? ` ${clean(leftGoal.title, 100)}` : ""}\` to share it${leftGoal ? " toward that folder's goal" : ""}. To include every worktree from now on, run \`align share --dir ${shellWord(left.dir)} --workspace ${nameInCommand({ id: left.workspace_id, name: left.workspace_name })} --goal ${left.goal_id ?? "none"}\` again.`);
+        inj.notices_shown.push("anchor");
+      } else if (info) {
         const hits = feeds(home).flatMap((f) => matchAnchors(f.goals, info).map((goal) => ({ goal, feed: f })));
         if (hits.length === 1) {
           const [{ goal, feed }] = hits;
-          messages.push(`Align: this repo matches goal "${clean(goal.title, 100)}" in ${clean(feed.workspace_name, 80)}. Type \`::align share ${goal.title}\` to share this session toward it.`);
+          messages.push(`Align: this repo matches goal ${quoted(goal.title, 100)} in ${clean(feed.workspace_name, 80)}. Type \`::align share ${goal.title}\` to share this session toward it.`);
           inj.notices_shown.push("anchor");
           inj.anchor_hint = { workspace_id: feed.workspace_id, goal_id: goal.id };
         }
@@ -652,7 +690,7 @@ function sessionStartOutput(home: string, harness: Harness, input: HookInput, en
   if (sharedWith && (source === "startup" || source === "clear") && commitsUnanswered(home, sharedWith)) messages.push(COMMITS_ASK);
   const spending = !inj.opened_epoch && (source === "startup" || source === "resume") ? tellBudget(home, lid, hot) : { context: [], messages: [] };
   if (spending.context.length) context = [context, ...spending.context].filter(Boolean).join("\n");
-  messages.push(...spending.messages);
+  messages.push(...spending.messages, ...fullNote(home, hot?.share?.state));
   if (notices) messages.push(notices);
   if (source === "startup") {
     const offer = readJson<UnsharedDigest>(layout.unsharedDigest(home))?.past_goal;
@@ -752,7 +790,7 @@ function releaseLines(hot: HotState, inj: InjectedState): string[] {
   // A hot file of an older agent names no goal: told when any hold was seen.
   const lines = fresh.filter((r) => (r.goal_id ? seen.includes(r.goal_id) : seen.length > 0));
   inj.holds_told = seen.filter((g) => !fresh.some((r) => r.goal_id === g));
-  return lines.map((r) => `[Align] ${clean(r.by, 50) || "Someone"} released the hold on goal "${clean(r.goal_title, 100)}", so it no longer blocks tools.`);
+  return lines.map((r) => `[Align] ${clean(r.by, 50) || "Someone"} released the hold on goal ${quoted(r.goal_title, 100)}, so it no longer blocks tools.`);
 }
 
 /** A stop lifted from the web since the model saw the stop block a tool: one context line, once (a stop it never saw
@@ -806,15 +844,42 @@ function liftedHolds(home: string, lid: string, inj: InjectedState, cwd: string 
     if (!title) continue;
     const goal = cached.find((x) => x.id === g);
     if (goal && !goal.allocation?.held) {
-      out.context.push(`[Align] The hold on goal "${clean(title, 100)}" was released, so it no longer blocks tools.`);
-      out.notices.push(`Align: the hold on "${clean(title, 100)}" was released, so this session's tools work again.`);
+      out.context.push(`[Align] The hold on goal ${quoted(title, 100)} was released, so it no longer blocks tools.`);
+      out.notices.push(`Align: the hold on ${quoted(title, 100)} was released, so this session's tools work again.`);
     } else {
-      out.context.push(`[Align] The hold on goal "${clean(title, 100)}" no longer applies to this session, so it no longer blocks tools.`);
+      out.context.push(`[Align] The hold on goal ${quoted(title, 100)} no longer applies to this session, so it no longer blocks tools.`);
     }
   }
   inj.holds_told = seen.filter((g) => !gone.includes(g));
   inj.hold_titles = titles;
   return out;
+}
+
+/**
+ * What blocks this session's tools now and it was not told of yet, in the words its tools would be refused with: that it
+ * was stopped, or who paused its goal and why. Told at the prompt, so neither the person nor the model learns of it from
+ * a refused call. A share that ended has its own notice.
+ */
+function newBlocks(home: string, lid: string, inj: InjectedState, cwd: string | null): string | null {
+  const latch = readJsonStrict<Latch>(layout.latch(home, lid));
+  if (latch.state === "ok" && latch.value?.stopped === true) {
+    if (latch.value.ended || inj.stop_told) return null;
+    inj.stop_told = true;
+    return STOPPED;
+  }
+  const told = inj.holds_told || [];
+  const h = readJsonStrict<HoldLatch>(layout.hold(home, lid));
+  if (h.state === "ok" && Array.isArray(h.value?.holds) && h.value.holds.length) {
+    const fresh = h.value.holds.filter((x) => !told.includes(x.goal_id));
+    if (h.value.ended || !fresh.length) return null;
+    holdsTold(inj, fresh.map((x) => x.goal_id), fresh.map((x) => x.goal_title));
+    return holdReason({ ...h.value, holds: fresh });
+  }
+  if (h.state !== "absent" && !(h.state === "ok" && Array.isArray(h.value?.holds))) return null;
+  const f = feedHold(home, lid, cwd);
+  if (!f || told.includes(f.goal_id)) return null;
+  holdsTold(inj, [f.goal_id], [f.goal_title]);
+  return feedHoldReason(f.goal_title, quoted);
 }
 
 /** The model is shown a deny of a tool by the stop latch (`stop`) or by holds on `goals` (`titles`: each one's goal
@@ -842,6 +907,9 @@ export function userPromptSubmitUncounted(home: string, harness: Harness, input:
 /** The coding app puts a prompt hook's context in front of the model. Where it does not (Cursor), the prompt only opens
  *  the turn, nothing counts as told there, and `postToolContext` tells the model. */
 const promptCarriesContext = (harness: Harness): boolean => HOT_ADAPTERS[harness]?.capabilities.promptContextInject !== false;
+
+/** How long a prompt waits for a tool call's hook that is telling the session's changes just now. */
+const PROMPT_TURN_MS = 100;
 
 function promptOutput(home: string, harness: Harness, input: HookInput): HookOutput {
   const sid = input.session_id;
@@ -873,6 +941,9 @@ function promptOutput(home: string, harness: Harness, input: HookInput): HookOut
     if (system) out.systemMessage = system;
     return out;
   }
+  // A tool call of the running turn can have waited for the same news as this prompt: whoever is first tells it. A
+  // prompt tells it anyway when the other takes longer than this, since a prompt never leaves without it.
+  if (promptCarriesContext(harness)) deltaTurn(home, lid, PROMPT_TURN_MS);
   const inj = readInjected(home, lid);
   let opens = false;
   const now = goalNow(hot, inj, (pending) => {
@@ -987,13 +1058,7 @@ function turnContext(home: string, lid: string, hot: HotState, inj: InjectedStat
   if (kind && shareState === "shared" && share.since) inj.share_since = share.since;
   let context: string | null = null;
   if (kind) {
-    // A newly bound goal comes with all its limits, as the envelope words them; a version whose limits changed names
-    // the first change in the note, and when it adds more than one, all its limits follow it too: a running session
-    // gets the envelope again only at startup, clear or compact (E2E acycle2 A2-cross-3).
-    const limits = goal && kind === "updated" ? limitChange(goal, inj.limits_seen) : null;
-    context = renderDelta(kind, goal, limits, measuresBefore(inj, goal));
-    const all = goal && (kind === "bound" || (limits?.added.length ?? 0) > 1) ? boundLimits(goal) : null;
-    if (all) context = `${context}\n${all}`;
+    context = goalNote(kind, goal, goalSeen(inj, goal));
     // Moved to another goal while a hold on the old one still blocks the tools: the model hears that too, as the user
     // did at `::align bind` (cycle 11, section 5).
     if (goal && kind === "bound") {
@@ -1026,7 +1091,7 @@ function turnContext(home: string, lid: string, hot: HotState, inj: InjectedStat
     context = parts.length ? parts.join("\n") : null;
   }
   if (kind || sameAsInjected(inj, goal, shareState)) {
-    reportApplied(home, lid, inj, [...hot.pending_directives, ...applied]);
+    reportApplied(home, lid, inj, [...goalTold(hot), ...applied]);
   }
   const req = person ? requestParts(hot, inj, shareState === "shared" && goal ? goal.id : null) : { context: [], notices: [] };
   if (req.context.length) context = [context, ...req.context].filter(Boolean).join("\n");
@@ -1037,13 +1102,16 @@ function turnContext(home: string, lid: string, hot: HotState, inj: InjectedStat
   const held = blockingHolds(home, lid, cwd);
   const resumed = resumeLine(hot, inj, held);
   if (resumed) context = [context, resumed].filter(Boolean).join("\n");
+  // Last, since the lines above settle which holds were already told; first in the text, since nothing runs until then.
+  const paused = person ? newBlocks(home, lid, inj, cwd) : null;
+  if (paused) context = [`[Align] ${paused.replace(/^Align: /, "")} ${TELL_USER}`, context].filter(Boolean).join("\n");
   // A just-opened spending period waits for the server's captured attribution before any threshold can be claimed.
   const spending = inj.opened_epoch ? { context: [], messages: [] } : tellBudget(home, lid, hot);
   if (spending.context.length) context = [context, ...spending.context].filter(Boolean).join("\n");
   if (!person) return { context, notices: [] };
   const suggestion = shareState === "shared" && goal && !now.pending
     ? takeGoalSuggestion(home, lid, cwd, () => feedFor(home, hot, cwd), goal.id, "move") : null;
-  const notices = [suggestion, takeNotices(hot, inj, () => held, () => stoppedNow(home, lid)), ...req.notices, ...lifted.notices, takeAnalysisNotice(home, lid, inj, DRIFT_PER_PROMPT, DRIFT_PER_LIMIT) || takeDrift(home, lid, hot, inj), ...spending.messages];
+  const notices = [paused, ...fullNote(home, shareState), suggestion, takeNotices(hot, inj, () => held, () => stoppedNow(home, lid)), ...req.notices, ...lifted.notices, takeAnalysisNotice(home, lid, inj, DRIFT_PER_PROMPT, DRIFT_PER_LIMIT) || takeDrift(home, lid, hot, inj), ...spending.messages];
   return { context, notices: notices.filter((x): x is string => !!x) };
 }
 
@@ -1128,8 +1196,23 @@ function isReadOnlyTool(harness: Harness, toolName: string | undefined): boolean
   return !!toolName && (HOT_ADAPTERS[harness]?.readOnlyTools.has(toolName) ?? false);
 }
 
-export const DENY_REASON =
-  "Align: this session was stopped from its Align workspace. Tools are blocked until it is resumed there. Tell the user and wait for instructions.";
+const STOPPED = "Align: this session was stopped from its Align workspace. Tools are blocked until it is resumed there.";
+/** What every deny that blocks tools until people act ends with: the model tells the user instead of working around it. */
+const TELL_USER = "Tell the user and wait for instructions.";
+export const DENY_REASON = `${STOPPED} ${TELL_USER}`;
+const RETRY = "Try the call again. If it is refused again, tell the user and wait for instructions.";
+/** A tool call that reached the hook too late while a session on this computer is blocked: it is refused, and says that,
+ *  not that its own session was stopped. */
+export const UNKNOWN_SESSION_REASON =
+  `Align: this tool call was refused. Align could not tell in time which session it belongs to, and a session on this computer is stopped or its goal is on hold. ${RETRY}`;
+
+/** The same for one that came in time and names no session Align can read, which stays so however often it is tried. */
+export const UNNAMED_SESSION_REASON =
+  `Align: this tool call was refused. Align could not read which session it belongs to (it names none, or it is larger than 8 MB), and a session on this computer is stopped or its goal is on hold. The same call is refused until that is lifted; \`align latch status\` in a terminal shows it. ${TELL_USER}`;
+
+/** The session is known, and its stop or hold could not be checked. */
+export const UNCHECKED_SESSION_REASON =
+  `Align: this tool call was refused. Align could not check whether this session is stopped or its goal is on hold. ${RETRY}`;
 
 export function denyOutput(reason = DENY_REASON): Record<string, unknown> {
   return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } };
@@ -1158,8 +1241,6 @@ function endedNote(ended: EndedWhy, lid: string, reshare = false, release: Relea
 /** What a latch file says about sharing its session again besides now (`ShareAgain`). */
 const againOf = (l: { unread?: true; login?: true } | null | undefined): ShareAgain => ({ unread: !!l?.unread, login: !!l?.login });
 
-/** What every deny that blocks tools until people act ends with: the model tells the user instead of working around it. */
-const TELL_USER = "Tell the user and wait for instructions.";
 
 /** The stop deny: the plain wording, or, when the session's sharing ended, how the user gets out. */
 export function stopReason(latch: Latch | null, lid: string): string {
@@ -1167,27 +1248,30 @@ export function stopReason(latch: Latch | null, lid: string): string {
   return `Align: this session was stopped from its Align workspace. ${endedNote(latch.ended, lid, !!latch.reshare, latch.release ?? null, againOf(latch), !!latch.relogin, true)} ${TELL_USER}`;
 }
 
-function holdDenyReason(h: HoldLatch | null, lid: string): string {
+function holdDenyReason(h: HoldLatch, lid: string): string {
   const base = holdReason(h);
-  return `${h?.ended ? `${base} ${endedNote(h.ended, lid, !!h.reshare, h.release ?? null, againOf(h), !!h.relogin)}` : base} ${TELL_USER}`;
+  return `${h.ended ? `${base} ${endedNote(h.ended, lid, !!h.reshare, h.release ?? null, againOf(h), !!h.relogin)}` : base} ${TELL_USER}`;
 }
 
 /** The goal-hold latch: a hold file that names a hold, or one that can't be read, blocks every tool (read-only ones too). */
 function holdDeny(home: string, lid: string, record = true): HookOutput {
   const h = readJsonStrict<HoldLatch>(layout.hold(home, lid));
   if (h.state === "absent") return null;
-  if (h.state === "ok" && h.value && Array.isArray(h.value.holds) && !h.value.holds.length) return null;
-  if (record && h.state === "ok" && h.value && Array.isArray(h.value.holds)) noteBlockTold(home, lid, { goals: h.value.holds.map((x) => x.goal_id), titles: Object.fromEntries(h.value.holds.map((x) => [x.goal_id, x.goal_title])) });
-  return denyOutput(holdDenyReason(h.state === "ok" ? h.value : null, lid));
+  if (h.state === "bad" || !Array.isArray(h.value?.holds)) return denyOutput(UNCHECKED_SESSION_REASON);
+  if (!h.value.holds.length) return null;
+  if (record) noteBlockTold(home, lid, { goals: h.value.holds.map((x) => x.goal_id), titles: Object.fromEntries(h.value.holds.map((x) => [x.goal_id, x.goal_title])) });
+  return denyOutput(holdDenyReason(h.value, lid));
 }
 
-/** The deny a crashed PreToolUse emits: the stop wording unless only a goal hold is known for this session. */
-export function failureDenyUncounted(home: string, harness: Harness, sessionId: string | null, opts: { record?: boolean } = {}): Record<string, unknown> {
-  if (!sessionId) return denyOutput();
+/** The deny a crashed PreToolUse emits: what its stop or hold file says, or that neither could be checked. */
+export function failureDenyUncounted(home: string, harness: Harness, sessionId: string, opts: { record?: boolean } = {}): Record<string, unknown> {
   const lid = localId(harness, sessionId);
   if (opts.record !== false) noteFailureDenyTold(home, lid);
-  if (!fs.existsSync(layout.latch(home, lid)) && fs.existsSync(layout.hold(home, lid))) return denyOutput(holdDenyReason(readJson<HoldLatch>(layout.hold(home, lid)), lid));
-  return denyOutput(stopReason(readJson<Latch>(layout.latch(home, lid)), lid));
+  const latch = readJsonStrict<Latch>(layout.latch(home, lid));
+  if (latch.state === "ok" && latch.value?.stopped === true) return denyOutput(stopReason(latch.value, lid));
+  const hold = readJsonStrict<HoldLatch>(layout.hold(home, lid));
+  if (hold.state === "ok" && hold.value?.holds?.length) return denyOutput(holdDenyReason(hold.value, lid));
+  return denyOutput(UNCHECKED_SESSION_REASON);
 }
 
 /** What a crashed or late PreToolUse tells the model, recorded as the normal deny would, so its lifting is told too. */
@@ -1221,7 +1305,7 @@ export function preToolUseUncounted(home: string, harness: Harness, input: HookI
 
 function preToolOutput(home: string, harness: Harness, input: HookInput, opts: ToolHookOpts): HookOutput {
   const sid = input.session_id;
-  if (!sid) return anyLatch(home) ? denyOutput() : null;
+  if (!sid) return anyLatch(home) ? denyOutput(UNNAMED_SESSION_REASON) : null;
   const lid = localId(harness, sid);
   const blocked = latchDenyUncounted(home, harness, input);
   if (blocked) return blocked;
@@ -1244,16 +1328,13 @@ function preToolOutput(home: string, harness: Harness, input: HookInput, opts: T
  */
 export function latchDenyUncounted(home: string, harness: Harness, input: HookInput, opts: { record?: boolean } = {}): HookOutput {
   const sid = input.session_id;
-  if (!sid) return anyLatch(home) ? denyOutput() : null;
+  if (!sid) return anyLatch(home) ? denyOutput(UNNAMED_SESSION_REASON) : null;
   const lid = localId(harness, sid);
-  const latch = readJsonStrict<Latch>(layout.latch(home, lid));
-  const allowed =
-    latch.state === "absent" ||
-    (latch.state === "ok" && latch.value && latch.value.stopped !== true) ||
-    (latch.state === "ok" && isReadOnlyTool(harness, input.tool_name));
-  if (!allowed) {
+  const latch = readJsonStrict<Latch | null>(layout.latch(home, lid));
+  if (latch.state === "bad" || (latch.state === "ok" && !latch.value)) return denyOutput(UNCHECKED_SESSION_REASON);
+  if (latch.state === "ok" && latch.value?.stopped === true && !isReadOnlyTool(harness, input.tool_name)) {
     if (opts.record !== false) noteBlockTold(home, lid, { stop: true });
-    return denyOutput(latch.state === "ok" ? stopReason(latch.value, lid) : DENY_REASON);
+    return denyOutput(stopReason(latch.value, lid));
   }
   return holdDeny(home, lid, opts.record) || feedHoldDeny(home, lid, input.cwd || null, opts.record);
 }
@@ -1263,7 +1344,7 @@ export function latchDenyUncounted(home: string, harness: Harness, input: HookIn
 function feedHoldDeny(home: string, lid: string, cwd: string | null, record = true): HookOutput {
   const h = feedHold(home, lid, cwd);
   if (h && record) noteBlockTold(home, lid, { goals: [h.goal_id], titles: { [h.goal_id]: h.goal_title } });
-  return h ? denyOutput(`${feedHoldReason(h.goal_title, clean)} ${TELL_USER}`) : null;
+  return h ? denyOutput(`${feedHoldReason(h.goal_title, quoted)} ${TELL_USER}`) : null;
 }
 
 /**
@@ -1305,9 +1386,12 @@ function siblingEdits(home: string, harness: Harness, lid: string, input: HookIn
   const changed = input.agent_id || !tells ? [] : changeNotes(home, lid, goalId, cwd);
   // Files written through the shell count as edits for the team (never held: one command can't be partly denied).
   const shell = shellWrites(input.tool_name, input.tool_input, cwd).filter((p) => !files.includes(p));
-  // The tool call's id, so its PostToolUse hook (or, without one, its evidence) can confirm it ran (A1-local-1).
-  const id = typeof input.tool_use_id === "string" && input.tool_use_id ? input.tool_use_id : (files.length || shell.length || subject) && !post ? randomId("call_") : null;
+  // The tool call's id, so its PostToolUse hook can confirm it ran (A1-local-1). One without that hook, or without an id
+  // from the app (Gemini CLI, Antigravity), is decided by its evidence.
+  const own = typeof input.tool_use_id === "string" && input.tool_use_id ? input.tool_use_id : null;
+  const id = own ?? (files.length || shell.length || subject ? randomId("call_") : null);
   const u = id ? { u: id } : {};
+  const c = post && own ? { c: 1 as const } : {};
   const ag = agent ? { ag: 1 as const, ai: agent } : {};
   // What the files should show afterwards, recorded either way: with PostToolUse installed it decides a shell write by
   // its file's content (A3-local-1) and is the fallback when that hook never comes (A3-local-5); an edit of the same
@@ -1315,7 +1399,7 @@ function siblingEdits(home: string, harness: Harness, lid: string, input: HookIn
   const expect = id ? expectations(harness, input.tool_name, input.tool_input, cwd, files, shell) : null;
   const turn = id ? readJson<AnalysisTurn>(layout.analysisTurn(home, lid)) : null;
   const captured = turn?.binding?.goal.id === g ? { root: turn?.root, epoch: turn?.binding?.epoch } : {};
-  const proof = (p: string) => ({ ...(post && id ? { c: 1 as const } : {}), ...(expect?.get(p) ? { v: expect.get(p)! } : {}) });
+  const proof = (p: string) => ({ ...c, ...(expect?.get(p) ? { v: expect.get(p)! } : {}) });
   const acts: Act[] = [...files.map((p): Act => ({ t: "edit", at, p, g, ...captured, ...u, ...proof(p), ...ag })), ...shell.map((p): Act => ({ t: "edit", at, p, g, sh: 1, ...captured, ...u, ...proof(p), ...ag }))];
   for (const p of readPaths(harness, input.tool_name, input.tool_input, cwd)) acts.push({ t: "read", at, p, g, ...ag });
   // A commit counts once HEAD's reflog has it among the lines logged after this call (A2-local-5, A3-local-6), whatever
@@ -1325,7 +1409,7 @@ function siblingEdits(home: string, harness: Harness, lid: string, input: HookIn
     // The version this session was last given, read before this call delivers any change that is waiting. Kept only once
     // the person accepted the notice about commits.
     const vc = commitCounts(home, hot.share.workspace_id, at) && injected?.goal_id === g && Number.isSafeInteger(injected.goal_version) ? { vc: injected.goal_version as number } : {};
-    acts.push({ t: "commit", at, s: subject, g, ...vc, ...captured, ...u, ...(post && id ? { c: 1 as const } : {}), ...(cwd ? { d: cwd, ...(mark !== null ? { rl: mark } : {}) } : {}), ...ag });
+    acts.push({ t: "commit", at, s: subject, g, ...vc, ...captured, ...u, ...c, ...(cwd ? { d: cwd, ...(mark !== null ? { rl: mark } : {}) } : {}), ...ag });
   }
   // Another person (or a claim) on this file: one note, never a hold, since nothing local gets overwritten.
   const cross = tells ? crossOverlap(home, lid, hot.share.workspace_id, goalId, [...files, ...shell], cwd) : null;
@@ -1451,12 +1535,13 @@ function deltaKind(hot: HotState, inj: InjectedState): DeltaKind | null {
 /**
  * Parallel tool calls run their PreToolUse hooks at the same time, and each would see the same undelivered change.
  * Only the hook that creates this lock directory delivers it; a lock older than the hook deadline was left by a hook
- * that died and is taken over.
+ * that died and is taken over. `wait`: how many ms to wait for the one that has it.
  */
-function claimDelta(home: string, lid: string): (() => void) | null {
+function claimDelta(home: string, lid: string, wait: number): (() => void) | null {
   const dir = `${layout.injected(home, lid)}.lock`;
   fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const until = performance.now() + wait;
+  for (let attempt = 0; attempt < 2; ) {
     try {
       fs.mkdirSync(dir, { mode: 0o700 });
       return () => fs.rmSync(dir, { recursive: true, force: true });
@@ -1466,19 +1551,25 @@ function claimDelta(home: string, lid: string): (() => void) | null {
       try {
         age = Date.now() - fs.statSync(dir).mtimeMs;
       } catch {
-        continue; // released meanwhile
+        attempt++; // released meanwhile
+        continue;
       }
-      if (age < 2_000) return null;
-      fs.rmSync(dir, { recursive: true, force: true });
+      if (age >= 2_000) fs.rmSync(dir, { recursive: true, force: true });
+      else if (performance.now() >= until) return null;
+      else {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+        continue;
+      }
     }
+    attempt++;
   }
   return null;
 }
 
 /** This hook is the one that tells the session's changes: it holds the lock until its output is out (or was replaced,
  *  so the next hook tells them). */
-function deltaTurn(home: string, lid: string): boolean {
-  const release = claimDelta(home, lid);
+function deltaTurn(home: string, lid: string, wait = 0): boolean {
+  const release = claimDelta(home, lid, wait);
   if (release) whenSettled(release);
   return !!release;
 }
@@ -1495,26 +1586,29 @@ function midTurnDelta(home: string, lid: string, harness: Harness): HookOutput {
   const own = deltaKind(hot, pre);
   const userVisibleToolNotice = HOT_ADAPTERS[harness]?.capabilities.userVisibleToolNotice === true;
   const messageDue = userVisibleToolNotice && (!pre.opened_epoch || pre.opened_epoch.epoch_id === hot.binding?.epoch_id) && budgetNotes(home, lid, hot, Date.now(), "message", false).length > 0;
-  if (!own && !messageDue && !(hot.share.state === "shared" && contextChanged(hot, pre))) return null;
+  // Told before the server's message about it was here: confirmed now, though there is nothing left to say.
+  const unconfirmed = (inj: InjectedState) => sameAsInjected(inj, hot.goal, hot.share!.state) && goalTold(hot).some((id) => !inj.applied.includes(id));
+  if (!own && !messageDue && !unconfirmed(pre) && !(hot.share.state === "shared" && contextChanged(hot, pre))) return null;
   if (!deltaTurn(home, lid)) return null;
   const inj = readInjected(home, lid); // re-read under the lock: another hook may have just delivered it
   const kind = deltaKind(hot, inj);
   const goal = kind === "unbound" ? null : hot.goal;
   const tell = (to: InjectedState): string[] => {
-    const own = kind ? [renderDelta(kind, goal, goal ? limitChange(goal, to.limits_seen) : null, measuresBefore(to, goal))] : [];
+    const own = kind ? [goalNote(kind, goal, goalSeen(to, goal))] : [];
     if (kind) markInjected(to, goal, hot.share!.state);
     return hot.share!.state === "shared" ? [...own, ...contextNotes(to, hot.context_goals)] : own;
   };
   const parts = tell(inj);
   const spending = userVisibleToolNotice && (!inj.opened_epoch || inj.opened_epoch.epoch_id === hot.binding?.epoch_id) ? budgetNotes(home, lid, hot, Date.now(), "message", false) : [];
-  if (!parts.length && !spending.length) return null;
-  if (parts.length) whenTold(() => {
+  const confirms = !!kind || unconfirmed(inj);
+  if (parts.length || confirms) whenTold(() => {
     // Marked in the file as it is by now: a deny of a parallel tool call may have written it meanwhile.
     const latest = readInjected(home, lid);
     tell(latest);
-    if (kind) reportApplied(home, lid, latest, hot.pending_directives);
+    if (confirms) reportApplied(home, lid, latest, goalTold(hot));
     writeInjected(home, lid, latest);
   });
+  if (!parts.length && !spending.length) return null;
   if (spending.length) whenTold(() => budgetNotes(home, lid, hot, Date.now(), "message"), "message");
   return { ...(parts.length ? { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: parts.join("\n") } } : {}),
     ...(spending.length ? { systemMessage: spending.join("\n") } : {}) };
@@ -1600,7 +1694,7 @@ export function latchDeny(home: string, harness: Harness, input: HookInput): Hoo
   return recordStandaloneOutput(home, harness, input.session_id, latchDenyUncounted(home, harness, input), "PreToolUse");
 }
 
-export function failureDeny(home: string, harness: Harness, sessionId: string | null): Record<string, unknown> {
+export function failureDeny(home: string, harness: Harness, sessionId: string): Record<string, unknown> {
   const out = failureDenyUncounted(home, harness, sessionId);
   recordStandaloneOutput(home, harness, sessionId, out, "PreToolUse");
   return out;

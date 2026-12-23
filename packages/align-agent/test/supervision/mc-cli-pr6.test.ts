@@ -1,24 +1,28 @@
 // PR 6 at the command line (PLAN PR 6 task 4): `align update` with no arguments is a usage error that says it does not
 // update Align, the dispatch case in mcCommand reaches updateCommand, `align start --help` is unchanged, and plain
 // `align sent` with v3 off keeps its receipt and gets the one ledger line only when Mission Control recorded sends.
-// `align open` (task 10): the not-running text with no align-d, the one link line, and the opener given only the
-// launch file (D43), against a real align-d on a private socket under /tmp/align-mc-*; the opener's program runs are
-// recorded fakes, so no browser opens, and the browser starter is checked with a fake spawn. Task 15: top, open and
-// update are in MC_COMMANDS with their help lines, and the spawned CLI routes them (open with no align-d exits 1, bare
-// update exits 2).
+// `align open` (task 10): it starts align-d when it is not running (install/start.ts) and says so, prints the one link
+// line, and gives the opener only the launch file (D43), against a real align-d on a private socket under
+// /tmp/align-mc-*; the opener's program runs are recorded fakes, so no browser opens, and the browser starter is checked
+// with a fake spawn. Task 15: top, open and update are in MC_COMMANDS with their help lines, and the spawned CLI routes
+// them (open --stop with no align-d exits 1, bare update exits 2).
 // Every home, mission, recipient, link code and receipt in this file is SYNTHETIC; the CLI runs from source in
 // temporary homes with the network and outside-program guard (mcChildEnv).
 import "./mc-support/no-network.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { EventEmitter } from "node:events";
 import { commandHelp } from "../../src/commands/common.ts";
 import { openDb, type Db } from "../../src/supervision/db/open.ts";
 import { SENT_LEDGER_HINT } from "../../src/supervision/actions-cli.ts";
+import { startInBackground } from "../../src/supervision/install/start.ts";
+import { McStop } from "../../src/supervision/mc-person.ts";
+import { noteUpFlags } from "../../src/supervision/up-flags.ts";
 import { OVERRIDE_LABELS } from "../../src/supervision/engine/confirm.ts";
 import { LOCK_OWN } from "../../src/supervision/engine/own-args.ts";
 import { startDaemon } from "../../src/supervision/daemon.ts";
@@ -39,8 +43,7 @@ const CLI = path.join(PKG, "src", "cli.ts");
 interface Home { root: string; home: string; sup: string; env: NodeJS.ProcessEnv }
 
 /** A temporary machine: HOME, a workspace home that must never be created, and a supervision home (made when `ledger`). */
-function machine(ledger: boolean): Home & { db: Db | null } {
-  const root = fs.realpathSync(tmpDir("align-mc-cli-pr6-"));
+function machine(ledger: boolean, root = fs.realpathSync(tmpDir("align-mc-cli-pr6-"))): Home & { db: Db | null } {
   const home = path.join(root, "home");
   fs.mkdirSync(home);
   const sup = path.join(home, ".align-local");
@@ -101,11 +104,11 @@ test("top, open and update are routed by src/cli.ts and each has its help lines 
   const h = machine(false);
   const main = run(h, "--help");
   assert.equal(main.status, 0, main.stderr);
-  // PLAN (d): the open line says which page it opens and that it is not the web app align start runs.
+  // The open line says which page it opens; its own help says that the team's plan is in the web app align start runs.
   assert.ok(main.stdout.includes(
     "\n  align open [--print] [--stop]\n" +
-    "                               open Mission Control in your browser (served by the background service; not the web\n" +
-    "                               app that align start runs)\n",
+    "                               open Mission Control in your browser: your agents on this computer and what they need\n" +
+    "                               from you; starts the background service if it is not running\n",
   ), main.stdout);
   assert.match(main.stdout, /\n {2}align top \[--once\] \[--json\] \[--interval <n>s\] \[--ascii\] \[--no-color\] \[--offline\]\n {31}Mission Control in this terminal/);
   assert.match(main.stdout, /\n {2}align update <mission> --for cofounder\|team\|pr\|jira \[--window 24h\|7d\|30d\] \[--post-pr <n>\] \[--json\] \[--redact-blocked\]\n {31}write a status update for a mission from what Align recorded, /);
@@ -137,14 +140,33 @@ test("top, open and update are routed by src/cli.ts and each has its help lines 
   assertNoShimRun();
 });
 
-test("spawned: align open with no background service exits 1 'not running'; bare align update exits 2 with its usage", () => {
+test("align brief is the short form of align supervise brief, and every place that names a version names the package's", { skip: process.platform === "win32" ? "private sockets need POSIX (no Windows runner)" : false }, async (t) => {
+  const { version } = JSON.parse(fs.readFileSync(path.join(PKG, "package.json"), "utf8")) as { version: string };
+  const h = machine(true, fs.realpathSync(fs.mkdtempSync("/tmp/align-mc-"))); // short: it holds a real socket
+  t.after(() => fs.rmSync(h.root, { recursive: true, force: true }));
+  h.db!.close();
+  const off = run(h, "brief");
+  assert.deepEqual([off.status, off.stdout, off.stderr], [1, "", `align: ${SERVICE_DOWN_TEXT}\n`]);
+  assert.deepEqual([run(h, "supervise", "brief").stderr, run(h, "--version").stdout, run(h, "supervise", "version").stdout], [off.stderr, `${version}\n`, `${version}\n`]);
+  assert.match(run(h, "brief", "--help").stdout, /^ {2}align brief \[--window 2h\|24h\|7d\|30d\]/);
+  const d = await startDaemon({ home: h.sup, workers: false, privateSocket: true, wake: null, blockedProbe: false, env: h.env });
+  t.after(() => d.close());
+  // Asynchronously: this process serves the children.
+  const live = async (...args: string[]) => (await promisify(execFile)(process.execPath, [CLI, ...args], { env: h.env, cwd: h.root, timeout: 30_000 })).stdout;
+  assert.match(await live("brief"), /^Align brief, last 24h \(\S+ \d+, .+ to \S+ \d+, .+\)\n/, "the window names both days");
+  assert.equal(JSON.parse(await live("top", "--json")).host.version, version);
+  assert.match(await live("supervise", "doctor").catch((e: { stdout: string }) => e.stdout), new RegExp(`running \\(pid ${process.pid}, version ${version.replaceAll(".", "\\.")}\\)`));
+  // The one command that starts the service in a terminal says what to do when it already runs.
+  await assert.rejects(live("supervise", "up"), (e: { code: number; stderr: string }) => e.code === 1 && /^align: Align's background service is already running\. See your agents with `align open`\./.test(e.stderr));
+  assertNoShimRun();
+});
+
+test("spawned: align open --stop with no background service exits 1 'not running'; bare align update exits 2 with its usage", () => {
   const h = machine(false);
-  for (const args of [["open"], ["open", "--print"], ["open", "--stop"]]) {
-    const r = run(h, ...args);
-    assert.equal(r.status, 1, `${args.join(" ")}: ${r.stdout}${r.stderr}`);
-    assert.equal(r.stdout, "");
-    assert.equal(r.stderr, `align: ${SERVICE_DOWN_TEXT}\n`);
-  }
+  const r = run(h, "open", "--stop");
+  assert.equal(r.status, 1, `${r.stdout}${r.stderr}`);
+  assert.equal(r.stdout, "");
+  assert.equal(r.stderr, `align: ${SERVICE_DOWN_TEXT}\n`);
   const bare = run(h, "update");
   assert.equal(bare.status, 2, bare.stderr);
   assert.equal(bare.stdout, "");
@@ -216,27 +238,105 @@ function recordingOpener(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, home
   return { runs, opener };
 }
 
-test("align open with no background service in a temporary home exits 1 with the not-running text", async () => {
+test("align open --stop with no background service exits 1 with the not-running text and starts nothing", async () => {
   const sup = tmpDir("align-mc-open-");
-  for (const argv of [[], ["--print"], ["--stop"]]) {
-    const a = io();
-    const { runs, opener } = recordingOpener("darwin", {}, sup);
-    assert.equal(await openCommand(argv, { ALIGN_HOME: sup }, { ...a.io, opener }), 1, argv.join(" "));
-    assert.equal(a.o.out, "");
-    assert.equal(a.o.err, `align: ${SERVICE_DOWN_TEXT}\n`);
-    assert.deepEqual(runs, []);
-  }
-  // Through the Mission Control registry too, and for every transport failure that means "not running".
-  const b = io();
-  assert.equal(await mcCommand("open", [], { ALIGN_HOME: sup }, b.io), 1);
-  assert.equal(b.o.err, `align: ${SERVICE_DOWN_TEXT}\n`);
+  const a = io();
+  const start = async (): Promise<string> => assert.fail("--stop starts nothing");
+  assert.equal(await openCommand(["--stop"], { ALIGN_HOME: sup }, { ...a.io, start }), 1);
+  assert.deepEqual(a.o, { out: "", err: `align: ${SERVICE_DOWN_TEXT}\n` });
+  // Every transport failure that means "not running", and a service that is there but slow.
   for (const e of [{ code: "ENOENT" }, { code: "ECONNREFUSED" }, { code: "ETIMEDOUT" }, { code: "ECONNREFUSED", proof: "wrong" }]) {
     const c = io();
     const client: UiClient = { get: async () => ({ status: 0, json: null }), post: async () => { throw Object.assign(new Error("synthetic"), e); } };
     assert.equal(await openCommand([], { ALIGN_HOME: sup }, { ...c.io, client }), 1);
-    assert.equal(c.o.err, `align: ${SERVICE_DOWN_TEXT}\n`, JSON.stringify(e));
+    assert.equal(c.o.err, `align: ${e.code === "ETIMEDOUT" ? "The Align background service is running but did not answer in time. Try again in a moment." : SERVICE_DOWN_TEXT}\n`, JSON.stringify(e));
   }
-  assert.equal(SERVICE_DOWN_TEXT, "The Align background service is not running. Start it with `align supervise up`.");
+  assert.equal(SERVICE_DOWN_TEXT, "The Align background service is not running. Start it with `align open` (in the background) or `align supervise up` (in this terminal).");
+});
+
+test("align open starts the background service when it is not running, says so, and opens the page", posixOnly, async (t) => {
+  const base = fs.realpathSync(fs.mkdtempSync("/tmp/align-mc-"));
+  const sup = path.join(base, "sup");
+  fs.mkdirSync(sup, { mode: 0o700 });
+  let d: Awaited<ReturnType<typeof startDaemon>> | null = null;
+  t.after(async () => {
+    await d?.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  const asked: { home: string; env: NodeJS.ProcessEnv }[] = [];
+  const start = async (home: string, env: NodeJS.ProcessEnv): Promise<string> => {
+    asked.push({ home, env });
+    d = await startDaemon({ home: sup, workers: false, privateSocket: true, wake: null, blockedProbe: false, env: { HOME: base, PATH: process.env.PATH }, ui: { confirm: fakeConfirm({ mode: "terminal" }) } });
+    return "Started Align's background service (process 1). Stop it with `align supervise stop`.";
+  };
+  const env = { HOME: base, ALIGN_HOME: sup, PATH: process.env.PATH };
+  const a = io();
+  const { runs, opener } = recordingOpener("darwin", {}, sup);
+  assert.equal(await openCommand([], env, { ...a.io, opener, platform: "darwin", start }), 0, a.o.err);
+  assert.equal(a.o.err, "Align's background service is not running. Starting it...\nStarted Align's background service (process 1). Stop it with `align supervise stop`.\n");
+  assert.match(a.o.out.split("\n")[0], LINE, "standard output starts with the link, as before");
+  assert.equal(runs.length, 1, "the browser was started");
+  assert.deepEqual(asked.map((x) => [x.home, x.env.ALIGN_HOME, x.env.ALIGN_SUPERVISION_HOME]), [[sup, path.join(base, ".align"), sup]]);
+  // While it runs, nothing is started and nothing is said about it.
+  const b = io();
+  assert.equal(await openCommand(["--print"], env, { ...b.io, start }), 0, b.o.err);
+  assert.equal(b.o.err, "");
+  assert.equal(asked.length, 1);
+  // A service that did not start: its own words, and no link.
+  const c = io();
+  const none = tmpDir("align-mc-open-");
+  assert.equal(await openCommand([], { HOME: none, ALIGN_HOME: none }, { ...c.io, opener, start: async () => { throw new McStop("It did not start: synthetic.", 1); } }), 1);
+  assert.deepEqual(c.o, { out: "", err: "Align's background service is not running. Starting it...\nalign: It did not start: synthetic.\n" });
+  assert.equal(runs.length, 1);
+});
+
+test("starting in the background keeps the options the service last had, and says why it did not start", async () => {
+  const home = tmpDir("align-mc-start-");
+  const log = path.join(home, "supervise.log");
+  fs.writeFileSync(log, "align: an older line\n");
+  const calls: string[][] = [];
+  let up = false;
+  const runs = (after: () => void) => (args: string[], _env: NodeJS.ProcessEnv, at: string, to: string) => {
+    calls.push(args);
+    assert.deepEqual([at, to], [home, log]);
+    after();
+    return { pid: 4242, ended: () => !up };
+  };
+  const answers = async () => up;
+  const go = (run: ReturnType<typeof runs>, waitMs = 1_000) => startInBackground(home, {}, answers, { platform: "darwin", run, waitMs });
+  assert.equal(await go(runs(() => (up = true))), "Started Align's background service (process 4242). Stop it with `align supervise stop`.");
+  noteUpFlags(home, ["--guardrails", "--steering", "--made-up"]);
+  assert.equal(await go(runs(() => (up = true))), "Started Align's background service with --guardrails --steering (process 4242). Stop it with `align supervise stop`.");
+  assert.deepEqual(calls, [["supervise", "up"], ["supervise", "up", "--guardrails", "--steering"]]);
+  up = false;
+  await assert.rejects(go(runs(() => fs.appendFileSync(log, "starting\nalign: The ledger is locked.\n"))), (e: McStop) => e.code === 1 && e.message === "Align's background service did not start: The ledger is locked." && e.hint === `Its log is ${log}.`);
+  const slow = (args: string[]) => (calls.push(args), { pid: 1, ended: () => false });
+  await assert.rejects(startInBackground(home, {}, answers, { platform: "darwin", run: slow, waitMs: 50 }), /has started and does not answer yet/);
+});
+
+test("spawned: align open --print starts the real service in the background, and align supervise stop ends it", posixOnly, async (t) => {
+  const base = fs.realpathSync(fs.mkdtempSync("/tmp/align-mc-"));
+  const sup = path.join(base, "sup");
+  const h: Home = {
+    root: base, home: base, sup,
+    env: mcChildEnv({ PATH: process.env.PATH, HOME: base, TMPDIR: base, ALIGN_SUPERVISION_HOME: sup, ALIGN_ALLOW_UNSUPPORTED_NODE: "1", CODEX_HOME: path.join(base, ".codex") }),
+  };
+  t.after(() => {
+    run(h, "supervise", "stop");
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  const go = (...args: string[]) => spawnSync(process.execPath, [CLI, ...args], { env: h.env, cwd: h.root, encoding: "utf8", timeout: 90_000 });
+  const first = go("open", "--print");
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stderr, /^Align's background service is not running\. Starting it\.\.\.\nStarted Align's background service \(process \d+\)\. Stop it with `align supervise stop`\.\n$/);
+  assert.match(first.stdout.trimEnd(), LINE);
+  const again = go("open", "--print");
+  assert.deepEqual([again.status, again.stderr], [0, ""]);
+  assert.match(fs.readFileSync(path.join(sup, "supervise.log"), "utf8"), /See your agents with `align open`/);
+  const stopped = go("supervise", "stop");
+  assert.equal(stopped.status, 0, stopped.stderr);
+  assert.match(stopped.stdout, /^Stopped Align supervision\./);
+  assertNoShimRun();
 });
 
 test("align open --print prints the one link line on stdout and starts nothing", posixOnly, async (t) => {

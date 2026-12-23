@@ -7,6 +7,7 @@ import { openCtx } from "./context.ts";
 import { measureCommand } from "./measure.ts";
 import { MIN_NODE, unsupportedNode } from "./node-version.ts";
 import { resolvePaths } from "./paths.ts";
+import { diskFull } from "./shared/fsx.ts";
 import { VERSION } from "./version.ts";
 import { cmdAsk } from "./commands/ask.ts";
 import {
@@ -28,10 +29,11 @@ import { cmdAnalysis, cmdAsks, cmdExcerpt, cmdGoals, cmdSessions, cmdTeam } from
 import { cmdBind, cmdDeleteHistory, cmdRules, cmdShare, cmdStopSharing } from "./commands/sharing.ts";
 import { cmdStamp } from "./commands/stamp.ts";
 import { cmdAllocation, cmdBudget, cmdSteering, gapWords } from "./commands/spend.ts";
+import { cleanTerminal } from "./supervision/terminal-text.ts";
 
 export { deviceTag, gapWords };
 
-const TOP_LEVEL_V3_COMMANDS = new Set([
+export const TOP_LEVEL_V3_COMMANDS = new Set([
   "on", "off", "pause", "resume", "limit",
   "sent", "receipt", "undo",
   "permissions", "revoke",
@@ -40,8 +42,10 @@ const TOP_LEVEL_V3_COMMANDS = new Set([
 ]);
 
 const ASK_HELP_LINES = [
-  "  align ask <email> [--change | --message] [--workspace <name|id>] [--files <path>...] <summary>",
-  "                               create a zero-bytes-at-rest shareable link for a person (/app/h/<token>)",
+  "  align ask <email> [--change | --message] [--workspace <name|id>] [--files <path> --files <path>...] <summary>",
+  "                               make a link (/app/h/<token>) to a review, a change or a message for one person;",
+  "                               the Align server gets the summary now, and anyone who has the link can read it;",
+  "                               the files stay on this computer until the link is accepted",
 ].join("\n");
 
 const SHARE_CARD_HELP_LINES = [
@@ -51,7 +55,7 @@ const SHARE_CARD_HELP_LINES = [
 
 const CLI_HELP = (() => {
   let text = HELP;
-  const inboxLine = "  align inbox [--json]";
+  const inboxLine = "  align inbox [<id>] [--json]";
   const inboxIdx = text.indexOf(inboxLine);
   if (inboxIdx >= 0) {
     text = `${text.slice(0, inboxIdx)}${ASK_HELP_LINES}\n${text.slice(inboxIdx)}`;
@@ -65,7 +69,11 @@ const CLI_HELP = (() => {
   return text;
 })();
 
-function helpForCommand(cmd: string): string {
+const ALIASES: Record<string, string> = { pod: "team", receipt: "sent", revoke: "permissions" };
+
+/** One command's own lines of the help. */
+export function helpForCommand(name: string): string {
+  const cmd = ALIASES[name] ?? name;
   if (cmd === "ask") return ASK_HELP_LINES;
   const base = commandHelp(cmd);
   if (cmd === "sent" && !base.includes("--share-card")) {
@@ -100,9 +108,9 @@ export async function main(argv: string[]): Promise<void> {
     process.exitCode = 1;
     return err(`align: ${old}. Install Node ${MIN_NODE} or later, then run \`align install\` with it so the hooks use it too.`);
   }
-  if (cmd === "supervise") {
+  if (cmd === "supervise" || cmd === "brief") {
     const { supervise } = await import("./supervision/cli.ts");
-    const code = await supervise(rest);
+    const code = await supervise(cmd === "brief" ? argv : rest);
     if (code) process.exitCode = code;
     return;
   }
@@ -242,6 +250,24 @@ export async function main(argv: string[]): Promise<void> {
   }
 }
 
+/** Output a program reads byte for byte: the MCP server's messages, and one transfer's bytes sent to a file or a pipe. */
+function exactOutput(argv: string[]): boolean {
+  return (argv[0] === "supervise" && argv[1] === "mcp-stdio") || (argv.includes("--show") && !process.stdout.isTTY);
+}
+
+/** One `align` command as a person runs it: what it prints is cleaned for the terminal, and an error is one line. */
+export async function runCli(argv: string[]): Promise<void> {
+  cleanTerminal(process.stderr, ...(exactOutput(argv) ? [] : [process.stdout]));
+  try {
+    await main(argv);
+  } catch (e) {
+    const why = (e as Error).message;
+    const full = !(e instanceof UsageError) && diskFull(resolvePaths(process.env).alignHome);
+    err(full ? `align: this computer's disk is full, so Align could not finish (${why}). Free some disk space, then run this again.` : `align: ${why}`);
+    process.exitCode = e instanceof UsageError ? 2 : 1;
+  }
+}
+
 const invokedDirectly = (() => {
   try {
     return fs.realpathSync(process.argv[1] || "") === fs.realpathSync(fileURLToPath(import.meta.url));
@@ -257,8 +283,5 @@ if (invokedDirectly) {
       throw e;
     });
   }
-  main(process.argv.slice(2)).catch((e) => {
-    err(`align: ${(e as Error).message}`);
-    process.exitCode = e instanceof UsageError ? 2 : 1;
-  });
+  void runCli(process.argv.slice(2));
 }

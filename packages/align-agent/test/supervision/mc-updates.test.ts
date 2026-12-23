@@ -103,7 +103,7 @@ const NO_PATHS = [/\/Users\//, /\/home\//, /C:\\Users/i];
 test("facts: verification, checks, commits, files inside the repository, spend, sends, holds and the question", () => {
   const { db, home, m } = seeded();
   const f = facts(db, m, home);
-  assert.equal(f.verification.state, "verified");
+  assert.equal(f.verification.state, "check_passed");
   assert.equal(f.verification.check, "npm test");
   assert.deepEqual(f.checks.map((c) => [c.label, c.status, c.afterLastEdit]), [["npm test", "passed", true]]);
   assert.deepEqual(f.commits.map((c) => [c.sha7, c.subject]), [["abc1234", "Add retry budget, bounded"]]);
@@ -510,9 +510,9 @@ test("nextSteps: the rule table, first two that apply, the fallback last", () =>
   assert.deepEqual(nextSteps(built({ state: "failing" })), ["Fix the failing npm test run", "Pick the next task for relay-refactor"]);
   assert.deepEqual(nextSteps(built({ state: "stuck_loop", stuck_file: "src/relay/a.ts" })), ["Break the repeated failure in a.ts", "Pick the next task for relay-refactor"]);
   assert.deepEqual(nextSteps(built({ state: "unverified" })), ["Run npm test on the latest changes", "Pick the next task for relay-refactor"]);
-  assert.deepEqual(nextSteps(built({ state: "verified", pr: 12, pr_ci: "failing" })), ["Fix CI on PR #12", "Pick the next task for relay-refactor"]);
-  assert.deepEqual(nextSteps(built({ state: "verified" })), ["Open a pull request for main", "Pick the next task for relay-refactor"]);
-  assert.deepEqual(nextSteps(built({ state: "verified", pr: 12, pr_ci: "passing" })), ["Get PR #12 reviewed and merged", "Pick the next task for relay-refactor"]);
+  assert.deepEqual(nextSteps(built({ state: "check_passed", pr: 12, pr_ci: "failing" })), ["Fix CI on PR #12", "Pick the next task for relay-refactor"]);
+  assert.deepEqual(nextSteps(built({ state: "check_passed" })), ["Open a pull request for main", "Pick the next task for relay-refactor"]);
+  assert.deepEqual(nextSteps(built({ state: "check_passed", pr: 12, pr_ci: "passing" })), ["Get PR #12 reviewed and merged", "Pick the next task for relay-refactor"]);
   assert.deepEqual(nextSteps(built({ state: "idle" })), ["Pick the next task for relay-refactor"]);
   assert.deepEqual(nextSteps(built({ state: "unverified", pr: 12, pr_ci: "failing", external: { sent: [], drafted: [], failed: [], pending: [HELD] } })),
     ["Decide on the held Slack message (Deploy notice)", "Run npm test on the latest changes"]);

@@ -8,13 +8,13 @@ import { after, describe, test } from "node:test";
 import type { Ctx } from "../src/context.ts";
 import { nowIso } from "../src/db.ts";
 import { renderHot } from "../src/hot.ts";
-import { DELTA_MAX, ENVELOPE_MAX, ENVELOPE_MAX_WITH_LIMITS, measuresSeen, renderDelta, renderEnvelope } from "../src/shared/envelope.ts";
+import { DELTA_MAX, ENVELOPE_MAX, ENVELOPE_MAX_WITH_LIMITS, goalNote, limitsSeen, measuresSeen, renderDelta, renderEnvelope } from "../src/shared/envelope.ts";
 import { crossing } from "../src/shared/drift.ts";
 import { layout, listSpool, localId } from "../src/shared/layout.ts";
 import { writeJsonAtomic } from "../src/shared/fsx.ts";
 import type { Ask, GoalSnapshot, Limit } from "../src/shared/types.ts";
 import { ingestSpool } from "../src/sync.ts";
-import { latchedOnFailure } from "../src/hooks/handlers.ts";
+import { failureDeny, latchedOnFailure } from "../src/hooks/handlers.ts";
 import { ctxFor, HOOK, makeEnv, PKG, runHook, SHARE_GOAL as GOAL, shareSession, touch, type TestEnv } from "./helpers.ts";
 
 const BLOCK_NET = ["--import", path.join(PKG, "test", "fixtures", "block-net.mjs")];
@@ -300,7 +300,23 @@ describe("claude hooks", () => {
     assert.match(out.hookSpecificOutput.permissionDecisionReason, /stopped/);
     assert.equal(runHook(t, "claude", "PreToolUse", { session_id: sid, tool_name: "Read", tool_input: {} }).stdout, "");
     fs.writeFileSync(layout.latch(t.home, lid), "{corrupt");
-    assert.equal(JSON.parse(runHook(t, "claude", "PreToolUse", { session_id: sid, tool_name: "Read" }).stdout).hookSpecificOutput.permissionDecision, "deny");
+    const unread = JSON.parse(runHook(t, "claude", "PreToolUse", { session_id: sid, tool_name: "Read" }).stdout).hookSpecificOutput;
+    assert.equal(unread.permissionDecision, "deny");
+    assert.match(unread.permissionDecisionReason, /could not check whether this session is stopped or its goal is on hold/, "nobody is said to have stopped it");
+    assert.deepEqual(failureDeny(t.home, "claude-code", sid).hookSpecificOutput, unread, "the same after a crash");
+    fs.writeFileSync(layout.latch(t.home, lid), "null");
+    assert.deepEqual(JSON.parse(runHook(t, "claude", "PreToolUse", { session_id: sid, tool_name: "Read" }).stdout).hookSpecificOutput, unread, "nor with nothing in it");
+    // A hold file that can't be read, next to a stop that was lifted.
+    fs.writeFileSync(layout.latch(t.home, lid), JSON.stringify({ v: 1, stopped: false }));
+    for (const damaged of ["{corrupt", "{}", "null"]) {
+      fs.writeFileSync(layout.hold(t.home, lid), damaged);
+      assert.deepEqual(JSON.parse(runHook(t, "claude", "PreToolUse", { session_id: sid, tool_name: "Read" }).stdout).hookSpecificOutput, unread, damaged);
+      assert.deepEqual(failureDeny(t.home, "claude-code", sid).hookSpecificOutput, unread, damaged);
+    }
+    fs.writeFileSync(layout.hold(t.home, lid), JSON.stringify({ v: 1, holds: [{ goal_id: "g_ship", goal_title: "Ship", by: "Dana", reason: null, directive_id: "d", seq: 1, at: nowIso() }] }));
+    assert.match((failureDeny(t.home, "claude-code", sid).hookSpecificOutput as { permissionDecisionReason: string }).permissionDecisionReason, /^Align: Dana paused all agents on goal "Ship"\./, "a hold it can read, next to a lifted stop");
+    fs.rmSync(layout.hold(t.home, lid));
+    fs.writeFileSync(layout.latch(t.home, lid), "{corrupt");
     // Garbage stdin while any latch exists also denies.
     const r = runHook(t, "claude", "PreToolUse", "not json" as unknown as object);
     assert.equal(JSON.parse(r.stdout).hookSpecificOutput.permissionDecision, "deny");
@@ -317,7 +333,7 @@ describe("claude hooks", () => {
     assert.equal(latchedOnFailure(t.home, "claude-code", null), true, "unknown session: any latch denies");
   });
 
-  test("hooks exit 0 silently on a stalled stdin within the deadline", async () => {
+  test("hooks exit 0 silently when their input never comes, before the app's own 5 s limit", async () => {
     const { t } = setup();
     const { spawn } = await import("node:child_process");
     const { HOOK } = await import("./helpers.ts");
@@ -332,7 +348,7 @@ describe("claude hooks", () => {
       });
     });
     assert.equal(code, 0);
-    assert.ok(Date.now() - t0 < 2000);
+    assert.ok(Date.now() - t0 < 4500);
   });
 
   test("anchor suggestion is user-only, for unshared sessions", () => {
@@ -475,28 +491,27 @@ describe("measure targets in a running session's updates", () => {
   const m = (id: string, text: string, target: string | null = null) => ({ id, text, target });
   const goal = (...measures: GoalSnapshot["measures"]): GoalSnapshot => ({ ...GOAL, version: 4, measures });
   const seen = measuresSeen({ ...GOAL, measures: [m("m1", "Page load at p95", "500 ms"), m("m2", "Error rate", "1%")] });
-  const update = (g: GoalSnapshot, limits: Parameters<typeof renderDelta>[2] = null) => renderDelta("updated", g, limits, seen);
+  const update = (g: GoalSnapshot) => renderDelta("updated", g, { title: GOAL.title, limits: [], measures: seen });
 
   test("each changed measure is named with its target and the one it replaces", () => {
-    assert.match(update(goal(m("m1", "Page load at p95", "300 ms"), m("m2", "Error rate", "1%"))), /is now v4 \(active\)\. Target of "Page load at p95" is now "300 ms" \(was "500 ms"\)\. No added authority\.$/);
+    assert.match(update(goal(m("m1", "Page load at p95", "300 ms"), m("m2", "Error rate", "1%"))), /is now v4 \(active\)\. Target of "Page load at p95" is now "300 ms" \(was "500 ms"\)\. The rest of the goal is unchanged\. No added authority\.$/);
     assert.match(update(goal(m("m1", "Page load at p95", "300 ms"), m("m2", "Error rate", "0.5%"))), /"300 ms" \(was "500 ms"\)\. Target of "Error rate" is now "0\.5%" \(was "1%"\)\./);
     assert.match(update(goal(m("m1", "Page load at p95"), m("m2", "Error rate", "1%"))), /Target of "Page load at p95" removed \(was "500 ms"\)\./);
-    assert.match(update(goal(m("m1", "Page load at p95", "500 ms"), m("m2", "Error rate", "1%"), m("m3", "Crash-free sessions", "99.9%"))), /New measure: "Crash-free sessions" \(target: 99\.9%\)\./);
-    assert.match(update(goal(m("m1", "Page load at p95", "500 ms"), m("m2", "Failed requests", "2%"))), /Changed measure: "Failed requests" \(target: 2%\)\./);
+    assert.match(update(goal(m("m1", "Page load at p95", "500 ms"), m("m2", "Error rate", "1%"), m("m3", "Crash-free sessions", "99.9%"))), /Added measure: "Crash-free sessions" \(target: 99\.9%\)\./);
+    assert.match(update(goal(m("m1", "Page load at p95", "500 ms"), m("m2", "Failed requests", "2%"))), /Changed measure: "Failed requests" \(target: 2%\) \(was "Error rate \(target: 1%\)"\)\./);
     assert.match(update(goal(m("m1", "Page load at p95", "500 ms"))), /Measure removed: "Error rate \(target: 1%\)"\./);
   });
 
   test("with a limit change both are told; what does not fit is counted, within the cap", () => {
-    const limits = { added: [{ id: "lim_x", type: "must" as const, text: "Keep every request inside the region.", source: null }], removed: [] } as unknown as Parameters<typeof renderDelta>[2];
-    const both = update(goal(m("m1", "Page load at p95", "300 ms"), m("m2", "Error rate", "1%")), limits);
-    assert.match(both, /New limit: Must "Keep every request inside the region\."/);
+    const both = update({ ...goal(m("m1", "Page load at p95", "300 ms"), m("m2", "Error rate", "1%")), limits: [{ id: "lim_x", type: "must", text: "Keep every request inside the region.", source: null }] });
+    assert.match(both, /Added limit: Must "Keep every request inside the region\."/);
     assert.match(both, /Target of "Page load at p95" is now "300 ms"/);
     assert.ok(both.length <= DELTA_MAX);
 
     const many = goal(...Array.from({ length: 10 }, (_, i) => m(`n${i}`, `A new measure number ${i} with a long description of what it counts`, `${i} per week`)));
     const text = update(many);
     assert.ok(text.length <= DELTA_MAX, `${text.length}`);
-    assert.match(text, /New measure: "A new measure number 0.*" \(target: 0 per week\)\..*\(\+\d+ more measure changes\.\) No added authority\.$/);
+    assert.match(text, /Added measure: "A new measure number 0.*" \(target: 0 per week\)\. \(\+11 more measure changes, 2 removed\. All that count now are listed below\.\) The rest of the goal is unchanged\. No added authority\.$/);
     for (const kind of ["bound", "updated"] as const) {
       const list = renderDelta(kind, many);
       assert.ok(list.length <= DELTA_MAX);
@@ -535,7 +550,7 @@ describe("limits in the envelope and deltas", () => {
     assert.equal(renderEnvelope(GOAL, [parent], { team: { id: "pod_core", name: "Core" }, asks: [] }), GOLDEN.ctx, "an empty accepted set adds nothing");
     assert.equal(renderDelta("updated", GOAL), GOLDEN.upd);
     assert.equal(renderDelta("bound", GOAL), GOLDEN.bound);
-    assert.equal(renderDelta("updated", LIMITED, null), renderDelta("updated", { ...LIMITED, limits: undefined }), "unchanged limits: the usual measures note");
+    assert.equal(renderDelta("updated", LIMITED, { limits: limitsSeen(LIMITED) }), renderDelta("updated", { ...LIMITED, limits: undefined }), "unchanged limits: the usual measures note");
   });
 
   test("5 limits of 160 characters fit in 1,800 with every limit kept and the authority sentence; huge goals clip limit text, never drop it", () => {
@@ -576,24 +591,29 @@ describe("limits in the envelope and deltas", () => {
     setGoal(ctx, lid, { ...LIMITED, version: 4, limits: [...LIMITED.limits!, lim("lim_q", "must", "Every queue job must finish within ten minutes.")] });
     const d4 = ctxOf(runHook(t, "claude", "UserPromptSubmit", { session_id: sid, prompt_id: "v4", prompt: "next" }))!;
     assert.ok(d4.length <= DELTA_MAX, `${d4.length}`);
-    assert.equal(d4, `[Align] Goal "Ship the v2 onboarding flow" is now v4 (active). New limit: Must "Every queue job must finish within ten minutes." No added authority.`);
+    assert.equal(d4, `[Align] Goal "Ship the v2 onboarding flow" is now v4 (active). Added limit: Must "Every queue job must finish within ten minutes." The rest of the goal is unchanged. No added authority.`);
     assert.equal(runHook(t, "claude", "UserPromptSubmit", { session_id: sid, prompt_id: "v4b", prompt: "again" }).stdout, "", "once");
     // v5 drops the GPU limit and rewords the queue limit (same id): both named, within 300.
     setGoal(ctx, lid, { ...LIMITED, version: 5, title: "S".repeat(200), limits: [LIMITED.limits![1], lim("lim_q", "must", `Every queue job must finish within five minutes ${"and more ".repeat(20)}`)] });
-    const d5 = ctxOf(runHook(t, "claude", "UserPromptSubmit", { session_id: sid, prompt_id: "v5", prompt: "next" }))!;
+    // The note stays within 300 characters; the long title and the limit it had to cut follow it.
+    const [d5, ...whole] = ctxOf(runHook(t, "claude", "UserPromptSubmit", { session_id: sid, prompt_id: "v5", prompt: "next" }))!.split("\n");
     assert.ok(d5.length <= DELTA_MAX, `${d5.length}`);
-    assert.match(d5, /is now v5 \(active\)\. New limit: Must "Every queue job must finish within five minutes/);
+    assert.equal(whole[0], `Goal: ${"S".repeat(200)}`);
+    assert.match(whole[1], /^Limits set in this goal version by the people who approve it/);
+    assert.equal(whole.length, 4, "both limits");
+    assert.match(d5, /is now v5 \(active\)\. Changed limit: Must "Every queue job must finish\.\.\." \(in full below\.\)/, "no old words that read the same once cut");
     assert.match(d5, /Limit removed: "The three models/);
     assert.match(d5, /No added authority\.$/);
     // v6 mid-turn: delivered next to the tool call, once, then the prompt is quiet.
     setGoal(ctx, lid, { ...LIMITED, version: 6, limits: [lim("lim_new", "must_not", "Never write to the production database.")] });
     const mid = ctxOf(runHook(t, "claude", "PreToolUse", { session_id: sid, tool_name: "Bash" }))!;
-    assert.match(mid, /now v6 \(active\)\. New limit: Must not "Never write to the production database\." Limit removed: "SSO for the admin console is out of scope\." \(\+1 more removed\.\) No added authority\./);
+    assert.match(mid, /now v6 \(active\)\. Added limit: Must not "Never write to the production database\." Limit removed: "SSO for the admin console is out of scope\." \(\+1 more removed\.\) The rest of the goal is unchanged\. No added authority\./);
     assert.equal(runHook(t, "claude", "UserPromptSubmit", { session_id: sid, prompt_id: "v6", prompt: "go" }).stdout, "");
-    // Binding a goal with limits mid-session names its first limit in the bound note.
-    const b = renderDelta("bound", LIMITED, { added: LIMITED.limits!, removed: [] });
-    assert.match(b, /counts toward goal "Ship the v2 onboarding flow" \(v3, active\)\. Limit: Must not "The three models must not all fit on the GPU at once\." \(\+1 more, listed below\.\) No added authority\./);
+    // Binding a goal with limits mid-session: the note names its measures, and all its limits follow.
+    const [b, ...list] = goalNote("bound", LIMITED, {}).split("\n");
+    assert.match(b, /counts toward goal "Ship the v2 onboarding flow" \(v3, active\)\. Measures: .* No added authority\.$/);
     assert.ok(b.length <= DELTA_MAX);
+    assert.deepEqual(list.slice(1), ['- Must not: "The three models must not all fit on the GPU at once."', '- Out of scope: "SSO for the admin console is out of scope."']);
   });
 });
 

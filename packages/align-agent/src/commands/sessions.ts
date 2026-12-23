@@ -19,10 +19,12 @@ import { readJson } from "../shared/fsx.ts";
 import type { SuggestionOrigin, SuggestionReply } from "../shared/goal-suggestions.ts";
 import { layout } from "../shared/layout.ts";
 import { matchRule, readRules, realDir } from "../shared/rules.ts";
-import type { Ask, Goal } from "../shared/types.ts";
+import type { Ask } from "../shared/types.ts";
 import { ingestSpool } from "../sync.ts";
+import { ASK_MS, SIGNED_OUT, unreadWords } from "./choices.ts";
 import {
   commandHelp,
+  err,
   fmtTokens,
   fmtUsd,
   needLogin,
@@ -105,24 +107,29 @@ export async function cmdSessions(ctx: Ctx, argv: string[]): Promise<void> {
 
 export async function cmdGoals(ctx: Ctx, argv: string[]): Promise<void> {
   const { values } = parseArgs({ args: argv, options: { workspace: { type: "string" }, refresh: { type: "boolean" }, json: { type: "boolean" } } });
-  if (values.refresh) {
-    await needLogin(ctx);
-    await refreshMe(ctx);
-  }
+  // The server is asked first, so a goal made in the browser a moment ago is listed. `--refresh` waits for it, and
+  // fails without it; else the lists saved on this computer are shown after a short wait, and said to be that.
+  const deadline = values.refresh ? undefined : Date.now() + ASK_MS;
+  let unread: string | null = null;
+  const ask = (reading: Promise<unknown>) => (values.refresh ? reading : reading.catch((e: Error) => void (unread ??= unreadWords(e))));
+  if (values.refresh) await needLogin(ctx);
+  if (signedIn(ctx.home)) await ask(refreshMe(ctx, deadline));
+  else unread = SIGNED_OUT;
   const me = loadMe(ctx.home);
   if (!me) throw new UsageError("no cached workspaces; run `align login`");
   if (!values.workspace && !me.workspaces.length) return out(NO_WORKSPACES);
   const targets = values.workspace ? [await workspaceOrExplain(ctx, values.workspace)] : me.workspaces.map((w) => ({ id: w.id, name: w.name }));
-  const all: { ws: string; goals: Goal[]; fetched: string | null }[] = [];
-  for (const w of targets as { id: string; name: string }[]) {
-    if (values.refresh) await refreshFeed(ctx, w.id);
+  if (!unread) await Promise.all(targets.map((w) => ask(refreshFeed(ctx, w.id, deadline))));
+  const all = targets.map((w) => {
     const f = loadFeed(ctx.home, w.id);
-    all.push({ ws: w.name, goals: f?.goals || [], fetched: f?.fetched_at || null });
-  }
+    return { ws: w.name, goals: f?.goals || [], fetched: f?.fetched_at || null };
+  });
+  if (unread) err(`align: ${unread}, so these are the goals saved on this computer.`);
   if (values.json) return out(JSON.stringify(all, null, 2));
+  const idWidth = Math.max(0, ...all.flatMap((a) => a.goals.map((g) => g.id.length)));
   for (const a of all) {
-    out(`${a.ws}${a.fetched ? ` (cached ${shortTime(a.fetched)})` : " (not fetched yet; use --refresh)"}`);
-    for (const g of a.goals) out(`  ${goalMark(g)} ${pad(g.id, 14)} v${pad(String(g.version), 3)} ${pad(g.status, 9)} ${pad(g.visibility === "pod" ? "team" : g.visibility, 10)} ${g.title}`);
+    out(`${a.ws}${!a.fetched ? " (not read yet)" : unread ? ` (saved ${shortTime(a.fetched)})` : ""}`);
+    for (const g of a.goals) out(`  ${goalMark(g)} ${pad(g.id, idWidth)} v${pad(String(g.version), 3)} ${pad(g.status, 9)} ${pad(g.visibility === "pod" ? "team" : g.visibility, 10)} ${g.title}`);
   }
   out(GOAL_MARKS);
   if (all.some((a) => a.goals.some((g) => g.bindable && g.allocation?.held))) out(HELD_MARK);

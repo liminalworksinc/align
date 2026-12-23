@@ -320,6 +320,143 @@ describe("shell writes", () => {
 });
 
 describe("git-detected edits", () => {
+  /** An empty repo with a shared Codex session in it, and its hooks: `start` a turn, run a script in it (`tool`), `end` it. */
+  const gitWorld = () => {
+    const t = makeEnv();
+    envs.push(t);
+    const ctx = ctxFor(t);
+    const dir = path.join(t.root, "gitrepo");
+    fs.mkdirSync(dir, { recursive: true });
+    const g = (...a: string[]) => execFileSync("git", ["-C", dir, ...a], { stdio: "ignore" });
+    g("init", "-q");
+    g("config", "user.email", "t@example.test");
+    g("config", "user.name", "T");
+    const mine = goal("g_orch", 1, "Orchestration controller");
+    writeFeed(t, [mine]);
+    const session = (harness: "claude" | "codex", sid: string) => {
+      const lid = share(ctx, harness === "claude" ? "claude-code" : "codex", sid, mine, dir);
+      let n = 0;
+      const hook = (event: string, input: Record<string, unknown> = {}) => {
+        const id = harness === "claude" ? { prompt_id: `${sid}-${n}` } : { turn_id: `${sid}-${n}` };
+        assert.equal(runHook(t, harness, event, { session_id: sid, cwd: dir, ...id, ...input }).code, 0);
+      };
+      return {
+        lid,
+        start: () => (n++, hook("UserPromptSubmit", { prompt: "go on" })),
+        tool: (command = "node gen.mjs", more: Record<string, unknown> = {}) => hook("PreToolUse", { tool_name: "Bash", tool_input: { command }, ...more }),
+        end: () => hook("Stop"),
+        found: () => readActs(t.home, lid).filter((a) => a.via === "git").map((a) => path.relative(dir, a.p!)).sort(),
+      };
+    };
+    const write = (file: string) => {
+      fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      fs.writeFileSync(path.join(dir, file), `${file} ${Math.random()}\n`);
+    };
+    return { t, ctx, dir, g, session, write };
+  };
+
+  test("only a file that changed while one of the session's turns ran is recorded: what the person changes before, between or after them, or once one was cut short, is not", () => {
+    const { ctx, dir, g, session, write } = gitWorld();
+    write("kept.md");
+    g("add", "-A");
+    g("commit", "-qm", "init");
+    fs.utimesSync(path.join(dir, "kept.md"), new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+    const s = session("codex", "019a-turns");
+    assert.equal(detectGitEdits(ctx), 0, "the baseline");
+    write("mine/before.md");
+    assert.equal(detectGitEdits(ctx), 0, "before any turn");
+
+    s.start();
+    s.tool();
+    write("gen/one.md");
+    execFileSync("cp", ["-p", path.join(dir, "kept.md"), path.join(dir, "gen", "copied.md")]);
+    assert.equal(detectGitEdits(ctx), 0, "nothing since shows yet that the turn went on");
+    s.end();
+    assert.equal(detectGitEdits(ctx), 2, "the turn's end shows it");
+    assert.deepEqual(s.found(), ["gen/copied.md", "gen/one.md"]);
+
+    write("mine/between.md");
+    fs.renameSync(path.join(dir, "gen", "one.md"), path.join(dir, "mine", "renamed.md"));
+    assert.equal(detectGitEdits(ctx), 0, "between turns");
+    g("add", "-A");
+    g("commit", "-qm", "My own files");
+    assert.equal(detectGitEdits(ctx), 0, "nor when they are committed");
+
+    s.start();
+    s.tool();
+    write("mine/after-stopping-it.md"); // the turn was cut short: no more hooks
+    assert.equal(detectGitEdits(ctx), 0);
+    s.start();
+    assert.equal(detectGitEdits(ctx), 0, "the next prompt shows that it was over");
+    s.tool("node long.mjs");
+    write("gen/two.md");
+    s.tool("node next.mjs");
+    assert.equal(detectGitEdits(ctx), 1, "a long turn's work is recorded while it runs");
+    s.end();
+    write("mine/after.md");
+    assert.equal(detectGitEdits(ctx), 0);
+    assert.deepEqual(s.found(), ["gen/copied.md", "gen/one.md", "gen/two.md"]);
+    ctx.db.close();
+  });
+
+  test("a Codex subagent's hooks carry the session's id and a turn id of their own: neither turn ends the other", () => {
+    const { ctx, session, write } = gitWorld();
+    const s = session("codex", "019a-sub");
+    write("kept.md");
+    assert.equal(detectGitEdits(ctx), 0, "the baseline");
+    s.start();
+    s.tool("node one.mjs", { turn_id: "subagent-1" });
+    write("gen/one.md");
+    s.tool("node two.mjs");
+    write("gen/two.md");
+    s.tool("node three.mjs", { turn_id: "subagent-1" });
+    assert.equal(detectGitEdits(ctx), 2, "each turn shows what was written while it ran");
+    write("gen/three.md");
+    s.end();
+    write("mine/after.md");
+    assert.equal(detectGitEdits(ctx), 1);
+    s.start();
+    s.end();
+    assert.equal(detectGitEdits(ctx), 0);
+    assert.deepEqual(s.found(), ["gen/one.md", "gen/three.md", "gen/two.md"]);
+    ctx.db.close();
+  });
+
+  test("of two sessions the one whose turn ran is given the file, and work from before a session was shared again is given to none", () => {
+    const { t, ctx, session, write } = gitWorld();
+    const idle = session("claude", "77777777-1111-2222-3333-444444444444");
+    const busy = session("codex", "019a-busy");
+    const active = (lid: string, ms: number) => ctx.db.prepare("UPDATE sessions SET last_active=? WHERE local_id=?").run(new Date(Date.now() + ms).toISOString(), lid);
+    write("kept.md");
+    idle.start();
+    idle.end();
+    assert.equal(detectGitEdits(ctx), 0, "the baseline");
+    busy.start();
+    busy.tool();
+    write("gen/one.md");
+    busy.end();
+    active(busy.lid, 0);
+    active(idle.lid, 1000);
+    assert.equal(detectGitEdits(ctx), 1);
+    assert.deepEqual([idle.found(), busy.found()], [[], ["gen/one.md"]]);
+
+    const state = (s: string) => {
+      ctx.db.prepare("UPDATE shares SET state=? WHERE local_id=?").run(s, busy.lid);
+      renderHot(ctx, busy.lid);
+    };
+    state("stopped");
+    busy.start();
+    busy.tool();
+    write("own/plan.md");
+    busy.end();
+    state("shared");
+    busy.start();
+    busy.end();
+    assert.equal(detectGitEdits(ctx), 0);
+    assert.doesNotMatch(fs.readFileSync(layout.activity(t.home, busy.lid), "utf8"), /plan\.md/);
+    ctx.db.close();
+  });
+
   test("a file a script wrote (no edit tool, no shell redirect) is found in the working tree by the sync pass and recorded for the pod", () => {
     const t = makeEnv();
     envs.push(t);
@@ -339,11 +476,13 @@ describe("git-detected edits", () => {
     const lid = share(ctx, "codex", "019a-git", mine, dir);
     ctx.db.prepare("UPDATE sessions SET last_active=? WHERE local_id=?").run(nowIso(), lid);
     assert.equal(detectGitEdits(ctx), 0, "first pass: baseline only, earlier changes are never attributed");
-    // A code-mode tool rewrites DESIGN.md from a script, then another file is written and committed.
+    // A code-mode tool, which no tool hook sees, rewrites DESIGN.md from a script, then writes and commits another file.
+    runHook(t, "codex", "UserPromptSubmit", { session_id: "019a-git", turn_id: "turn-1", cwd: dir, prompt: "go on" });
     fs.writeFileSync(path.join(dir, "DESIGN.md"), "# Design\n\n## Residency\n");
     fs.writeFileSync(path.join(dir, "TESTING.md"), "tests\n");
     g("add", "TESTING.md");
     g("commit", "-qm", "Add tests");
+    runHook(t, "codex", "Stop", { session_id: "019a-git", turn_id: "turn-1", cwd: dir });
     ctx.db.prepare("UPDATE sessions SET last_active=? WHERE local_id=?").run(nowIso(), lid);
     assert.equal(detectGitEdits(ctx), 2);
     const edits = readActs(t.home, lid).filter((a) => a.t === "edit");

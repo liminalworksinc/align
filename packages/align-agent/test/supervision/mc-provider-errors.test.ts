@@ -115,7 +115,7 @@ test("claude: only an assistant line flagged true is an API error", () => {
   assert.deepEqual(kinds(claude(claudeError({ type: "api-request-blob" }))), []);
   // An ordinary reply still gives its request.
   const reply = { type: "assistant", sessionId: "s-1", timestamp: "2026-12-09T10:00:00Z", requestId: "req_synthetic_2", message: { id: "m1", model: "claude-sonnet-5-5", stop_reason: "end_turn", usage: { input_tokens: 3, output_tokens: 4 }, content: [] } };
-  assert.deepEqual(kinds(claude(reply)), ["request"]);
+  assert.deepEqual(kinds(claude(reply)), ["turn_end", "request"]);
 });
 
 /** What Claude Code writes for a call that never got an answer: field names and codes only, the text is synthetic. */
@@ -282,7 +282,7 @@ test("tailer: the Claude file read twice gives one control row", () => {
   assert.deepEqual(control(db).map((r) => r.call_id), ["perr:u-1", "perr:u-2"]);
 });
 
-test("tailer: a session captured through hooks still gets the row, and its tool calls are still left to the hooks", () => {
+test("tailer: a session captured through hooks still gets the row, and so does a tool call its hooks did not deliver", () => {
   const { db } = tmpDb();
   const base = tmpHome();
   const now = Date.now();
@@ -296,7 +296,7 @@ test("tailer: a session captured through hooks still gets the row, and its tool 
   ]);
   new Tailer(db, roots(base)).poll(now);
   assert.deepEqual(control(db).map((r) => [r.session_id, r.call_id, r.error_summary]), [["s-native", "perr:u-native", "rate_limit 429 quota"]]);
-  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM exec_events WHERE call_id = 'toolu_synthetic_1'").get()!.n, 0, "the transcript's tool call is not stored for a hooked session");
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM exec_events WHERE call_id = 'toolu_synthetic_1'").get()!.n, 1, "the transcript fills in the call no hook reported");
   assert.equal((db.prepare("SELECT capture_tier FROM sessions WHERE session_id = 's-native'").get() as { capture_tier: string }).capture_tier, "native", "the session keeps its capture tier");
 });
 

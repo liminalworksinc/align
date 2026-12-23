@@ -7,6 +7,7 @@
 // bind` and `::align share` (C11-6), and the "works, but would confuse a developer" items of its section 5. C11-5 (two
 // logins approved at the same moment) is the server's: scripts/test-v2.mjs "device (E2E-AGENT cycle 11 C11-5)".
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { after, describe, test } from "node:test";
@@ -276,6 +277,38 @@ describe("C11-6: a two-workspace device with no default", () => {
     assert.doesNotMatch(share, /no cached goal matches/);
     // A goal no workspace has is still "no cached goal".
     assert.match(prompt(t, P1, "::align share Nothing like it").reason, /no cached goal matches "Nothing like it"/);
+  });
+
+  test("the commands these messages give do nothing else when they are pasted, whatever the workspace, the goal or the folder is called", async () => {
+    const { fake, t } = await world({ side: true });
+    // What /bin/sh hands to `align` when a person pastes the command.
+    const pasted = (text: string): string[] => {
+      const command = /`(align share [^`]*)`/.exec(text)?.[1];
+      assert.ok(command, text);
+      const r = spawnSync("/bin/sh", ["-c", `align() { printf '%s\\n' "$@"; }; ${command}`], { cwd: t.root, encoding: "utf8" });
+      assert.deepEqual([r.status, r.stderr], [0, ""], command);
+      return r.stdout.trimEnd().split("\n");
+    };
+    const dir = path.join(t.root, "o'clock $(touch made-by-folder)");
+    fs.mkdirSync(dir, { recursive: true });
+    assert.equal((await runCli(t, ["share", "--dir", dir, "--workspace", "Acme", "--goal", "none", "--yes"])).code, 0);
+    const P = { sid: newSid(), cwd: dir, lid: "", key: "" };
+    P.lid = localId("claude-code", P.sid);
+    runHook(t, "claude", "SessionStart", { session_id: P.sid, source: "startup", cwd: dir });
+    const elsewhere = (words: string) => prompt(t, P, words).reason as string;
+    assert.deepEqual(pasted(elsewhere("::align share --dir Side")), ["share", "--dir", fs.realpathSync(dir), "--workspace", "Side Co", "--goal", "Side quest tooling"]);
+    // Names that someone else chose, to run a command of their own on the computer of whoever pastes.
+    fake.workspaces = fake.workspaces.map((w) => (w.id === "ws_side" ? { ...w, name: "Side $(touch made-by-name)" } : w));
+    fake.goals.set("ws_side", [fake.goal("g_side", 'Side" ; touch made-by-goal ; "', 1, true)]);
+    assert.equal((await runCli(t, ["goals", "--refresh"])).code, 0);
+    assert.deepEqual(pasted(elsewhere("::align share Side")), ["share", P.lid.slice(0, 8), "--workspace", "ws_side", "--goal", "g_side"]);
+    // The notice about a workspace this computer was given.
+    const S = session(t);
+    await sync(t);
+    fake.workspaces = [...fake.workspaces, { id: "ws_new", name: "New `touch made-by-notice`", role: "member", teams: [] }];
+    await sync(t);
+    assert.deepEqual(pasted(said(t, S).replace(/^.*To share this session there, /s, "").replace("<goal>", "none")), ["share", S.lid.slice(0, 8), "--workspace", "ws_new", "--goal", "none"]);
+    assert.deepEqual(fs.readdirSync(t.root).filter((f) => f.startsWith("made-by")), []);
   });
 });
 

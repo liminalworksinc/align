@@ -4,7 +4,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { unwrapDoubleEncodedArgs } from "../../adapters/shared/hook-wire.ts";
+import { readableCommand, unwrapDoubleEncodedArgs } from "../../adapters/shared/hook-wire.ts";
 import type { EventKind } from "./ingest.ts";
 import { gitSubcommands, segments, shellWriteTargets, stripHeredocs, tokens } from "./commands.ts";
 import { fileUses, shellCommands } from "./shell-actions.ts";
@@ -133,21 +133,22 @@ function isGitCommand(cmd: string): boolean {
 /**
  * A shell command plus a file_edit item for every file it writes. `folder` (commandFolder): the folder the tool was told
  * to run the command in. Given, its files are read from there, the shell item carries it, and when it cannot be read
- * (null) a relative file the command writes is left out, since Align cannot tell where it is.
+ * (null) a relative file the command writes is left out, since Align cannot tell where it is. `read` (readableCommand):
+ * the command as it is read, where that is not how it was written.
  */
-function shellItems(cmd: string | null, cwd?: string | null, folder?: string | null): ToolItem[] {
-  const shell: ToolItem = { kind: cmd && isGitCommand(cmd) ? "git" : "shell", target: cmd };
+function shellItems(cmd: string | null, cwd?: string | null, folder?: string | null, read = cmd): ToolItem[] {
+  const shell: ToolItem = { kind: read && isGitCommand(read) ? "git" : "shell", target: cmd };
   // A folder that is the call's own folder moves nothing: the item stays as it was.
   if (folder !== undefined && !(folder !== null && cwd && path.isAbsolute(cwd) && path.resolve(cwd) === path.resolve(folder))) shell.folder = folder;
   const items: ToolItem[] = [shell];
   const from = folder === undefined ? cwd : folder !== null && path.isAbsolute(folder) ? folder : null;
-  for (const f of shellWriteTargets(cmd, from)) {
+  for (const f of shellWriteTargets(read, from)) {
     const p = f.startsWith("~/") ? path.join(process.env.HOME ?? "", f.slice(2)) : resolvePath(f, from);
     if (p && (folder === undefined || path.isAbsolute(p)) && !items.some((it) => it.target === p)) items.push({ kind: "file_edit", target: p, via: "shell" });
   }
-  if (items.length === 1 || !cwd || !cmd!.includes("<<")) return items;
+  if (items.length === 1 || !cwd || !read!.includes("<<")) return items;
   // A heredoc inside quotes can pass for a file written here when it is text for another machine: `colima ssh -- sh -c "cat > /opt/x <<E ..."`.
-  const { commands, complete } = shellCommands(cmd!, cwd, false);
+  const { commands, complete } = shellCommands(read!, cwd, false);
   const written = new Set(commands.flatMap(fileUses).filter((u) => u.op === "edit").map((u) => u.path));
   return complete ? items.filter((it) => !it.via || written.has(it.target!)) : items;
 }
@@ -349,10 +350,11 @@ export function normalizeTool(toolName: string | null | undefined, rawInput: unk
     return { items: (files.length ? files : [null]).map((f) => ({ kind: "file_edit" as const, target: resolvePath(f, cwd) })), escalation: null };
   }
 
-  if (/(^|_)(bash|shell|sh|exec|exec_command|local_shell|run_command|run_terminal_cmd|terminal|command|execute_command)$|^bash$|^shell/.test(lower)) {
+  // Claude Code's Monitor runs a command, or watches a socket and then has none.
+  if (/(^|_)(bash|shell|sh|exec|exec_command|local_shell|run_command|run_terminal_cmd|terminal|command|execute_command|powershell)$|^bash$|^shell/.test(lower) || (lower === "monitor" && commandText(input))) {
     const cmd = commandText(input);
     // The folder the tool runs the command in, when its arguments name one (F1-2).
-    return { items: shellItems(cmd, cwd, commandFolder(input, cwd)), escalation: null };
+    return { items: shellItems(cmd, cwd, commandFolder(input, cwd), cmd && readableCommand(name, cmd)), escalation: null };
   }
 
   if (/(^|_)(task|agent|subagent|spawn_agent|dispatch_agent|delegate)$/.test(lower)) {
@@ -363,7 +365,7 @@ export function normalizeTool(toolName: string | null | undefined, rawInput: unk
   const p = first(input, PATH_KEYS);
   const filePath = typeof p === "string" ? resolvePath(p, cwd) : null;
 
-  if (/(edit|write|replace|create_file|str_replace|insert|notebookedit|multiedit|patch|delete_file|rename)/.test(lower)) {
+  if (/(edit|write|replace|create_file|str_replace|insert|notebookedit|multiedit|patch|delete_file|rename)|^delete$/.test(lower)) {
     return one("file_edit", filePath);
   }
   if (/(^read$|read_file|view_file|^view$|open_file|^cat$|read_many|view_code)/.test(lower) || (lower === "read" && filePath)) {

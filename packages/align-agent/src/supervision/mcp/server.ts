@@ -3,8 +3,10 @@
 import crypto from "node:crypto";
 import type http from "node:http";
 import path from "node:path";
+import { ledgerFaultText, noteLedgerFault } from "../db/ledger-fault.ts";
 import type { Db } from "../db/open.ts";
 import { SteerError } from "../engine/mailbox.ts";
+import { layout } from "../paths.ts";
 import { VERSION } from "../version.ts";
 import { envelopeResult, openIdArguments } from "../untrusted.ts";
 import { pendingFooter, TOOL_MAP, type IngestNote, type ToolCtx } from "./tools.ts";
@@ -81,6 +83,9 @@ async function v3Catalog(role: Role, home: string | null): Promise<V3Catalog | n
   return import("../v3/tools.ts");
 }
 
+/** The v3 tools by name, for a coding app that listed them before `align off` and calls one after it. */
+const ALIGN_ON_TOOLS = ["align_review", "align_change", "align_undo", "align_wait", "align_receipt", "align_send", "align_inbox"];
+
 /** What the installed service says of align_project: agents read the projects there, and the person changes them. */
 const PROJECT_LIST_ONLY = {
   description: "Projects: list, with the workstreams no project claims yet. The person changes projects with `align supervise project`.",
@@ -137,7 +142,8 @@ export async function callTool(ctx: ToolCtx, name: string, args: unknown, role: 
     return { content: [{ type: "text", text: JSON.stringify(out) }], structuredContent: out };
   } catch (err) {
     const code = err instanceof SteerError ? err.code : "tool_error";
-    return { content: [{ type: "text", text: JSON.stringify({ error: code, message: (err as Error).message }) }], isError: true };
+    const fault = noteLedgerFault(ctx.db, err);
+    return { content: [{ type: "text", text: JSON.stringify({ error: code, message: fault && ctx.home ? ledgerFaultText(fault, layout(ctx.home).db) : (err as Error).message }) }], isError: true };
   }
 }
 
@@ -186,7 +192,8 @@ export async function handleRpc(db: Db, home: string | null, mcpSession: string 
       const live = served && !served.includes(name) ? await v3Catalog(role, home) : null;
       const changesProjects = name === "align_project" && req.params?.arguments?.action !== "list";
       if (served && !live?.V3_TOOL_MAP.has(name) && (!served.includes(name) || changesProjects)) {
-        const text = missionOff && (MISSION_TOOL_NAMES.includes(name) || name === "align_steer") ? MISSION_OFF_TEXT : "This tool action is unavailable in observation mode." + (changesProjects ? " The person at this computer can change projects with `align supervise project`." : "");
+        const text = role !== "worker" && ALIGN_ON_TOOLS.includes(name) ? "Align is off, so nothing was sent or changed. The person at this computer can turn it on with `align on`."
+          : missionOff && (MISSION_TOOL_NAMES.includes(name) || name === "align_steer") ? MISSION_OFF_TEXT : "This tool action is unavailable in observation mode." + (changesProjects ? " The person at this computer can change projects with `align supervise project`." : "");
         return { response: { jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text }], isError: true } } };
       }
       if (mcpSession) db.prepare("UPDATE mcp_clients SET last_seen_at = ? WHERE mcp_session_id = ?").run(now, mcpSession);

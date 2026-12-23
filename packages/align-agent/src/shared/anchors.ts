@@ -15,6 +15,8 @@ export interface GitInfo {
   name: string;
   branch: string | null;
   remotes: string[]; // "owner/name" forms parsed from remote URLs
+  /** For a linked worktree (`git worktree add`): the repository it belongs to. */
+  worktreeOf: string | null;
 }
 
 function readText(file: string): string | null {
@@ -23,6 +25,22 @@ function readText(file: string): string | null {
   } catch {
     return null;
   }
+}
+
+const real = (p: string): string => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+};
+
+/** The repository must know the worktree too: a folder does not become one by what its own .git file says. */
+function linkedTo(dotgit: string, gitDir: string, commonDir: string): string | null {
+  const back = commonDir === gitDir ? null : readText(path.join(gitDir, "gitdir"));
+  if (!back || real(path.resolve(gitDir, back.trim())) !== real(dotgit)) return null;
+  const repo = real(commonDir);
+  return path.basename(repo) === ".git" ? path.dirname(repo) : repo;
 }
 
 /** Walk up from cwd to the first directory holding .git (dir or worktree file). No git binary. */
@@ -54,7 +72,7 @@ export function gitInfo(cwd: string, maxDepth = 40): GitInfo | null {
         const slug = repoSlug(m[1].trim());
         if (slug) remotes.push(slug);
       }
-      return { toplevel: dir, name: path.basename(dir), branch: ref ? ref[1].trim() : null, remotes };
+      return { toplevel: dir, name: path.basename(dir), branch: ref ? ref[1].trim() : null, remotes, worktreeOf: linkedTo(dotgit, gitDir, commonDir) };
     }
     const up = path.dirname(dir);
     if (up === dir) break;

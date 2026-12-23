@@ -16,15 +16,17 @@
 // Output is deterministic for a fixed `now`: every list has a total order and every time is printed in UTC.
 import path from "node:path";
 import type { Db } from "../db/open.ts";
-import { stmt } from "../db/open.ts";
+import { readStmt, stmt } from "../db/open.ts";
 import { displayModel } from "../spend/tiers.ts";
 import { DAY, HOUR, iso, type ResolvedWindow } from "../time.ts";
 import { listActions, LIST_ACTIONS_MAX, RESULT_LOOKBACK_MS, resultAt, type ActionRow } from "./actions.ts";
 import { harnessLabel, humanVoice, maskRecipient, plainAgentText, repoRelative, type UpdateAudience } from "./human-voice.ts";
 import { PENDING_TTL_MS } from "./mc-thresholds.ts";
 import { getMission } from "./missions.ts";
-import { checkLabel, latestOutcome, narrativeFacts, STUCK_WINDOW_MS, verificationFor, type Where } from "./status.ts";
+import { ranNoTests } from "./check-words.ts";
+import { besideText, checkLabel, checkoutsText, checkTexts, latestOutcome, narrativeFacts, openCheckText, partialRecordFor, partialText, STUCK_WINDOW_MS, verificationFor, type LastCheck, type OpenCheck, type Where } from "./status.ts";
 import { clipText } from "./watches.ts";
+import { resolveRepo } from "../workstream.ts";
 
 /** First line of a PR receipt. Distinct from v3/share-card.ts's `align-receipt:v1` and the audit receipt's marker. */
 export const PR_RECEIPT_MARKER = "<!-- align-pr-receipt:v1 -->";
@@ -50,16 +52,26 @@ export interface MissionRef {
   readonly pr_number: number | null; readonly ticket_id: string | null; readonly status: string; readonly verify_cmd: string | null; readonly created_at: number;
 }
 export interface ActionLine { readonly channel: string; readonly operation: string; readonly target: string; readonly summary: string | null; readonly at: number; readonly url: string | null }
-export type VerificationWord = "verified" | "failing" | "stuck_loop" | "unverified" | "idle";
+export type VerificationWord = "check_passed" | "failing" | "stuck_loop" | "unverified" | "idle";
 /** What the mission's pull request watch last saw (engine/watches.ts github_pr rows); null when nothing is known. */
 export type PrCi = "passing" | "failing" | "pending" | "merged" | "closed" | null;
-export type UnresolvedKind = "failing_check" | "unverified_edits" | "stuck_loop" | "question" | "owner_question" | "pending_approval" | "collision" | "alert";
+export type UnresolvedKind = "failing_check" | "unverified_edits" | "stuck_loop" | "question" | "owner_question" | "pending_approval" | "collision" | "alert" | "unfinished_check";
 
 export interface UpdateFacts {
   readonly mission: MissionRef & { readonly repo_label: string | null; readonly verify_label: string | null };
   readonly window: { readonly from: number; readonly to: number };
-  readonly verification: { readonly state: VerificationWord; readonly check: string | null; readonly at: number | null; readonly tally: string | null };
-  /** Newest run of each check, newest first, at most 10. */
+  readonly verification: { readonly state: VerificationWord; readonly check: string | null; readonly at: number | null; readonly tally: string | null;
+    readonly no_result?: string; readonly no_result_why?: OpenCheck["why"];
+    /** The check command the person chose, when only it counts. */
+    readonly chosen?: string;
+    /** Checks that do not decide the state (a linter, one in another checkout), in words. */
+    readonly beside?: string;
+    /** With several checkouts: how many are in which state, and the branch of the one the state is about. */
+    readonly checkouts?: string;
+    readonly branch?: string;
+    /** All the work was in checkouts that landed or were removed since: the last check there in words, or empty. */
+    readonly over?: string };
+  /** Newest run of each check in each checkout, newest first, at most 10. */
   readonly checks: readonly { readonly label: string; readonly status: "passed" | "failed"; readonly at: number; readonly afterLastEdit: boolean }[];
   /** Observed commits, newest first, at most 20. */
   readonly commits: readonly { readonly sha7: string; readonly subject: string; readonly at: number }[];
@@ -88,6 +100,8 @@ export interface UpdateFacts {
   readonly stuck_file: string | null;
   /** The last line of the deciding check's own output (engine/status.ts latestOutcome), cleaned; the Jira evidence. */
   readonly check_evidence: string | null;
+  /** What this text lacks: calls the sessions lost, or that align-d is off and since when. One clause, no full stop. */
+  readonly not_recorded: string | null;
 }
 
 export interface RubricItem { readonly kind: string; readonly text: string; readonly at: string | null; readonly evidence: string | null }
@@ -95,6 +109,8 @@ export interface JiraRubricV1 {
   readonly schema: "align.update.jira.v1"; readonly generated_at: string;
   readonly mission: { id: string; title: string; branch: string | null; pr: number | null; ticket: string | null };
   readonly window: { from: string; to: string };
+  /** UpdateFacts.not_recorded; left out when nothing is missing. */
+  readonly not_recorded?: string;
   readonly source_verified: readonly RubricItem[]; readonly agent_reported: readonly RubricItem[]; readonly unresolved: readonly RubricItem[];
 }
 
@@ -108,7 +124,6 @@ export function missionWhere(mission_id: string): Where {
   return {
     sql: "workstream_id IN (SELECT DISTINCT workstream_id FROM sessions WHERE mission_id = ?) AND session_id IN (SELECT session_id FROM sessions WHERE mission_id = ?)",
     args: [mission_id, mission_id],
-    set: true,
   };
 }
 
@@ -321,36 +336,53 @@ function checkText(raw: string, roots: readonly string[], c: Clean, keepHost: bo
  * when it was held before the window. `home` and `platform` decide how paths are written. `audience` is who reads it:
  * for the PR receipt and the Jira review (and when it is not given) a check run over ssh is not named with its host.
  */
-export function gatherUpdateFacts(db: Db, m: MissionRef, o: { now: number; window: ResolvedWindow; home: string | null; platform: NodeJS.Platform; audience?: UpdateAudience }): UpdateFacts {
+export function gatherUpdateFacts(db: Db, m: MissionRef, o: { now: number; window: ResolvedWindow; home: string | null; platform: NodeJS.Platform; audience?: UpdateAudience; off?: string }): UpdateFacts {
   const c: Clean = { home: o.home, platform: o.platform };
   const keepHost = o.audience === "cofounder" || o.audience === "team";
   const win = o.window;
   const now = o.now;
   const w = missionWhere(m.id);
   const v = verificationFor(db, w, win, now);
+  const partial = tolerant(() => partialRecordFor(db, w, win), null);
   const roots = missionRoots(db, m, c.platform);
 
-  // Checks: the newest run of each, and which failed earlier in the window and pass now.
-  const runs = stmt(db,
-    `SELECT ts, status, exit_code, cmd_prefix, target FROM exec_events WHERE ${w.sql} AND is_verify = 1 AND status IN ('ok','error') AND ts >= ? AND ts < ?
+  // Checks: the newest run of each in each checkout, and which failed earlier in the window and pass now.
+  const runs = readStmt(db, "exec_events",
+    `SELECT ts, status, cmd_prefix, target, repo_root, git_branch, check_dirs, error_summary, verify_tail FROM exec_events WHERE ${w.sql} AND is_verify = 1 AND status IN ('ok','error') AND ts >= ? AND ts < ?
      ORDER BY ts DESC, event_id DESC LIMIT 500`,
-  ).all(...w.args, win.from, win.to) as { ts: number; status: "ok" | "error"; exit_code: number | null; cmd_prefix: string | null; target: string | null }[];
-  const newest = new Map<string, { status: "ok" | "error"; at: number }>();
-  const failedBefore = new Set<string>();
+  ).all(...w.args, win.from, win.to) as { ts: number; status: "ok" | "error"; cmd_prefix: string | null; target: string | null; repo_root: string | null; git_branch: string | null; check_dirs: string | null; error_summary: string | null; verify_tail: string | null }[];
+  const newest = new Map<string, { label: string; checkout: string; status: "ok" | "error"; at: number; failedBefore: boolean }>();
+  const branches = new Map<string, string | null>();
   const labels = new Map<string, string>();
+  const shown = (raw: string): string => field(checkText(raw, roots, c, keepHost), 60, c) || "a check";
   for (const r of runs) {
-    const rawLabel = checkLabel(r.target) ?? r.cmd_prefix ?? "";
-    let label = labels.get(rawLabel);
-    if (label === undefined) labels.set(rawLabel, (label = field(checkText(rawLabel, roots, c, keepHost), 60, c) || "a check"));
-    if (!newest.has(label)) newest.set(label, { status: r.status, at: Number(r.ts) });
-    else if (r.status === "error") failedBefore.add(label);
+    if (ranNoTests(r)) continue;
+    for (const [other, text] of checkTexts(r)) {
+      if (text.nothing || (text.outside && r.repo_root)) continue;
+      const checkout = other || r.repo_root || "";
+      if (!branches.has(checkout) || (!other && r.git_branch && !branches.get(checkout))) branches.set(checkout, other ? resolveRepo(other, now).git_branch : r.git_branch);
+      const rawLabel = text.label ?? "";
+      let label = labels.get(rawLabel);
+      if (label === undefined) labels.set(rawLabel, (label = shown(rawLabel)));
+      const known = newest.get(`${checkout}\n${label}`);
+      if (!known) newest.set(`${checkout}\n${label}`, { label, checkout, status: r.status, at: Number(r.ts), failedBefore: false });
+      else if (r.status === "error") known.failedBefore = true;
+    }
   }
+  const inBranch = (name: string | null): string => ` in ${(name && field(name, 60, c)) || "another checkout"}`;
+  for (const r of newest.values()) if (branches.size > 1) r.label += inBranch(branches.get(r.checkout) ?? null);
   const lastEdit = v.last_edit_at;
-  const checks = [...newest.entries()]
-    .sort((a, b) => b[1].at - a[1].at || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+  const checks = [...newest.values()]
+    .sort((a, b) => b.at - a.at || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0))
     .slice(0, CHECKS_MAX)
-    .map(([label, r]) => ({ label, status: r.status === "ok" ? "passed" as const : "failed" as const, at: r.at, afterLastEdit: lastEdit === null || r.at >= lastEdit }));
-  const decisive = v.last_check ? field(checkText(v.last_check.command ?? "", roots, c, keepHost), 60, c) || "a check" : null;
+    .map((r) => ({ label: r.label, status: r.status === "ok" ? "passed" as const : "failed" as const, at: r.at, afterLastEdit: lastEdit === null || r.at >= lastEdit }));
+  // A check that started after the last edit and has no result: said next to the one that has (LIM-2597).
+  const no_result = v.open_check ? shown(v.open_check.command ?? "") : null;
+  const decisive = v.last_check ? shown(v.last_check.command ?? "") : null;
+  const ran = (b: LastCheck): string => besideText({ beside: [{ ...b, command: shown(b.command ?? "") }] }, (at) => `at ${utc(at)}`);
+  const other = v.checkouts?.other_check;
+  const others = v.beside.filter((b) => !b.outside);
+  const beside = [...(other ? [`${ran(other)}${inBranch(other.in)}`] : []), ...others.map(ran)].join(", ");
 
   // The deciding check's own output, last line only (Jira evidence).
   const outcome = tolerant(() => latestOutcome(db, w, win, v.last_check), { tail: null, commit: null });
@@ -474,7 +506,7 @@ export function gatherUpdateFacts(db: Db, m: MissionRef, o: { now: number; windo
 
   // Resolved.
   const resolved: string[] = [];
-  for (const label of [...failedBefore].sort()) if (newest.get(label)?.status === "ok") resolved.push(`${label} passes again`);
+  for (const r of [...newest.values()].sort((a, b) => (a.label < b.label ? -1 : 1))) if (r.failedBefore && r.status === "ok") resolved.push(`${r.label} passes again`);
   for (const a of answered) resolved.push(`${harnessLabel(a.harness)}'s question ${a.kind === "owner_question" ? "to the goal's owner " : ""}was answered`);
   for (const r of decided) {
     const line = actionLine(r, c);
@@ -485,14 +517,19 @@ export function gatherUpdateFacts(db: Db, m: MissionRef, o: { now: number; windo
   const unresolved: { kind: UnresolvedKind; text: string }[] = [];
   if (v.state === "failing" && v.last_check) {
     const exit = Number.isInteger(v.last_check.exit_code) ? ` (exit ${v.last_check.exit_code})` : "";
-    unresolved.push({ kind: "failing_check", text: `${decisive} failed${exit} at ${utc(v.last_check.at)}` });
+    unresolved.push({ kind: "failing_check", text: `${decisive} failed${exit} at ${utc(v.last_check.at)}${v.checkouts ? inBranch(v.checkouts.branch) : ""}` });
   }
+  for (const b of others) if (b.status === "error") unresolved.push({ kind: "failing_check", text: ran(b) });
   if (v.state === "stuck_loop") {
     const reason = loop?.waste_reason ? field(loop.waste_reason, 120, c) : "";
-    unresolved.push({ kind: "stuck_loop", text: `An agent keeps repeating a failing step${stuck_file ? ` in ${stuck_file}` : ""}${reason ? `: ${reason}` : ""}` });
+    unresolved.push({ kind: "stuck_loop", text: `An agent keeps repeating the same step${stuck_file ? ` in ${stuck_file}` : ""}${reason ? `: ${reason}` : ""}` });
   }
   if (v.state === "unverified") {
-    unresolved.push({ kind: "unverified_edits", text: v.last_check ? `Code changed after the last ${decisive} run` : "Code changed and no test, build or lint run checked it" });
+    unresolved.push({ kind: "unverified_edits", text: `${v.last_check ? `Code changed after the last ${decisive} run` : "Code changed and no test, build or type check ran on it"}${beside ? ` (${beside})` : ""}` });
+  }
+  if (no_result) {
+    const o = v.open_check!;
+    unresolved.push({ kind: "unfinished_check", text: o.why === "no_result" ? `${no_result} started at ${utc(o.at)} and has no result Align can see` : openCheckText({ command: no_result, why: o.why }, `at ${utc(o.at)}`) });
   }
   for (const p of external.pending) unresolved.push({ kind: "pending_approval", text: `The held ${lineNoun(p)} to ${p.target}${p.summary ? ` (${p.summary})` : ""} is waiting for approval` });
   for (const q of open) {
@@ -586,7 +623,11 @@ export function gatherUpdateFacts(db: Db, m: MissionRef, o: { now: number; windo
       verify_label: m.verify_cmd ? field(checkText(checkLabel(m.verify_cmd) ?? "", roots, c, keepHost), 60, c) || null : null,
     },
     window: { from: win.from, to: win.to },
-    verification: { state: v.state, check: decisive, at: v.last_check?.at ?? null, tally },
+    verification: {
+      state: v.state, check: decisive, at: v.last_check?.at ?? null, tally, ...(no_result ? { no_result, no_result_why: v.open_check!.why } : {}),
+      ...(v.chosen ? { chosen: shown(checkLabel(v.chosen) ?? v.chosen) } : {}), ...(beside ? { beside } : {}),
+      ...(v.checkouts ? { checkouts: checkoutsText(v.checkouts), branch: inBranch(v.checkouts.branch).slice(4) } : {}), ...(v.over ? { over: v.last_check ? ran(v.last_check) : "" } : {}),
+    },
     checks,
     commits,
     commits_total,
@@ -603,6 +644,7 @@ export function gatherUpdateFacts(db: Db, m: MissionRef, o: { now: number; windo
     pr_ci,
     stuck_file,
     check_evidence,
+    not_recorded: [o.off, partial && partialText(partial)].filter(Boolean).join("; ") || null,
   };
 }
 
@@ -668,19 +710,28 @@ function countByChannel(counts: Readonly<Record<string, number>>): string {
 }
 
 function verificationSentence(f: UpdateFacts): string {
+  const { no_result: open, no_result_why: why } = f.verification;
+  const none = !open ? "" : why === "no_tests" ? `The latest ${open} run ran no tests.` : why === "failures_in_output" ? `The latest ${open} run exited 0, but its output reports failures.` : `Align has no result for the latest ${open} run.`;
+  const { beside, checkouts } = f.verification;
+  return [decidingCheckSentence(f), beside && `Other checks: ${beside}.`, checkouts && `Its checkouts: ${checkouts}.`, none].filter(Boolean).join(" ");
+}
+
+function decidingCheckSentence(f: UpdateFacts): string {
   const v = f.verification;
   const check = v.check ?? "the check";
+  const there = v.branch ? ` in ${v.branch}` : "";
   switch (v.state) {
-    case "verified":
-      return `${check} passed after the latest change.`;
+    case "check_passed":
+      return `${check} passed after the latest change${there}.`;
     case "failing":
-      return `${check} is failing (last run ${v.at !== null ? utc(v.at) : "unknown"}).`;
+      return `${check} is failing${there} (last run ${v.at !== null ? utc(v.at) : "unknown"}).`;
     case "stuck_loop":
-      return `An agent is stuck repeating a failing step${f.stuck_file ? ` in ${f.stuck_file}` : ""}.`;
+      return `An agent keeps repeating the same step${f.stuck_file ? ` in ${f.stuck_file}` : ""}.`;
     case "unverified":
-      return f.checks.length ? `The latest changes came after the last ${check} run and have not been checked yet.` : "No test, build or lint run has checked the latest changes yet.";
+      return v.chosen ? `${v.chosen}, this mission's check command, has not passed since the latest changes${there}.`
+        : v.check ? `The latest changes${there} came after the last ${check} run and have not been checked yet.` : `No test, build or type check has run on the latest changes${there} yet.`;
     default:
-      return f.files_total ? "None of the edits touched code, so there was nothing to test." : "";
+      return v.over !== undefined ? `The checkout it worked in landed or was removed since${v.over && `; the last check there: ${v.over}`}.` : f.files_total ? "None of the edits touched code, so there was nothing to test." : "";
   }
 }
 
@@ -735,7 +786,7 @@ export function nextSteps(f: UpdateFacts): string[] {
   if (v.state === "unverified") add(`Run ${f.mission.verify_label ?? v.check ?? "the tests"} on the latest changes`);
   const pr = f.mission.pr_number;
   if (pr !== null && f.pr_ci === "failing") add(`Fix CI on PR #${pr}`);
-  if (v.state === "verified" && pr === null) add(`Open a pull request for ${f.mission.git_branch ?? f.mission.title}`);
+  if (v.state === "check_passed" && pr === null) add(`Open a pull request for ${f.mission.git_branch ?? f.mission.title}`);
   if (pr !== null && f.pr_ci === "passing") add(`Get PR #${pr} reviewed and merged`);
   add(`Pick the next task for ${f.mission.title}`);
   return out;
@@ -757,7 +808,7 @@ function statusText(f: UpdateFacts, now: number, withSpend: boolean): string {
     f.resolved.length ? `Resolved: ${f.resolved.slice(0, 3).join("; ")}.` : "",
     withSpend ? computeSentence(f) : "",
   ].filter(Boolean);
-  const blocks = [sentences.join(" "), `Next: ${numbered(nextSteps(f))}`];
+  const blocks = [...(f.not_recorded ? [`${f.not_recorded}.`] : []), sentences.join(" "), `Next: ${numbered(nextSteps(f))}`];
   const decisions = openDecisions(f);
   if (decisions.length) blocks.push(`Open decisions: ${numbered(decisions)}`);
   return `${blocks.join("\n\n")}\n`;
@@ -818,6 +869,7 @@ export function renderPrReceipt(f: UpdateFacts, now: number, marker: string = PR
     `Window ${utc(f.window.from)} to ${utc(f.window.to)}${now !== f.window.to ? ` (as of ${utc(now)})` : ""}`,
   ].filter(Boolean);
   L.push(`${scope.join(". ")}.`, "");
+  if (f.not_recorded) L.push(`${prText(f.not_recorded)}.`, "");
   const v = verificationSentence(f);
   if (v) L.push(prText(v), "");
 
@@ -912,6 +964,7 @@ export function renderJira(f: UpdateFacts, now: number): { markdown: string; jso
     generated_at: iso(now)!,
     mission: { id: f.mission.id, title: f.mission.title, branch: f.mission.git_branch, pr: f.mission.pr_number, ticket: f.mission.ticket_id },
     window: { from: iso(f.window.from)!, to: iso(f.window.to)! },
+    ...(f.not_recorded ? { not_recorded: f.not_recorded } : {}),
     source_verified: sv,
     agent_reported: ar,
     unresolved: un,
@@ -927,6 +980,7 @@ export function renderJira(f: UpdateFacts, now: number): { markdown: string; jso
   ].filter(Boolean);
   const L: string[] = [
     `## Security and Ops Review: ${md(f.mission.title)}`, "", `${scope.join(". ")}.`, "",
+    ...(f.not_recorded ? [`${md(f.not_recorded)}.`, ""] : []),
     "### Source-Verified", ...sv.map(item), "",
     "### Agent-Reported (not checked by Align)", ...(ar.length ? ar.map(item) : ["- Nothing reported"]), "",
     "### Unresolved", ...(un.length ? un.map(item) : ["- Nothing open"]),

@@ -7,12 +7,13 @@ import "./mc-support/no-network.ts";
 import { assertNoShimRun, mcChildEnv } from "./mc-support/no-network.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { REMOTE_TEST_BUSY_TEXT, REMOTE_TEST_SPACING_MS, REMOTE_TEST_TOO_SOON_TEXT, startDaemon } from "../../src/supervision/daemon.ts";
 import { openDbReadOnly } from "../../src/supervision/db/open.ts";
 import { recordConfirmation, relaxWhat } from "../../src/supervision/engine/confirm.ts";
@@ -27,7 +28,9 @@ import { consumeToken, newTokenKey, remoteProof } from "../../src/supervision/re
 import type { RemoteDecisionEvent, RemoteSet, RemoteTransportFactory } from "../../src/supervision/remote/transport.ts";
 import { REMOTE_NOT_CONNECTED_TEXT, REMOTE_NOT_SET_UP_TEXT, REMOTE_TEST_POSTED_TEXT, type MissionControlHealth, type MissionControlPorts } from "../../src/supervision/workers/watchdog.ts";
 import { ingestEvent } from "../../src/supervision/engine/ingest.ts";
+import { enqueueNotification } from "../../src/supervision/engine/notify.ts";
 import { missionCommand } from "../../src/supervision/mission-cli.ts";
+import * as missionMode from "../../src/supervision/mission-mode.ts";
 import { MISSION_OFF_TEXT, setMissionMode } from "../../src/supervision/mission-mode.ts";
 import { addWatch } from "../../src/supervision/engine/watches.ts";
 import { fakeCloud, fakeGithub, fakePorts } from "./mc-support/fake-ports.ts";
@@ -468,7 +471,7 @@ const CLI = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)),
  * later change that queues one at start fails here by name.
  */
 async function superviseUp(t: { after(fn: () => unknown): void }, args: string[], extraEnv: Record<string, string> = {}, before: (sup: string) => Promise<unknown> = async () => {}):
-  Promise<{ health: any; code: number | null; err: string; notices: { channel: string; status: string; dedupe_key: string }[] }> {
+  Promise<{ health: any; code: number | null; out: string; err: string; flags: string[]; notices: { channel: string; status: string; dedupe_key: string }[] }> {
   const root = tempRoot(t);
   const home = path.join(root, "home");
   const sup = path.join(root, "sup");
@@ -500,7 +503,7 @@ async function superviseUp(t: { after(fn: () => unknown): void }, args: string[]
   assert.ok(ledger, "the service left its ledger");
   try {
     const notices = (ledger.prepare("SELECT channel, status, dedupe_key FROM notifications WHERE status <> 'suppressed' ORDER BY created_at, rowid").all() as { channel: string; status: string; dedupe_key: string }[]).map((n) => ({ ...n }));
-    return { health, code, err, notices };
+    return { health, code, out, err, notices, flags: JSON.parse(fs.readFileSync(path.join(sup, "up-flags.json"), "utf8")).flags };
   } finally {
     ledger.close();
   }
@@ -519,6 +522,10 @@ test("align supervise up starts no Mission Control worker until a person runs al
   for (const env of [{}, { ALIGN_MISSION_CONTROL: "1" }] as Record<string, string>[]) {
     const off = await superviseUp(t, [], env);
     assert.deepEqual([off.health.ok, off.health.mission_control, off.code, off.notices], [true, null, 0, []], off.err);
+    // It says how to open the page, and that no coding app of this new home runs the hooks (which apps are found is up
+    // to the PATH the test runs with).
+    assert.match(off.out, /See your agents with `align open` \(in your browser\) or `align top` \(in another terminal\)\.\n.* runs? Align's hooks yet, so .*`align install`/);
+    assert.deepEqual(off.flags, []);
   }
   // On: the worker that checks watches, drains notices and holds the Slack remote runs in the real service.
   const on = await superviseUp(t, [], {}, turnedOn);
@@ -531,10 +538,189 @@ test("align supervise up starts no Mission Control worker until a person runs al
   // The switch the managed service can carry in its arguments, and the one for a service started by hand.
   const flagged = await superviseUp(t, ["--no-mission-control"], {}, turnedOn);
   assert.deepEqual([flagged.health.ok, flagged.health.mission_control, flagged.code], [true, null, 0], flagged.err);
+  assert.deepEqual(flagged.flags, ["--no-mission-control"], "align open starts it again with the same options");
   const byEnv = await superviseUp(t, [], { ALIGN_MISSION_CONTROL: "0" }, turnedOn);
   assert.deepEqual([byEnv.health.ok, byEnv.health.mission_control, byEnv.code], [true, null, 0], byEnv.err);
   assert.deepEqual([flagged.notices, byEnv.notices], [[], []]);
   // No shim ran, and the notifier's fixed path was not started (the guard would have written it to the same marker).
+  assertNoShimRun();
+});
+
+test("Mission Control turned off by an agent's shell, or by a change to its file, sends one last notice; a person's own disable sends none; every view says it is off", posixOnly, async (t) => {
+  const root = tempRoot(t);
+  const home = path.join(root, "sup");
+  const banners: { title: string; body: string }[] = [];
+  const notify: MissionControlPorts["notify"] = { name: "osascript", available: () => true, show: async (title, body) => (banners.push({ title, body }), { ok: true, note: "synthetic" }) };
+  const d = await startDaemon({ home, ...PRIVATE, blockedProbe: false, missionControlMs: 20, missionControl: async () => fakePorts({ notify }) });
+  t.after(() => d.close());
+  const running = () => d.ctx.missionControl !== null;
+  const until = async (what: string, ok: () => boolean): Promise<void> => {
+    for (const end = Date.now() + 10_000; !ok(); ) {
+      assert.ok(Date.now() < end, what);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  };
+  // The page's state is kept for 250 ms.
+  const warnings = async (): Promise<string[]> => (await new Promise((r) => setTimeout(r, 300)), (await call(d.socketPath!, "GET", "/ui/state")).body.warnings as string[]).filter((w) => w.startsWith("Mission Control's notices are off"));
+  const disable = (env: NodeJS.ProcessEnv) => missionCommand(["disable"], { HOME: root, ALIGN_HOME: home, ...env }, { io: { out: () => {}, err: () => {} } });
+  assert.deepEqual(await warnings(), [], "never on: nothing to say");
+
+  const last = () => banners.filter((b) => b.title === "Mission Control was turned off");
+  // An agent's shell turns it off with a full queue: the last notice goes out first, on the desktop and the badge.
+  await enableMissionAsPerson(home);
+  await until("the worker starts", running);
+  const db = d.ctx.db;
+  await until("the notice about the new key goes out", () => !db.prepare("SELECT 1 FROM notifications WHERE status = 'queued'").get());
+  banners.length = 0;
+  for (let i = 0; i < 300; i++) enqueueNotification(db, { dedupe_key: `synthetic:${i}`, source_type: "attention", severity: "high", title: "Waiting", body: "x", channels: ["desktop"] }, Date.now());
+  assert.equal(await disable({ AI_AGENT: "claude-code" }), 0);
+  await until("the last notice goes out", () => last().length > 0);
+  await until("the worker stops", () => !running());
+  assert.equal(last().length, 1);
+  assert.match(last()[0].body, /^`align mission disable` ran in an agent's shell\. This is the last notice.*`align mission enable`/);
+  assert.deepEqual(db.prepare("SELECT channel, status FROM notifications WHERE dedupe_key = 'mission:off' ORDER BY channel").all().map((r) => ({ ...r })),
+    [{ channel: "desktop", status: "sent" }, { channel: "slack", status: "suppressed" }, { channel: "terminal", status: "sent" }]);
+  const [off] = await warnings();
+  assert.match(off, /^Mission Control's notices are off since .+, turned off from an agent's shell: Align sends none and checks no watches\. Locks and held sends still apply\./);
+
+  const cli = async (...args: string[]): Promise<string> => (await promisify(execFile)(process.execPath, [CLI, ...args], {
+    env: mcChildEnv({ PATH: process.env.PATH, HOME: root, ALIGN_HOME: path.join(root, ".align"), ALIGN_SUPERVISION_HOME: home, CODEX_HOME: path.join(root, ".codex"), ALIGN_ALLOW_UNSUPPORTED_NODE: "1" }),
+  })).stdout;
+  for (const args of [["supervise", "brief"], ["status"], ["top", "--once"]]) {
+    assert.match((await cli(...args)).replace(/ *[|│]\n[|│] */g, " "), /Mission Control's notices are off since .+, turned off from an agent's shell: Align sends none/, args.join(" "));
+  }
+
+  // The person turns it off with the command: no notice, and the views still say so.
+  await enableMissionAsPerson(home);
+  await until("the worker starts again", running);
+  assert.deepEqual(await warnings(), [], "on again");
+  banners.length = 0;
+  assert.equal(await disable({}), 0);
+  await until("the worker stops again", () => !running());
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(last(), []);
+  assert.match((await warnings())[0], /^Mission Control's notices are off since [^,]+, [^,]+: Align sends none/);
+
+  // The switch file is removed, or rewritten as off with an old time in it, behind the command's back.
+  const file = path.join(home, "mission-mode.json");
+  const old = Date.now() - 100 * 86_400_000;
+  for (const change of [() => fs.rmSync(file), () => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), enabled: false, proof_id: null, changed_at: old }))]) {
+    await enableMissionAsPerson(home);
+    await until("the worker starts once more", running);
+    banners.length = 0;
+    change();
+    await until("the last notice goes out again", () => last().length > 0);
+    assert.match(last()[0].body, /^Its switch was changed or removed without `align mission disable`\./);
+    const [said] = await warnings();
+    assert.match(said, /^Mission Control's notices are off since [^,]+, [^,]+: Align sends none/);
+    assert.ok(!said.includes(` ${new Date(old).toLocaleString([], { month: "short", day: "numeric" })},`), said);
+  }
+
+  // The switch still says on, and the ledger has its approval no more.
+  await enableMissionAsPerson(home);
+  await until("the worker starts a fourth time", running);
+  banners.length = 0;
+  db.exec("DELETE FROM human_confirmations");
+  await until("the last notice says why", () => last().length > 0);
+  assert.match(last()[0].body, /^Its approval does not verify any more\./);
+  assertNoShimRun();
+});
+
+test("Mission Control turned off by an agent's shell while align-d was down: the next start sends the last notice, once, and checks no watch; a person's own disable sends none", posixOnly, async (t) => {
+  const root = tempRoot(t);
+  const home = path.join(root, "sup");
+  const banners: { title: string; body: string }[] = [];
+  const notify: MissionControlPorts["notify"] = { name: "osascript", available: () => true, show: async (title, body) => (banners.push({ title, body }), { ok: true, note: "synthetic" }) };
+  const github = fakeGithub();
+  const last = () => banners.filter((b) => b.title === "Mission Control was turned off");
+  /** One run of the service, long enough for passes of a worker that would not have stopped. */
+  const run = async (prepare: (db: Awaited<ReturnType<typeof startDaemon>>["ctx"]["db"]) => void = () => {}, ports = true): Promise<void> => {
+    const d = await startDaemon({ home, ...PRIVATE, blockedProbe: false, missionControlMs: 20, missionControl: ports && (async () => fakePorts({ notify, github })) });
+    try {
+      prepare(d.ctx.db);
+      await new Promise((r) => setTimeout(r, 1_300));
+      if (!d.ctx.missionOn()) assert.equal(d.ctx.missionControl, null, "no worker runs while it is off");
+    } finally {
+      await d.close();
+    }
+  };
+  const disable = (env: NodeJS.ProcessEnv) => missionCommand(["disable"], { HOME: root, ALIGN_HOME: home, ...env }, { io: { out: () => {}, err: () => {} } });
+  await enableMissionAsPerson(home);
+  await run((db) => {
+    addWatch(db, { kind: "github_pr", target: { repo: "example/synthetic", pr: 12 }, label: "PR 12 (synthetic)", ttl_ms: 3_600_000, created_by: "human_cli" } as never, Date.now());
+  });
+  assert.deepEqual(last(), []);
+
+  assert.equal(await disable({ CLAUDECODE: "1" }), 0);
+  // Started without its worker: nothing can go out, so it stays to be said.
+  await run(undefined, false);
+  assert.deepEqual(last(), []);
+  const asked = github.calls.length;
+  assert.ok(asked > 0, "while it was on, the watch was checked");
+  await run();
+  assert.equal(last().length, 1);
+  assert.match(last()[0].body, /^`align mission disable` ran in an agent's shell\. This is the last notice/);
+  assert.equal(github.calls.length, asked, "no watch was checked");
+  await run();
+  assert.equal(last().length, 1, "said once");
+
+  await enableMissionAsPerson(home);
+  assert.equal(await disable({}), 0);
+  await run();
+  assert.equal(last().length, 1, "the person turned it off with the command");
+  // One of weeks ago is no news: the page, align top, the brief and align status say it.
+  setMissionMode(home, false, Date.now() - 8 * 86_400_000, undefined, null, false, true);
+  await run();
+  assert.equal(last().length, 1);
+  assertNoShimRun();
+});
+
+test("a service started without Mission Control while the switch is on: every view says that no notices go out, why, and the way back", posixOnly, async (t) => {
+  const root = tempRoot(t);
+  const home = path.join(root, "sup");
+  const cli = async (...args: string[]): Promise<string> => (await promisify(execFile)(process.execPath, [CLI, ...args], {
+    env: mcChildEnv({ PATH: process.env.PATH, HOME: root, ALIGN_HOME: path.join(root, ".align"), ALIGN_SUPERVISION_HOME: home, CODEX_HOME: path.join(root, ".codex"), ALIGN_ALLOW_UNSUPPORTED_NODE: "1" }),
+  })).stdout.replace(/ *[|│]\n[|│] */g, " ");
+  const views = [["supervise", "brief"], ["status"], ["top", "--once"], ["mission", "status"]];
+  const said = "Mission Control's notices are off, because Align's background service was started without them (--no-mission-control or ALIGN_MISSION_CONTROL=0): Align sends none and checks no watches.";
+  const seen = async (missionControl: false | MissionControlPorts) => {
+    const d = await startDaemon({ home, ...PRIVATE, blockedProbe: false, missionControl });
+    try {
+      const page = ((await call(d.socketPath!, "GET", "/ui/state")).body.warnings as string[]).filter((w) => w.includes("notices are off"));
+      const printed = [];
+      for (const args of views) printed.push((await cli(...args)).includes(said));
+      return { health: (await call(d.socketPath!, "GET", "/health")).body.mission_off, page, printed };
+    } finally {
+      await d.close();
+    }
+  };
+  assert.deepEqual(await seen(false), { health: null, page: [], printed: [false, false, false, false] }, "never on: nothing to say");
+  await enableMissionAsPerson(home);
+  const text = missionMode.missionKeptOffText(false);
+  assert.match(text, /To turn them on, run `align supervise stop`, then `align supervise up`\.$/);
+  assert.deepEqual(await seen(false), { health: text, page: [text], printed: [true, true, true, true] });
+  assert.deepEqual(await seen(fakePorts()), { health: null, page: [], printed: [false, false, false, false] });
+  // The installed service has the option in its arguments: stopping it changes nothing.
+  assert.match(missionMode.missionKeptOffText(true), /To turn them on, run `align supervise uninstall` \(it keeps your rules and history\), then `align supervise install --start`\.$/);
+  assertNoShimRun();
+});
+
+test("Mission Control turned on with a software key: align-d on a Mac keeps it off and every view says so; on Linux it is on", posixOnly, async (t) => {
+  const root = tempRoot(t);
+  const home = path.join(root, "sup");
+  await enableMissionAsPerson(home, Date.now, { softwareKey: true });
+  const seen = async (platform: NodeJS.Platform) => {
+    const d = await startDaemon({ home, ...PRIVATE, blockedProbe: false, env: mcChildEnv({ PATH: process.env.PATH, HOME: root }), missionControl: fakePorts(), missionControlMs: 20, platform: { platform } });
+    try {
+      const state = await call(d.socketPath!, "GET", "/ui/state");
+      const health = await call(d.socketPath!, "GET", "/health");
+      return { on: d.ctx.missionOn(), worker: health.body.mission_control !== null, off: (state.body.warnings as string[]).some((w) => w.startsWith("Mission Control's notices are off, because its approval does not verify: Align sends none")) };
+    } finally {
+      await d.close();
+    }
+  };
+  assert.deepEqual(await seen("darwin"), { on: false, worker: false, off: true });
+  assert.deepEqual(await seen("linux"), { on: true, worker: true, off: false });
   assertNoShimRun();
 });
 

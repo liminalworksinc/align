@@ -189,6 +189,11 @@ describe("C7-3: `::align share --dir` on a device with several workspaces and no
     const want = `Align: this machine reaches more than one workspace and none is the default, so \`::align share --dir\` can't tell which. Run \`align share --dir ${cwd} --workspace <name> --goal <goal|none>\` in a terminal.`;
     assert.equal(prompt(t, sid, "::align share --dir", cwd).reason, want);
     assert.equal(prompt(t, sid, "::align share --dir confirm", cwd).reason, want);
+    // A folder's name can come from someone else's repository: in a command to paste it is one quoted word.
+    const odd = path.join(t.root, "notes $(touch pasted)"), other = newSid();
+    fs.mkdirSync(odd);
+    start(t, other, "startup", odd);
+    assert.ok(prompt(t, other, "::align share --dir", odd).reason?.includes(`--dir '${odd}' --workspace`));
     assert.equal((await runCli(t, ["rules"])).stdout.trim(), "No folder rules. Every session is private until you share it.");
   });
 });
@@ -397,7 +402,7 @@ describe("cycle 7, section 5: works, but would confuse a developer", () => {
     await sync(t);
     fake.holdGoal("ws_acme", "g_ship", [A.key], "Security review");
     await sync(t);
-    assert.equal(deny(t, A), 'Align: Dana Lee paused all agents on goal "Ship the v2 onboarding flow": "Security review". Work resumes when they release it. Your work so far is saved. Tell the user and wait for instructions.');
+    assert.equal(deny(t, A), 'Align: Dana Lee paused all agents on goal "Ship the v2 onboarding flow": "Security review". Work resumes when they release it. Your changes so far stay in place. Tell the user and wait for instructions.');
     assert.equal((await runCli(t, ["logout"])).code, 0);
     assert.match(deny(t, A) ?? "", /^Align: Dana Lee paused .* tools stay blocked until the user runs `align stop-sharing [^`]+` in a terminal, or until it is shared again once this machine is signed in \(.*\), after which the stop or hold, if still in place, can be lifted from the web\. Tell the user and wait for instructions\.$/);
   });

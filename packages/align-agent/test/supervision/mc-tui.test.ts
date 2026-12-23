@@ -22,7 +22,7 @@ import type { UiClient } from "../../src/supervision/ui/client.ts";
 import { GUARDRAILS_OFF_WARNING, pausedByLabel, type UiStateV1 } from "../../src/supervision/ui/state.ts";
 import { commandText } from "../../src/supervision/ui/confirm.ts";
 import {
-  ACTIONS_OFF_TEXT, argvCommandText, charsetFor, cleanText, colorFor, detailsText, displayWidth, fit, NO_UI_TEXT, OFFLINE_BANNER, parseKeys, parseTopArgs,
+  ACTIONS_OFF_TEXT, argvCommandText, charsetFor, cleanText, colorFor, detailsText, displayWidth, fit, NO_GATE_TEXT, NO_UI_TEXT, OFFLINE_BANNER, parseKeys, parseTopArgs,
   renderFrame, renderSnapshot, runTop, selectableItems, SERVICE_DOWN_TEXT, TOP_HELP_LINES, TOUCH_ID_WAIT_TEXT, type FrameOptions, type TopDeps,
 } from "../../src/supervision/ui/tui.ts";
 import { tmpDir } from "./helpers.ts";
@@ -44,13 +44,14 @@ function sampleState(): UiStateV1 {
     offline: false,
     host: { platform: "darwin", confirm: "terminal", version: "0.3.0", service: { guardrails: true, steering: false, wake: false } },
     warnings: [],
-    badge: { needs_call: 2, high: 1 },
+    badge: { needs_call: 2, high: 0 },
     fleet: { on_a_call: false, since: null, paused_by_call: 0 },
     needs_call: [
       {
         kind: "send_approval", id: "ea_0123456789ab", mission_id: "ms_00000000000000a1", mission_title: "relay-refactor",
-        title: "Send an email to person@example.test", detail: "Weekly status (synthetic)", boundary: "No outbound mail on weekends",
-        at: NOW - 10 * 60_000, expires_at: NOW + 3 * H,
+        title: "Approval needed: Email send", detail: "To: person@example.test. Subject: Weekly status (synthetic)", boundary: "a boundary: no outbound mail on weekends",
+        at: NOW - 10 * 60_000, expires_at: NOW + 24 * H,
+        send: { to: "person@example.test", subject: "Weekly status (synthetic)", text: "All relays are up.\n  Nothing is late.", note: null },
         actions: [
           { id: "approve", label: "Approve", relaxing: true, command: "align approve-action ea_0123456789ab" },
           { id: "deny", label: "Deny", relaxing: false, command: "align deny-action ea_0123456789ab" },
@@ -62,37 +63,38 @@ function sampleState(): UiStateV1 {
         at: NOW - 5 * 60_000, expires_at: null, actions: [{ id: "handoff", label: "Mission notes", relaxing: false, command: null }],
       },
     ],
+    more_needs_call: 0,
     missions: [
       {
-        id: "ms_00000000000000a1", title: "relay-refactor", repo: "~/synthetic/relay", branch: "feat/relay", status: "active",
+        id: "ms_00000000000000a1", title: "relay-refactor", task: null, goals: [], repo: "~/synthetic/relay", branch: "feat/relay", status: "active", now: { word: "working", at: NOW - 60_000 },
         harnesses: [{ harness: "claude-code", label: "Claude Code", model: "model-a", live: true }],
-        verification: { state: "verified", check: "npm test", at: NOW - 20 * 60_000, tally: "3 of 3 passed" },
+        verification: { state: "check_passed", check: "npm test", at: NOW - 20 * 60_000, passed: true, tally: "3 of 3 passed" },
         pr: { number: 101, ci: "passing" }, spend_today_usd: 4.2, unpriced_today: false,
-        mode: null, pass_until: null, live_sessions: 1, paused_sessions: 0, paused: [], attention: [],
+        mode: { mode: "gated", human: true, expires_at: null }, pass_until: null, live_sessions: 1, paused_sessions: 0, paused: [], log_only: null, attention: [],
         actions: [
           { id: "handoff", label: "Handoff notes", relaxing: false, command: null },
+          { id: "pause", label: "Pause mission", relaxing: false, command: null },
           { id: "pass", label: "Mission Pass 24h", relaxing: true, command: "align mission pass ms_00000000000000a1 24h" },
-          { id: "pause", label: "Pause", relaxing: false, command: null },
         ],
       },
       {
-        id: "ms_00000000000000b2", title: "billing-cleanup", repo: "~/synthetic/billing", branch: "fix/billing", status: "waiting_human",
+        id: "ms_00000000000000b2", title: "billing-cleanup", task: null, goals: [], repo: "~/synthetic/billing", branch: "fix/billing", status: "waiting_human", now: { word: "waiting", at: NOW - 5 * 60_000 },
         harnesses: [{ harness: "codex", label: "Codex", model: null, live: false }],
-        verification: { state: "failing", check: "npm test", at: NOW - 40 * 60_000, tally: "1 of 3 passed" },
+        verification: { state: "failing", check: "npm test", at: NOW - 40 * 60_000, passed: false, tally: "1 of 3 passed" },
         pr: null, spend_today_usd: 1.05, unpriced_today: true,
         mode: { mode: "draft_only", human: true, expires_at: NOW + 2 * H }, pass_until: null, live_sessions: 0, paused_sessions: 2,
         paused: [
-          { session: "ses_synthetic_2", harness: "Codex", paused_by_label: pausedByLabel("on_a_call", null), at: NOW - 30 * 60_000 },
-          { session: "ses_synthetic_3", harness: "Codex", paused_by_label: pausedByLabel(null, "human_cli"), at: NOW - 35 * 60_000 },
+          { session: "ses_synthetic_2", harness: "Codex", paused_by_label: pausedByLabel("on_a_call", null), at: NOW - 30 * 60_000, resume: "align fleet call off" },
+          { session: "ses_synthetic_3", harness: "Codex", paused_by_label: pausedByLabel(null, "human_cli"), at: NOW - 35 * 60_000, resume: null },
         ],
-        attention: ["The last check failed"],
-        actions: [{ id: "handoff", label: "Handoff notes", relaxing: false, command: null }],
+        log_only: null, attention: ["The last check failed"],
+        actions: [{ id: "handoff", label: "Handoff notes", relaxing: false, command: null }, { id: "resume", label: "Resume mission", relaxing: false, command: null }],
       },
       {
-        id: "ms_00000000000000c3", title: "docs-refresh", repo: "~/synthetic/docs", branch: null, status: "active",
+        id: "ms_00000000000000c3", title: "docs-refresh", task: null, goals: [], repo: "~/synthetic/docs", branch: null, status: "active", now: { word: "stopped", at: NOW - 3 * H },
         harnesses: [], verification: { state: "idle", check: null, at: null, tally: null },
         pr: null, spend_today_usd: null, unpriced_today: false, mode: null, pass_until: NOW + 20 * H, live_sessions: 0, paused_sessions: 0,
-        paused: [], attention: [], actions: [],
+        paused: [], log_only: null, attention: [], actions: [{ id: "revoke_pass", label: "End the Mission Pass", relaxing: false, command: null }],
       },
     ],
     more_missions: 0,
@@ -100,6 +102,8 @@ function sampleState(): UiStateV1 {
       { id: "ea_aaaaaaaaaaaa", at: NOW - 60 * 60_000, channel: "email", label: "Email", status: "sent", target: "person@example.test", url: "https://mail.example.test/sent/1", mission_title: "relay-refactor" },
       { id: "ea_bbbbbbbbbbbb", at: NOW - 90 * 60_000, channel: "github", label: "PR comment", status: "failed", target: "example/synthetic#7", url: null, mission_title: null },
     ],
+    first_steps: [],
+    plan_url: null,
     resources: { spend_today_usd: 5.25, savings_hint_usd: 1.5, disk_free_bytes: 42_000_000_000, disk_free_pct: 21, disk_low: false, reclaimable_bytes: 3_200_000_000, idle_vms: 1, measured_at: NOW - 60_000 },
   };
 }
@@ -110,15 +114,15 @@ const GOLDEN: Record<string, string[]> = {
     "| ALIGN MISSION CONTROL                   [On a Call: OFF] |",
     "+----------------------------------------------------------+",
     "| NEEDS YOUR CALL (2)                                      |",
-    "| > !! Send an email to person@example.test  (relay-ref... |",
-    "|      Weekly status (synthetic) | held by: No outbound... |",
+    "| > !! Approval needed: Email send  (relay-refactor)       |",
+    "|      To: person@example.test. Subject: Weekly status ... |",
     "|      a approve  d deny  Enter details                    |",
-    "|   .. Question from Codex  (billing-cleanup)              |",
+    "|   !! Question from Codex  (billing-cleanup)              |",
     "|      Should the synthetic fixture keep the old column?   |",
     "+----------------------------------------------------------+",
-    "| ACTIVE MISSIONS (3)  showing 1-1 of 3                    |",
+    "| MISSIONS (3)  showing 1-1 of 3                           |",
     "|   OK relay-refactor (feat/relay)  Claude Code model-a    |",
-    "|      OK npm test passed 14:10 | PR #101 CI passing | ... |",
+    "|      working | OK npm test passed 14:10 | PR #101 CI ... |",
     "+----------------------------------------------------------+",
     "| EXTERNAL RECEIPTS (TODAY)  showing 1-1 of 2              |",
     "|   OK 13:30  Email -> person@example.test (relay-refac... |",
@@ -132,15 +136,15 @@ const GOLDEN: Record<string, string[]> = {
     "│ ALIGN MISSION CONTROL                   [On a Call: OFF] │",
     "├──────────────────────────────────────────────────────────┤",
     "│ NEEDS YOUR CALL (2)                                      │",
-    "│ > !! Send an email to person@example.test  (relay-ref... │",
-    "│      Weekly status (synthetic) | held by: No outbound... │",
+    "│ > !! Approval needed: Email send  (relay-refactor)       │",
+    "│      To: person@example.test. Subject: Weekly status ... │",
     "│      a approve  d deny  Enter details                    │",
-    "│   .. Question from Codex  (billing-cleanup)              │",
+    "│   !! Question from Codex  (billing-cleanup)              │",
     "│      Should the synthetic fixture keep the old column?   │",
     "├──────────────────────────────────────────────────────────┤",
-    "│ ACTIVE MISSIONS (3)  showing 1-1 of 3                    │",
+    "│ MISSIONS (3)  showing 1-1 of 3                           │",
     "│   OK relay-refactor (feat/relay)  Claude Code model-a    │",
-    "│      OK npm test passed 14:10 | PR #101 CI passing | ... │",
+    "│      working | OK npm test passed 14:10 | PR #101 CI ... │",
     "├──────────────────────────────────────────────────────────┤",
     "│ EXTERNAL RECEIPTS (TODAY)  showing 1-1 of 2              │",
     "│   OK 13:30  Email -> person@example.test (relay-refac... │",
@@ -154,17 +158,17 @@ const GOLDEN: Record<string, string[]> = {
     "| ALIGN MISSION CONTROL                                       [On a Call: OFF] |",
     "+------------------------------------------------------------------------------+",
     "| NEEDS YOUR CALL (2)                                                          |",
-    "| > !! Send an email to person@example.test  (relay-refactor)                  |",
-    "|      Weekly status (synthetic) | held by: No outbound mail on weekends | ... |",
+    "| > !! Approval needed: Email send  (relay-refactor)                           |",
+    "|      To: person@example.test. Subject: Weekly status (synthetic) | held b... |",
     "|      a approve  d deny  Enter details                                        |",
-    "|   .. Question from Codex  (billing-cleanup)                                  |",
+    "|   !! Question from Codex  (billing-cleanup)                                  |",
     "|      Should the synthetic fixture keep the old column?                       |",
     "+------------------------------------------------------------------------------+",
-    "| ACTIVE MISSIONS (3)  showing 1-2 of 3                                        |",
+    "| MISSIONS (3)  showing 1-2 of 3                                               |",
     "|   OK relay-refactor (feat/relay)  Claude Code model-a                        |",
-    "|      OK npm test passed 14:10 | PR #101 CI passing | $4.20 today             |",
+    "|      working | OK npm test passed 14:10 | PR #101 CI passing | $4.20 toda... |",
     "|   !! billing-cleanup (fix/billing)  Codex                                    |",
-    "|      !! npm test failed | $1.05 today + unpriced | mode: draft-only until... |",
+    "|      waiting for you since 14:25 | !! npm test failed 13:50 | $1.05 today... |",
     "+------------------------------------------------------------------------------+",
     "| EXTERNAL RECEIPTS (TODAY)                                                    |",
     "|   OK 13:30  Email -> person@example.test (relay-refactor)                    |",
@@ -180,17 +184,17 @@ const GOLDEN: Record<string, string[]> = {
     "│ ALIGN MISSION CONTROL                                       [On a Call: OFF] │",
     "├──────────────────────────────────────────────────────────────────────────────┤",
     "│ NEEDS YOUR CALL (2)                                                          │",
-    "│ > !! Send an email to person@example.test  (relay-refactor)                  │",
-    "│      Weekly status (synthetic) | held by: No outbound mail on weekends | ... │",
+    "│ > !! Approval needed: Email send  (relay-refactor)                           │",
+    "│      To: person@example.test. Subject: Weekly status (synthetic) | held b... │",
     "│      a approve  d deny  Enter details                                        │",
-    "│   .. Question from Codex  (billing-cleanup)                                  │",
+    "│   !! Question from Codex  (billing-cleanup)                                  │",
     "│      Should the synthetic fixture keep the old column?                       │",
     "├──────────────────────────────────────────────────────────────────────────────┤",
-    "│ ACTIVE MISSIONS (3)  showing 1-2 of 3                                        │",
+    "│ MISSIONS (3)  showing 1-2 of 3                                               │",
     "│   OK relay-refactor (feat/relay)  Claude Code model-a                        │",
-    "│      OK npm test passed 14:10 | PR #101 CI passing | $4.20 today             │",
+    "│      working | OK npm test passed 14:10 | PR #101 CI passing | $4.20 toda... │",
     "│   !! billing-cleanup (fix/billing)  Codex                                    │",
-    "│      !! npm test failed | $1.05 today + unpriced | mode: draft-only until... │",
+    "│      waiting for you since 14:25 | !! npm test failed 13:50 | $1.05 today... │",
     "├──────────────────────────────────────────────────────────────────────────────┤",
     "│ EXTERNAL RECEIPTS (TODAY)                                                    │",
     "│   OK 13:30  Email -> person@example.test (relay-refactor)                    │",
@@ -206,19 +210,19 @@ const GOLDEN: Record<string, string[]> = {
     "| ALIGN MISSION CONTROL                                                                               [On a Call: OFF] |",
     "+----------------------------------------------------------------------------------------------------------------------+",
     "| NEEDS YOUR CALL (2)                                                                                                  |",
-    "| > !! Send an email to person@example.test  (relay-refactor)                                                          |",
-    "|      Weekly status (synthetic) | held by: No outbound mail on weekends | waits 3h more                               |",
+    "| > !! Approval needed: Email send  (relay-refactor)                                                                   |",
+    "|      To: person@example.test. Subject: Weekly status (synthetic) | held by a boundary: no outbound mail on weeken... |",
     "|      a approve  d deny  Enter details                                                                                |",
-    "|   .. Question from Codex  (billing-cleanup)                                                                          |",
+    "|   !! Question from Codex  (billing-cleanup)                                                                          |",
     "|      Should the synthetic fixture keep the old column?                                                               |",
     "+----------------------------------------------------------------------------------------------------------------------+",
-    "| ACTIVE MISSIONS (3)                                                                                                  |",
+    "| MISSIONS (3)                                                                                                         |",
     "|   OK relay-refactor (feat/relay)  Claude Code model-a                                                                |",
-    "|      OK npm test passed 14:10 | PR #101 CI passing | $4.20 today                                                     |",
+    "|      working | OK npm test passed 14:10 | PR #101 CI passing | $4.20 today | lock: gated                             |",
     "|   !! billing-cleanup (fix/billing)  Codex                                                                            |",
-    "|      !! npm test failed | $1.05 today + unpriced | mode: draft-only until 16:30 | 2 paused (for your call, +1 more)  |",
+    "|      waiting for you since 14:25 | !! npm test failed 13:50 | $1.05 today + unpriced | lock: draft-only until 16:... |",
     "|   .. docs-refresh                                                                                                    |",
-    "|      no check today | pass until 10:30                                                                               |",
+    "|      stopped 3h ago | no check in 24h | pass until Jan 16 10:30                                                      |",
     "+----------------------------------------------------------------------------------------------------------------------+",
     "| EXTERNAL RECEIPTS (TODAY)                                                                                            |",
     "|   OK 13:30  Email -> person@example.test (relay-refactor)                                                            |",
@@ -231,26 +235,26 @@ const GOLDEN: Record<string, string[]> = {
     "+----------------------------------------------------------------------------------------------------------------------+",
     "| RESOURCES: Today $5.25 (save about $1.50) | disk 42 GB free | 3.2 GB reclaimable (align clean --preview) | 1 idle VM |",
     "+----------------------------------------------------------------------------------------------------------------------+",
-    "q quit  j/k move  Enter details  h handoff  c call  p pause  P pass  a approve  d deny  o open  r refresh  ? help",
+    "q quit  j/k move  Enter details  h handoff  c call  p pause  a approve  d deny  x dismiss  o open  r refresh  ? help",
   ],
   "unicode 120x30": [
     "┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐",
     "│ ALIGN MISSION CONTROL                                                                               [On a Call: OFF] │",
     "├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤",
     "│ NEEDS YOUR CALL (2)                                                                                                  │",
-    "│ > !! Send an email to person@example.test  (relay-refactor)                                                          │",
-    "│      Weekly status (synthetic) | held by: No outbound mail on weekends | waits 3h more                               │",
+    "│ > !! Approval needed: Email send  (relay-refactor)                                                                   │",
+    "│      To: person@example.test. Subject: Weekly status (synthetic) | held by a boundary: no outbound mail on weeken... │",
     "│      a approve  d deny  Enter details                                                                                │",
-    "│   .. Question from Codex  (billing-cleanup)                                                                          │",
+    "│   !! Question from Codex  (billing-cleanup)                                                                          │",
     "│      Should the synthetic fixture keep the old column?                                                               │",
     "├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤",
-    "│ ACTIVE MISSIONS (3)                                                                                                  │",
+    "│ MISSIONS (3)                                                                                                         │",
     "│   OK relay-refactor (feat/relay)  Claude Code model-a                                                                │",
-    "│      OK npm test passed 14:10 | PR #101 CI passing | $4.20 today                                                     │",
+    "│      working | OK npm test passed 14:10 | PR #101 CI passing | $4.20 today | lock: gated                             │",
     "│   !! billing-cleanup (fix/billing)  Codex                                                                            │",
-    "│      !! npm test failed | $1.05 today + unpriced | mode: draft-only until 16:30 | 2 paused (for your call, +1 more)  │",
+    "│      waiting for you since 14:25 | !! npm test failed 13:50 | $1.05 today + unpriced | lock: draft-only until 16:... │",
     "│   .. docs-refresh                                                                                                    │",
-    "│      no check today | pass until 10:30                                                                               │",
+    "│      stopped 3h ago | no check in 24h | pass until Jan 16 10:30                                                      │",
     "├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤",
     "│ EXTERNAL RECEIPTS (TODAY)                                                                                            │",
     "│   OK 13:30  Email -> person@example.test (relay-refactor)                                                            │",
@@ -263,7 +267,7 @@ const GOLDEN: Record<string, string[]> = {
     "├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤",
     "│ RESOURCES: Today $5.25 (save about $1.50) | disk 42 GB free | 3.2 GB reclaimable (align clean --preview) | 1 idle VM │",
     "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
-    "q quit  j/k move  Enter details  h handoff  c call  p pause  P pass  a approve  d deny  o open  r refresh  ? help",
+    "q quit  j/k move  Enter details  h handoff  c call  p pause  a approve  d deny  x dismiss  o open  r refresh  ? help",
   ],
 };
 
@@ -372,24 +376,181 @@ test("a window under 60x15 shows one line saying so", () => {
   assert.equal(renderFrame(sampleState(), frameOpts({ cols: 60, rows: 15 })).length, 15);
 });
 
-test("each paused session's paused_by_label is shown: on the mission line and in its details", () => {
+test("each paused session says who paused it, when, and the command for a pause Resume leaves alone", () => {
   const frame = renderFrame(sampleState(), frameOpts({ cols: 200, rows: 40 })).join("\n");
   assert.match(frame, /2 paused \(for your call, \+1 more\)/);
   const details = detailsText(selectableItems(sampleState())[3], NOW, true);
-  assert.match(details, /Codex ses_synthetic_2: paused for your call \(last active 14:00\)/);
-  assert.match(details, /Codex ses_synthetic_3: paused by you \(last active 13:55\)/);
+  assert.match(details, /Codex ses_synthetic_2: paused for your call at 14:00\n    To let it go on, run in your terminal: align fleet call off\n/);
+  assert.match(details, /Codex ses_synthetic_3: paused by you at 13:55\n(?! {4})/);
+});
+
+const callRow = (kind: "question" | "alert", n: number, over: Partial<UiStateV1["needs_call"][number]> = {}): UiStateV1["needs_call"][number] => ({
+  kind, id: kind === "alert" ? `nt_${String(n).padStart(16, "0")}` : `esc_synthetic_${n}`, mission_id: null, mission_title: null, title: `${kind} ${n}`, detail: `detail ${n}`, boundary: null,
+  at: NOW - n * 60_000, expires_at: null, actions: kind === "alert" ? [{ id: "dismiss", label: "Dismiss", relaxing: false, command: null }] : [], ...over,
+});
+
+test("the heading counts what waits and the alerts apart, as the badge does, and says how many rows are left out", () => {
+  const s = sampleState();
+  s.needs_call = [...[1, 2, 3].map((n) => callRow("question", n)), ...Array.from({ length: 12 }, (_, i) => callRow("alert", i + 1))];
+  s.badge = { needs_call: 3, high: 12 };
+  const lines = renderFrame(s, frameOpts());
+  assert.match(lines[3], /^\| NEEDS YOUR CALL \(3\), 12 alerts {2}showing 1-3 of 15 +\|$/);
+  assert.deepEqual(lines.slice(4).filter((l) => /(question|alert) \d/.test(l)).map((l) => /(question|alert) \d+/.exec(l)![0]), ["question 1", "question 2", "question 3"], "the questions first");
+  s.more_needs_call = 7;
+  assert.match(renderFrame(s, frameOpts({ cols: 120 }))[3], /NEEDS YOUR CALL \(3\), 12 alerts {2}showing 1-3 of 15 {2}7 more not listed/);
+  s.needs_call = [callRow("alert", 1, { folded: 2 }), callRow("question", 9, { quiet: true, at: NOW - 96 * H })];
+  s.badge = { needs_call: 0, high: 1 };
+  const quiet = renderFrame(s, frameOpts({ cols: 120 })).join("\n");
+  assert.match(quiet, /NEEDS YOUR CALL \(0\), 1 alert /);
+  assert.match(quiet, /the newest of 3 alerts about it \| detail 1/);
+  assert.match(quiet, /\.\. question 9 +\|\n\| +asked 4d ago, its session has done nothing since \| detail 9/);
+});
+
+test("in a narrow window a held send still shows how many attempts it stands for and the end of its target", () => {
+  const s = sampleState();
+  const pr = (n: number) => ({ ...s.needs_call[0], id: `ea_00000000000${n}`, title: "Approval needed: GitHub pull request comment", send: { to: `the repository in ~/synthetic/projects/relay #1${n} (https://git.example.test/acme/relay)`, subject: "gh pr comment", text: "Synthetic.", note: null } });
+  const push = { ...s.needs_call[0], title: "Approval needed: Git push", folded: 2, send: { to: "origin main in ~/synthetic/relay (https://git.example.test/acme/relay.git, commit 9f8e7d6)", subject: "push to origin main", text: "Synthetic.", note: null } };
+  s.needs_call = [push, pr(1), pr(2)];
+  const text = renderSnapshot(s, { cols: 60, charset: "ascii", now: NOW, utc: true });
+  assert.match(text, /!! Approval needed: Git push \(\+2 earlier attempts\)/);
+  assert.match(text, /To: origin main in ~\S*\.\.\.\S*, commit 9f8e7d6\)/);
+  assert.match(text, /To: #11 of the \S*\.\.\.\S*acme\/relay\)/);
+  assert.match(text, /To: #12 of the \S*\.\.\.\S*acme\/relay\)/);
+  // One that fits is shown whole.
+  assert.match(renderSnapshot(s, { cols: 200, charset: "ascii", now: NOW }), /To: the repository in ~\/synthetic\/projects\/relay #11 \(https:\/\/git\.example\.test\/acme\/relay\)\. Subject: gh pr comment/);
+});
+
+test("the details of a held send hold all of it: the full target, the subject, the text with its lines, and the day and time it ends", () => {
+  const s = sampleState();
+  s.needs_call[0].folded = 1;
+  assert.equal(detailsText(selectableItems(s)[0], NOW, true), [
+    "Held send: Approval needed: Email send", "Mission: relay-refactor", "To: person@example.test", "Subject: Weekly status (synthetic)",
+    "What it sends:", "  All relays are up.", "    Nothing is late.",
+    "Held by a boundary: no outbound mail on weekends", "Since: 14:20", "Waits until Jan 16 14:30 (24h more), then expires.",
+    "It takes the place of 1 earlier attempt. All of them: align sent --pending",
+    "", "Actions:", "  Approve (needs your approval): align approve-action ea_0123456789ab", "  Deny: align deny-action ea_0123456789ab",
+    "", "Keys: a approve, d deny.",
+  ].join("\n"));
+});
+
+test("each mission says what is known of it: working, waiting for you, a limit, quiet, paused or stopped, and how its last check ended", () => {
+  const line = (now: UiStateV1["missions"][number]["now"], verification: Partial<UiStateV1["missions"][number]["verification"]>): string => {
+    const s = sampleState();
+    s.missions = [{ ...s.missions[2], title: "one", now, pass_until: null, verification: { state: "idle", check: null, at: null, tally: null, ...verification } }];
+    const lines = renderFrame(s, frameOpts({ cols: 120, selected: -1 }));
+    const at = lines.findIndex((l) => / one /.test(l));
+    return `${lines[at].slice(4, 6)} ${lines[at + 1].slice(2, -2).trim()}`;
+  };
+  const passed = { check: "npm test", passed: true, at: NOW - 15 * 60_000 };
+  assert.equal(line({ word: "stopped", at: NOW - 12 * 60_000 }, passed), "OK stopped 12m ago | OK npm test passed 14:15");
+  assert.equal(line({ word: "waiting", at: NOW - H }, { ...passed, state: "check_passed" }), "!! waiting for you since 13:30 | OK npm test passed 14:15");
+  assert.equal(line({ word: "limit", at: NOW + 10 * H }, { ...passed, state: "unverified" }), "!! usage limit until Jan 16 00:30 | .. changed since npm test passed 14:15");
+  assert.equal(line({ word: "limit", at: null }, { state: "unverified" }), "!! stopped at a usage limit | .. changed, and no check has passed since");
+  assert.equal(line({ word: "quiet", at: NOW - 14 * 60_000 }, { state: "stuck_loop", loop: "6 edits to src/a.ts within 15m with no passing test" }), "!! no activity for 14m | !! keeps repeating: 6 edits to src/a.ts within 15m with no passing test");
+  assert.equal(line({ word: "paused", at: NOW - 26 * H }, { check: "npm test", passed: false, state: "failing", at: NOW - H }), "!! paused since Jan 14 12:30 | !! npm test failed 13:30");
+  assert.equal(line({ word: "working", at: NOW }, {}), ".. working | no check in 24h");
+  // A first check that still runs: it is named, and nothing says that there was none.
+  assert.equal(line({ word: "working", at: NOW }, { no_result: "npm test" }), ".. working | npm test has no result");
+  assert.equal(line({ word: "working", at: NOW }, { state: "unverified", no_result: "npm test" }), ".. working | .. changed, and no check has passed since; npm test has no result");
+  assert.equal(line({ word: "working", at: NOW }, { ...passed, state: "check_passed", beside: "eslint passed (linter only)" }), "OK working | OK npm test passed 14:15; does not count: eslint passed (linter only)");
+  assert.equal(line({ word: "working", at: NOW }, { no_result: "npm test", no_result_why: "no_tests" }), ".. working | npm test ran no tests");
+});
+
+test("a state of a service that was not restarted after an update still draws", () => {
+  const s = sampleState() as unknown as Record<string, any>;
+  delete s.more_needs_call;
+  delete s.needs_call[0].send;
+  for (const m of s.missions) {
+    delete m.now;
+    delete m.verification.passed;
+    for (const p of m.paused) delete p.resume;
+  }
+  const frame = renderFrame(s as unknown as UiStateV1, frameOpts({ cols: 120, rows: 30 }));
+  assertCleanFrame(frame, 120, "older");
+  assert.match(frame.join("\n"), /OK relay-refactor.*\n.*OK npm test passed 14:10/);
+  for (const item of selectableItems(s as unknown as UiStateV1)) assert.ok(!/undefined|NaN|null/.test(detailsText(item, NOW, true)), detailsText(item, NOW, true));
 });
 
 test("the client-error banner and the offline banner sit under the header; state warnings follow", () => {
   const down = renderFrame(null, frameOpts({ banner: `${SERVICE_DOWN_TEXT} Retrying every 1s.` }));
   assert.equal(down.length, 24);
   assert.match(down[1], /On a Call: unknown/);
-  assert.match(down[2], /^\| !! The Align background service is not running\. Start it with `align +\|$/);
-  assert.match(down[3], /^\| {4}supervise up`\. Retrying every 1s\. +\|$/);
+  assert.match(down[2], /^\| !! The Align background service is not running\. Start it with `align open` +\|$/);
+  assert.match(down[3], /^\| {4}\(in the background\) or `align supervise up` \(in this terminal\)\. Retrying +\|$/);
   assert.ok(down.some((l) => l.includes("Waiting for the background service to answer.")));
   const offline = renderFrame({ ...sampleState(), offline: true, warnings: ["A synthetic warning."] }, frameOpts());
   assert.match(offline[2], new RegExp(`!! ${OFFLINE_BANNER.replace(/[.;]/g, "\\$&")}`));
   assert.match(offline[3], /!! A synthetic warning\./);
+});
+
+test("no agents yet: the steps are there to read, and nothing says that all is set up", () => {
+  const s: UiStateV1 = {
+    ...sampleState(), needs_call: [], missions: [], receipts: [], badge: { needs_call: 0, high: 0 },
+    first_steps: [
+      { text: "Install Align's hooks in Claude Code. Align uses them to pause an agent, hold a send and give it your team's plan.", command: "align install" },
+      { text: "Start Claude Code in a git repository and give it a task. It shows here a few seconds later.", command: null },
+    ],
+  };
+  const frame = renderFrame(s, frameOpts({ cols: 80, rows: 24 }));
+  assertCleanFrame(frame, 80, "first steps");
+  const text = frame.join("\n").replace(/ *\|\n\| */g, " ");
+  assert.match(text, /NEEDS YOUR CALL \(0\)  no agents yet/);
+  assert.match(text, /1\. Install Align's hooks in Claude Code\..*Run: align install/);
+  assert.match(text, /2\. Start Claude Code in a git repository/);
+  assert.doesNotMatch(text, /nothing waiting/);
+  assert.match(renderSnapshot(s, { cols: 80, charset: "ascii", now: NOW, utc: true }), /Run: align install/);
+  assert.match(renderFrame({ ...s, first_steps: [] }, frameOpts()).join("\n"), /nothing waiting/);
+});
+
+test("a shared session's goal, its version and its address are shown, and the first prompt is called the task", () => {
+  const s = sampleState();
+  s.missions[0].goals = [{ title: "Ship the synthetic checkout", version: 3, newer: 4, url: "https://align.example.test/app/w/ws_1/goals/gl_1" }];
+  assert.match(renderFrame(s, frameOpts({ cols: 120, rows: 30 })).join("\n"), /Goal: Ship the synthetic checkout, version 4, not delivered yet\. The agent has version 3\./);
+  const details = () => detailsText({ kind: "mission", item: s.missions[0] }, NOW, true);
+  assert.match(details(), /^Mission: relay-refactor\nGoal: Ship the synthetic checkout, version 4, not delivered yet\. The agent has version 3\.\n {2}https:\/\/align\.example\.test\/app\/w\/ws_1\/goals\/gl_1\n/);
+  // In a narrow window a long title gives way, so that the version stays on the line.
+  const row = (width: number) => renderFrame(s, frameOpts({ cols: width, rows: 30 })).find((l) => l.includes("Goal: "))!.replace(/^\W+|[^\w.]+$/g, "");
+  assert.equal(row(80), "Goal: Ship the synthetic checkout, version 4, not delivered yet.");
+  s.missions[0].goals[0] = { ...s.missions[0].goals[0], title: "Ship the synthetic checkout to every region before the end of the quarter", newer: null };
+  assert.equal(row(80), "Goal: Ship the synthetic checkout to every region before..., version 3");
+  s.missions[0].goals[0].newer = 4;
+  assert.match(row(80), /^Goal: Ship the synthetic checkout to[^,]*\.\.\., version 4, not delivered yet\.$/, "the end of the line is whole");
+  assert.match(renderFrame(s, frameOpts({ cols: 160, rows: 30 })).join("\n"), /, version 4, not delivered yet\. The agent has version 3\./);
+  s.missions[0].goals[0].newer = null;
+  assert.match(details(), /\nGoal: Ship the synthetic checkout to every region before the end of the quarter, version 3\n/);
+  s.missions[0].goals[0] = { ...s.missions[0].goals[0], title: "Ship the synthetic checkout", newer: 4, version: null };
+  assert.match(details(), /\nGoal: Ship the synthetic checkout, version 4, not delivered yet\.\n/, "nothing was delivered yet");
+  // The folder and branch are the mission's name; the task is what the person asked for.
+  s.missions[0].task = "Move the relay to the new queue";
+  assert.match(details(), /^Mission: relay-refactor\nTask: Move the relay to the new queue\nGoal: /);
+  assert.match(renderFrame(s, frameOpts({ cols: 120, rows: 30 })).join("\n"), /Goal: Ship [^\n]*\n[^\n]*Task: Move the relay to the new queue/);
+});
+
+test("the details of a mission call no session running that may have stopped, and count sessions over 24 hours", () => {
+  const s = sampleState();
+  const [one, two] = [0, 1].map((i) => detailsText({ kind: "mission", item: s.missions[i] }, NOW, true));
+  assert.match(one, /\nCoding apps: Claude Code model-a\n/);
+  assert.match(one, /\nSessions: 1 in the last 24 hours(?:\n|$)/);
+  assert.match(two, /\nSessions: 0 in the last 24 hours, 2 paused\n/);
+  assert.doesNotMatch(one + two, /running|today: \d/i);
+});
+
+test("a session a pause does not stop is not counted as paused, and the details say why there is no Pause", () => {
+  const s = sampleState();
+  const m = s.missions[1];
+  m.log_only = "Align's hooks do not run in its session, so Align only reads its log and cannot pause it.";
+  m.paused = [{ ...m.paused[1], note: "Align only reads its log, so the pause does not stop it" }, m.paused[0]];
+  m.paused_sessions = 1;
+  assert.match(renderSnapshot(s, { cols: 160, charset: "ascii", now: NOW, utc: true }), /1 paused \(for your call\)/);
+  const details = detailsText({ kind: "mission", item: m }, NOW, true);
+  assert.match(details, /ses_synthetic_3: paused by you at 13:55\. Align only reads its log, so the pause does not stop it\n/);
+  assert.match(details, /\nAlign's hooks do not run in its session, so Align only reads its log and cannot pause it\.\n/);
+});
+
+test("a mission Align named after its folder and branch shows the branch once", () => {
+  const s = sampleState();
+  s.missions[0].title = "relay (feat/relay)";
+  assert.match(renderSnapshot(s, { cols: 100, charset: "ascii", now: NOW }), /OK relay \(feat\/relay\)  Claude Code model-a/);
 });
 
 test("renderSnapshot lists every item with no selection and no escape sequence", () => {
@@ -449,7 +610,7 @@ test("parseKeys reads letters, Enter, Esc, arrows and Ctrl+C", () => {
   assert.deepEqual(parseKeys("qjk"), ["q", "j", "k"]);
   assert.deepEqual(parseKeys("\r\n\r"), ["enter", "enter"]);
   assert.deepEqual(parseKeys("\x1b[A\x1b[B\x1b"), ["up", "down", "esc"]);
-  assert.deepEqual(parseKeys(Buffer.from("\x03P?x")), ["ctrl-c", "P", "?", "other"]);
+  assert.deepEqual(parseKeys(Buffer.from("\x03P?xuz")), ["ctrl-c", "P", "?", "x", "u", "other"]);
 });
 
 // ---- The program, with fakes -----------------------------------------------------------------------------------------
@@ -663,16 +824,16 @@ test("align top redraws only when the frame changes", async () => {
 
 test("j and k move the selection; Enter shows details; ? shows help; Esc goes back", async () => {
   const h = await startTop();
-  assert.match(h.out.frame()[4], /^\| > !! Send an email/);
+  assert.match(h.out.frame()[4], /^\| > !! Approval needed: Email send/);
   h.inp.key("j");
   await flush();
-  assert.match(h.out.text(), /\| > \.\. Question from Codex/);
+  assert.match(h.out.text(), /\| > !! Question from Codex/);
   h.inp.key("\x1b[B");
   await flush();
   assert.match(h.out.text(), /\| > OK relay-refactor/);
   h.inp.key("k");
   await flush();
-  assert.match(h.out.text(), /\| > \.\. Question from Codex/);
+  assert.match(h.out.text(), /\| > !! Question from Codex/);
   h.inp.key("\r");
   await flush();
   assert.match(h.out.text(), /Question: Question from Codex/);
@@ -874,6 +1035,37 @@ test("d denies the selected held send; p pauses and P passes the selected missio
   await h.done;
 });
 
+test("x dismisses the selected alert, u resumes the selected mission, and P says when a pass would change nothing", async () => {
+  const s = sampleState();
+  const alert = callRow("alert", 1);
+  s.needs_call.push(alert);
+  s.missions[0].actions = s.missions[0].actions.filter((a) => a.id !== "pass");
+  const h = await startTop([], { state: s });
+  h.replies.set("/ui/dismiss", [{ status: 200, json: { summary: "Dismissed." } }]);
+  h.replies.set("/ui/mission/ms_00000000000000b2/resume", [{ status: 200, json: { summary: "Resumed 1 session.", resumed: 1, kept: 1 } }]);
+  h.inp.key("jx");
+  await flush();
+  assert.equal(h.out.said(), ".. Select an alert first (j and k move).", "an open question is answered in its app, not dismissed");
+  h.inp.key("jx");
+  await flush();
+  assert.equal(h.out.said(), "OK Dismissed.");
+  h.inp.key("j");
+  await flush();
+  assert.match(h.out.text(), /h handoff {2}p pause {2}Enter details/);
+  h.inp.key("P");
+  await flush();
+  assert.equal(h.out.said(), `.. ${NO_GATE_TEXT}`);
+  h.inp.key("j");
+  await flush();
+  assert.match(h.out.text(), /h handoff {2}u resume {2}Enter details/);
+  h.inp.key("u");
+  await flush();
+  assert.equal(h.out.said(), "OK Resumed 1 session.");
+  assert.deepEqual(h.posts, [{ path: "/ui/dismiss", body: { kind: "alert", id: alert.id } }, { path: "/ui/mission/ms_00000000000000b2/resume", body: {} }]);
+  h.inp.key("q");
+  await h.done;
+});
+
 test("h shows the handoff notes, cleaned, and Esc goes back; o opens through openUi", async () => {
   const h = await startTop();
   h.replies.set("/ui/mission/ms_00000000000000a1/handoff", [{ status: 200, json: { md: "# Relay handoff\n\nNext: \x1b]52;c;ZXZpbA==\x07finish the synthetic step.", updated_at: NOW } }]);
@@ -898,7 +1090,7 @@ test("h shows the handoff notes, cleaned, and Esc goes back; o opens through ope
 test("the client-error banner shows while align-d is down and goes once it answers", async () => {
   const down = Object.assign(new Error("connect ENOENT /synthetic/supervise.sock"), { code: "ENOENT" });
   const h = await startTop([], { state: down });
-  assert.match(h.out.text(), /!! The Align background service is not running\. Start it with `align\s+\|?\s*\|?\s*supervise up`\. Retrying every 1s\./s);
+  assert.match(h.out.text(), /!! The Align background service is not running\. Start it with `align open`\s+\|\s+\|\s+\(in the background\) or `align supervise up` \(in this terminal\)\. Retrying\s+\|\s+\|\s+every 1s\./);
   assert.match(h.out.frame()[1], /On a Call: unknown/);
   h.state = Object.assign(new Error("proof failed"), { code: "ECONNREFUSED", proof: "wrong" });
   await h.tick();
@@ -914,7 +1106,7 @@ test("the client-error banner shows while align-d is down and goes once it answe
 test("--offline reads the saved state, shows the banner and turns every action off", async () => {
   const h = await startTop(["--offline"], { offline: () => ({ ...sampleState(), offline: true }) });
   assert.match(h.out.text(), /!! Background service is not running; showing saved state\./);
-  for (const k of ["c", "a", "d", "p", "P", "h", "o"]) {
+  for (const k of ["c", "a", "d", "p", "u", "P", "h", "o"]) {
     h.inp.key(k);
     await flush();
     assert.equal(h.out.said(), `.. ${ACTIONS_OFF_TEXT} !! ${OFFLINE_BANNER}`, k);
@@ -1033,10 +1225,11 @@ test("--once with align-d down or not serving /ui exits 1 with one plain sentenc
       client: { get, post: async () => ({ status: 404, json: {} }) }, stdin: new FakeIn([]), stdout: new FakeOut([]), env: {}, platform: "linux",
       now: () => NOW, runCli: async () => 0, openUi: async () => "", setInterval, clearInterval, err: (t) => errs.push(t),
     });
-  for (const code of ["ENOENT", "ECONNREFUSED", "ETIMEDOUT"]) {
+  // One that took the connection and did not answer in time runs: it is not called stopped.
+  for (const [code, said] of [["ENOENT", SERVICE_DOWN_TEXT], ["ECONNREFUSED", SERVICE_DOWN_TEXT], ["ETIMEDOUT", "The Align background service is running but did not answer in time."]]) {
     errs.length = 0;
     assert.equal(await run(async () => { throw Object.assign(new Error(`synthetic ${code}`), { code }); }), 1, code);
-    assert.deepEqual(errs, [`align: ${SERVICE_DOWN_TEXT}\n`], code);
+    assert.deepEqual(errs, [`align: ${said}\n`], code);
   }
   errs.length = 0;
   assert.equal(await run(async () => { throw Object.assign(new Error("x"), { code: "ECONNREFUSED", proof: "missing" }); }, ["--json"]), 1);

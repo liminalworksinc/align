@@ -72,6 +72,8 @@ export function executionTierLabel(tier: ExecutionTier): string {
 export function repoRuleStatement(input: {
   repoName: string; repoRoot: string; binding: RepoRuleBinding; dailyLimitUsd: string;
   firstAsk: { action: "review" | "change"; files: number; bytes: number; secretsRemoved: number; leftOut: number };
+  /** How many model requests one change may take. In each the model may ask to read more files. */
+  requestsPerChange: number;
   executionTier?: ExecutionTier;
 }): { statement: string; binding: string } {
   const { destination, actions, returnTo } = input.binding;
@@ -94,12 +96,14 @@ export function repoRuleStatement(input: {
     may,
     `Content goes to ${provider} at ${endpoint}. Account: ${phrase(destination.account)}. ` +
       `Model: ${phrase(destination.model)}. Retention: ${phrase(destination.retention)}.`,
-    "Secrets are removed on this Mac before anything is sent.",
+    "Known secret formats are removed on this computer. Check the exact text for others.",
     apps.length > 0 ? `Results come back to ${list(apps)}.` : "Results are not returned to any app.",
     `Today's spending limit: ${dollars(input.dailyLimitUsd)}.`,
     `The first request is a ${first.action === "review" ? "review" : "change"}: ${count(first.files, "file", "files")}, ` +
       `${Math.ceil(first.bytes / 1024)} KB, ${count(first.secretsRemoved, "secret", "secrets")} removed, ` +
       `${count(first.leftOut, "file", "files")} left out.`,
+    ...(change ? [`For a change, ${actor} chooses which files it reads, in up to ${count(input.requestsPerChange, "request", "requests")}. ` +
+      "It can read every file that was not left out. Named paths limit edits only."] : []),
     ...(input.executionTier ? [`Execution mode: ${executionTierLabel(input.executionTier)}.`] : []),
     "Every change can be undone. Everything sent is listed by \"align sent\".",
   ];
@@ -206,14 +210,14 @@ export function enrollStatement(assurance: ApprovalAssurance = "touch-id"): stri
 export function turnOnStatement(options?: { readonly providerName?: string; readonly executionTier?: ExecutionTier }): string {
   if (!options?.providerName && !options?.executionTier) {
     return [
-      "Turn Align on for this Mac.",
+      "Turn Align on for this computer.",
       "Your coding apps can then ask Codex to review or change code.",
       "Each repository and each person still needs your approval first.",
     ].join("\n");
   }
   const actor = options.providerName ? plain(options.providerName) : "your configured model";
   return [
-    "Turn Align on for this Mac.",
+    "Turn Align on for this computer.",
     `Your coding apps can then ask ${actor} to review or change code.`,
     ...(options.executionTier ? [`Execution mode: ${executionTierLabel(options.executionTier)}.`] : []),
     "Each repository and each person still needs your approval first.",
@@ -223,7 +227,7 @@ export function turnOnStatement(options?: { readonly providerName?: string; read
 /** The window for `align resume`. */
 export function resumeStatement(): string {
   return [
-    "Resume Align on this Mac.",
+    "Resume Align on this computer.",
     "New requests can start again under the rules you already approved.",
     "Requests that were held stay held until you release each one.",
   ].join("\n");
@@ -256,6 +260,24 @@ export function challengeIdFor(nonce: string, whatSha256: string, itemSha256: st
 /** The hash of an item, as the server receives it when it cannot rebuild the item itself. Null for no item. */
 export function itemHash(item: string | null): string | null {
   return item === null ? null : sha256Hex(item);
+}
+
+/** In the exact content of a request to a person: what comes before this says what the request is, and what follows is its text. */
+export const SENT_TEXT = "\nThe exact text that is sent:\n\n";
+
+/** How many characters of a text nobody would see: a control character, or an invisible one other than a joiner. Null when none. */
+export function unseenNote(text: string): string | null {
+  const count = text.replace(/\r\n?/g, "\n").match(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]|[^\P{Cf}\u200c\u200d]/gu)?.length ?? 0;
+  return count === 0 ? null : `Not shown in it: ${count} invisible or control ${count === 1 ? "character" : "characters"}.`;
+}
+
+/**
+ * The nonce of a challenge: a commitment to a random salt and to the exact content shown with the statement. The nonce
+ * is signed, so a signature answers that content and no other, without a field that an Align server would have to know.
+ * Whoever shows the content makes the nonce again from what they hold and refuses when it differs.
+ */
+export function contentNonce(salt: string, detail: string | undefined): string {
+  return sha256Hex(canonicalJson({ detail: detail ?? null, salt }));
 }
 
 export function scopeChallengeId(nonce: string, scope: DecisionScope): string {

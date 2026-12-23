@@ -1695,6 +1695,16 @@ async function baseVerify(git: GitRunner, repo: string, base: string): Promise<s
   }
 }
 
+/**
+ * Before a landing: when the lane's mission has no check command, the one .align/verify.json names on the lane's base
+ * branch becomes it (repo_file, D37), as for a lane made now. The file may have been committed after this one was made.
+ */
+export async function adoptBaseVerify(db: Db, deps: Pick<LaneDeps, "git" | "now">, lane: Pick<LaneRow, "mission_id" | "repo_root" | "base_branch">): Promise<void> {
+  if (!stmt(db, "SELECT 1 FROM missions WHERE mission_id = ? AND TRIM(COALESCE(verify_cmd, '')) = ''").get(lane.mission_id)) return;
+  const file = await baseVerify(deps.git, lane.repo_root, lane.base_branch);
+  if (file) (await import("./verify-gate.ts")).setVerifyCmd(db, lane.mission_id, file, "repo_file", null, deps.now());
+}
+
 /** Lane branch history entries (reflog subjects) that rewrite the branch or bring in work no check ran on. */
 // "commit (merge):" ends in ")" then ":", where \b never matches, so the word boundary goes only after the word forms.
 const REWRITE_SUBJECT = /^(?:(?:rebase|merge|pull|reset|cherry-pick|revert|am)\b|commit \((?:merge|cherry-pick)\)|branch: Reset\b)/;
@@ -1754,16 +1764,29 @@ export function syncLaneStatus(db: Db, lane_id: string, verified: boolean, now: 
     .run(next, Math.floor(now), lane_id, next).changes) > 0;
 }
 
+/** The calls Align missed of a lane's sessions (engine/missed.ts), when the last of them came after `since`; else 0. */
+function missedSince(db: Db, lane: LaneRow, since: number | null): number {
+  const ws = knownWorkstreamId(db, lane.worktree_path, lane.git_branch);
+  return Number((stmt(db, "SELECT SUM(missed_calls) AS n FROM sessions WHERE workstream_id = ? AND missed_calls > 0 AND missed_to > ?").get(ws, since ?? 0) as { n: number | null }).n ?? 0);
+}
+
 /**
  * Why a lane may not land on its evidence (D37), or null when laneEvidence says 'verified'. For a check command from the
  * repository file, the base branch's .align/verify.json is read here (baseVerify) and passed to laneEvidence: hooks run
  * no git, so only this read can verify such a lane.
  */
 async function evidenceRefusal(db: Db, deps: LaneDeps, lane: LaneRow, name: string, verifier: ProofVerifier | undefined): Promise<{ ok: false; reason: string; next: string } | null> {
+  await adoptBaseVerify(db, deps, lane);
   const m = stmt(db, "SELECT verify_cmd, verify_cmd_set_by FROM missions WHERE mission_id = ?").get(lane.mission_id) as { verify_cmd: string | null; verify_cmd_set_by: string | null } | undefined;
   const cmd = typeof m?.verify_cmd === "string" ? m.verify_cmd.trim() : "";
   const anyway = `land it anyway with align lane land ${name} --unverified (this asks for your approval key)`;
-  if (!cmd) return { ok: false, reason: `Lane ${lane.lane_id}'s mission has no check command, so Align cannot tell whether its work passes.`, next: `Give the mission a check command, or ${anyway}.` };
+  const setIt = `align mission check ${lane.mission_id}`;
+  if (!cmd) {
+    return {
+      ok: false, reason: `Lane ${lane.lane_id}'s mission has no check command, so Align cannot tell whether its work passes.`,
+      next: `Set one with ${setIt} "<command>", for example "npm test", and land the lane once that command passed there, or ${anyway}.`,
+    };
+  }
   const shown = oneLine(cmd, 200);
   const detail = await laneEvidenceNow(db, deps, lane, verifier);
   const ev = detail.evidence;
@@ -1772,6 +1795,14 @@ async function evidenceRefusal(db: Db, deps: LaneDeps, lane: LaneRow, name: stri
       // The check passed on the tree as it was then. A rebase, merge, reset or cherry-pick of the lane's branch since
       // then (by an agent in another folder, or in a terminal Align does not watch) made a tree no check ran on.
       const moved = await branchRewrittenSince(deps.git, lane.repo_root, lane.git_branch, detail.passStart);
+      const lost = moved === null ? missedSince(db, lane, detail.passStart) : 0;
+      if (lost) {
+        return {
+          ok: false,
+          reason: `Align missed ${lost} tool call${lost === 1 ? "" : "s"} of the sessions in lane ${lane.lane_id}, at least one of them after \`${shown}\` last passed. An edit or a failed check can be among them, so the lane was not landed.`,
+          next: `Run \`${shown}\` in the lane again, then run align lane land ${name} again, or ${anyway}.`,
+        };
+      }
       if (moved === null) return null;
       return {
         ok: false,
@@ -1787,7 +1818,7 @@ async function evidenceRefusal(db: Db, deps: LaneDeps, lane: LaneRow, name: stri
       const why = m?.verify_cmd_set_by === "repo_file"
         ? `the check command came from the repository file and does not match the one in .align/verify.json on ${oneLine(lane.base_branch, 200)}`
         : "an agent chose that check command";
-      return { ok: false, reason: `\`${shown}\` passed in lane ${lane.lane_id}, but ${why}, so it does not count as verified.`, next: `Set the mission's check command yourself, or ${anyway}.` };
+      return { ok: false, reason: `\`${shown}\` passed in lane ${lane.lane_id}, but ${why}, so the lane was not landed.`, next: `Set the mission's check command yourself with ${setIt} "<command>", or ${anyway}.` };
     }
     default: {
       const never: never = ev;

@@ -86,13 +86,15 @@ export const CLAUDE_CODE_HOT: HotHarnessAdapter = {
   hookEvents: ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "Notification"],
   readOnlyTools: new Set(["Read", "Glob", "Grep", "LS"]),
   editTools: new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]),
-  shellTools: new Set(["Bash"]),
+  shellTools: new Set(["Bash", "PowerShell", "Monitor"]),
   isPreToolEvent(nativeEvent) {
     return nativeEvent === "PreToolUse";
   },
   parseHookPayload(nativeEvent, raw, fallbackCwd) {
     const kind = CLAUDE_EVENTS[nativeEvent];
-    if (!kind) return null;
+    // Cursor can import Claude Code's hooks and gives them its own payload. That conversation is Cursor's, and its own
+    // hooks answer for it (https://docs.grok.com/build/agents-window/reference/third-party-hooks).
+    if (!kind || ["conversation_id", "cursor_version", "hookEventName"].some((field) => raw[field] !== undefined)) return null;
     const isTool = kind === "pre_tool" || kind === "post_tool" || kind === "post_tool_failure";
     const cwd = safeString(raw.cwd) ?? fallbackCwd;
     return {
@@ -352,7 +354,10 @@ export const ANTIGRAVITY_HOT: HotHarnessAdapter = {
     const kind = ANTIGRAVITY_EVENTS[nativeEvent];
     if (!kind) return null;
     const isTool = kind === "pre_tool" || kind === "post_tool";
-    const sessionId = safeString(pickField(raw, "conversation_id", "session_id"));
+    const conversation = safeString(pickField(raw, "conversation_id", "session_id"));
+    // Sent by the app from 2.38.0 and the command line from 1.5.22; an older one's subagent cannot be told apart.
+    const root = safeString(pickField(raw, "root_conversation_id"));
+    const own = root && conversation && root !== conversation ? conversation : null;
     const cwd = safeString(pickField(raw, "cwd", "workspace_root", "directory", "workspace"))
       ?? firstNonEmptyString(pickField(raw, "workspace_paths"))
       ?? fallbackCwd;
@@ -361,7 +366,8 @@ export const ANTIGRAVITY_HOT: HotHarnessAdapter = {
       harness: "antigravity",
       kind,
       nativeEvent,
-      sessionId,
+      sessionId: root ?? conversation,
+      ...(own ? { ownSessionId: own } : {}),
       rootTurnId: safeString(pickField(raw, "turn_id", "prompt_id", "invocation_id", "step_index")),
       cwd,
       transcriptPath: safeString(pickField(raw, "transcript_path")),
@@ -369,9 +375,9 @@ export const ANTIGRAVITY_HOT: HotHarnessAdapter = {
       sessionSource: safeString(pickField(raw, "source")),
       prompt,
       tool: isTool ? unwrapAntigravityTool(raw) : null,
-      subagentId: safeString(pickField(raw, "agent_id", "subagent_id")),
+      subagentId: own ?? safeString(pickField(raw, "agent_id", "subagent_id")),
       lastAssistantMessage: safeString(pickField(raw, "last_assistant_message", "response")),
-      continuationActive: raw.stop_hook_active === true || raw.continuation_active === true,
+      continuationActive: pickField(raw, "stop_hook_active") === true || pickField(raw, "continuation_active") === true,
       notification: null,
       raw,
     };
@@ -423,8 +429,23 @@ const CURSOR_EVENTS: Readonly<Record<string, CanonicalEventKind>> = {
   stop: "stop",
 };
 
+/**
+ * Grok Build's terminal app runs the hooks of `.cursor/hooks.json` too, by rules of its own
+ * (https://docs.grok.com/build/features/hooks): `hookEventName` and `sessionId` in the payload, `decision` where the
+ * desktop app reads `permission`, exit code 2 to block, and no text for the model. The desktop app always sends
+ * `conversation_id`.
+ */
+function fromGrokTerminal(raw: Record<string, unknown>): boolean {
+  return raw.hookEventName !== undefined && pickField(raw, "conversation_id", "cursor_version") === undefined;
+}
+
+/** A refusal in the words of both apps, with the exit code both take for one. */
+function cursorRefusal(words: Record<string, unknown>, reason: string): FormattedHookResponse {
+  return jsonOut({ ...words, reason }, 2, reason);
+}
+
 function parseCursorTool(nativeEvent: string, raw: Record<string, unknown>, cwd: string | null): CanonicalToolCall | null {
-  if (nativeEvent === "beforeShellExecution") {
+  if (nativeEvent === "beforeShellExecution" && !fromGrokTerminal(raw)) {
     const command = safeString(pickField(raw, "command", "cmd")) ?? "";
     const shellCwd = safeString(pickField(raw, "cwd")) ?? cwd;
     return {
@@ -460,7 +481,7 @@ export const CURSOR_HOT: HotHarnessAdapter = {
   },
   hookEvents: ["sessionStart", "beforeSubmitPrompt", "preToolUse", "beforeShellExecution", "postToolUse", "stop"],
   readOnlyTools: new Set(["Read", "read_file", "Grep", "grep_search", "Glob", "file_search", "list_dir", "codebase_search"]),
-  editTools: new Set(["Write", "Edit", "edit_file", "search_replace", "delete_file"]),
+  editTools: new Set(["Write", "Edit", "Delete", "edit_file", "search_replace", "delete_file"]),
   shellTools: new Set(["Shell", "Bash", "run_terminal_cmd"]),
   isPreToolEvent(nativeEvent) {
     return nativeEvent === "preToolUse" || nativeEvent === "beforeShellExecution";
@@ -473,6 +494,7 @@ export const CURSOR_HOT: HotHarnessAdapter = {
       ?? fallbackCwd;
     const isTool = kind === "pre_tool" || kind === "post_tool";
     return {
+      ...(fromGrokTerminal(raw) ? { onlyBlocks: true } : {}),
       harness: "cursor",
       kind,
       nativeEvent,
@@ -492,6 +514,12 @@ export const CURSOR_HOT: HotHarnessAdapter = {
     };
   },
   formatHookResponse(event, decision) {
+    if (event.onlyBlocks) {
+      const reason = decision.reason || DEFAULT_DENY_REASON;
+      if (decision.action === "deny") return this.formatFallbackDeny(event.nativeEvent, reason);
+      if (decision.action === "block_prompt") return cursorRefusal({ continue: false, user_message: reason, decision: "block" }, reason);
+      return jsonOut(event.kind === "pre_tool" ? { permission: "allow", decision: "allow" } : {});
+    }
     if (decision.action === "deny") {
       const reason = decision.reason || DEFAULT_DENY_REASON;
       return jsonOut({
@@ -521,15 +549,7 @@ export const CURSOR_HOT: HotHarnessAdapter = {
   },
   formatFallbackDeny(_nativeEvent, reason) {
     const text = reason || DEFAULT_DENY_REASON;
-    return jsonOut(
-      {
-        permission: "deny",
-        user_message: shortUserDenyReason(text),
-        agent_message: text,
-      },
-      2,
-      text,
-    );
+    return cursorRefusal({ permission: "deny", user_message: shortUserDenyReason(text), agent_message: text, decision: "deny" }, text);
   },
   parseEditPaths(toolName, toolInput, cwd) {
     if (!toolName || !toolInput || !this.editTools.has(toolName)) return [];
@@ -559,7 +579,7 @@ export const GEMINI_CLI_HOT: HotHarnessAdapter = {
   capabilities: {
     enforcementTier: "hard_fail_closed",
     failClosedToolDeny: true,
-    nativeCrashFailClosed: true,
+    nativeCrashFailClosed: false, // Only exit code 2 blocks. "Other: Warning ... the CLI continues" (docs/hooks/reference.md).
     bypassesPreTool: [],
     promptBlock: true,
     promptContextInject: true,
@@ -752,8 +772,9 @@ export function normalizeHarnessId(name: string | undefined | null): BuiltinHarn
 }
 
 /** The context this hook returns is put in front of the model. */
-export function carriesContext(adapter: HotHarnessAdapter, kind: CanonicalEventKind): boolean {
+export function carriesContext(adapter: HotHarnessAdapter, { kind, onlyBlocks }: CanonicalHookEvent): boolean {
   const can = adapter.capabilities;
+  if (onlyBlocks) return false;
   if (kind === "session_start") return true;
   if (kind === "prompt" || kind === "pre_invocation") return can.promptContextInject;
   if (kind === "pre_tool") return can.midTurnContextInject;

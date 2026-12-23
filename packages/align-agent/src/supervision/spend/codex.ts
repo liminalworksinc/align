@@ -1,11 +1,10 @@
-// Ported from align-agent src/spend/codex.ts, plus function_call / custom_tool_call extraction for sessions without
-// hooks.
+// Ported from align-agent src/spend/codex.ts, plus function_call / custom_tool_call extraction (workers/tailer.ts exec).
 // Codex rollout parser ($CODEX_HOME/sessions/**/rollout-*.jsonl).
 // Rule: if a rollout has token_usage_record lines, count only those, deduped by payload.response_id. Otherwise use the
 // legacy event_msg token_count path: last_token_usage per response, total_token_usage to drop repeats, and reject a
 // cumulative regression. Threads with session_meta.parent_thread_id (subagent, guardian_review) fold into the root
 // session (session_meta.session_id). codex-auto-review (guardian) stays unpriced.
-import type { Counts } from "./prices.ts";
+import { speedOf, type Counts, type Fast } from "./prices.ts";
 import { count, isoOrNull, MIN_ASSISTANT_CHARS, type ParsedEvent, type ProviderErrorEvent, type QuerySource } from "./events.ts";
 
 interface Totals {
@@ -26,6 +25,8 @@ export interface CodexFileState {
   emitted_tc: boolean;
   prev_total: Totals | null;
   group: string;
+  /** The speed this thread asks for (thread_settings_applied). */
+  fast?: Fast;
   /** The session's folder from session_meta, and other folders later turns named (at most 8). */
   cwd?: string | null;
   other_cwds?: string[];
@@ -78,13 +79,18 @@ function classify(meta: Record<string, unknown>): { qs: QuerySource; autoReview:
 }
 
 const RECORDS = new Set(["session_meta", "turn_context", "token_usage_record"]);
-const EVENT_MSGS = new Set(["token_count", "task_started", "user_message"]);
+const EVENT_MSGS = new Set(["token_count", "task_started", "user_message", "thread_settings_applied", "raw_response_completed", "task_complete", "turn_aborted"]);
 const RESPONSE_ITEMS = new Set(["function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"]);
 /**
  * Assistant replies are response_item "message" lines; most message bytes are developer and user context, skipped.
  * Real rollouts put "status" and "id" between the payload type and its role, so the role is matched anywhere in the head.
  */
 const ASSISTANT_MESSAGE = /"role"\s*:\s*"assistant"/;
+/** What the person typed, in a paginated log: other completed items (command output, edits) are skipped. */
+const USER_ITEM = /"item"\s*:\s*\{\s*"type"\s*:\s*"UserMessage"/;
+
+/** The output of a call that never ran: the person refused it, or a hook denied it. */
+const NEVER_RAN = /^(?:(?:exec command |patch )?rejected by user\b|(?:Command|Tool call) blocked by PreToolUse hook\b)/i;
 
 /** Cheap pre-filter: the record type (and payload type) appear within the first few hundred bytes of a rollout line. */
 export function interestingCodexLine(line: string): boolean {
@@ -96,10 +102,11 @@ export function interestingCodexLine(line: string): boolean {
   const sub = /"payload":\{"type":"(\w+)"/.exec(head)?.[1];
   if (!sub) return INTERESTING.some((k) => line.includes(k));
   if (rec === "response_item" && sub === "message") return ASSISTANT_MESSAGE.test(head);
+  if (sub === "item_completed") return USER_ITEM.test(head);
   return rec === "event_msg" ? EVENT_MSGS.has(sub) : RESPONSE_ITEMS.has(sub);
 }
 
-const INTERESTING = ["session_meta", "turn_context", "token_usage_record", "token_count", "task_started", "function_call", "custom_tool_call", "user_message"];
+const INTERESTING = ["session_meta", "turn_context", "token_usage_record", "token_count", "task_started", "function_call", "custom_tool_call", "user_message", "item_completed", "thread_settings_applied", "raw_response_completed", "task_complete", "turn_aborted"];
 
 export function parseCodexLine(line: string, st: CodexFileState): ParsedEvent[] {
   if (!line.trim()) return [];
@@ -170,8 +177,29 @@ export function parseCodexLine(line: string, st: CodexFileState): ParsedEvent[] 
         }
         return out;
       }
-      if (kind === "user_message") {
-        if (st.native && st.query_source === "main" && typeof payload.message === "string") out.push({ kind: "prompt", harness: "codex", native_session_id: st.native, ts, text: payload.message });
+      if (kind === "user_message" || kind === "item_completed") {
+        // The older log has the prompt as an event, the paginated one as a completed item.
+        const item = payload.item as { type?: unknown; content?: { type?: unknown; text?: unknown }[] } | undefined;
+        const text = kind === "user_message" ? payload.message
+          : item?.type === "UserMessage" && Array.isArray(item.content) ? item.content.flatMap((c) => (c?.type === "text" && typeof c.text === "string" ? [c.text] : [])).join("\n") : null;
+        if (st.native && st.query_source === "main" && typeof text === "string" && text) out.push({ kind: "prompt", harness: "codex", native_session_id: st.native, ts, text });
+        return out;
+      }
+      if (kind === "thread_settings_applied") {
+        // The speed asked for from here on. A history copied from another thread keeps that thread's id.
+        const owner = str(payload.thread_id);
+        if (!owner || owner === st.thread) st.fast = speedOf((payload.thread_settings as Record<string, unknown> | undefined)?.service_tier);
+        return out;
+      }
+      if (kind === "raw_response_completed") {
+        // The usage of an automatic approval review, in the log of the session that asked for it. A review with a log of
+        // its own has the same response id there, so it counts once.
+        const id = str(payload.response_id);
+        if (st.native && payload.guardian && id) out.push(usage({ ...st, query_source: "auxiliary", auto_review: true, fast: undefined }, `resp:${id}`, ts, totals(payload.token_usage), st.root_turn, null, null));
+        return out;
+      }
+      if (kind === "task_complete" || kind === "turn_aborted") {
+        if (st.native && st.query_source === "main") out.push({ kind: "turn_end", harness: "codex", native_session_id: st.native, ts, interrupted: kind === "turn_aborted" });
         return out;
       }
       if (kind !== "token_count" || !st.native) return out;
@@ -243,7 +271,7 @@ export function parseCodexLine(line: string, st: CodexFileState): ParsedEvent[] 
         const code = m ? Number(m[1] ?? m[2] ?? m[3]) : null;
         out.push({
           kind: "exec", harness: "codex", native_session_id: st.native, ts, call_id: callId, tool_name: call.name, tool_input: call.input,
-          status: code == null ? "unconfirmed" : code === 0 ? "ok" : "error", exit_code: code, error: code ? raw.slice(0, 500) : null, cwd: st.cwd ?? null,
+          status: code == null ? (NEVER_RAN.test(raw) ? "denied" : "unconfirmed") : code === 0 ? "ok" : "error", exit_code: code, error: code ? raw.slice(0, 500) : null, cwd: st.cwd ?? null,
           // Head for exit-code markers across a script, tail for the outcome summary.
           output_text: raw.length > 64_000 ? raw.slice(0, 48_000) + "\n" + raw.slice(-16_000) : raw,
         });
@@ -312,6 +340,7 @@ function usage(
     query_source: st.query_source,
     counts: codexCounts(t),
     total_input: t ? t.input : undefined,
+    ...(st.fast ? { fast: st.fast } : {}),
     finalized: true,
     root_turn: rootTurn,
     source: "rollout",

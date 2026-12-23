@@ -396,7 +396,8 @@ export function control(
       c.session_id, paused, reason, now,
     );
     if (paused) stmt(db, "UPDATE sessions SET status = 'paused', pause_origin = ?, paused_by = ? WHERE session_id = ?").run(pauseOrigin, pausedBy, c.session_id);
-    else stmt(db, "UPDATE sessions SET status = 'active', pause_origin = NULL, paused_by = NULL WHERE session_id = ?").run(c.session_id);
+    // A session that still has a question open waits for the person again.
+    else stmt(db, `UPDATE sessions SET status = CASE WHEN EXISTS (${OPEN_QUESTION}) THEN 'waiting_for_input' ELSE 'active' END, pause_origin = NULL, paused_by = NULL WHERE session_id = ?`).run(c.session_id, c.session_id);
     if (home) {
       const f = latchFile(home, c.session_id);
       if (localTerminal) verifyPausePath(f);
@@ -405,7 +406,6 @@ export function control(
         writeAtomic(f, JSON.stringify({ session_id: c.session_id, reason, at: now, origin: pauseOrigin, ...(localTerminal ? { local_supervision: true } : {}) }));
       } else fs.rmSync(f, { force: true });
     }
-    if (!paused) refreshWaiting(db, c.session_id);
     return { session_id: c.session_id, action: c.action, paused: !!paused, reason };
   });
 }
@@ -469,8 +469,54 @@ export function resolveOpenEscalations(db: Db, session_id: string, how: "answere
   return n;
 }
 
+/** The ids of permission prompts an app showed. A question an agent asked itself has another one, and no call answers it. */
+const PROMPT_ID = "esc_ask_";
+const OPEN_PROMPTS = `SELECT escalation_id, question_text, created_at FROM escalations WHERE session_id = ? AND status = 'open' AND kind = 'permission_block' AND substr(escalation_id, 1, ${PROMPT_ID.length}) = '${PROMPT_ID}' AND created_at <= ?`;
+type Prompt = { escalation_id: string; question_text: string; created_at: number };
+
+export function openPermissionPrompt(db: Db, e: Omit<Parameters<typeof openEscalation>[1], "id" | "kind">, now: number): void {
+  openEscalation(db, { ...e, id: `${PROMPT_ID}${crypto.randomBytes(8).toString("hex")}`, kind: "permission_block" }, now);
+}
+
+/** Whether a prompt ("Claude needs your permission to use Bash", "... to use Fetch") names this tool. */
+function namesTool(prompt: string, tool: string | null): boolean {
+  const word = (s: string): string => s.toLowerCase().replace(/^mcp__/, "").replace(/[^a-z0-9]+/g, "");
+  const named = word(/ (?:to use|requested for) (.+?)(?: \(MCP\))?\.?$/.exec(prompt)?.[1] ?? "");
+  return named !== "" && word(tool ?? "").endsWith(named);
+}
+
+/**
+ * A call ended at `at`. A prompt names a tool at most, never the call that asked, so it counts as answered once none of
+ * the calls that ran when it came can still be the one: the end of a parallel call, or of a subagent's, says nothing.
+ */
+export function answerPermissionPrompts(db: Db, session_id: string, call: { call_id: string | null; tool_name: string | null }, at: number): void {
+  const prompts = stmt(db, OPEN_PROMPTS).all(session_id, at) as unknown as Prompt[];
+  if (!prompts.length) return;
+  const running = (stmt(db, "SELECT o.ts, e.tool_name, e.call_id FROM open_calls o JOIN exec_events e ON e.event_id = o.event_id WHERE o.session_id = ?").all(session_id) as { ts: number; tool_name: string | null; call_id: string | null }[])
+    .filter((r) => r.call_id === null || r.call_id.replace(/#\d+$/, "") !== call.call_id);
+  const answered = prompts.filter((p) => {
+    const its = namesTool(p.question_text, call.tool_name);
+    return !running.some((r) => r.ts <= p.created_at && (!its || namesTool(p.question_text, r.tool_name)));
+  });
+  closePrompts(db, session_id, answered, "answered", at);
+}
+
+/** The turn ended, so no prompt of it is on the screen. A subagent that still runs may have one open. */
+export function endPermissionPrompts(db: Db, session_id: string, at: number): void {
+  const subagent = stmt(db, "SELECT 1 FROM open_calls o JOIN exec_events e ON e.event_id = o.event_id WHERE o.session_id = ? AND e.subagent_id IS NOT NULL LIMIT 1").get(session_id);
+  if (!subagent) closePrompts(db, session_id, stmt(db, OPEN_PROMPTS).all(session_id, at) as unknown as Prompt[], "dismissed", at);
+}
+
+function closePrompts(db: Db, session_id: string, prompts: readonly Prompt[], how: "answered" | "dismissed", at: number): void {
+  for (const p of prompts) stmt(db, "UPDATE escalations SET status = ?, resolved_at = ? WHERE escalation_id = ? AND status = 'open'").run(how, at, p.escalation_id);
+  if (prompts.length) refreshWaiting(db, session_id);
+}
+
+/** A question of this session that waits for its person. The goal owner's questions hold no session up. */
+const OPEN_QUESTION = "SELECT 1 FROM escalations WHERE session_id = ? AND status = 'open' AND kind <> 'owner_question' LIMIT 1";
+
 function refreshWaiting(db: Db, session_id: string): void {
-  const open = stmt(db, "SELECT 1 FROM escalations WHERE session_id = ? AND status = 'open' AND kind <> 'owner_question' LIMIT 1").get(session_id);
+  const open = stmt(db, OPEN_QUESTION).get(session_id);
   if (!open) stmt(db, "UPDATE sessions SET status = 'active' WHERE session_id = ? AND status = 'waiting_for_input'").run(session_id);
 }
 

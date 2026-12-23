@@ -402,6 +402,27 @@ test("denyAction: a pending hold becomes denied; anything else is a 404 or a 409
   assert.throws(() => denyAction(db, row.action_id, Number.NaN), TypeError);
 });
 
+test("the answer to a held push is the answer to its earlier attempts; a push elsewhere, another session's and a message stay", async () => {
+  const { db } = tmpDb();
+  const push = (commit: string, branch = "main") => emailCall({
+    class: "public_push", channel: "github_push", operation: "git_push", source: "git", tool: "git", recipient_or_target: `origin ${branch}`, subject_or_summary: `push to origin ${branch}`,
+    texts: [], args: { argv: ["git", "push", "origin", branch], commit }, seal: { refusal: null, target: `https://git.example.test/acme/relay.git, commit ${commit}`, screen: `Commit: ${commit}`, files: [] },
+  });
+  const status = (r: ActionRow) => getAction(db, r.action_id)?.status;
+  const open = (r: ActionRow) => count(db, "SELECT COUNT(*) AS n FROM notifications WHERE action_id = ? AND acked_at IS NULL", r.action_id);
+  const [first, second] = [hold(db, MC_T0, { call: push("1a2b3c4") }), hold(db, MC_T0 + MIN, { call: push("5d6e7f8") })];
+  const [elsewhere, theirs, mail] = [hold(db, MC_T0, { call: push("1a2b3c4", "docs") }), hold(db, MC_T0, { session: OTHER_SESSION, call: push("1a2b3c4") }), hold(db, MC_T0)];
+  const last = hold(db, MC_T0 + 3 * MIN, { call: push("9f8e7d6") });
+  // The second attempt is denied: the first goes with it, the later one still waits for its own answer.
+  assert.ok(denyAction(db, second.action_id, MC_T0 + 4 * MIN).ok);
+  assert.deepEqual([first, second, last, elsewhere, theirs, mail].map(status), ["denied", "denied", "pending_approval", "pending_approval", "pending_approval", "pending_approval"]);
+  assert.deepEqual([first, second, last].map(open), [0, 0, 1], "their notices go with them");
+  const newest = hold(db, MC_T0 + 5 * MIN, { call: push("0a1b2c3") });
+  const hc = await approval(db, newest, MC_T0 + 6 * MIN);
+  assert.ok(approveActionRow(db, newest.action_id, newest.payload_sha256 as string, { confirmation_id: hc, actor: "human_cli", via: null }, MC_T0 + 6 * MIN).ok);
+  assert.deepEqual([last, newest, elsewhere, theirs, mail].map(status), ["expired", "approved", "pending_approval", "pending_approval", "pending_approval"]);
+});
+
 test("setApprovalToken stores only a token hash and its expiry, on a pending hold, without shortening the hold", async () => {
   const { db } = tmpDb();
   const row = hold(db, MC_T0);

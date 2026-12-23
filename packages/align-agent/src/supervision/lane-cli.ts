@@ -16,7 +16,8 @@
 //     agent_cli and must pass the agent rules (validateAgentVerify, never over a person's command, D37). The command is
 //     checked, and the person asked, before anything is made. Without --verify, a .align/verify.json in the new lane's
 //     folder (the base branch's file) is imported as the check command, set_by repo_file, when the mission has none or
-//     had the file's (importRepoVerify).
+//     had the file's (importRepoVerify). A landing reads the base branch's file too, for a mission with no check command
+//     (lanes.ts adoptBaseVerify).
 //   - land with no name lands the live lane whose folder holds the current folder; --all lands the repository's
 //     verified lanes oldest first and stops at the first that does not land. --unverified (one lane at a time) needs
 //     the person and their signed confirmation (cli_override lane_land_unverified, bound to the lane id).
@@ -41,7 +42,7 @@ import {
   type ApprovalPort, type ClosableProofVerifier, type CliOverrideCommand, type ProofVerifier,
 } from "./engine/confirm.ts";
 import {
-  createLane, DELEGATE_LANE_PREFIX, dropLane, LANE_NAME, LaneRefusal, landLane, laneEvidenceNow, laneForPath, laneTip, laneWorkstreamFor, listLanes, nodeGit, nodePorts, powershellNote, shellWord, splitLeaseList,
+  adoptBaseVerify, createLane, DELEGATE_LANE_PREFIX, dropLane, LANE_NAME, LaneRefusal, landLane, laneEvidenceNow, laneForPath, laneTip, laneWorkstreamFor, listLanes, nodeGit, nodePorts, powershellNote, shellWord, splitLeaseList,
   syncLaneStatus,
   type GitRunner, type LaneDeps, type LaneRow, type LaneTip, type PortProbe,
 } from "./engine/lanes.ts";
@@ -55,6 +56,7 @@ import { redactSecrets, stripUnsafeText } from "./engine/text-checks.ts";
 import { effectiveVerifySource, importRepoVerify, setVerifyCmd, validateAgentVerify, verifyCmdProblem, verifyCmdSha256, verifySourceLabel } from "./engine/verify-gate.ts";
 import { McStop, PERSON_ONLY_HINT, personOnlyText, personPresentIn, requirePersonFor } from "./mc-person.ts";
 import { layout } from "./paths.ts";
+import { serviceOffRefusal, type ServiceOff } from "./service-off.ts";
 import { gitCommonDirFor, resolveRepo } from "./workstream.ts";
 
 export interface LaneCliDeps {
@@ -78,6 +80,8 @@ export interface LaneCliDeps {
   readonly cwd?: string;
   /** Wall clock for the time spent in the approval window (default Date.now). */
   readonly clock?: () => number;
+  /** align-d is off, so the record a landing rests on may lack a failed check (mc-cli.ts). */
+  readonly serviceOff?: ServiceOff | null;
 }
 
 /** The confirmation-bound commands, by the cli_override name they sign (D34). */
@@ -309,9 +313,43 @@ async function confirmOverride(r: Run, db: Db, label: string, command: CliOverri
     allowSoftwareKey, ...(r.deps.now ? { now: r.deps.now } : {}), ...(r.deps.platform ? { platform: r.deps.platform } : {}),
   });
   const req = { kind: "cli_override", what: relaxWhat("cli_override", { command, target, sha256 }), statement } as const;
-  const proof = await confirmCli(r.env, port, db, r.verifier(), req, r.now, r.deps.clock ?? Date.now);
+  const proof = await confirmCli(r.env, port, db, r.verifier(), req, r.now, r.deps.clock ?? Date.now, label);
   if (!bindConfirmation(db, proof, `${command}:${target}`, r.now)) throw new McStop("That approval was already used, so nothing changed.", 1, "Run the command again.");
   return proof;
+}
+
+/**
+ * A person's check command for a mission, confirmed with their approval key (cli_override verify_cmd_set, D37). The
+ * window must show every character the confirmation signs: no part cut off, none hidden. Only runs of plain spaces are
+ * shown as one; a line break, tab or other separator would be shown as a space while the command it signs runs as two
+ * (a newline separates shell commands), so it is refused. Returns the "hc_" id.
+ */
+async function confirmCheck(
+  r: Run, db: Db, mission: { mission_id: string; title: string }, cmd: string,
+  how: { label: string; undone: string; asOption: string; windows: string }, allowSoftwareKey: boolean,
+): Promise<string> {
+  // Windows has no approval key yet: say how the check command gets there without one.
+  if (r.platform === "win32") {
+    requirePersonFor(how.label, r.env, r.deps.personPresent);
+    throw new McStop(windowsOverrideText(how.label), 1, how.windows);
+  }
+  const asFile = `put the steps in a script file (for example ./scripts/check.sh) and give that${how.asOption}.`;
+  if (/[^\S ]/.test(cmd)) {
+    throw new McStop("The check command holds a line break, tab or other separator the approval window would show as a space, so it was not accepted.", 1,
+      `${how.undone} Give one line, or ${asFile}`);
+  }
+  const shown = cmd.replace(/ +/g, " ");
+  if (plain(shown, Number.POSITIVE_INFINITY) !== shown) {
+    throw new McStop("The check command holds characters the approval window cannot show, so it was not accepted.", 1, `${how.undone} Type the command with plain characters.`);
+  }
+  if (shown.length > VERIFY_SHOWN_MAX) {
+    throw new McStop(
+      `The check command is ${shown.length} characters long, and the approval window shows a check command whole only up to ${VERIFY_SHOWN_MAX}, so it was not accepted.`,
+      1, `${how.undone} P${asFile.slice(1)}`,
+    );
+  }
+  return confirmOverride(r, db, how.label, VERIFY_SET, mission.mission_id, verifyCmdSha256(cmd),
+    `Use \`${shown}\` as the check command for "${plain(mission.title, 80)}"? A lane of that mission lands only after it passes there.`, allowSoftwareKey);
 }
 
 /** A refusal from landLane or dropLane as a stop: the reason, then the next step. */
@@ -384,32 +422,10 @@ async function createCommand(r: Run, p: Parsed): Promise<number> {
     const problem = verifyCmdProblem(cmd);
     if (problem) throw new McStop(`The check command was not accepted: ${plain(problem, 300)}`, 1, "No lane was made.");
     if (person) {
-      // Windows has no approval key yet: say how the check command gets there without one (importRepoVerify below).
-      if (r.platform === "win32") {
-        requirePersonFor("align lane create --verify", r.env, r.deps.personPresent);
-        throw new McStop(windowsOverrideText("align lane create --verify"), 1,
-          'Commit the check command to .align/verify.json on the base branch ({"verify": "<command>"}), then make the lane without --verify.');
-      }
-      // The window must show every character the confirmation signs: no part cut off, none hidden. Only runs of plain
-      // spaces are shown as one; a line break, tab or other separator would be shown as a space while the command it
-      // signs runs as two (a newline separates shell commands), so it is refused.
-      if (/[^\S ]/.test(cmd)) {
-        throw new McStop("The check command holds a line break, tab or other separator the approval window would show as a space, so it was not accepted.", 1,
-          "No lane was made. Give one line, or put the steps in a script file (for example ./scripts/check.sh) and give that as --verify.");
-      }
-      const shown = cmd.replace(/ +/g, " ");
-      if (plain(shown, Number.POSITIVE_INFINITY) !== shown) {
-        throw new McStop("The check command holds characters the approval window cannot show, so it was not accepted.", 1, "No lane was made. Type the command with plain characters.");
-      }
-      if (shown.length > VERIFY_SHOWN_MAX) {
-        throw new McStop(
-          `The check command is ${shown.length} characters long, and the approval window shows a check command whole only up to ${VERIFY_SHOWN_MAX}, so it was not accepted.`,
-          1, "No lane was made. Put the steps in a script file (for example ./scripts/check.sh) and give that as --verify.",
-        );
-      }
-      proof = await confirmOverride(r, db, "align lane create --verify", VERIFY_SET, mission_id, verifyCmdSha256(cmd),
-        `Use \`${shown}\` as the check command for "${plain(mission.title, 80)}"? A lane of that mission lands only after it passes there.`,
-        p.flags.has("allow-software-key"));
+      proof = await confirmCheck(r, db, mission, cmd, {
+        label: "align lane create --verify", undone: "No lane was made.", asOption: " as --verify",
+        windows: 'Commit the check command to .align/verify.json on the base branch ({"verify": "<command>"}), then make the lane without --verify.',
+      }, p.flags.has("allow-software-key"));
     } else {
       const v = validateAgentVerify(cmd);
       if (!v.ok) throw new McStop(`The check command was not accepted: ${plain(v.reason ?? "it is not one Align can recognize", 300)}`, 1, "No lane was made.");
@@ -456,7 +472,7 @@ async function createCommand(r: Run, p: Parsed): Promise<number> {
     `  ports: ${lane.port_start}-${lane.port_end}`,
     `  leases: ${globs.length ? globs.map((g) => plain(g, 200)).join(", ") : "none"}`,
   ];
-  if (check) lines.push(`  check command: ${check}`);
+  lines.push(`  check command: ${check ?? `none yet; the lane lands once one passes there. Set it with align mission check ${mission_id} "<command>"`}`);
   // The folder as a person pastes it (lanes.ts shellWord: PowerShell quoting on Windows); a path no shell word can carry
   // safely (control characters, a typographic quote PowerShell reads as ') gets no cd line, only the folder above.
   const word = shellWord(lane.worktree_path, r.platform);
@@ -553,7 +569,8 @@ async function listCommand(r: Run, p: Parsed): Promise<number> {
       globs = [];
     }
     const stall = stalls.get(l.lane_id);
-    const status = l.status === "abandoned" ? "dropped" : stall ? `stalled (${l.status}; ${plain(stall.text, 100)})` : l.status;
+    const state = l.status === "abandoned" ? "dropped" : l.status === "verified" ? "check passed" : l.status;
+    const status = stall && l.status !== "abandoned" ? `stalled (${state}; ${plain(stall.text, 100)})` : state;
     lines.push(`${nameOf(l.lane_id)}  ${status}  ${plain(l.git_branch, 80)} from ${plain(l.base_branch, 80)}  ports ${l.port_start}-${l.port_end}  made ${when(l.created_at)}`);
     lines.push(`  folder: ${plain(l.worktree_path, 400)}`);
     lines.push(`  leases: ${globs.length ? globs.map((g) => plain(g, 120)).join(", ") : "none"}`);
@@ -621,8 +638,9 @@ async function landCommand(r: Run, p: Parsed): Promise<number> {
   if (p.pos.length > 1) usage("align lane land takes at most one lane name.");
   const all = p.flags.has("all");
   const unverified = p.flags.has("unverified");
-  if (all && p.pos.length) usage("Name one lane, or use --all for every verified lane of this repository, not both.");
+  if (all && p.pos.length) usage("Name one lane, or use --all for every lane of this repository whose check passed, not both.");
   if (all && unverified) usage("--unverified lands one lane at a time, with your approval key; name the lane instead of --all.");
+  const off = r.deps.serviceOff && !unverified ? r.deps.serviceOff : null;
   const db = r.ledger(false);
   if (!all) {
     let lane: LaneRow;
@@ -632,11 +650,19 @@ async function landCommand(r: Run, p: Parsed): Promise<number> {
       if (!here) throw new McStop("This folder is not inside a live lane.", 1, "Name the lane: align lane land <name> (align lane list shows them).");
       lane = here;
     }
+    if (off) {
+      const no = serviceOffRefusal(off, `lane ${nameOf(lane.lane_id)} was not landed`);
+      throw new McStop(no.message, 1, `${no.hint} To land it anyway: align lane land ${nameOf(lane.lane_id)} --unverified (this asks for your approval key).`);
+    }
     const res = await landOne(r, db!, lane, unverified, p.flags.has("allow-software-key"));
     if (!res.ok) throw res.stop;
     r.out(`Landed lane ${nameOf(lane.lane_id)}: its work is on ${plain(lane.base_branch, 200)} now, and its folder and branch were removed.`);
     if (res.note) r.out(plain(res.note, 1000));
     return 0;
+  }
+  if (off) {
+    const no = serviceOffRefusal(off, "no lane was landed");
+    throw new McStop(no.message, 1, no.hint);
   }
   // --all: this repository's lanes whose evidence says verified now (not the stored status, which a later edit leaves
   // stale and which a repository-file check command never reaches in the hook path), oldest first, stopping at the
@@ -649,11 +675,16 @@ async function landCommand(r: Run, p: Parsed): Promise<number> {
   }
   if (!common) throw new McStop(`${plain(r.cwd, 300)} is not inside a git repository.`, 1, "Run align lane land --all inside the repository whose lanes should land.");
   const root = path.dirname(common);
-  const live = db ? await refreshLaneStatus(r, db, listLanes(db, { repo_root: root, live_only: true })) : [];
+  const lanes = db ? listLanes(db, { repo_root: root, live_only: true }) : [];
+  for (const l of lanes) await adoptBaseVerify(db!, r.laneDeps(), l);
+  const live = db ? await refreshLaneStatus(r, db, lanes) : [];
   const verified = live.filter((l) => l.status === "verified");
-  const waiting = live.filter((l) => l.status !== "verified").map((l) => nameOf(l.lane_id));
+  const waiting = live.filter((l) => l.status !== "verified").map((l) => {
+    const none = checkLine(r, db!, l.mission_id) === null;
+    return `${nameOf(l.lane_id)}${none ? ` (no check command: set one with align mission check ${l.mission_id} "<command>")` : ""}`;
+  });
   if (!verified.length) {
-    r.out(`No verified lanes to land in this repository.${waiting.length ? ` Not verified yet: ${waiting.join(", ")}.` : ""}`);
+    r.out(`No lane of this repository has a passing check since its last change, so none was landed.${waiting.length ? ` Still waiting for one: ${waiting.join(", ")}.` : ""}`);
     return 0;
   }
   for (const [i, lane] of verified.entries()) {
@@ -671,7 +702,7 @@ async function landCommand(r: Run, p: Parsed): Promise<number> {
     r.out(`Landed lane ${nameOf(lane.lane_id)} onto ${plain(lane.base_branch, 200)}.`);
     if (res.note) r.out(plain(res.note, 1000));
   }
-  if (waiting.length) r.out(`Not verified yet, left as they are: ${waiting.join(", ")}.`);
+  if (waiting.length) r.out(`No passing check since the last change, left as they are: ${waiting.join(", ")}.`);
   return 0;
 }
 
@@ -703,6 +734,60 @@ async function dropCommand(r: Run, p: Parsed): Promise<number> {
   r.out(`Dropped lane ${nameOf(lane.lane_id)}: its folder was removed, and its branch ${plain(lane.git_branch, 80)} was kept.`);
   if (res.note) r.out(plain(res.note, 1000));
   return 0;
+}
+
+// ---- align mission check ---------------------------------------------------------------------------------------------------
+
+/**
+ * Run `align mission check <mission id> ["<command>"] [--allow-software-key]` (mission-cli.ts routes it here): print the
+ * command that decides whether the mission's checks pass, or set or change it. Setting it is for a person, with their
+ * approval key: a command an agent chose neither decides the state nor lands a lane (status.ts, laneEvidence).
+ */
+export async function missionCheckCommand(args: readonly string[], env: NodeJS.ProcessEnv, deps: LaneCliDeps = {}): Promise<number> {
+  const r = new Run(env, deps);
+  const label = "align mission check";
+  try {
+    const flags = args.filter((a) => a === "--allow-software-key").length;
+    const [id, ...rest] = args.filter((a) => a !== "--allow-software-key");
+    const unknown = [id, rest[0]].find((a) => a?.startsWith("-"));
+    if (unknown !== undefined) usage(`Unknown option ${plain(unknown, 40)}.`);
+    if (id === undefined || rest.length > 1) usage(`${label} takes a mission id and one command in quotes, for example ${label} ms_0123456789abcdef "npm test".`);
+    if (flags > 1) usage("--allow-software-key was given twice.");
+    const cmd = rest[0]?.trim();
+    if (cmd === "") usage(`The check command is empty. Give one, for example ${label} ${plain(id, 40)} "npm test".`);
+    if (cmd !== undefined) requirePersonFor(label, r.env, r.deps.personPresent);
+    const db = MISSION_ID.test(id) ? r.ledger(false) : null;
+    const mission = db ? getMission(db, id) : null;
+    if (!db || !mission) throw new McStop("No mission with that id. Run align mission list.", 2);
+    const name = `"${plain(mission.title, 80)}" (${id})`;
+    if (cmd === undefined) {
+      const now = checkLine(r, db, id);
+      r.out(now ? `Check command of ${name}: ${now}.` : `${name} has no check command. Set one with ${label} ${id} "<command>", for example "npm test".`);
+      return 0;
+    }
+    const problem = verifyCmdProblem(cmd);
+    if (problem) throw new McStop(`The check command was not accepted: ${plain(problem, 300)}`, 1, "Nothing was changed.");
+    const proof = await confirmCheck(r, db, mission, cmd, {
+      label, undone: "Nothing was changed.", asOption: "",
+      windows: 'Commit the check command to .align/verify.json on the base branch ({"verify": "<command>"}). align lane create reads it there, and so does align lane land for a mission with no check command.',
+    }, flags > 0);
+    const set = setVerifyCmd(db, id, cmd, "human_cli", proof, r.now);
+    if (!set.ok) {
+      revokeConfirmation(db, proof, `${VERIFY_SET}:${id}`);
+      throw new McStop(`The check command was not set: ${plain(set.reason ?? "it could not be stored", 300)}`, 1);
+    }
+    r.out([
+      `Check command of ${name}: ${checkLine(r, db, id)}.`,
+      "Only this command makes the mission's checks pass now. A coding session that changed code is asked to run it before it stops, and a lane of this mission lands only after it passed there.",
+    ].join("\n"));
+    return 0;
+  } catch (err) {
+    if (!(err instanceof McStop)) throw err;
+    r.err(`align: ${err.message}${err.hint ? ` ${err.hint}` : ""}\n`);
+    return err.code;
+  } finally {
+    r.close();
+  }
 }
 
 // ---- Entry point -----------------------------------------------------------------------------------------------------------

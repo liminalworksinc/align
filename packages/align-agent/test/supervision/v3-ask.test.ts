@@ -427,9 +427,54 @@ test("named paths limit what is sent, whether given absolute or relative to the 
   assert.equal(all.files_sent, 4);
 
   const before = s.transport.sent.length;
+  // Paths that were named and hold nothing to send are not passed over in silence.
   assert.equal(await refusal(review(s.rt, ask(repo.root, { paths: ["../elsewhere", "/etc/hosts"] }))), "nothing_to_send");
   assert.equal(await refusal(review(s.rt, ask(repo.root, { paths: ["src/missing.ts"] }))), "nothing_to_send");
   assert.equal(s.transport.sent.length, before, "a refused request sends nothing");
+});
+
+test("every path that was named and not sent is in the window's count and in the result, with the reason", async () => {
+  const s = await makeStack(scratch);
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, ".gitignore": ".env\nbuild/\n*.log\n" });
+  repo.write(".env", "PORT=3000\n");
+  repo.write("build/out.js", "export {};\n");
+  repo.write("logs/run.log", "synthetic\n");
+
+  const paths = ["src/app.ts", ".env", "build", "logs", "src/missing.ts", "/etc/hosts"];
+  const result = await review(s.rt, ask(repo.root, { paths }));
+  assert.equal(result.files_sent, 1);
+  assert.deepEqual(result.left_out, [
+    { path: ".env", reason: "ignored_by_git" }, { path: "build", reason: "ignored_by_git" }, { path: "logs", reason: "ignored_by_git" },
+    { path: "/etc/hosts", reason: "outside_repository" }, { path: "src/missing.ts", reason: "not_found" },
+  ]);
+  assert.equal(result.left_out_count, 5);
+  assert.equal(result.not_selected, 0);
+  assert.match(s.helper.calls[0].statement, /1 file, 1 KB, 0 secrets removed, 4 files left out\./, "a file that does not exist is not left out");
+  assert.doesNotMatch(s.transport.sent[0].toString("utf8"), /PORT=3000/);
+
+});
+
+test("when nothing that was named can be sent, the refusal names each path with the reason, and nothing leaves", async () => {
+  const s = await makeStack(scratch);
+  const repo = syntheticRepo(scratch, {
+    "src/app.ts": APP, "config/database.yml": "development:\n  pool: 5\n", "config/passwords.txt": "synthetic list\n", ".gitignore": ".env\n",
+    [`notes/${PLANTED_TOKEN}.txt`]: "x\0y",
+  });
+  repo.write(".env", "PORT=3000\n");
+  const says = async (paths: string[], what: string): Promise<void> => {
+    await assert.rejects(review(s.rt, ask(repo.root, { paths })), (err: V3Refusal) => {
+      assert.equal(err.code, "nothing_to_send");
+      assert.equal(err.message, `Nothing that was named can be sent: ${what}.`);
+      return true;
+    });
+  };
+  const listed = "its name is on Align's list of files that usually hold credentials";
+  await says(["config/database.yml"], `config/database.yml (${listed})`);
+  await says([".env", "src/missing.ts", "/etc/hosts"], ".env (git ignores it), src/missing.ts (there is no such file), /etc/hosts (it is outside this repository)");
+  await says([".env", "config"], `.env (git ignores it), config/database.yml (${listed}), config/passwords.txt (${listed})`);
+  await says(["notes"], "notes/[redacted].txt (it is not a text file)");
+  assert.equal(s.transport.sent.length, 0);
+  assert.equal(s.helper.calls.length, 0, "no window for a request that has nothing to send");
 });
 
 test("a file that usually holds credentials never leaves through the diff: not when it is elsewhere, deleted, renamed, or its folder became a file", async () => {

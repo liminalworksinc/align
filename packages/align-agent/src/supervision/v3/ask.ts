@@ -14,12 +14,12 @@ import { createProvider, destinationAudience, providerDisplayName } from "./prov
 import type { ConversationMessage } from "./types.ts";
 import { consumeOnceRule, currentEnrollment, listRules, requestDecision, requestRule, revokeRules, ruleStillValid } from "./rules.ts";
 import type { V3Runtime } from "./runtime.ts";
-import { buildSnapshot, narrowSnapshot, renderSelection, selectForBudget } from "./snapshot.ts";
+import { MAX_FILE_BYTES, buildSnapshot, narrowSnapshot, renderSelection, selectForBudget } from "./snapshot.ts";
 import { dailyLimitMicros, dayKey, raiseDailyLimit, spentMicros, worstCaseMicros } from "./spend.ts";
 import { limitScope, raiseLimitStatement, repoRuleStatement } from "./statement.ts";
 import { policyRev } from "./store.ts";
 import { V3Refusal } from "./types.ts";
-import type { GrantClaim, ModelResponse, RefusalCode, RepoRuleBinding, RuleRecord, Snapshot, V3Config } from "./types.ts";
+import type { GrantClaim, LeftOut, LeftOutReason, ModelResponse, RefusalCode, RepoRuleBinding, RuleRecord, Snapshot, V3Config } from "./types.ts";
 
 export const REVIEW_INSTRUCTIONS_VERSION = "align-review-1";
 const REVIEW_INSTRUCTIONS = [
@@ -85,20 +85,22 @@ const REFUSALS: Partial<Record<RefusalCode, readonly [string, string]>> = {
   decision_expired: ["The approval window timed out, so nothing was sent.", "Ask again and approve within two minutes."],
   decision_invalid: ["The approval could not be verified, so nothing was sent.", "Run `align permissions` or `align on`, then ask again."],
   decision_consumed: ["That approval was already used.", "Ask again."],
-  not_enrolled: ["Touch ID approval is not set up on this Mac yet.", "Run `align on`."],
+  no_terminal: ["This approval needs a person at a terminal, and there is none here, so nothing was sent.", "Run the command yourself in a terminal, outside a coding app."],
+  not_enrolled: ["No approval key is set up on this computer yet.", "Run `align on`."],
   turn_cap_reached: ["This conversation reached its turn limit.", "Ask again to start a fresh one."],
   spend_cap_reached: ["Today's spending limit is reached.", "Raise it with `align limit`, or wait until tomorrow."],
   grant_mismatch: ["The request changed after it was authorized, so it was not sent.", "Ask again."],
   grant_expired: ["The authorization expired before the request could be sent.", "Ask again."],
   grant_used: ["That authorization was already used.", "Ask again."],
   grant_invalid: ["The request could not be authorized.", "Run `align permissions`, then ask again."],
-  send_failed: ["The request could not be sent. Nothing left this Mac.", "Check your network connection, then ask again."],
+  send_failed: ["The request could not be sent. Nothing left this computer.", "Check your network connection, then ask again."],
   send_unknown: ["The request was sent but no answer came back. It was not retried.", "Ask again. `align sent` lists what was sent."],
   bad_response: ["The provider returned an error.", "Ask again. If it repeats, run `align on` to check your key and model."],
   authority_ended: ["Permission ended while the request was running, so the result was discarded.", "Ask again."],
   rule_suspended: ["The provider key was replaced after this repository was approved, so nothing was sent.", "Ask again. The approval window shows once more."],
   conversation_closed: ["Another request for this session is still running.", "Wait for it to finish, then ask again."],
   paused: ["Align is paused.", "Run `align resume`, then ask again."],
+  v3_off: ["Align is off.", "Run `align on`, then ask again."],
   record_failed: ["Align could not write its record of the transfer, so nothing was passed on.", "Check free disk space, then ask again."],
   step_cap_reached: ["The change needed more steps than one request allows.", "Ask again with a smaller change."],
   patch_out_of_scope: ["The change reached outside what was asked for and was not approved, so nothing was changed.", "Ask again, or name the files it may touch."],
@@ -114,7 +116,8 @@ export function refusalFor(code: RefusalCode, httpStatus?: number): V3Refusal {
 
 /** Checks that need no content and no window. */
 export function preflight(rt: V3Runtime): void {
-  if (rt.paused()) throw refusalFor("paused");
+  const stopped = rt.stopped();
+  if (stopped) throw refusalFor(stopped);
   if (!currentEnrollment(rt.db)) throw refusalFor("not_enrolled");
   if (!rt.hasKey()) {
     const name = providerDisplayName(rt.cfg.destination);
@@ -215,12 +218,13 @@ async function ruleOrWindow(rt: V3Runtime, id: AskIdentity, snapshot: Snapshot, 
       action: firstAsk.action, files: firstAsk.files, bytes: firstAsk.bytes, secretsRemoved: firstAsk.secretsRemoved,
       leftOut: firstAsk.leftOut,
     },
+    requestsPerChange: rt.cfg.limits.stepsPerChange,
   });
   const made = await requestRule(rt.db, rt.cfg, rt.helper, {
     kind: "repo", subject: snapshot.repoId, binding: bindingJson, statement, detail: firstAsk.exactRequest,
     choices: ["always", "once"],
   });
-  if (typeof made === "string") throw refusalFor(made);
+  if (typeof made === "string") throw refusalFor(made === "decision_cancelled" ? made : rt.stopped() ?? made);
   rememberRepo(rt, snapshot.repoId, snapshot.repoRoot);
   return { rule: made, firstUse: true };
 }
@@ -245,7 +249,7 @@ export interface TurnContext {
   readonly id: AskIdentity;
   readonly rule: RuleRecord;
   readonly turn: TurnTicket;
-  /** False as soon as Align is paused, any rule is revoked, the key is replaced or the conversation ends. */
+  /** False as soon as Align is paused or off, any rule is revoked, the key is replaced or the conversation ends. */
   readonly stillAuthorized: () => boolean;
 }
 
@@ -255,7 +259,8 @@ export interface TurnContext {
  */
 export function openTurn(rt: V3Runtime, id: AskIdentity, rule: RuleRecord, repoId: string, kind: "review" | "change"): TurnContext {
   const { cfg, db } = rt;
-  if (rt.paused()) throw refusalFor("paused");
+  const stopped = rt.stopped();
+  if (stopped) throw refusalFor(stopped);
   // Read before the turn is counted, so a conversation that admits this turn is still open at this time.
   const startedAt = cfg.now();
   const key = { ruleId: rule.id, repoId, harness: id.harness, session: id.session, kind };
@@ -272,7 +277,7 @@ export function openTurn(rt: V3Runtime, id: AskIdentity, rule: RuleRecord, repoI
   // so an answer that was paid for is not thrown away because the clock passed the expiry while it was being written,
   // or because a later turn from the same session closed the conversation for that reason. A conversation ended on
   // purpose, a pause, a revoked rule or a policy change still ends it at once.
-  const stillAuthorized = (): boolean => !rt.paused() && policyRev(db) === rev &&
+  const stillAuthorized = (): boolean => !rt.stopped() && policyRev(db) === rev &&
     turnMayFinish(db, turn.conversationId, startedAt) && (ruleStillValid(db, rule.id) || replacedButCovered(rt, id, rule, repoId, kind));
   return { id, rule, turn, stillAuthorized };
 }
@@ -356,7 +361,7 @@ export async function sendStep(rt: V3Runtime, ctx: TurnContext, step: number, bo
       account: cfg.destination.account, model: cfg.destination.model,
     };
     const grant = issueGrant(db, rt.keys, claim, cfg.limits.grantTtlMs, cfg.now());
-    if (!grant) throw refusalFor(ctx.stillAuthorized() ? "grant_invalid" : rt.paused() ? "paused" : "authority_ended");
+    if (!grant) throw refusalFor(ctx.stillAuthorized() ? "grant_invalid" : rt.stopped() ?? "authority_ended");
     const outcome = await rt.broker.dispatch({
       grant, claim, body, maxOutputTokens: cfg.limits.outputTokens, redactions, stillAuthorized: ctx.stillAuthorized,
       keyId: boundKey(ctx.rule),
@@ -364,8 +369,7 @@ export async function sendStep(rt: V3Runtime, ctx: TurnContext, step: number, bo
     if (outcome.outcome === "sent") return { response: outcome.response, costMicros: outcome.costMicros };
     if (outcome.outcome === "unknown") throw refusalFor("send_unknown");
     if (outcome.reason === "spend_cap_reached" && attempt === 0 && !ctx.id.standingOnly && await raiseLimit(rt, ctx.rule, body.byteLength)) continue;
-    if (outcome.reason === "authority_ended" && rt.paused()) throw refusalFor("paused");
-    throw refusalFor(outcome.reason, outcome.httpStatus);
+    throw refusalFor(outcome.reason === "authority_ended" ? rt.stopped() ?? outcome.reason : outcome.reason, outcome.httpStatus);
   }
 }
 
@@ -385,7 +389,7 @@ export function returnToHarness(rt: V3Runtime, ctx: TurnContext, step: number, t
   };
   const grant = issueGrant(db, rt.keys, claim, cfg.limits.grantTtlMs, cfg.now());
   if (!grant || !ctx.stillAuthorized() || consumeGrant(db, rt.keys.publicKey, grant, claim, bytes, cfg.now()) !== "ok") {
-    throw refusalFor(rt.paused() ? "paused" : "authority_ended");
+    throw refusalFor(rt.stopped() ?? "authority_ended");
   }
   try {
     recordTransfer(db, cfg.home, {
@@ -442,6 +446,54 @@ export function inRepoPaths(paths: readonly string[] | null, rel: string): boole
   return paths === null || paths.some(dir => rel === dir || rel.startsWith(`${dir}/`));
 }
 
+/** The files git lists for one path: tracked and new ones, or the ones it ignores. */
+function filesUnder(repoRoot: string, rel: string, which: "shared" | "ignored"): boolean {
+  const flags = which === "shared" ? ["--cached", "--others"] : ["--others", "--ignored", "--directory"];
+  try {
+    return git(repoRoot, ["ls-files", "-z", ...flags, "--exclude-standard", "--", `:(literal)${rel}`], gitEnv()).length > 0;
+  } catch { return false; }
+}
+
+/** Paths that were named and that no snapshot holds, with the reason. */
+export function namedButUnsent(repoRoot: string, cwd: string, paths: readonly string[] | undefined): LeftOut[] {
+  const out = new Map<string, LeftOut>();
+  for (const given of paths ?? []) {
+    const inside = repoPaths(repoRoot, cwd, [given]);
+    if (inside === null) continue;
+    const rel = inside[0];
+    if (rel === undefined) out.set(given, { path: given, reason: "outside_repository" });
+    else if (!filesUnder(repoRoot, rel, "shared")) {
+      out.set(rel, { path: rel, reason: filesUnder(repoRoot, rel, "ignored") ? "ignored_by_git" : "not_found" });
+    }
+  }
+  return [...out.values()];
+}
+
+const WHY_UNSENT: Readonly<Record<LeftOutReason, string>> = {
+  deny_list: "its name is on Align's list of files that usually hold credentials",
+  binary: "it is not a text file",
+  too_large: `it is larger than ${MAX_FILE_BYTES / 1024} KB`,
+  symlink: "it is a symbolic link",
+  submodule: "it is a submodule",
+  mostly_redacted: "most of it was removed as secrets",
+  over_budget: "it did not fit in one request",
+  not_selected: "nobody changed or named it",
+  ignored_by_git: "git ignores it",
+  outside_repository: "it is outside this repository",
+  not_found: "there is no such file",
+};
+const UNSENT_SHOWN = 10;
+
+/** Files that are not sent, each with its reason in words. A name is redacted, like every other text that is returned. */
+export function unsentInWords(unsent: readonly LeftOut[]): string {
+  const more = unsent.length - UNSENT_SHOWN;
+  return unsent.slice(0, UNSENT_SHOWN).map(u => `${redactForEgress(u.path).text} (${WHY_UNSENT[u.reason]})`).join(", ") + (more > 0 ? ` and ${more} more` : "");
+}
+
+function refuseUnsent(unsent: readonly LeftOut[]): never {
+  refuse("nothing_to_send", `Nothing that was named can be sent: ${unsentInWords(unsent)}.`, "Name other files in the repository, or leave paths out.");
+}
+
 /** One review turn, start to finish. Throws V3Refusal with a reason and the one next step. */
 export async function review(rt: V3Runtime, request: ReviewRequest): Promise<ReviewResult> {
   preflight(rt);
@@ -451,16 +503,12 @@ export async function review(rt: V3Runtime, request: ReviewRequest): Promise<Rev
   // When the harness named paths, only files under them are candidates to send, and only changes under them are
   // in the diff. Naming nothing leaves the choice to the ranking, which starts from the uncommitted changes.
   const inside = repoPaths(snapshot.repoRoot, request.cwd, request.paths);
+  const unsent = inside === null ? [] : namedButUnsent(snapshot.repoRoot, request.cwd, request.paths);
   if (inside !== null) {
-    // A name that matches no tracked or untracked file is dropped here, because git refuses a path that matches nothing.
-    const named = inside.filter(rel => {
-      try {
-        return git(snapshot.repoRoot, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", `:(literal)${rel}`], gitEnv()).length > 0;
-      } catch { return false; }
-    });
-    if (named.length === 0) {
-      refuse("nothing_to_send", "None of the paths that were named match a file in this repository.", "Name paths inside the repository, or leave paths out.");
-    }
+    // git refuses a path that matches nothing.
+    const missing = new Set(unsent.map(u => u.path));
+    const named = inside.filter(rel => !missing.has(rel));
+    if (named.length === 0) refuseUnsent(unsent);
     // Narrowed by the snapshot itself, which goes on knowing what its tree leaves out everywhere else. A copy made
     // here would not, and the diff would then show each of those files as deleted, with its text.
     snapshot = narrowSnapshot(buildSnapshot(request.cwd, { cacheDir, paths: named.map(rel => `:(literal)${rel}`) }), rel => inRepoPaths(named, rel));
@@ -474,6 +522,7 @@ export async function review(rt: V3Runtime, request: ReviewRequest): Promise<Rev
   // changed or named share a smaller allowance.
   const selection = selectForBudget(snapshot, request.prompt, Math.max(0, budget), inside === null ? cfg.limits.contextBytes : undefined);
   if (selection.included.length === 0 && selection.diff === null) {
+    if (inside !== null && selection.leftOut.length > 0) refuseUnsent([...unsent, ...selection.leftOut]);
     refuse("nothing_to_send", "No file could be sent: everything was excluded, too large, or mostly secrets.",
       "Name the files to review, for example paths: [\"src/app.ts\"].");
   }
@@ -483,7 +532,7 @@ export async function review(rt: V3Runtime, request: ReviewRequest): Promise<Rev
 
   const { rule, firstUse } = await ensureRepoRule(rt, request, snapshot, {
     action: "review", files: selection.included.length, bytes: selection.bytes, secretsRemoved: redactions,
-    leftOut: selection.leftOut.length, exactRequest: ask,
+    leftOut: selection.leftOut.length + unsent.filter(u => u.reason !== "not_found").length, exactRequest: ask,
   });
   const ctx = openTurn(rt, request, rule, snapshot.repoId, "review");
   const { turn } = ctx;
@@ -519,13 +568,13 @@ export async function review(rt: V3Runtime, request: ReviewRequest): Promise<Rev
     rt.notifyOnce(`${request.harness}:${request.session}`, "Align sent code for review",
       `${selection.included.length} files (${kb(body.byteLength)}) from ${path.basename(snapshot.repoRoot)} to ${providerDisplayName(cfg.destination)}. ` +
       `${redactions} secrets removed first.`);
-    const notable = selection.leftOut.filter(f => f.reason !== "not_selected")
-      .sort((a, b) => leftOutRank(a.reason) - leftOutRank(b.reason));
+    const chosen = selection.leftOut.filter(f => f.reason !== "not_selected");
+    const notable = [...unsent, ...chosen].sort((a, b) => leftOutRank(a.reason) - leftOutRank(b.reason));
     return {
       status: "done", review: answer.text, model: cfg.destination.model, files_sent: selection.included.length,
       // File names go back to the harness redacted, like every other text that is returned.
       left_out: notable.slice(0, 25).map(f => ({ path: redactForEgress(f.path).text, reason: f.reason })), left_out_count: notable.length,
-      not_selected: selection.leftOut.length - notable.length, secrets_removed: redactions,
+      not_selected: selection.leftOut.length - chosen.length, secrets_removed: redactions,
       cost_usd: usd(sent.costMicros), truncated: sent.response.truncated === true,
       receipt: turn.conversationId, first_use: firstUse,
     };
@@ -534,8 +583,9 @@ export async function review(rt: V3Runtime, request: ReviewRequest): Promise<Rev
   }
 }
 
-/** Files that did not fit or held mostly secrets come first in a shortened list, because the person can act on those. */
-const leftOutRank = (reason: string): number => reason === "over_budget" ? 0 : reason === "mostly_redacted" ? 1 : 2;
+/** What was named, did not fit or held mostly secrets comes first in a shortened list, because the person can act on those. */
+const LEFT_OUT_FIRST: readonly LeftOutReason[] = ["ignored_by_git", "outside_repository", "not_found", "over_budget", "mostly_redacted"];
+const leftOutRank = (reason: LeftOutReason): number => LEFT_OUT_FIRST.includes(reason) ? LEFT_OUT_FIRST.indexOf(reason) : LEFT_OUT_FIRST.length;
 
 /** What earlier turns may take of one request: a quarter of the input limit. The rest is for the code itself. */
 export const historyShare = (cfg: V3Config): number => Math.floor(cfg.limits.inputBytes / 4);

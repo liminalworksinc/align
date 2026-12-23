@@ -1,9 +1,10 @@
-// `align ask`: modular CLI helper for creating zero-bytes-at-rest shareable invite links for a person (/app/h/<token>).
+// `align ask`: makes a link to a review, a change or a message for one person (/app/h/<token>).
 //
 // Builds a local redacted bundle, hashes it with SHA-256, stores the exact redacted bytes locally under
-// <v3Home>/blobs/<sha256>, and posts metadata ONLY to POST /api/v2/v3/relay/handoff-invites. The background service
-// uploads the bundle once the recipient accepts, so the person at this computer approves the invite in the Align
-// window first. Until they do, nothing is stored and nothing about the request is sent.
+// <v3Home>/blobs/<sha256>, and posts the summary, the kind, the size and the hash to
+// POST /api/v2/v3/relay/handoff-invites. The summary is readable by anyone who has the link, and for a request with no
+// files it is all the text there is. The background service uploads the bundle once the recipient accepts, so the
+// person at this computer approves the invite first. Until they do, nothing is stored and nothing about it is sent.
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -15,6 +16,7 @@ import { supervisionEnv } from "../supervision/cli.ts";
 import { redactForEgress } from "../supervision/v3/redact.ts";
 import { storeExactBlob } from "../supervision/v3/receipts.ts";
 import { openPairedRelay, readRelayLink } from "../supervision/v3/relay-host.ts";
+import { shellWord } from "../supervision/v3/relay.ts";
 import type { Relay } from "../supervision/v3/relay.ts";
 import { approveInvite } from "../supervision/v3/relay/invites.ts";
 import { createRuntime } from "../supervision/v3/runtime.ts";
@@ -89,6 +91,27 @@ export interface AskCommandDeps {
   ) => Promise<{ status: number; json: unknown; serverOrigin?: string }>;
 }
 
+/**
+ * `--files a b "text"` attaches a alone. The person meant b too, so nothing is guessed and nothing is sent. With --files
+ * the same goes for a folder and for a name that is not there. A summary that is one word, without --files, is only that.
+ */
+function checkNoFileLeftOut(words: readonly string[], files: readonly string[] | undefined, cwd: string): void {
+  if (!files && words.length < 2) return;
+  const isA = (kind: "isFile" | "isDirectory") => (word: string): boolean => {
+    try { return word.trim() !== "" && fs.statSync(path.resolve(cwd, word))[kind](); } catch { return false; /* nothing there, or too long for a name */ }
+  };
+  const extra = words.filter(isA("isFile"));
+  const folder = files && words.find(isA("isDirectory"));
+  const missing = files && words.find(word => !/\s/.test(word) && (word.includes("/") || /\.[a-z][a-z0-9]{0,7}$/i.test(word)) && !isA("isFile")(word) && !isA("isDirectory")(word));
+  const what = extra.length > 0 ? `${JSON.stringify(extra[0])} is a file` : folder !== undefined ? `${JSON.stringify(folder)} is a folder`
+    : missing !== undefined ? `${JSON.stringify(missing)} looks like a file, but there is none with that name here` : null;
+  if (what === null) return;
+  const attach = extra.length > 0 ? `To attach it, give each file its own flag: ${[...(files ?? []), ...extra].map(one => `--files ${shellWord(one)}`).join(" ")}.`
+    : folder !== undefined ? "A folder cannot be attached. Give each file in it its own --files." : "To attach a file, check its name and give it its own --files.";
+  throw new UsageError(`${what}, and it was given without --files, so it would have become part of the summary. ${attach} ` +
+    "To only name it in the summary, put the whole summary in quotes and write more than the name.");
+}
+
 export function parseAskArgs(argv: string[], defaultCwd = process.cwd()): ParsedAskArgs {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -110,8 +133,11 @@ export function parseAskArgs(argv: string[], defaultCwd = process.cwd()): Parsed
   const recipientRaw = (positionals[0] ?? "").trim();
   const recipientEmail = recipientRaw.replace(/^@/, "").toLowerCase();
   if (!EMAIL_RE.test(recipientEmail)) {
-    throw new UsageError("Usage: align ask <email> [--change | --message] [--workspace <name|id>] [--files <path>...] <summary>");
+    throw new UsageError("Usage: align ask <email> [--change | --message] [--workspace <name|id>] [--files <path> --files <path>...] <summary>");
   }
+
+  const cwd = path.resolve(values.cwd ?? defaultCwd);
+  checkNoFileLeftOut(positionals.slice(1), values.files, cwd);
 
   const summaryRaw = positionals.slice(1).join(" ").replace(CONTROL_OR_BIDI, " ").trim();
   if (!summaryRaw) {
@@ -138,7 +164,7 @@ export function parseAskArgs(argv: string[], defaultCwd = process.cwd()): Parsed
     workspace: values.workspace,
     files: values.files ?? [],
     hours,
-    cwd: path.resolve(values.cwd ?? defaultCwd),
+    cwd,
     json: Boolean(values.json),
   };
 }
@@ -240,8 +266,8 @@ function pairedRelay(): Relay {
 }
 
 /**
- * Create a zero-bytes-at-rest shareable invite link for a person (/app/h/<token>).
- * Only metadata (summary, action, SHA-256 digest, byte count, expiry) is transmitted to the server.
+ * Make a link for one person (/app/h/<token>).
+ * The server gets the summary, the kind, the SHA-256 digest, the byte count and the deadline now, and the files later.
  */
 export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}): Promise<HandoffInviteCreated> {
   const parsed = parseAskArgs(argv);
@@ -260,7 +286,8 @@ export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}
   try {
     approval = await approveInvite(relay, {
       workspace: ws.id, email: parsed.recipientEmail, id: correlationId, action: parsed.action,
-      digest: bundle.payloadDigest, bytes: bundle.payloadBytes.byteLength, files: bundle.files,
+      digest: bundle.payloadDigest, bytes: bundle.payloadBytes.byteLength, summary: bundle.redactedSummary, files: bundle.files,
+      text: bundle.payloadBytes.toString("utf8"),
     });
   } catch (error) {
     if (error instanceof V3Refusal) throw new Error(`${error.message} ${error.next}`);
@@ -361,6 +388,7 @@ export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}
       JSON.stringify(
         {
           ...created,
+          request_id: correlationId,
           url: shareUrl,
           redactions: bundle.redactions,
           bytes_uploaded: 0,
@@ -370,7 +398,9 @@ export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}
       ),
     );
   } else {
-    write(`Shareable link ready (0 bytes uploaded yet).`);
+    write(`Shareable link ready. ${bundle.fileCount
+      ? "The Align server has the summary now, and anyone who has the link can read it. The files stay on this computer until the link is accepted."
+      : "The Align server has the text now, and anyone who has the link can read it."}`);
     write(`  Workspace: ${ws.name} (${ws.id})`);
     write(`  Recipient: ${parsed.recipientEmail}`);
     write(`  Action:    ${created.action}`);
@@ -378,6 +408,7 @@ export async function cmdAsk(ctx: Ctx, argv: string[], deps: AskCommandDeps = {}
     write(`  Redacted:  ${bundle.redactions} ${bundle.redactions === 1 ? "secret" : "secrets"} removed locally`);
     write(`  SHA-256:   ${created.payload_digest.slice(0, 12)}`);
     write(`  Share:     ${shareUrl}`);
+    write(`To take the link back: align withdraw ${correlationId}`);
   }
 
   return created;

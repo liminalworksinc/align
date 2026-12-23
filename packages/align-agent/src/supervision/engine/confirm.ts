@@ -13,6 +13,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { AGENT_ENV_MARKERS } from "../../hooks/siblings.ts";
 import { stmt, tx, type Db } from "../db/open.ts";
 import { McStop, PERSON_ONLY_HINT, requirePersonFor } from "../mc-person.ts";
 import { alignHome } from "../paths.ts";
@@ -449,8 +450,7 @@ function windowsTextFor(req: RelaxRequest, label: string): string {
  * a person must be at the terminal (requirePersonFor), and Windows, where Align has no approval key, is refused with
  * the text for this request. Throws McStop.
  */
-export function confirmPreflight(env: NodeJS.ProcessEnv, port: Pick<ApprovalPort, "platform">, req: RelaxRequest): void {
-  const label = labelFor(req);
+export function confirmPreflight(env: NodeJS.ProcessEnv, port: Pick<ApprovalPort, "platform">, req: RelaxRequest, label = labelFor(req)): void {
   requirePersonFor(label, env);
   if (port.platform === "win32") throw new McStop(windowsTextFor(req, label), 1);
 }
@@ -523,7 +523,8 @@ const REFUSAL_HINTS: Readonly<Record<Exclude<ConfirmRefusal, "unsupported_platfo
  * reason (the not_enrolled hint names the port's platform); on Windows, where Align has no approval key, it throws the
  * Windows text without asking the port. `now` is the time the command started; the time the person spent in the
  * approval window (measured with `clock`, the wall clock by default) is added to it before the answer is recorded, so
- * a slow Touch ID prompt or a first-time key setup does not make a brand-new decision look stale.
+ * a slow Touch ID prompt or a first-time key setup does not make a brand-new decision look stale. `label` is the
+ * command as the person typed it, for a request that more than one command makes.
  */
 export async function confirmCli(
   env: NodeJS.ProcessEnv,
@@ -533,9 +534,9 @@ export async function confirmCli(
   req: RelaxRequest,
   now: number,
   clock: () => number = Date.now,
+  label = labelFor(req),
 ): Promise<string> {
-  confirmPreflight(env, port, req);
-  const label = labelFor(req);
+  confirmPreflight(env, port, req, label);
   let answer: ConfirmedRelax | { readonly refused: ConfirmRefusal };
   const started = readClock(clock);
   try {
@@ -626,6 +627,16 @@ export function approvalKeyWithoutPassphrase(supervisionHome: string): boolean {
   }
 }
 
+/**
+ * Whether Mission Control accepts this approval key here. No Align command makes a software key on a Mac, so one found
+ * there was put in by something else and counts as no key, unless ALIGN_ALLOW_SOFTWARE_KEY=1 is set for this process.
+ * That setting is stored nowhere: align-d has it from the shell that started it, where an agent's marker cancels it.
+ */
+export function keyAccepted(key: Enrollment, platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): boolean {
+  return key.assurance !== "software-key" || platform !== "darwin"
+    || (env.ALIGN_ALLOW_SOFTWARE_KEY === "1" && !AGENT_ENV_MARKERS.some((name) => env[name]));
+}
+
 /** The approval method a key's assurance proves: Touch ID, or the software key confirmed at the terminal. */
 function methodFor(assurance: Enrollment["assurance"]): ApprovalMethod | null {
   if (assurance === undefined || assurance === "touch-id") return "touch_id";
@@ -688,7 +699,8 @@ export function v3ApprovalPort(env: NodeJS.ProcessEnv, deps: V3ApprovalDeps = {}
         ]);
         const cfg: V3Config = Object.freeze({ ...loadV3Config(env, deps.now ?? Date.now), home: approvalsHome(alignHome(env)) });
         db = openV3Store(cfg.home);
-        let enrolled = rules.currentEnrollment(db);
+        const found = rules.currentEnrollment(db);
+        let enrolled = found && keyAccepted(found, platform, env) ? found : null;
         if (platform === "darwin" && enrolled?.assurance !== "software-key" && (deps.installHelper || !deps.helper)) {
           try {
             (deps.installHelper ?? ((c: V3Config) => cli.installHelper(c, io)))(cfg);
@@ -756,11 +768,15 @@ export interface ClosableProofVerifier extends ProofVerifier {
  * every VERIFIER_DEVICE_TTL_MS. It never calls openV3Store and never touches <supervisionHome>/v3 (its existence arms
  * the v3 gate, v3/armed.ts). Inside align-d, D33 wraps it in pinnedVerifier. Never throws.
  */
-export function v3ProofVerifier(supervisionHome: string, deps: { now?: () => number } = {}): ClosableProofVerifier {
+export function v3ProofVerifier(supervisionHome: string, deps: { now?: () => number; accepts?: (key: Enrollment) => boolean } = {}): ClosableProofVerifier {
   const file = path.join(approvalsHome(supervisionHome), "state.db");
   const clock = deps.now ?? Date.now;
   let db: DatabaseSync | null = null;
   let device: { id: string | null; at: number } | null = null;
+  const accepted = (store: DatabaseSync): Enrollment | null => {
+    const key = currentEnrollment(store);
+    return key && (deps.accepts ?? keyAccepted)(key) ? key : null;
+  };
   const open = (): DatabaseSync | null => {
     if (db) return db;
     if (!isRegularFile(file)) return null;
@@ -775,7 +791,7 @@ export function v3ProofVerifier(supervisionHome: string, deps: { now?: () => num
     covers(what, proof) {
       if (typeof what !== "string" || !what || !proof || typeof proof.payload !== "string" || typeof proof.signature !== "string") return false;
       const store = open();
-      return store !== null && decisionCovers(store, "relax", { what, item: null }, proof);
+      return store !== null && accepted(store) !== null && decisionCovers(store, "relax", { what, item: null }, proof);
     },
     deviceId() {
       const now = readClock(clock);
@@ -783,7 +799,7 @@ export function v3ProofVerifier(supervisionHome: string, deps: { now?: () => num
       const store = open();
       let id: string | null = null;
       try {
-        id = store ? currentEnrollment(store)?.deviceId ?? null : null;
+        id = store ? accepted(store)?.deviceId ?? null : null;
       } catch {
         id = null;
       }

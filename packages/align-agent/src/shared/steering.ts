@@ -11,7 +11,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { clean } from "./envelope.ts";
+import { quoted } from "./envelope.ts";
 import { readJson, writeJsonAtomic } from "./fsx.ts";
 import { suggestionsQuiet } from "./goal-suggestions.ts";
 import { layout } from "./layout.ts";
@@ -47,7 +47,7 @@ export function steeringLine(goalId: string, feed: FeedFile | null): SteeringPic
   const u = best.allocation!;
   // Wording chosen by the Trinity one-shot experiment (2026-10-27): adding the goal's first measure made suggestions
   // concrete but agents stopped mentioning the gap during specific tasks, so the line stays as short as this.
-  const text = `[Align] Last 7 days: "${clean(goal.title, 60)}" had ${a.share_7d}% of the workspace's agent time (target ${a.target_share}%); "${clean(best.title, 60)}" has ${u.share_7d}% of its ${u.target_share}% target. Tell the user once if relevant; don't switch tasks on your own.`;
+  const text = `[Align] Last 7 days: ${quoted(goal.title, 60)} had ${a.share_7d}% of the workspace's agent time (target ${a.target_share}%); ${quoted(best.title, 60)} has ${u.share_7d}% of its ${u.target_share}% target. Tell the user once if relevant; don't switch tasks on your own.`;
   return { text, goal_id: goal.id, suggested_goal_id: best.id, share: a.share_7d, target: a.target_share };
 }
 
@@ -113,7 +113,7 @@ export function unsharedNote(home: string, now = Date.now()): string | null {
   if (past && goal && now < past.expires_at && d.past_offer_change === readJson<string>(layout.pastOfferChange(home))
     && !suggestionsQuiet(home, past.folder)) {
     const cost = past.micros === null ? "list-price estimate unknown" : `about $${(past.micros / 1_000_000).toFixed(2)} at list prices`;
-    return `Align: ${past.sessions} private sessions in "${clean(path.basename(past.folder), 80)}" look like work toward "${clean(goal.title, 100)}" (${cost}). Use \`align share --dir <folder> --workspace <workspace> --goal <goal> --past 7\` to preview sharing them and future sessions in the folder.`;
+    return `Align: ${past.sessions} private sessions in ${quoted(path.basename(past.folder), 80)} look like work toward ${quoted(goal.title, 100)} (${cost}). Use \`align share --dir <folder> --workspace <workspace> --goal <goal> --past 7\` to preview sharing them and future sessions in the folder.`;
   }
   return `Align: ${Math.round(d.share)}% of this machine's agent time in the last 7 days was in sessions not shared toward any goal (mostly ${dirs}). Run \`align share --dir <folder> --workspace <workspace> --goal <goal>\` to count a folder toward a goal. This stays on this machine.`;
 }

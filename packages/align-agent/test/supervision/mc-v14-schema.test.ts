@@ -22,8 +22,9 @@ const NEW_COLUMNS: [string, string][] = [
   ["sessions", "transcript_bytes"], ["sessions", "pause_origin"], ["sessions", "paused_by"], ["mailbox_messages", "origin"],
   ["sessions", "handoff_sha"], ["sessions", "handoff_at"], ["sessions", "handoff_retry_hash"], ["sessions", "proof_gate_retries"], ["sessions", "proof_gate_state"],
   ["sessions", "proof_gate_at"], ["mailbox_messages", "from_harness"], ["mailbox_messages", "from_cwd"],
+  ["sessions", "missed_calls"], ["sessions", "missed_from"], ["sessions", "missed_to"], ["exec_events", "checkout"], ["exec_events", "check_dirs"],
 ];
-const POST_MIGRATION_INDEXES = ["sessions_handoff_retry", "sessions_by_mission", "spans_thrash", "ev_control_err", "mailbox_peer_rate"];
+const POST_MIGRATION_INDEXES = ["sessions_handoff_retry", "sessions_by_mission", "spans_thrash", "spans_ws_repo", "ev_control_err", "ev_ws_checkout", "ev_checkout", "mailbox_peer_rate"];
 
 function tmpFile(): string {
   return path.join(tmpDir("align-mc-schema-"), ".align", "align.db");
@@ -79,7 +80,7 @@ test("a fresh database has every v14 table, column and index, the fleet_state se
   const db = openDb(file);
   assert.equal(SCHEMA_VERSION, 14);
   assert.equal(NEW_TABLES.length, 14);
-  assert.equal(NEW_COLUMNS.length, 20);
+  assert.equal(NEW_COLUMNS.length, 25);
   for (const t of NEW_TABLES) assert.ok(hasTable(db, t), t);
   for (const [t, c] of NEW_COLUMNS) assert.ok(columns(db, t).includes(c), `${t}.${c}`);
   for (const i of POST_MIGRATION_INDEXES) assert.ok(indexes(db).includes(i), i);

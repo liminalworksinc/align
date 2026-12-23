@@ -85,11 +85,11 @@ export const MISSION_LISTED: Record<string, { description: string; inputSchema: 
     },
   },
   align_audit: {
-    description: "Where agent spend went (window default 7d): focus share per project vs targets, leaks with savings at list prices (temp-folder automation on frontier models, polling, file thrash, context bloat), shipped and verified work, models, disk. Read-only.",
+    description: "Where agent spend went (window default 7d): focus share per project vs targets, leaks with savings at list prices (temp-folder automation on frontier models, polling, file thrash, context bloat), shipped work and its last test run, models, disk. Read-only.",
     inputSchema: { type: "object", properties: { window: W, sections: { type: "array", items: { enum: ["focus", "leaks", "shipped", "models", "resources"] } } } },
   },
   align_handoff: {
-    description: "Verified mission handoff (<=2.4 KB): constraints, source_verified (HEAD, last check, edited files), unresolved, agent_reported (untrusted). Default: your folder's mission.",
+    description: "Mission handoff (<=2.4 KB): constraints, source_verified (read from git and the log: HEAD, last check, edited files), unresolved, agent_reported (untrusted). Default: your folder's mission.",
     inputSchema: { type: "object", properties: { mission_id: S, cwd: S, format: { enum: ["json", "md"] }, refresh: { type: "boolean" } } },
   },
   align_delegate: {

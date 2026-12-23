@@ -6,12 +6,11 @@
 //
 // Everything here is pure text building: no database, no file, no network. The token a card carries is given by the
 // caller (remote/tokens.ts mintToken) and is placed only in `approval_token`.
-import { type ActionRow, type CheckResult, sendScreenOf } from "../engine/actions.ts";
+import { type ActionRow, CHANNEL_LABELS, type CheckResult, sendScreenOf } from "../engine/actions.ts";
 import type { RelaxAction } from "../engine/relax.ts";
 import { stopWords, type FailoverRow } from "../engine/failover.ts";
 import { harnessLabel } from "../engine/mailbox.ts";
 import type { CardSpec, NotificationRow } from "../engine/notify.ts";
-import type { OutboundChannel } from "../engine/outbound.ts";
 import { maskUser, scrubForRemote, stripUnsafeText } from "../engine/text-checks.ts";
 import { clipText } from "../engine/watches.ts";
 import type { RemoteActionCard, RemoteButton } from "./transport.ts";
@@ -70,24 +69,6 @@ export const SETUP_UNCONFIRMED_TITLE = "Slack is off: its settings are not the o
 export const SETUP_UNCONFIRMED_BODY = "The Slack settings on this computer changed without your approval key, or have no approval. Align is not connected to Slack and nobody can approve from it. If you did not change them, another program did. Run `align remote slack setup` to set Slack up again.";
 
 // ---- Labels ---------------------------------------------------------------------------------------------------------
-
-const CHANNEL_LABELS: Readonly<Record<OutboundChannel, string>> = {
-  email: "Email",
-  slack: "Slack",
-  chat: "Chat",
-  github_pr: "GitHub pull request",
-  github_push: "Git push",
-  gdrive: "Google Drive",
-  linkedin: "LinkedIn",
-  buffer: "Buffer",
-  form: "Web form",
-  cloud_vm: "Cloud machine",
-  package_registry: "Package registry",
-  deploy: "Deploy",
-  calendar: "Calendar",
-  issue_tracker: "Issue tracker",
-  other: "Outside service",
-};
 
 /** What a passed check is called on a card. */
 export const CHECK_LABELS: Readonly<Record<string, string>> = Object.freeze({
@@ -230,6 +211,16 @@ function cardLines(row: ActionRow): { lines: string[]; leftOut: string[] } {
 
 const operationOf = (row: ActionRow): string => scrubForRemote(String(row.operation ?? "send").replace(/_/g, " "), 60).trim() || "send";
 
+/** Words of an operation that say its channel again: "Git push" and "git push", "GitHub pull request" and "pr comment". */
+const CHANNEL_SHORT: Readonly<Record<string, string>> = Object.freeze({ github_pr: "pr", cloud_vm: "vm" });
+
+/** A send's channel and what it does there, each said once: "Git push", "GitHub pull request comment". */
+export function sendLabel(row: ActionRow): string {
+  const channel = Object.hasOwn(CHANNEL_LABELS, row.channel) ? CHANNEL_LABELS[row.channel] : CHANNEL_LABELS.other;
+  const said = new Set([...channel.toLowerCase().split(" "), CHANNEL_SHORT[row.channel]]);
+  return [channel, ...String(row.operation ?? "send").replace(/_/g, " ").split(" ").filter((w) => w && !said.has(w.toLowerCase()))].join(" ");
+}
+
 /** Whether a held send's card shows all of it, so the person may approve it from there. */
 export const cardShowsAll = (row: ActionRow): boolean => cardLines(row).leftOut.length === 0;
 
@@ -239,7 +230,6 @@ export const cardShowsAll = (row: ActionRow): boolean => cardLines(row).leftOut.
  * what is, and where to approve it. Pure.
  */
 export function approvalCard(row: ActionRow, token: string, checks: readonly CheckResult[]): RemoteActionCard {
-  const channel = Object.hasOwn(CHANNEL_LABELS, row.channel) ? CHANNEL_LABELS[row.channel] : CHANNEL_LABELS.other;
   const local = Object.hasOwn(LOCAL_HOLDS, row.operation) ? LOCAL_HOLDS[row.operation] : null;
   const { lines, leftOut } = cardLines(row);
   const nothing = local ? "Nothing was run." : "Nothing was sent.";
@@ -252,7 +242,7 @@ export function approvalCard(row: ActionRow, token: string, checks: readonly Che
     action_id: row.action_id,
     mission_id: row.mission_id,
     severity: "high",
-    title: clipText(`Approval needed: ${local ? local : `${channel} ${operationOf(row)}`}`, CARD_TITLE_MAX),
+    title: clipText(`Approval needed: ${local ?? scrubForRemote(sendLabel(row), CARD_TITLE_MAX)}`, CARD_TITLE_MAX),
     summary: lines.join("\n"),
     checks: checkLabels(checks),
     approval_token: token,

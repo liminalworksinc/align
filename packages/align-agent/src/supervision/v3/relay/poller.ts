@@ -1,14 +1,13 @@
 // Relay pause synchronization and long-polling loop.
 import { currentEnrollment } from "../rules.ts";
 import { relayMeta, setRelayMeta } from "../store.ts";
-import { askedLately, claim, firstWindow, noteReceived, noteSent, upload } from "./handoffs.ts";
+import { askedLately, claim, cursorKey, cursorOf, endLinks, firstWindow, missingLinks, noteReceived, noteSent, startDrafts, upload } from "./handoffs.ts";
 import { settleDenials, settleRules, switchOn } from "./rules.ts";
 import {
   IN_SQL, MAX_UPLOAD_ATTEMPTS, allMarked, inRow, isAuthStopped, mark, outRow, setOut,
   type InRow, type PollReport, type Poller, type Relay,
 } from "./wire.ts";
 
-const cursorKey = (relay: Relay): string => `relay_cursor:${relay.options.server}`;
 const holdKey = (relay: Relay, workspace: string): string => `relay_hold:${relay.options.server}:${workspace}`;
 
 /**
@@ -46,11 +45,13 @@ async function onePass(relay: Relay, waitSeconds: number, background: boolean): 
   const { rt, client } = relay;
   const { db } = rt;
   const report = { reachable: true, paused: rt.paused(), changed: 0, uploaded: 0, claimed: 0, asked: 0 };
+  if (rt.stopped() === "v3_off") return report;
   await syncPause(relay);
   if (report.paused || !currentEnrollment(db)) return report;
   await switchOn(relay);
   await settleRules(relay);
   await settleDenials(relay);
+  startDrafts(relay);
 
   // Uploads that were accepted earlier and have not gone through. They are made after the server has said what
   // changed, further down: an upload that arrived with its answer lost is known as delivered by then, and is not made
@@ -63,17 +64,17 @@ async function onePass(relay: Relay, waitSeconds: number, background: boolean): 
   // Deliveries that were seen earlier and not taken, for example because Align was paused.
   const ready = db.prepare(`${IN_SQL} WHERE i.state = 'ready' AND r.held = 0`).all() as unknown as InRow[];
   for (const row of ready) if (await claim(relay, row)) report.claimed++;
+  const missing = await missingLinks(relay);
 
   for (let batch = 0; batch < 20; batch++) {
-    const cursor = Number(relayMeta(db, cursorKey(relay)) ?? "0");
-    const answer = await client.poll(Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : 0, batch === 0 ? hold : 0);
+    const answer = await client.poll(cursorOf(relay), batch === 0 ? hold : 0);
     if (!answer.ok) {
       if (answer.code === "paused") return { ...report, paused: true };
       return { ...report, reachable: answer.status !== 0 && answer.status < 500, code: answer.code };
     }
     for (const item of answer.value.requests) {
       report.changed++;
-      if (rt.paused()) return { ...report, paused: true };
+      if (rt.stopped()) return { ...report, paused: rt.paused() };
       if (item.role === "sender") {
         const row = noteSent(relay, item);
         if (row && row.state === "accepted" && row.grant_id && !row.held) {
@@ -91,6 +92,7 @@ async function onePass(relay: Relay, waitSeconds: number, background: boolean): 
       // Up to date with the server. One try a pass for each upload still owed.
       for (const { id } of owed()) if (!tried.has(id) && await upload(relay, id) === "sent") report.uploaded++;
       await withdrawLost(relay);
+      endLinks(relay, missing);
       report.asked += await askOwed(relay, background);
       break;
     }
@@ -123,7 +125,7 @@ async function askOwed(relay: Relay, background: boolean): Promise<number> {
   for (const { id } of allMarked(relay, "ask")) {
     const row = inRow(relay, id);
     if (!row || row.state !== "waiting" || row.asked_at !== null) { mark(relay, "ask", id, null); continue; }
-    if (row.held || askedLately(relay, row) || relay.rt.paused()) continue;
+    if (row.held || askedLately(relay, row) || relay.rt.stopped()) continue;
     // Cleared first, so a pass that starts while this window is still being prepared does not ask a second time. A
     // try that fails again marks it again.
     mark(relay, "ask", id, null);

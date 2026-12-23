@@ -10,7 +10,7 @@ import { gateArmed } from "../v3/armed.ts";
 import { gateCall } from "../v3/gate-local.ts";
 import { unwrapDoubleEncodedArgs } from "../../adapters/shared/hook-wire.ts";
 import { endOpenCalls, ingestEvent, markIdle, recordPrompt, toolEventRecorder, touchSession, type EventStatus } from "../engine/ingest.ts";
-import { confirmRelayDelivery, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, quotedMessageIds, resolveOpenEscalations, type Mode, type MessageRow } from "../engine/mailbox.ts";
+import { answerPermissionPrompts, confirmRelayDelivery, drain, formatMessages, guardrailContext, latchFor, openEscalation, openPermissionPrompt, peerLabels, quotedMessageIds, resolveOpenEscalations, type Mode, type MessageRow } from "../engine/mailbox.ts";
 import { hashFile, isCodeModeScript, normalizeTool, withCommandFolders, type ToolItem } from "../engine/normalize.ts";
 import { checkMission, GUARD_LAYER_LABELS, guardVerifier, releaseGuardApprovals, type GuardResult } from "../engine/mission-guard.ts";
 import { CALL_PAUSE_TEXT } from "../pause.ts";
@@ -152,6 +152,32 @@ function antigravityArgs(v: unknown): unknown {
   return v;
 }
 
+/** A shell call's result text in Gemini CLI: "Output: ...", then lines about its end. An exit code of 0 is left out. */
+function geminiShell(text: string): { output: string; exit_code?: number; is_error?: true } {
+  const lines = text.split("\n");
+  let end = lines.length;
+  while (end > 0 && /^(Exit Code|Signal|Background PIDs|Process Group PGID): /.test(lines[end - 1])) end--;
+  const tail = lines.slice(end).join("\n");
+  const output = lines.slice(0, end).join("\n").replace(/^Output: /, "");
+  if (/^Signal: (?!\(none\))/m.test(tail) || /^Command was (automatically )?cancelled\b/.test(text)) return { output, is_error: true };
+  const code = /^Exit Code: (.*)$/m.exec(tail)?.[1] ?? (/^(Output|Command): /.test(text) ? "0" : "");
+  return /^-?\d+$/.test(code) ? { output, exit_code: Number(code) } : { output };
+}
+
+/** A tool's result in the fields the other apps use: Cursor sends JSON text, Gemini CLI the text its model reads. */
+function toolResponse(flavor: HookInput["flavor"], tool: string | null, raw: unknown): unknown {
+  if (flavor === "cursor" && typeof raw === "string" && raw.startsWith("{")) {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return raw;
+    }
+  }
+  const text = flavor === "gemini-cli" && raw && typeof raw === "object" ? (raw as { llmContent?: unknown }).llmContent : null;
+  if (typeof text !== "string") return raw;
+  return { error: (raw as { error?: unknown }).error, ...(tool === "run_shell_command" ? geminiShell(text) : { output: text }) };
+}
+
 export function parseHookInput(harnessParam: string, eventParam: string, body: Record<string, unknown>, manifests: Map<string, Manifest>): HookInput | null {
   const known = HARNESS[harnessParam];
   const manifest = known ? null : manifests.get(harnessParam);
@@ -180,6 +206,9 @@ export function parseHookInput(harnessParam: string, eventParam: string, body: R
     ?? (nestedCall ? field(nestedCall, "args", "tool_input", "input", "tool_args", "arguments") : undefined)
     ?? (isCursorShell && shellCmd !== null ? (resolvedCwd ? { command: shellCmd, cwd: resolvedCwd } : { command: shellCmd }) : undefined)
     ?? null;
+  const tool_name = str(get("tool_name", "tool"))
+    ?? (nestedCall ? str(field(nestedCall, "name", "tool_name", "tool")) : null)
+    ?? (isCursorShell ? "Shell" : null);
   return {
     harness: known?.harness ?? manifest!.id,
     flavor: known?.flavor ?? "manifest",
@@ -188,11 +217,9 @@ export function parseHookInput(harnessParam: string, eventParam: string, body: R
     session_id: str(get("session_id", "conversation_id", "sessionID", "thread_id")) ?? "",
     cwd: resolvedCwd,
     transcript_path: str(get("transcript_path")),
-    tool_name: str(get("tool_name", "tool"))
-      ?? (nestedCall ? str(field(nestedCall, "name", "tool_name", "tool")) : null)
-      ?? (isCursorShell ? "Shell" : null),
+    tool_name,
     tool_input: known?.flavor === "antigravity" ? antigravityArgs(toolInput) : toolInput,
-    tool_response: get("tool_response", "tool_output", "output", "result") ?? null,
+    tool_response: toolResponse(known?.flavor ?? "manifest", tool_name, get("tool_response", "tool_output", "output", "result") ?? null),
     call_id: str(get("tool_use_id", "call_id", "callID", "tool_call_id", "toolCallId", "generation_id", "id"))
       ?? (nestedCall ? str(field(nestedCall, "id", "tool_call_id", "call_id")) : null),
     model: str(get("model", "model_id", "modelID")),
@@ -334,11 +361,33 @@ function deliver(db: Db, input: HookInput, modes: Mode[], now: number): MessageR
   return msgs;
 }
 
+/** The apps whose hooks say when a session starts, so a first event that is anything else came partway through one. */
+const SAYS_START: ReadonlySet<HookInput["flavor"]> = new Set<HookInput["flavor"]>(["claude", "codex", "cursor", "gemini-cli"]);
+/** A session's own start. A resumed or compacted one was already under way. */
+const isStart = (input: HookInput): boolean => input.event === "session_start" && input.source !== "resume" && input.source !== "compact";
+/**
+ * Sessions this process saw start and has not taken over yet. Claude Code's installed hooks say only at a tool call
+ * that completions follow it (legacy, above), so the takeover comes later than the start.
+ */
+const sawStart = new Set<string>();
+const SAW_START_MAX = 1000;
+
 function ensureSession(db: Db, input: HookInput, now: number) {
   // Hooks are the authoritative record for this session's tool calls; the transcript tailer defers to them. A legacy
   // hook set has no PostToolUse, so it never takes the record over from the tailer.
-  if (!input.legacy) stmt(db, "UPDATE sessions SET capture_tier = 'native' WHERE session_id = ? AND capture_tier = 'watcher'").run(input.session_id);
+  const tookOver = !input.legacy
+    && Number(stmt(db, "UPDATE sessions SET capture_tier = 'native' WHERE session_id = ? AND capture_tier = 'watcher'").run(input.session_id).changes) > 0;
   const session = touchSession(db, { session_id: input.session_id, harness: input.harness, capture_tier: input.legacy ? "watcher" : input.flavor === "manifest" ? "manifest" : "native", cwd: input.cwd, model: input.model, transcript_path: input.transcript_path, kind: "control", status: "ok" }, now);
+  // Hooks that begin partway through a session (Align installed, or its service started, while the agent worked) miss
+  // what came before. The time they began is kept until the transcript has filled that in (tailer.ts), and the brief
+  // and the log say the record is partial meanwhile (LIM-2597).
+  if (session.created && isStart(input)) {
+    sawStart.add(input.session_id);
+    if (sawStart.size > SAW_START_MAX) sawStart.delete(sawStart.values().next().value!);
+  }
+  if (!input.legacy && (tookOver || session.created) && SAYS_START.has(input.flavor) && !isStart(input) && !sawStart.delete(input.session_id)) {
+    stmt(db, "UPDATE sessions SET recorded_from = ? WHERE session_id = ? AND recorded_from IS NULL").run(now, input.session_id);
+  }
   if (input.flavor === "opencode" && input.server_url !== null) {
     stmt(db, "UPDATE sessions SET wake_url = ? WHERE session_id = ?").run(safeWakeUrl(input.server_url), input.session_id);
   }
@@ -355,7 +404,7 @@ function captureRulesIfNew(db: Db, input: HookInput, now: number, force = false)
 function exitCodeOf(resp: unknown): number | null {
   if (resp && typeof resp === "object") {
     const r = resp as Record<string, any>;
-    for (const v of [r.exit_code, r.exitCode, r.returncode, r.metadata?.exit_code, r.metadata?.exitCode]) if (Number.isInteger(v)) return v;
+    for (const v of [r.exit_code, r.exitCode, r.returncode, r.metadata?.exit_code, r.metadata?.exitCode, r.metadata?.exit]) if (Number.isInteger(v)) return v;
     if (typeof r.output === "string") return exitCodeOf(r.output);
     return null;
   }
@@ -369,20 +418,32 @@ function exitCodeOf(resp: unknown): number | null {
 function failedFlag(resp: unknown): boolean {
   if (!resp || typeof resp !== "object") return false;
   const r = resp as Record<string, unknown>;
-  return r.is_error === true || r.isError === true || r.success === false || (typeof r.error === "string" && r.error.length > 0);
+  return r.is_error === true || r.isError === true || r.success === false || (typeof r.error === "string" ? r.error.length > 0 : typeof r.error === "object" && r.error !== null);
 }
 
 const callIdFor = (input: HookInput, i: number, n: number) => (input.call_id ? (n > 1 ? `${input.call_id}#${i}` : input.call_id) : null);
 
-function recordToolAttempt(db: Db, input: HookInput, tool: ReturnType<typeof normalizeTool>, now: number, status: EventStatus, error?: string) {
+/**
+ * The row the log reader already stored for this call (workers/tailer.ts), when its hook comes late: the call is
+ * stored once. Only the apps whose logs name each call by the id their hooks send. A denied row is left out: the app
+ * may make the same call again once the person approved it.
+ */
+function storedCall(db: Db, input: HookInput, call_id: string | null): { status: string; span_id: string } | undefined {
+  if (!call_id || (input.flavor !== "claude" && input.flavor !== "codex")) return undefined;
+  return stmt(db, "SELECT status, span_id FROM exec_events WHERE session_id = ? AND call_id = ? AND status <> 'denied' ORDER BY status = 'started' LIMIT 1").get(input.session_id, call_id) as { status: string; span_id: string } | undefined;
+}
+
+function recordToolAttempt(db: Db, input: HookInput, tool: ReturnType<typeof normalizeTool>, now: number, status: EventStatus, error?: string): { span_id: string }[] {
   const record = toolEventRecorder(db, input.tool_input, now);
   const base = { ts: now, session_id: input.session_id, subagent_id: input.agent_id, harness: input.harness, cwd: input.cwd, model: input.model, tool_name: input.tool_name };
   // Gather file state outside the write lock, then commit all rows for this attempt together.
   const hashes = tool.items.map(item => item.kind === "file_edit" ? hashFile(item.target) : null);
-  return tx(db, () => tool.items.map((item, i) => record({
-    ...base, kind: item.kind, call_id: callIdFor(input, i, tool.items.length), target: item.target,
-    status, error, file_hash_before: hashes[i],
-  })));
+  return tx(db, () => tool.items.map((item, i) => {
+    const call_id = callIdFor(input, i, tool.items.length);
+    const stored = storedCall(db, input, call_id);
+    if (stored && (status === "started" || stored.status !== "started")) return stored;
+    return record({ ...base, folder: item.folder, kind: item.kind, call_id, target: item.target, status, error, file_hash_before: hashes[i] });
+  }));
 }
 
 export function recordSteeringInterrupt(db: Db, input: HookInput, now: number): void {
@@ -565,6 +626,7 @@ function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): 
   tool.items.forEach((it, i) => {
     const t = it.target;
     const call_id = callIdFor(input, i, tool.items.length);
+    if ((storedCall(db, input, call_id)?.status ?? "started") !== "started") return;
     const before = call_id
       ? ((stmt(db, "SELECT file_hash_before FROM exec_events WHERE session_id = ? AND call_id = ? AND status = 'started' ORDER BY event_id DESC LIMIT 1").get(input.session_id, call_id) as any)?.file_hash_before ?? null)
       : null;
@@ -580,14 +642,13 @@ function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): 
     else if ((it.kind === "shell" || it.kind === "git") && code == null && input.flavor === "codex") status = "unconfirmed";
     else status = "ok";
     record({
-      ts: now, session_id: input.session_id, subagent_id: input.agent_id, harness: input.harness, cwd: input.cwd, model: input.model, call_id, kind: it.kind, tool_name: input.tool_name,
-      target: t, status, exit_code: it.via === "shell" ? null : code, error: status === "error" ? input.error ?? (typeof input.tool_response === "string" ? input.tool_response : null) ?? `exit ${code}` : null,
+      ts: now, session_id: input.session_id, subagent_id: input.agent_id, harness: input.harness, cwd: input.cwd, folder: it.folder, model: input.model, call_id, kind: it.kind, tool_name: input.tool_name,
+      target: t, status, exit_code: it.via === "shell" ? null : code, exit_unknown: code === null && input.flavor !== "claude", error: status === "error" ? input.error ?? (typeof input.tool_response === "string" ? input.tool_response : null) ?? `exit ${code}` : null,
       file_hash_before: before, file_hash_after: after, output: it.kind === "shell" || it.kind === "git" || it.kind === "mcp" ? outputText(input.tool_response) : null,
     });
   });
   if (tool.escalation) resolveOpenEscalations(db, input.session_id, "answered", now, input.call_id ? `esc_${input.call_id}` : undefined);
-  // A tool ran, so any permission prompt for this session was answered.
-  stmt(db, "UPDATE escalations SET status = 'answered', resolved_at = ? WHERE session_id = ? AND status = 'open' AND kind = 'permission_block'").run(now, input.session_id);
+  answerPermissionPrompts(db, input.session_id, { call_id: input.call_id ?? null, tool_name: input.tool_name ?? null }, now);
   if (!observeOnly && input.flavor === "claude" && !input.agent_id) return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_advisory"], now), peerLabels(db)));
   return input.flavor === "antigravity" || input.flavor === "opencode" || input.flavor === "manifest" ? json({}) : ok();
 }
@@ -695,16 +756,17 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       return contextOutput(input, [g, msgs].filter(Boolean).join("\n\n"));
     }
     case "prompt": {
-      ensureSession(db, input, now);
+      // The prompt of a paused session is refused, here or by the hook itself: it starts no turn and answers no question.
+      const latch = latchFor(db, input.session_id);
+      if (!latch.paused) ensureSession(db, input, now);
       captureRulesIfNew(db, input, now);
       recordPrompt(db, input.session_id, input.prompt, now);
       // A prompt starts a new stop sequence: the Proof Gate's bounce counter starts again (B4.5).
       resetGate(db, input.session_id);
       if (observeOnly) {
-        resolveOpenEscalations(db, input.session_id, "dismissed", now);
+        if (!latch.paused) resolveOpenEscalations(db, input.session_id, "dismissed", now);
         return contextOutput(input, "");
       }
-      const latch = latchFor(db, input.session_id);
       if (latch.paused) {
         const reason = latchText(db, input.session_id, latch.reason, "");
         return input.flavor === "claude" || input.flavor === "codex" ? json({ decision: "block", reason }) : json({ decision: "deny", reason });
@@ -762,7 +824,7 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       // wake or re-push would deliver a queued task into the continuation. Its open calls end either way.
       if (!input.agent_id) {
         if (held === null) markIdle(db, input.session_id, now);
-        else endOpenCalls(db, input.session_id);
+        else endOpenCalls(db, input.session_id, now);
       }
       if (held !== null) {
         if (!observeOnly) return stopContinue(input, held);
@@ -787,7 +849,7 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       const session = ensureSession(db, input, now);
       const msg = input.notification?.message ?? "";
       if (/permission/i.test(`${input.notification?.type ?? ""} ${msg}`) || input.native_event.toLowerCase() === "permissionrequest") {
-        openEscalation(db, { session_id: input.session_id, harness: input.harness, workstream_id: session.workstream_id, kind: "permission_block", question: msg || `Permission requested for ${input.tool_name ?? "a tool"}` }, now);
+        openPermissionPrompt(db, { session_id: input.session_id, harness: input.harness, workstream_id: session.workstream_id, question: msg || `Permission requested for ${input.tool_name ?? "a tool"}` }, now);
       }
       return ok();
     }

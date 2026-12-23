@@ -1,9 +1,9 @@
-// Whether wording like the target rule is already in the instruction files that apply to the sessions it was stated
-// in. Read in place; only the counts are used. Checked: the global Claude Code CLAUDE.md and the global Codex
-// AGENTS.md; then, for each folder one of those sessions ran in, CLAUDE.md and AGENTS.md in that folder and in every
-// folder above it up to one level above the project root, plus CLAUDE.local.md and .claude/CLAUDE.md at the project
-// root. Instruction files in folders below the one a session ran in are not checked. The project root is found by
-// walking up to a `.git` entry: no git process is started.
+// Whether the instruction files that apply to the sessions the target rule was stated in already state it. Read in
+// place; only the counts are used. Checked: the global Claude Code CLAUDE.md and the global Codex AGENTS.md; then, for
+// each folder one of those sessions ran in, CLAUDE.md and AGENTS.md in that folder and in every folder above it up to
+// one level above the project root, plus CLAUDE.local.md and .claude/CLAUDE.md at the project root. Instruction files
+// in folders below the one a session ran in are not checked. The project root is found by walking up to a `.git` entry:
+// no git process is started.
 //
 // Limits, each counted and reported rather than hidden:
 // - only the session's own working folder is used, never a folder named inside the agent's commands;

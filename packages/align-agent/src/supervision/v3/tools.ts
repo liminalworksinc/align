@@ -13,7 +13,7 @@ import { change, undo } from "./change.ts";
 import { listTransfers, summarizeTransfers } from "./receipts.ts";
 import { enabledMarker, loadV3Config, v3Home } from "./config.ts";
 import { providerDisplayName } from "./provider.ts";
-import { hostRelay, readRelayLink } from "./relay-host.ts";
+import { finishOff, hostRelay, readRelayEnding, readRelayLink } from "./relay-host.ts";
 import type { HostedRelay } from "./relay-host.ts";
 import { inbox, outbox, pendingForSession, readRequest, relayStatus, send, waitingNotices } from "./relay.ts";
 import type { Relay, RequestBody, WaitingNotice } from "./relay.ts";
@@ -132,9 +132,17 @@ export function startV3Runtime(alignHomeDir: string): void {
   const home = v3Home({ ...process.env, ALIGN_HOME: alignHomeDir });
   let warmed = false;
   let sweptAt = 0;
+  let askAt = 0, askWait = 30_000;
   const follow = (): void => {
     try {
       const on = fs.existsSync(enabledMarker(alignHomeDir));
+      // What `align off` could not end on the Align server is asked again, less often each time.
+      if (!readRelayEnding(home)) { askAt = 0; askWait = 30_000; }
+      else if (Date.now() >= askAt) {
+        askAt = Date.now() + askWait;
+        askWait = Math.min(askWait * 2, 10 * 60_000);
+        void finishOff(v3Runtime(alignHomeDir), undefined, 0).catch(() => undefined);
+      }
       if (on) {
         const rt = v3Runtime(alignHomeDir);
         if (!warmed) {
@@ -299,11 +307,12 @@ async function awaitJob(owner: JobOwner, handle: string, waitMs: number): Promis
     }
     if (value === null) {
       return { status: "running", handle, seconds: Math.round((Date.now() - job.startedAt) / 1000),
-        next: "Call align_wait with this handle. If a window is open on the Mac, it is waiting for approval." };
+        next: "Call align_wait with this handle. If an approval is open on this computer, it is waiting for an answer." };
     }
   }
   jobs.delete(handle);
-  if (v3Runtime(owner.home).paused()) return refusal(refusalFor("paused"));
+  const stopped = v3Runtime(owner.home).stopped();
+  if (stopped) return refusal(refusalFor(stopped));
   return job.settled ?? (await job.promise);
 }
 
@@ -375,7 +384,7 @@ export function folderFor(ctx: ToolCtx, given: string | undefined): string {
 const alignReview: Tool = {
   name: "align_review",
   description: "Ask the configured review model to review code in the repository you are working in. One call returns the finished review. " +
-    "Secrets are removed on this machine before anything is sent. Pass what to look at. cwd is your working directory: " +
+    "Known secret formats are removed on this computer before anything is sent. Others can remain. Pass what to look at. cwd is your working directory: " +
     "pass it when Align does not already know it. " +
     "Uncommitted changes and files named in the prompt are sent first. To send whole files or folders, name them in paths.",
   inputSchema: {
@@ -411,7 +420,7 @@ const alignChange: Tool = {
   description: "Ask the configured review model to make a change in the repository you are working in. One call returns the finished result: " +
     "a summary, the diff, execution_tier (patch_worktree or sealed_container), and any test result. A clean change is applied to the working tree, " +
     "never staged or committed, and align_undo reverses it. Otherwise it is saved on a new branch without touching your working files. " +
-    "Secrets are removed on this machine first.",
+    "Known secret formats are removed on this computer first. The model chooses which files to read. paths limits edits only.",
   inputSchema: {
     type: "object",
     properties: {
@@ -452,7 +461,8 @@ const alignUndo: Tool = {
     try {
       const rt = v3Runtime(ctx.home);
       const folder = folderFor(ctx, args.cwd);
-      if (rt.paused()) return refusal(refusalFor("paused"));
+      const stopped = rt.stopped();
+      if (stopped) return refusal(refusalFor(stopped));
       if (!currentEnrollment(rt.db)) return refusal(refusalFor("not_enrolled"));
       const { top, repoId } = repoIdentity(folder);
       const harness = harnessFor(ctx);
@@ -532,7 +542,7 @@ const alignReceipt: Tool = {
 // ---- Requests between people ---------------------------------------------------------------------------------------
 
 const NO_RELAY = {
-  status: "refused", code: "relay_unavailable", message: "Requests between people are not set up on this Mac.",
+  status: "refused", code: "relay_unavailable", message: "Requests between people are not set up on this computer.",
   next: "Sign in with `align login`, then run `align on`.",
 };
 const who = (ctx: ToolCtx): { harness: string; session: string } => ({ harness: harnessFor(ctx), session: ctx.mcp_session_id ?? "local" });
@@ -622,7 +632,7 @@ export function attachArrivals(ctx: ToolCtx, result: Record<string, unknown>): R
 const alignSend: Tool = {
   name: "align_send",
   description: "Send a request to a person in your Align workspace: a message, a review request or a change request. The text is " +
-    "written here and secrets are removed on this machine. The first request to a person opens one approval window on the Mac. " +
+    "written here and known secret formats are removed on this computer. The first request to a person asks for one approval on this computer. " +
     "Pass summary: one line on what the request is about. The other person and the Align server see it before the request is accepted, " +
     "so leave private details in body. To answer a request you received, pass reply_to with its request_id instead of to.",
   inputSchema: {
@@ -729,7 +739,7 @@ const FOLDER_TOOLS: ReadonlySet<string> = new Set(["align_review", "align_change
 /** Compact listings for tools/list, in the same shape as mcp/listed.ts, for a client that reported no folder. */
 export const V3_LISTED: Record<string, { description: string; inputSchema: Schema }> = {
   align_review: {
-    description: "Review of the repo you are in via the configured model. One call, finished review back. Secrets removed locally first. Pass cwd and what to check.",
+    description: "Review of the repo you are in via the configured model. One call, finished review back. Known secret formats removed locally first. Pass cwd and what to check.",
     inputSchema: { type: "object", properties: { prompt: S, cwd: S, paths: { type: "array" }, wait_sec: { type: "integer" } }, required: ["prompt", "cwd"] },
   },
   align_change: {
@@ -753,7 +763,7 @@ export const V3_LISTED: Record<string, { description: string; inputSchema: Schem
     inputSchema: { type: "object", properties: { receipt: S, limit: { type: "integer" } } },
   },
   align_send: {
-    description: "Send a message, review request or change request to a person in your Align workspace. Secrets removed locally. Pass summary: one line they and the server see before accepting. To answer a received request pass reply_to.",
+    description: "Send a message, review request or change request to a person in your Align workspace. Known secret formats removed locally. Pass summary: one line they and the server see before accepting. To answer a received request pass reply_to.",
     inputSchema: {
       type: "object",
       properties: { to: S, workspace: S, action: { type: "string", enum: ["message", "review", "change"] }, body: S, summary: S, reply_to: S, wait_sec: { type: "integer" } },

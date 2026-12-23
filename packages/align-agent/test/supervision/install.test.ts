@@ -103,6 +103,7 @@ test("install -> doctor -> uninstall restores every config byte for byte for all
 
   // A reinstall keeps the original backups' meaning (restores first, then installs again).
   install({ env, distDir: DIST, port, service: false });
+  for (const f of ["missed-calls.jsonl", "missed-calls.jsonl.taken"]) fs.writeFileSync(path.join(home, ".align", f), "");
   uninstall({ env, purge: true, unloadService: false });
   const after = snapshot(home);
   assert.deepEqual(Object.keys(after).sort(), Object.keys(before).sort());

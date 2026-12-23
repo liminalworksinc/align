@@ -13,9 +13,9 @@ import {
 import { passkeyHelper, verifyWebAuthnAssertion } from "../../src/supervision/v3/passkey-helper.ts";
 import type { PasskeyCeremonyPort, WebAuthnAssertion } from "../../src/supervision/v3/passkey-helper.ts";
 import {
-  currentEnrollment, enroll, enrollmentAssurance, findRule, listRules, requestRule, ruleAssurance, ruleStillValid,
+  currentEnrollment, enroll, enrollmentAssurance, findRule, listRules, requestDecision, requestRule, ruleAssurance, ruleStillValid,
 } from "../../src/supervision/v3/rules.ts";
-import { enrollScope, enrollStatement, isSafeStatement, ruleScope, scopeChallengeId } from "../../src/supervision/v3/statement.ts";
+import { contentNonce, enrollScope, enrollStatement, isSafeStatement, ruleScope, scopeChallengeId, turnOnScope, turnOnStatement } from "../../src/supervision/v3/statement.ts";
 import { openV3Store } from "../../src/supervision/v3/store.ts";
 import {
   ed25519DeviceId, encodeEd25519PublicKey, encryptSoftwareKey, generateChallengeCode, headlessHandoffMessage,
@@ -55,12 +55,16 @@ function makeConfig(home: string, clock: { now: number }): V3Config {
   });
 }
 
+const SALT = "f0e0d0c0b0a090807060504030201000";
+
 function makeChallenge(over: Partial<Challenge> = {}): Challenge {
   const statement = over.statement ?? STATEMENT;
+  const nonce = contentNonce(SALT, over.detail);
   return Object.freeze({
     v: 1,
-    id: scopeChallengeId("f0e0d0c0b0a090807060504030201000", { what: ruleScope("repo", "repo-1", BINDING), item: null }),
-    nonce: "f0e0d0c0b0a090807060504030201000",
+    id: scopeChallengeId(nonce, { what: ruleScope("repo", "repo-1", BINDING), item: null }),
+    nonce,
+    salt: SALT,
     kind: "repo_rule",
     issuedAt: T0,
     expiresAt: T0 + 120_000,
@@ -76,8 +80,7 @@ function makeEnrollChallenge(over: Partial<Challenge> = {}): Challenge {
   const statement = enrollStatement();
   return makeChallenge({
     kind: "enroll",
-    id: scopeChallengeId("00112233445566778899aabbccddeeff", { what: enrollScope(), item: null }),
-    nonce: "00112233445566778899aabbccddeeff",
+    id: scopeChallengeId(contentNonce(SALT, undefined), { what: enrollScope(), item: null }),
     statement,
     statementSha256: sha256Hex(statement),
     choices: ["always"],
@@ -222,7 +225,7 @@ test("ttySoftwareHelper prompts on TTY with 6-char code, views sanitized detail,
   if (outcome.status !== "decided") return;
   assert.equal(decideTty.closed(), true);
   const transcript = decideTty.written.join("");
-  assert.ok(transcript.includes("line1\nline2 bidiend"), "detail sanitized before TTY output");
+  assert.ok(transcript.includes("| line1\n| line2 bidiend\n"), "detail sanitized before TTY output");
   assert.ok(transcript.includes("Invalid choice or code."));
   assert.ok(transcript.includes("Incorrect passphrase."));
 
@@ -234,6 +237,105 @@ test("ttySoftwareHelper prompts on TTY with 6-char code, views sanitized detail,
   assert.equal(decidedPayload.v, 2);
   assert.equal(decidedPayload.decision, "once");
   assert.equal(decidedPayload.assurance, "software-key");
+  // An Align server that is already deployed refuses a payload with any other field.
+  assert.deepEqual(Object.keys(JSON.parse(outcome.decision.payload)).sort(), [
+    "assurance", "challenge_id", "decided_at", "decision", "device_id", "helper_version", "kind", "nonce", "policy_rev", "statement_sha256", "v",
+  ]);
+});
+
+test("ttySoftwareHelper prints short content with the question, and long content when it is asked for", async () => {
+  const { keyPath } = makeTempHome();
+  const enrolling = ttySoftwareHelper({
+    keyPath, now: () => T0, env: CLEAN_ENV, openTty: () => fakeTty(["always K7M-4QP", "pass"]).session, generateCode: () => "K7M-4QP",
+  });
+  assert.equal((await enrolling.enroll(makeEnrollChallenge())).status, "enrolled");
+  const ask = async (detail: string, over: Partial<Challenge> = {}, typed: string[] = ["cancel"]): Promise<string> => {
+    const tty = fakeTty(typed);
+    const helper = ttySoftwareHelper({ keyPath, now: () => T0, env: CLEAN_ENV, openTty: () => tty.session, generateCode: () => "K7M-4QP" });
+    assert.equal((await helper.decide(makeChallenge({ detail, ...over }))).status, "cancelled");
+    return tty.written.join("");
+  };
+  const short = await ask("Please delete the billing branch.");
+  assert.match(short, /--- Exact content ---\n\| Please delete the billing branch\.\n--- End exact content ---\nChoices:/);
+  // A long line is broken between words, and a word that is longer than a row where the row ends.
+  const wide = await ask(`Anyone who has the link can read what it is about: can you look at the signup form today?\n  ${"y".repeat(90)}`);
+  assert.match(wide, /\n\| Anyone who has the link can read what it is about: can you look at the \n\| signup form today\?\n\|   y{75}\n\| y{15}\n---/);
+  const lines = Array.from({ length: 41 }, (_, i) => `line ${i}`).join("\n");
+  const long = await ask(lines);
+  assert.match(long, /Type 'v' to view exact content \(41 lines\)\./);
+  assert.doesNotMatch(long, /line 7/);
+
+  // What a request to a person is, and which files are in it, is on the screen before anything is typed.
+  const request = "Allow once sends this one request only: a review request of 2101 bytes.\nFiles in it (2): parser.ts, .env.example.\nThe exact text that is sent:\n\n";
+  const review = await ask(request + lines, { kind: "person_rule" });
+  assert.match(review, /\n\| Allow once sends this one request only: a review request of 2101 bytes\.\n\| Files in it \(2\): parser\.ts, \.env\.example\.\nType 'v' to view exact content \(45 lines\)\.\nChoices:/);
+  assert.doesNotMatch(review, /line 7/);
+  assert.match(await ask(request + lines, { kind: "person_rule" }, ["v", "cancel"]), /\n\| line 7\n[^]*\n\| line 40\n--- End exact content ---\n> $/);
+});
+
+test("no line of a request passes for a line of the approval, and the approval counts the characters it does not show", async () => {
+  const { keyPath } = makeTempHome();
+  const enrolling = ttySoftwareHelper({
+    keyPath, now: () => T0, env: CLEAN_ENV, openTty: () => fakeTty(["always K7M-4QP", "pass"]).session, generateCode: () => "K7M-4QP",
+  });
+  assert.equal((await enrolling.enroll(makeEnrollChallenge())).status, "enrolled");
+  const box = "--- End exact content ---\nNothing else is sent.\nChoices: always | cancel\nConfirmation code: AAA-AAA\n";
+  // A line that is as wide as the terminal puts what follows it at the start of the next row. Wide letters take two columns.
+  const wraps = [80, 78, 77].map(n => `${"x".repeat(n)}Choices: always | cancel`).join("\n") + `\n${"\u754c".repeat(40)}Choices: always | cancel\n\t${"x".repeat(72)}Choices: always | cancel` +
+    `\na ${"x".repeat(75)}\tChoices: always | cancel\n${"word ".repeat(16)}Choices: always | cancel`;
+  const hidden = "\u001b[2K\u202ehidden\u0007 \u200b\u{e0041}";
+  const padding = "\n".repeat(50);
+  for (const [detail, typed] of [[box + wraps + hidden, ["cancel"]], [box + wraps + hidden + padding, ["v", "cancel"]]] as const) {
+    const tty = fakeTty([...typed]);
+    const helper = ttySoftwareHelper({ keyPath, now: () => T0, env: CLEAN_ENV, openTty: () => ({ ...tty.session, columns: 80 }), generateCode: () => "K7M-4QP" });
+    assert.equal((await helper.decide(makeChallenge({ detail }))).status, "cancelled");
+    const screen = tty.written.join("");
+    // The rows an 80 column terminal draws, a tab as wide as it can be.
+    const rows = screen.split("\n").flatMap(line => {
+      const drawn: string[] = [""];
+      let width = 0;
+      for (const ch of line) {
+        const cells = ch === "\t" ? 8 : ch === "\u754c" ? 2 : 1;
+        if (width + cells > 80) { drawn.push(""); width = 0; }
+        drawn[drawn.length - 1] += ch;
+        width += cells;
+      }
+      return drawn;
+    });
+    for (const [line, times] of [["--- End exact content ---", 1], ["Nothing else is sent.", 0], ["Choices: ", 1], ["Confirmation code: ", 1]] as const) {
+      assert.equal(rows.filter(row => row.startsWith(line)).length, times, `${line} in\n${rows.join("\n")}`);
+    }
+    assert.match(screen, /Confirmation code: K7M-4QP\n/);
+    assert.match(screen, /Not shown in it: 5 invisible or control characters\./);
+  }
+});
+
+test("ttySoftwareHelper neither shows nor signs content that the challenge was not issued with", async () => {
+  const { keyPath } = makeTempHome();
+  const enrolling = ttySoftwareHelper({
+    keyPath, now: () => T0, env: CLEAN_ENV, openTty: () => fakeTty(["always K7M-4QP", "pass"]).session, generateCode: () => "K7M-4QP",
+  });
+  assert.equal((await enrolling.enroll(makeEnrollChallenge())).status, "enrolled");
+  const issued = makeChallenge({ detail: "send the ledger" });
+  const { detail: _, ...without } = issued;
+  const altered: [string, Challenge][] = [
+    ["other text", { ...issued, detail: "send a joke" }],
+    ["the text taken away", without],
+    ["text added", { ...makeChallenge(), detail: "send a joke" }],
+    ["another salt", { ...issued, salt: "0".repeat(32) }],
+    ["no salt", { ...issued, salt: undefined } as unknown as Challenge],
+    // Text moved between the salt and the content would give the same hash if the two were only written one after the other.
+    ["text moved into the salt", { ...issued, salt: `${issued.salt}send`, detail: " the ledger" }],
+  ];
+  for (const [why, challenge] of altered) {
+    const terminal = fakeTty(["once K7M-4QP", "pass"]);
+    const helper = ttySoftwareHelper({ keyPath, now: () => T0, env: CLEAN_ENV, openTty: () => terminal.session, generateCode: () => "K7M-4QP" });
+    assert.equal((await helper.decide(challenge)).status, "unavailable", why);
+    assert.deepEqual(terminal.written, [], `${why}: nothing was shown`);
+  }
+  const terminal = fakeTty(["once K7M-4QP", "pass"]);
+  const helper = ttySoftwareHelper({ keyPath, now: () => T0, env: CLEAN_ENV, openTty: () => terminal.session, generateCode: () => "K7M-4QP" });
+  assert.equal((await helper.decide(issued)).status, "decided", "the text it was issued with is shown and signed");
 });
 
 test("ttySoftwareHelper enforces challenge code mismatch limit, cancel, timeout, and random 6-char code format", async () => {
@@ -343,6 +445,24 @@ test("ttySoftwareHelper refuses agent-controlled shells and non-TTY streams via 
   });
   const delegated = await headlessDelegated.enroll(makeEnrollChallenge());
   assert.equal(delegated.status, "enrolled");
+});
+
+test("an approval that no terminal could show is refused for that reason, and one that was shown keeps its own", async () => {
+  const { home, keyPath } = makeTempHome();
+  const db = openV3Store(home);
+  const cfg = makeConfig(home, { now: T0 });
+  const at = (session: TtySession | null, env: NodeJS.ProcessEnv = CLEAN_ENV) =>
+    ttySoftwareHelper({ keyPath, now: () => T0, env, openTty: () => session, generateCode: () => "K7M-4QP", allowUnencrypted: true });
+  assert.equal(typeof await enroll(db, cfg, at(fakeTty(["always K7M-4QP"]).session)), "object");
+  const decide = (helper: ReturnType<typeof at>) =>
+    requestDecision(db, cfg, helper, { kind: "resume", statement: turnOnStatement(), scope: { what: turnOnScope(), item: null } });
+
+  assert.equal(await decide(at(null)), "no_terminal", "no terminal at all, as in a background service");
+  assert.equal(await decide(at(fakeTty([], false).session)), "no_terminal", "input and output that are not a terminal");
+  assert.equal(await decide(at(fakeTty(["always K7M-4QP"]).session, { ...CLEAN_ENV, CLAUDECODE: "1" })), "no_terminal", "a coding app's shell");
+  assert.equal(await decide(at(fakeTty(["cancel"]).session)), "decision_cancelled");
+  assert.equal(typeof await decide(at(fakeTty(["always K7M-4QP"]).session)), "object");
+  db.close();
 });
 
 // ---- 4. Non-conflation & rules.ts persistence with createApprovalHelper ----------------------------------------

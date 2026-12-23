@@ -3,13 +3,17 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { after, test } from "node:test";
 import { startDaemon } from "../../src/supervision/daemon.ts";
 import { pricesFor } from "../../src/supervision/v3/config.ts";
 import { recordTransfer, transferBytes } from "../../src/supervision/v3/receipts.ts";
+import { beginOff, readRelayEnding, writeRelayLink } from "../../src/supervision/v3/relay-host.ts";
 import { openV3Store } from "../../src/supervision/v3/store.ts";
 import { startV3Runtime, stopV3Runtime, v3Runtime } from "../../src/supervision/v3/tools.ts";
+import { FakeRelayServer } from "./v3-support/relay-server.ts";
 import { scratchDir } from "./v3-support/stack.ts";
 
 const scratch = scratchDir("align-v3-tick-");
@@ -77,6 +81,58 @@ test("startV3Runtime stops the runner when the enabled marker disappears", () =>
   const afterLog = fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "";
   assert.ok(afterLog.length > before.length, "runner.stopAll() invoked docker cleanup when enabled marker disappeared");
   assert.match(afterLog.slice(before.length), /ps --all --quiet --filter label=align\.v3\.home=/);
+});
+
+test("the service finishes an `align off` that the Align server did not confirm, while Align stays off", async () => {
+  delete process.env.ALIGN_V3;
+  process.env.ALIGN_V3_DOCKER = fakeDocker;
+  const server = new FakeRelayServer(Date.now);
+  const user = { id: "u_ann", name: "Ann Lee", email: "ann@example.invalid" };
+  server.addUser(user.id, user.name, user.email);
+  server.addUser("u_bo", "Bo Chen", "bo@example.invalid");
+  server.addWorkspace("ws_team", "Team", ["u_ann", "u_bo"]);
+  server.addDevice("d_ann", "u_ann", ["ws_team"]);
+  server.browser("u_ann").setAccount("ws_team", { opted_in: true });
+  server.browser("u_ann").createRule("ws_team", "u_bo", "send", ["message"]);
+  let away = true, refused = 0;
+  const web = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      const answer = away ? Promise.resolve({ status: 503, json: {} }) : server.wire("d_ann").call(req.method as "GET", req.url!, body ? JSON.parse(body) : undefined);
+      void answer.then(({ status, json }) => { if (away) refused++; res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(json)); });
+    });
+  });
+  await new Promise<void>(resolve => web.listen(0, "127.0.0.1", resolve));
+  try {
+    const paired = fs.mkdtempSync(path.join(scratch, "paired-"));
+    fs.writeFileSync(path.join(paired, "credentials.json"), JSON.stringify({
+      server_url: `http://127.0.0.1:${(web.address() as AddressInfo).port}`, device_id: "d_ann", access_token: "synthetic-token",
+      access_expires_at: new Date(Date.now() + 3_600_000).toISOString(), refresh_token: "synthetic-refresh-token", user,
+    }), { mode: 0o600 });
+    fs.writeFileSync(path.join(paired, "me.json"), JSON.stringify({ user, device: { id: "d_ann", name: "Synthetic" }, workspaces: [{ id: "ws_team", name: "Team", role: "member" }] }));
+    const home = fs.mkdtempSync(path.join(scratch, "daemon-off-")), v3 = path.join(home, "v3");
+    openV3Store(v3).close();
+    writeRelayLink(v3, { workspaceHome: paired });
+    beginOff(v3);
+
+    const deadline = Date.now() + 10_000;
+    const tickUntil = async (done: () => boolean): Promise<void> => {
+      while (!done() && Date.now() < deadline) { startV3Runtime(home); await new Promise(r => setTimeout(r, 50)); }
+      assert.ok(done());
+    };
+    await tickUntil(() => refused > 0);
+    assert.deepEqual(readRelayEnding(v3)?.ending, [{ id: "ws_team", label: "Team" }], "the server refused, so it is still to be done");
+    assert.equal(server.liveRules("u_ann").length, 1);
+    away = false;
+    await tickUntil(() => readRelayEnding(v3) === null);
+    assert.deepEqual(server.liveRules("u_ann"), []);
+    assert.equal(server.accounts.get("ws_team|u_ann")!.opted_in, false);
+    assert.equal(fs.existsSync(path.join(v3, "enabled")), false);
+  } finally {
+    web.closeAllConnections();
+    await new Promise(resolve => web.close(resolve));
+  }
 });
 
 test("a daemon that starts after `align v3 off` still sweeps what is past its time", async () => {

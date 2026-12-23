@@ -3,9 +3,10 @@
 // builds the same from the ledger opened read-only (readOnlyState).
 //
 // buildUiState only reads: prepared statements over align.db (engine/* readers and stmt), never a write, never a disk
-// scan or a program. Two reads touch files, both cached or small: a mission's repository lock is found by its git common
-// dir (workstream.ts gitCommonDirFor, a cached stat walk), and the person proofs behind a lock or a Mission Pass are
-// checked with the verifier the caller passes (align-d's pinned one; else the supervision home's, dbProofVerifier).
+// scan or a program. Three reads touch files, all cached or small: a mission's repository lock is found by its git common
+// dir (workstream.ts gitCommonDirFor, a cached stat walk), the person proofs behind a lock or a Mission Pass are
+// checked with the verifier the caller passes (align-d's pinned one; else the supervision home's, dbProofVerifier), and
+// the hooks, the team plan's address and a shared session's goal come from the Align home (ui/workspace.ts).
 //
 // Every string in the state is cleaned on the way out: control and bidi characters stripped (stripControls), the
 // person's home written as `~` (homeRelative), white space folded and clipped (titles 80 characters, details 160).
@@ -17,23 +18,26 @@
 // UI_PAUSED_SHOWN_MAX of its paused sessions with `paused_by_label` (pausedByLabel), next to the `paused_sessions`
 // count. The badge counts of engine/notify.ts (needs_call, high) ride along for a terminal bell in `align top`
 // (PLAN Deferred item 24).
+import { ledgerFaultOf, ledgerFaultText, metDamage, tolerant } from "../db/ledger-fault.ts";
 import { openDbReadOnly, stmt, type Db } from "../db/open.ts";
-import { CHANNEL_LABELS, LIST_ACTIONS_MAX, listActions, RESULT_LOOKBACK_MS, resultAt, type ActionRow } from "../engine/actions.ts";
+import { getAction, LIST_ACTIONS_MAX, listActions, RESULT_LOOKBACK_MS, resultAt, sendScreenOf, type ActionRow } from "../engine/actions.ts";
 import type { ProofVerifier } from "../engine/confirm.ts";
-import { readFleet } from "../engine/fleet.ts";
+import { failoverCard, getFailover } from "../engine/failover.ts";
+import { readFleet, UI_PAUSE_REASON } from "../engine/fleet.ts";
 import { harnessLabel, homeRelative, maskRecipient, plainAgentText, stripControls } from "../engine/human-voice.ts";
 import { PENDING_TTL_MS } from "../engine/mc-thresholds.ts";
 import { MISSION_LIVE_WINDOW_MS } from "../engine/missions.ts";
 import { dbProofVerifier, modeStatus } from "../engine/modes.ts";
-import { badgeCounts, OPEN_ALERTS_WINDOW_MS } from "../engine/notify.ts";
+import { needsYou, needsYouCounts, type NeedsYou, type WaitingQuestion } from "../engine/needs-you.ts";
 import { latestResourcesSnapshot } from "../engine/resources.ts";
-import { verificationFor } from "../engine/status.ts";
+import { activityFor, besideText, checkoutsText, STUCK_WINDOW_MS, verificationFor } from "../engine/status.ts";
 import { missionWhere, prCiFor } from "../engine/updates.ts";
 import { clipText } from "../engine/watches.ts";
-import { approvalCard } from "../remote/remote-text.ts";
+import { approvalCard, sendLabel } from "../remote/remote-text.ts";
 import { displayModel } from "../spend/tiers.ts";
 import { DAY } from "../time.ts";
 import { commandText, ownCommand, type ConfirmMode } from "./confirm.ts";
+import { hooksMissingText, listed, pauseStops, type HookedApps, type SessionGoal, type UiWorkspace } from "./workspace.ts";
 
 // ---- The contract ---------------------------------------------------------------------------------------------------
 
@@ -53,23 +57,62 @@ export interface UiStateV1 {
   /** The status badge's counts (engine/notify.ts badgeCounts, the same numbers status.json holds). */
   badge: { needs_call: number; high: number };
   fleet: { on_a_call: boolean; since: number | null; paused_by_call: number };
-  /** Held sends, open questions and high alerts, newest first, at most UI_NEEDS_CALL_MAX. */
+  /**
+   * What waits for the person, in the order of engine/needs-you.ts: every open question and permission prompt, then held
+   * sends, then one alert row for each session, then questions asked long ago. At most UI_NEEDS_CALL_MAX.
+   */
   needs_call: UiNeedsCall[];
-  /** Missions that are not done or archived, most recently updated first, at most UI_MISSIONS_MAX. */
+  /** Rows not in `needs_call`: past UI_NEEDS_CALL_MAX, or dropped to fit UI_STATE_MAX_BYTES. */
+  more_needs_call: number;
+  /**
+   * Missions that are not done or archived, at most UI_MISSIONS_MAX: first those that wait for the person, then those
+   * where something is wrong, then the rest, each group by newest activity (missionRows).
+   */
   missions: UiMission[];
   /** Missions not in `missions`: past the first UI_MISSIONS_MAX, or dropped to fit UI_STATE_MAX_BYTES. */
   more_missions: number;
   /** Sends, drafts and failed sends since local midnight, newest first, at most UI_RECEIPTS_MAX. */
   receipts: UiReceipt[];
   resources: UiResources | null;
+  /** What to do next, in order, while Align has seen no agent on this computer; empty after that. */
+  first_steps: UiStep[];
+  /** The team's plan on the server this computer is signed in to, or null. */
+  plan_url: string | null;
 }
 
-export type UiActionId = "approve" | "deny" | "preview" | "handoff" | "pass" | "revoke_pass" | "mode" | "pause" | "resume" | "audit" | "clean" | "failover" | "logs";
+export interface UiStep { text: string; command: string | null }
+
+/** A goal of the team's plan that sessions of a mission are shared toward. */
+export interface UiGoal {
+  /** The title in force. The title of an older version is not kept. */
+  title: string;
+  /** The version Align delivered to them; null when none was delivered yet. */
+  version: number | null;
+  /** The version in force, when it is not the one they have. */
+  newer: number | null;
+  /** The goal's page on the paired server; null when this computer is not signed in. */
+  url: string | null;
+}
+
+export type UiActionId = "approve" | "deny" | "dismiss" | "preview" | "handoff" | "pass" | "revoke_pass" | "mode" | "pause" | "resume" | "audit" | "clean" | "failover" | "logs";
 /**
  * Something the person can do from a surface. `relaxing`: it loosens a lock, so it needs the person's confirmation.
  * `command`: the same thing as a command the person runs in their own terminal, or null when there is none.
  */
 export interface UiAction { id: UiActionId; label: string; relaxing: boolean; command: string | null }
+
+/** What the person approves, in full: this state stays on their own computer (a phone gets remote-text.ts approvalCard). */
+export interface UiSend {
+  /** The recipient or target as Align holds it, a repository's address, branch and commit included. */
+  to: string;
+  subject: string | null;
+  /** What would be sent, line by line, or null when Align holds no text for it. */
+  text: string | null;
+  /** Why `text` is not all of it; null when it is. */
+  note: string | null;
+  /** A held command or file edit on this computer, not a send. */
+  local?: true;
+}
 
 export interface UiNeedsCall {
   kind: "send_approval" | "question" | "alert";
@@ -78,25 +121,47 @@ export interface UiNeedsCall {
   mission_title: string | null;
   title: string;
   detail: string | null;
-  /** What held it (a boundary or a lock), for a held send. */
+  /** What held it (a boundary or a lock), for a held send: the words after "Held by". */
   boundary: string | null;
+  /** For a held send: what the person approves. */
+  send?: UiSend;
   at: number;
   /** When a held send stops waiting (its time plus PENDING_TTL_MS); null for the others. */
   expires_at: number | null;
+  /** What this row also stands for: other alerts of the same session, or earlier attempts of the same send. */
+  folded?: number;
+  /** A question asked over 72 hours ago by a session that has done nothing since. */
+  quiet?: true;
   actions: UiAction[];
 }
 
-/** One paused session of a mission and who paused it. */
-export interface UiPausedSession { session: string; harness: string; paused_by_label: string; at: number }
+/**
+ * One paused session of a mission: who paused it and when. `resume`: the command that lets it go on, for a pause the
+ * mission's Resume does not end (a call's, pause-all's, the task budget's); null when Resume ends it. `note`: said of a
+ * session the pause does not stop.
+ */
+export interface UiPausedSession { session: string; harness: string; paused_by_label: string; at: number; resume: string | null; note?: string }
+
+/**
+ * What is known to go on in a mission (engine/status.ts activityFor). `at`: since when it waits, is paused, quiet or
+ * stopped, or for "limit" when the limit ends, null when its log did not say. Null for "working".
+ */
+export interface UiMissionNow { word: "waiting" | "working" | "quiet" | "limit" | "paused" | "stopped"; at: number | null }
 
 export interface UiMission {
   id: string;
+  /** Its name: the folder and branch it works in, or a few words where there is no repository. */
   title: string;
+  /** The task: the first prompt of its newest session, cut to one line; null when Align holds none. */
+  task: string | null;
+  /** At most UI_GOALS_MAX; empty when no recent session of it is shared toward a goal. */
+  goals: UiGoal[];
   repo: string | null;
   branch: string | null;
   status: "active" | "waiting_human" | "stalled" | "paused";
+  now: UiMissionNow;
   harnesses: { harness: string; label: string; model: string | null; live: boolean }[];
-  verification: { state: "verified" | "failing" | "stuck_loop" | "unverified" | "idle"; check: string | null; at: number | null; tally: string | null };
+  verification: { state: "check_passed" | "failing" | "stuck_loop" | "unverified" | "idle"; check: string | null; at: number | null; tally: string | null; /** Whether the last finished check passed; absent when none finished. */ passed?: boolean; /** What repeats, for stuck_loop. */ loop?: string; /** A check run since the last change that proves nothing. */ no_result?: string; /** Set when it did finish: it ran no tests, or exited 0 while its output reports failures. */ no_result_why?: "no_tests" | "failures_in_output"; /** Passes since the last change that do not count, in words. */ beside?: string; /** With several checkouts, how many are in each state; the rest is about the one that needs the person most. */ checkouts?: string };
   pr: { number: number; ci: "passing" | "failing" | "running" | "unknown" } | null;
   spend_today_usd: number | null;
   unpriced_today: boolean;
@@ -106,6 +171,8 @@ export interface UiMission {
   paused_sessions: number;
   /** At most UI_PAUSED_SHOWN_MAX of the paused sessions, newest first, each with who paused it. */
   paused: UiPausedSession[];
+  /** Said while Align's hooks do not run in a live session of it: a pause cannot stop that one. */
+  log_only: string | null;
   attention: string[];
   actions: UiAction[];
 }
@@ -141,12 +208,20 @@ export interface UiStateInput {
   platform: NodeJS.Platform;
   version: string;
   service: UiStateV1["host"]["service"];
+  /** align-d runs as the installed service, not from `align supervise up` or `align open`. */
+  installed?: boolean;
   confirm: ConfirmMode;
   /** Resources measured by the caller; null reads the newest stored resources snapshot. */
   gauges: UiResources | null;
   offline?: boolean;
   /** The verifier locks and Mission Passes are read with (align-d passes its pinned one, D33). Default dbProofVerifier. */
   verifier?: ProofVerifier;
+  /** Said while the ledger is damaged or cannot be written (db/ledger-fault.ts ledgerTrouble). */
+  ledger?: string | null;
+  /** Said for as long as Mission Control is off where it was on (mission-mode.ts missionOffText). */
+  mission_off?: string | null;
+  /** What the Align home knows (ui/workspace.ts workspaceReader); without it no hook, plan or goal is named. */
+  workspace?: UiWorkspace | null;
 }
 
 export const UI_STATE_MAX_BYTES = 64 * 1024;
@@ -154,10 +229,18 @@ export const UI_STATE_MAX_BYTES = 64 * 1024;
 export const UI_STATE_CACHE_MS = 250;
 export const UI_TITLE_MAX = 80;
 export const UI_DETAIL_MAX = 160;
-export const UI_NEEDS_CALL_MAX = 10;
+/** The words of a question or an alert: the advice of an alert comes last, so it is not cut to one line. */
+export const UI_ASK_MAX = 600;
+/** Rows of needs_call in one state; the surfaces show the first ones and offer the rest. */
+export const UI_NEEDS_CALL_MAX = 40;
+/** Rows a state over UI_STATE_MAX_BYTES keeps before it gives up missions (capUiState), and the page shows at first. */
+export const UI_NEEDS_CALL_FIRST = 10;
 export const UI_MISSIONS_MAX = 12;
 export const UI_RECEIPTS_MAX = 10;
 export const UI_PAUSED_SHOWN_MAX = 5;
+export const UI_GOALS_MAX = 2;
+/** Sessions of one mission whose goal is looked up, newest first. */
+const GOAL_SESSIONS_MAX = 4;
 /** Harnesses listed per mission, at most. */
 export const UI_HARNESSES_MAX = 6;
 /** attention lines per mission, at most. */
@@ -166,10 +249,15 @@ export const UI_ATTENTION_MAX = 4;
 export const UI_VERIFY_WINDOW_MS = DAY;
 /** Sessions of one mission read for its harness and paused lists (newest first); the counts cover every session. */
 const SESSIONS_READ_MAX = 50;
+/** The longest text of a held send a state keeps when it is over UI_STATE_MAX_BYTES (capUiState). */
+export const UI_SEND_TEXT_SHORT = 1_000;
 
-/** Shown while align-d runs without --guardrails (daemon.ts: enforceGuardrails needs it; hooks/handler.ts afterGuard). */
+/** Shown while the person has rules and align-d runs without --guardrails (daemon.ts: enforceGuardrails needs it). */
 export const GUARDRAILS_OFF_WARNING =
-  "Guardrails are off, so your guardrail rules are not enforced on agents' tool calls. Locks, boundaries and held sends still apply. Turn the rules on with align supervise install --guardrails.";
+  "Guardrails are off, so your guardrail rules are not enforced on agents' tool calls. Locks, boundaries and held sends still apply. To turn the rules on, run align supervise stop, then align supervise up --guardrails.";
+/** The same for the installed service, whose options were set when it was installed. */
+export const GUARDRAILS_OFF_INSTALLED_WARNING =
+  "Guardrails are off, so your guardrail rules are not enforced on agents' tool calls. Locks, boundaries and held sends still apply. To turn the rules on, run align supervise uninstall (it keeps your rules and history), then align supervise install --guardrails --start.";
 
 const MISSION_STATUSES = ["active", "waiting_human", "stalled", "paused"] as const;
 const LIVE_SESSION_STATUSES = "('active','waiting_for_input','idle')";
@@ -192,15 +280,6 @@ function agentLine(c: Clean, v: unknown, max: number): string {
 
 const orNull = (s: string): string | null => (s ? s : null);
 
-/** A section that reads a table an older ledger lacks (readOnlyState on a v13 ledger) gives its fallback. */
-function tolerant<T>(fn: () => T, fallback: T): T {
-  try {
-    return fn();
-  } catch {
-    return fallback;
-  }
-}
-
 /** Local midnight of `now` in the process time zone. */
 export function localDayStart(now: number): number {
   const d = new Date(now);
@@ -222,30 +301,41 @@ function breakerName(reason: string | null): string {
 }
 
 /**
- * Who paused a session, from sessions.pause_origin and paused_by (mailbox.ts control()) and, for a breaker pause, the
- * latch reason: "paused for your call" (On a Call), "paused by pause-all", "paused by Align: <breaker>", and for a
- * manual pause "paused by you" (a person: CLI or the phone), "paused by an agent" (MCP, an agent's shell, or /ui, which
- * cannot tell the person from a program, ui/routes.ts UI_TIGHTEN_ACTOR) or
- * "paused by Align". A pause with no record of who made it (a ledger from before the columns) says so.
+ * Who paused a session, from sessions.pause_origin and paused_by (mailbox.ts control()) and the latch reason: "paused
+ * for your call" (On a Call), "paused by pause-all", "paused by Align: <breaker>", and for a manual pause "paused by
+ * you" (a person: CLI or the phone), the button it came from (fleet.ts UI_PAUSE_REASON: /ui cannot tell the person from
+ * a program, ui/routes.ts UI_TIGHTEN_ACTOR, so the record names the place), "paused by an agent" (MCP or an agent's
+ * shell) or "paused by Align". A pause with no record of who made it (a ledger from before the columns) says so.
  */
 export function pausedByLabel(origin: string | null, by: string | null, latchReason: string | null = null): string {
   if (origin === "on_a_call") return "paused for your call";
   if (origin === "fleet_all") return "paused by pause-all";
   if (origin === "breaker") return `paused by Align: ${breakerName(latchReason)}`;
+  if (latchReason !== null && Object.values(UI_PAUSE_REASON).includes(latchReason)) return latchReason;
   if (by === "human_cli" || by === "human_ui" || by === "human_remote") return "paused by you";
   if (by === "agent_mcp" || by === "agent_cli") return "paused by an agent";
   if (by === "auto_policy") return "paused by Align";
   return "paused, by whom is not recorded";
 }
 
+/** What ends a pause the mission's Resume leaves alone (mailbox.ts control() refuses it), as the person types it. */
+function resumeCommand(origin: string | null, session_id: string): string | null {
+  if (origin === "on_a_call") return commandText(["fleet", "call", "off"]);
+  if (origin === "fleet_all") return commandText(["fleet", "resume-all"]);
+  if (origin === "breaker") return commandText(["supervise", "control", JSON.stringify({ session_id, action: "resume", reason: "go on past the budget" })]);
+  return null;
+}
+
 // ---- Needs your call ------------------------------------------------------------------------------------------------
 
+/** The longest recipient or subject shown: more than actions.ts stores, so nothing is cut here. */
+const SEND_TO_MAX = 320;
 const ACTION_URL = /^https:\/\/[^\s"'<>\\^`{|}]+$/;
 
 function missionTitleOf(db: Db, c: Clean, cache: Map<string, string | null>, id: string | null): string | null {
   if (!id) return null;
   if (cache.has(id)) return cache.get(id) ?? null;
-  const r = tolerant(() => stmt(db, "SELECT title FROM missions WHERE mission_id = ?").get(id) as { title: string } | undefined, undefined);
+  const r = tolerant(db, () => stmt(db, "SELECT title FROM missions WHERE mission_id = ?").get(id) as { title: string } | undefined, undefined);
   const t = r ? orNull(agentLine(c, r.title, UI_TITLE_MAX)) : null;
   cache.set(id, t);
   return t;
@@ -255,118 +345,190 @@ function sendActions(row: ActionRow): UiAction[] {
   return [
     { id: "approve", label: "Approve", relaxing: true, command: ownCommand("approve-action", row.action_id).command },
     { id: "deny", label: "Deny", relaxing: false, command: commandText(["deny-action", row.action_id]) },
-    { id: "preview", label: "Preview", relaxing: false, command: commandText(["sent", "--pending"]) },
   ];
 }
 
-/** The card a phone shows for a held send (remote/remote-text.ts approvalCard): its title and its To/Subject lines. */
-function sendTexts(c: Clean, row: ActionRow): { title: string; detail: string | null } {
+/** A held send's title and the line both surfaces list, and all of what the person approves. */
+function sendTexts(c: Clean, row: ActionRow): { title: string; detail: string | null; send: UiSend } {
   const card = approvalCard(row, "", []);
-  const lines = card.summary.split("\n").filter((l) => /^(?:To|Subject|What|Held): /.test(l));
-  return { title: line(c, card.title, UI_TITLE_MAX) || "Approval needed", detail: orNull(line(c, lines.join(". "), UI_DETAIL_MAX)) };
+  const local = card.summary.startsWith("Held: ");
+  const to = line(c, row.recipient_or_target, SEND_TO_MAX) || "not given";
+  const subject = orNull(line(c, row.subject_or_summary, SEND_TO_MAX));
+  const screen = sendScreenOf(row);
+  const text = (screen ?? row.preview ?? "").split("\n").map((l) => homeRelative(stripControls(l), c.home, c.platform)).join("\n").trim();
+  return {
+    title: line(c, local ? card.title : `Approval needed: ${sendLabel(row)}`, UI_TITLE_MAX) || "Approval needed",
+    detail: orNull(line(c, [`${local ? "Where" : "To"}: ${to}`, ...(subject ? [`${local ? "What" : "Subject"}: ${subject}`] : [])].join(". "), UI_DETAIL_MAX)),
+    send: { to, subject, text: orNull(text), note: screen === null && text.endsWith("...") ? "Align keeps only the first 300 characters of this text." : null, ...(local ? { local: true as const } : {}) },
+  };
 }
 
+/** What held a send, as the words after "Held by": the row's reason starts with them (mission-guard.ts, boundaries.ts). */
 function heldBy(c: Clean, reason: string | null): string | null {
   if (!reason) return null;
-  return orNull(line(c, reason.replace(/_/g, " "), UI_DETAIL_MAX));
+  return orNull(line(c, reason.replace(/_/g, " ").replace(/^held by /i, ""), UI_DETAIL_MAX));
 }
 
 const QUESTION_TITLES: Readonly<Record<string, string>> = Object.freeze({
   decision_fork: "A decision",
   permission_block: "A permission request",
-  clarification: "A question",
 });
 
-function needsCall(db: Db, c: Clean, now: number, titles: Map<string, string | null>): UiNeedsCall[] {
-  const out: UiNeedsCall[] = [];
-  const sends = tolerant(() => listActions(db, { since: now - PENDING_TTL_MS + 1, status: ["pending_approval"], limit: UI_NEEDS_CALL_MAX }), [] as ActionRow[]);
-  for (const row of sends) {
-    if (row.ts + PENDING_TTL_MS <= now) continue;
-    const t = sendTexts(c, row);
-    out.push({
-      kind: "send_approval", id: row.action_id, mission_id: row.mission_id, mission_title: missionTitleOf(db, c, titles, row.mission_id),
-      title: t.title, detail: t.detail, boundary: heldBy(c, row.blocked_reason), at: row.ts, expires_at: row.ts + PENDING_TTL_MS, actions: sendActions(row),
-    });
-  }
-  const questions = tolerant(() => stmt(db,
-    `SELECT e.escalation_id, e.harness, e.kind, e.question_text, e.created_at, s.mission_id FROM escalations e LEFT JOIN sessions s ON s.session_id = e.session_id
-     WHERE e.status = 'open' AND e.kind <> 'owner_question' ORDER BY e.created_at DESC, e.escalation_id DESC LIMIT ${UI_NEEDS_CALL_MAX}`,
-  ).all() as { escalation_id: string; harness: string; kind: string; question_text: string; created_at: number; mission_id: string | null }[], []);
-  for (const q of questions) {
-    const head = Object.hasOwn(QUESTION_TITLES, q.kind) ? QUESTION_TITLES[q.kind] : QUESTION_TITLES.clarification;
-    out.push({
-      kind: "question", id: String(q.escalation_id), mission_id: q.mission_id ?? null, mission_title: missionTitleOf(db, c, titles, q.mission_id ?? null),
-      title: line(c, `${head} from ${harnessLabel(q.harness)}`, UI_TITLE_MAX), detail: orNull(agentLine(c, q.question_text, UI_DETAIL_MAX)), boundary: null,
-      at: Number(q.created_at), expires_at: null, actions: q.mission_id ? [{ id: "handoff", label: "Mission notes", relaxing: false, command: null }] : [],
-    });
-  }
-  // High notices not acknowledged in the last 24 hours, one per notice (its channel rows share dedupe key and time),
-  // read through notifications_open like engine/notify.ts openAlerts. Notices about a held send (an ea_ action id) are
-  // left out: the live holds are listed above from the ledger itself, and an expired hold's notice asks for nothing.
-  const alerts = tolerant(() => stmt(db,
-    `SELECT x.notif_id, x.title, x.body, x.mission_id, x.action_id, x.created_at
-       FROM (SELECT MIN(rowid) AS seq, created_at AS at FROM notifications INDEXED BY notifications_open
-             WHERE acked_at IS NULL AND created_at > ? AND severity = 'high' GROUP BY dedupe_key, created_at
-             ORDER BY created_at DESC, MIN(rowid) DESC LIMIT ${UI_NEEDS_CALL_MAX * 2}) g
-       JOIN notifications x ON x.rowid = g.seq
-      ORDER BY g.at DESC, g.seq DESC`,
-  ).all(now - OPEN_ALERTS_WINDOW_MS) as { notif_id: string; title: string; body: string; mission_id: string | null; action_id: string | null; created_at: number }[], []);
-  for (const a of alerts) {
-    if (a.action_id && /^ea_/.test(a.action_id)) continue;
-    out.push({
-      kind: "alert", id: String(a.notif_id), mission_id: a.mission_id ?? null, mission_title: missionTitleOf(db, c, titles, a.mission_id ?? null),
-      title: agentLine(c, a.title, UI_TITLE_MAX) || "Alert", detail: orNull(agentLine(c, a.body, UI_DETAIL_MAX)), boundary: null,
-      at: Number(a.created_at), expires_at: null, actions: a.mission_id ? [{ id: "handoff", label: "Mission notes", relaxing: false, command: null }] : [],
-    });
-  }
-  return out
-    .sort((a, b) => b.at - a.at || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
-    .slice(0, UI_NEEDS_CALL_MAX);
+const DISMISS: UiAction = { id: "dismiss", label: "Dismiss", relaxing: false, command: null };
+
+/** The list of what waits for the person (engine/needs-you.ts), as rows both surfaces draw. */
+function needsCall(db: Db, c: Clean, waiting: NeedsYou, titles: Map<string, string | null>): { rows: UiNeedsCall[]; more: number } {
+  const notes = (mission: string | null): UiAction[] => (mission ? [{ id: "handoff", label: "Mission notes", relaxing: false, command: null }] : []);
+  const question = (q: WaitingQuestion, quiet: boolean): UiNeedsCall => {
+    const base = { kind: "question" as const, id: q.id, mission_id: q.mission_id, mission_title: missionTitleOf(db, c, titles, q.mission_id), boundary: null, at: q.at, expires_at: null };
+    const stopped = q.kind === "failover" && q.mission_id ? getFailover(db, q.id) : null;
+    if (stopped) {
+      const card = failoverCard(stopped, null, null);
+      return {
+        ...base, title: line(c, card.title, UI_TITLE_MAX), detail: orNull(agentLine(c, card.body.split("\n")[0], UI_ASK_MAX)),
+        actions: [{ id: "failover", label: "Choose where it goes on", relaxing: false, command: commandText(["mission", "failover", q.mission_id!]) }, ...notes(q.mission_id)],
+      };
+    }
+    return {
+      ...base, title: line(c, `${QUESTION_TITLES[q.kind] ?? "A question"} from ${harnessLabel(q.harness)}`, UI_TITLE_MAX),
+      detail: orNull(agentLine(c, q.call ? `It waits to run ${q.call}` : q.text, UI_ASK_MAX)),
+      ...(quiet ? { quiet: true as const } : {}),
+      actions: [...notes(q.mission_id), ...(quiet ? [DISMISS] : [])],
+    };
+  };
+  const rows: (() => UiNeedsCall | null)[] = [
+    ...waiting.questions.map((q) => () => question(q, false)),
+    ...waiting.sends.map((w) => () => {
+      const row = getAction(db, w.action_id);
+      if (!row) return null;
+      const t = sendTexts(c, row);
+      return {
+        kind: "send_approval" as const, id: row.action_id, mission_id: row.mission_id, mission_title: missionTitleOf(db, c, titles, row.mission_id),
+        title: t.title, detail: t.detail, boundary: heldBy(c, row.blocked_reason), send: t.send, at: row.ts, expires_at: row.ts + PENDING_TTL_MS,
+        ...(w.earlier ? { folded: w.earlier } : {}), actions: sendActions(row),
+      };
+    }),
+    ...waiting.alerts.map((a) => () => ({
+      kind: "alert" as const, id: a.notif_id, mission_id: a.mission_id, mission_title: missionTitleOf(db, c, titles, a.mission_id),
+      title: agentLine(c, a.title, UI_TITLE_MAX) || "Alert", detail: orNull(agentLine(c, a.body, UI_ASK_MAX)), boundary: null, at: a.at, expires_at: null,
+      ...(a.others ? { folded: a.others } : {}), actions: [...notes(a.mission_id), DISMISS],
+    })),
+    ...waiting.quiet.map((q) => () => question(q, true)),
+  ];
+  const shown = rows.slice(0, UI_NEEDS_CALL_MAX).map((r) => tolerant(db, r, null)).filter((r) => r !== null);
+  return { rows: shown, more: Math.max(0, rows.length - UI_NEEDS_CALL_MAX) };
 }
 
 // ---- Missions -------------------------------------------------------------------------------------------------------
 
 interface MissionDbRow { mission_id: string; title: string; repo_root: string | null; git_branch: string | null; status: string; pr_number: number | null; updated_at: number }
-interface SessionDbRow { session_id: string; harness: string; model: string | null; status: string; pause_origin: string | null; paused_by: string | null; last_active_at: number }
+interface SessionDbRow {
+  session_id: string; harness: string; capture_tier: string; model: string | null; status: string; pause_origin: string | null; paused_by: string | null;
+  last_active_at: number; session_goal: string | null;
+}
 
 const CI_WORDS: Readonly<Record<string, "passing" | "failing" | "running">> = Object.freeze({
   passing: "passing", failing: "failing", pending: "running",
 });
 
-function missionRows(db: Db): { rows: MissionDbRow[]; total: number } {
-  const marks = MISSION_STATUSES.map(() => "?").join(", ");
-  const rows = stmt(db,
-    `SELECT mission_id, title, repo_root, git_branch, status, pr_number, updated_at FROM missions WHERE status IN (${marks})
-     ORDER BY updated_at DESC, mission_id LIMIT ${UI_MISSIONS_MAX}`,
+/** Missions where something is wrong now: a live loop, the last check of the day failed, or a pull request's checks fail. */
+function troubled(db: Db, now: number, open: readonly MissionDbRow[]): Set<string> {
+  const out = new Set<string>();
+  const loops = tolerant(db, () => stmt(db,
+    `SELECT DISTINCT s.mission_id FROM exec_spans x JOIN sessions s ON s.session_id = x.session_id
+      WHERE x.is_waste = 1 AND x.is_open = 1 AND x.ended_at >= ? AND s.mission_id IS NOT NULL`,
+  ).all(now - STUCK_WINDOW_MS) as { mission_id: string }[], []);
+  for (const l of loops) out.add(l.mission_id);
+  // The newest finished check of each workstream a mission worked in, one index seek each (ev_ws_verify).
+  const checks = tolerant(db, () => stmt(db,
+    `SELECT w.mission_id, (SELECT e.ts || ' ' || e.status FROM exec_events e
+        WHERE e.workstream_id = w.workstream_id AND e.is_verify = 1 AND e.status IN ('ok','error') AND e.ts >= ?
+          AND e.session_id IN (SELECT session_id FROM sessions WHERE mission_id = w.mission_id) ORDER BY e.ts DESC, e.event_id DESC LIMIT 1) AS last
+       FROM (SELECT DISTINCT mission_id, workstream_id FROM sessions WHERE mission_id IS NOT NULL AND last_active_at >= ?) w`,
+  ).all(now - UI_VERIFY_WINDOW_MS, now - UI_VERIFY_WINDOW_MS) as { mission_id: string; last: string | null }[], []);
+  const newest = new Map<string, { at: number; failed: boolean }>();
+  for (const c of checks) {
+    const m = /^(\d+) (ok|error)$/.exec(c.last ?? "");
+    if (m && Number(m[1]) > (newest.get(c.mission_id)?.at ?? -1)) newest.set(c.mission_id, { at: Number(m[1]), failed: m[2] === "error" });
+  }
+  for (const [id, c] of newest) if (c.failed) out.add(id);
+  const failing = new Set(tolerant(db, () => stmt(db, "SELECT DISTINCT mission_id FROM watches WHERE kind = 'github_pr' AND last_state_hash LIKE 'fail:%' AND mission_id IS NOT NULL")
+    .all() as { mission_id: string }[], []).map((w) => w.mission_id));
+  for (const m of open) if (failing.has(m.mission_id) && missionPr(db, m)?.ci === "failing") out.add(m.mission_id);
+  return out;
+}
+
+/** The open missions to show, in the order of UiStateV1.missions, and how many there are. `waits`: missions with something on the person's list. */
+function missionRows(db: Db, now: number, waits: ReadonlyMap<string, unknown>): { rows: MissionDbRow[]; total: number } {
+  const open = stmt(db,
+    `SELECT mission_id, title, repo_root, git_branch, status, pr_number, updated_at FROM missions WHERE status IN (${MISSION_STATUSES.map(() => "?").join(", ")})`,
   ).all(...MISSION_STATUSES) as unknown as MissionDbRow[];
-  const total = Number((stmt(db, `SELECT COUNT(*) AS n FROM missions WHERE status IN (${marks})`).get(...MISSION_STATUSES) as { n: number }).n);
-  return { rows, total };
+  const active = new Map(tolerant(db, () => stmt(db, "SELECT mission_id, MAX(last_active_at) AS at FROM sessions WHERE mission_id IS NOT NULL GROUP BY mission_id")
+    .all() as { mission_id: string; at: number }[], []).map((r) => [r.mission_id, Number(r.at)]));
+  const wrong = troubled(db, now, open);
+  const rank = (m: MissionDbRow): number => (waits.has(m.mission_id) || m.status === "waiting_human" ? 0 : wrong.has(m.mission_id) || m.status === "stalled" ? 1 : 2);
+  const at = (m: MissionDbRow): number => active.get(m.mission_id) ?? Number(m.updated_at);
+  const rows = open.map((m) => ({ m, rank: rank(m), at: at(m) }))
+    .sort((a, b) => a.rank - b.rank || b.at - a.at || (a.m.mission_id < b.m.mission_id ? -1 : 1));
+  return { rows: rows.slice(0, UI_MISSIONS_MAX).map((r) => r.m), total: open.length };
 }
 
 function missionPr(db: Db, m: MissionDbRow): UiMission["pr"] {
   let pr = typeof m.pr_number === "number" && Number.isSafeInteger(m.pr_number) && m.pr_number > 0 ? m.pr_number : null;
   if (pr === null) {
-    const s = tolerant(() => stmt(db, "SELECT pr_number FROM sessions WHERE mission_id = ? AND pr_number IS NOT NULL ORDER BY last_active_at DESC, session_id LIMIT 1")
+    const s = tolerant(db, () => stmt(db, "SELECT pr_number FROM sessions WHERE mission_id = ? AND pr_number IS NOT NULL ORDER BY last_active_at DESC, session_id LIMIT 1")
       .get(m.mission_id) as { pr_number: number } | undefined, undefined);
     const n = Number(s?.pr_number);
     pr = Number.isSafeInteger(n) && n > 0 ? n : null;
   }
   if (pr === null) return null;
-  const ci = tolerant(() => prCiFor(db, m.mission_id, pr), null);
+  const ci = tolerant(db, () => prCiFor(db, m.mission_id, pr), null);
   return { number: pr, ci: ci !== null && Object.hasOwn(CI_WORDS, ci) ? CI_WORDS[ci] : "unknown" };
 }
 
-function buildMission(db: Db, c: Clean, verifier: ProofVerifier, m: MissionDbRow, now: number, dayStart: number): UiMission {
+/** What of a mission is on the person's list, and since when. */
+interface Waits { readonly what: "question" | "failover" | "send"; readonly at: number }
+
+/** The word for a mission, from the function the brief and `align mission` use; one without a session of the last day is stopped. */
+function missionNow(db: Db, mission_id: string, newest: SessionDbRow | undefined, goOn: ReadonlySet<string>, waits: readonly Waits[], now: number): UiMissionNow {
+  const asked = waits.filter((w) => w.what !== "failover").map((w) => w.at);
+  const a = tolerant(db, () => activityFor(db, { sql: "mission_id = ?", args: [mission_id] }, now, { waits: asked.length ? Math.min(...asked) : null, goOn }), null);
+  if (!a) return { word: "stopped", at: newest ? Number(newest.last_active_at) : null };
+  return a.state === "limited" ? { word: "limit", at: a.until } : { word: a.state, at: a.since };
+}
+
+/** What a pause cannot do in a mission: Align's hooks do not run in `n` of its `of` live sessions. */
+function logOnlyText(n: number, of: number): string | null {
+  if (!n) return null;
+  const who = n < of ? `${n} of its ${of} sessions` : n === 1 ? "its session" : `its ${n} sessions`;
+  return `Align's hooks do not run in ${who}, so Align only reads ${n === 1 ? "its log and cannot pause it" : "their logs and cannot pause them"}. The hooks run in a session started after \`align install\`; Codex asks you to trust them first.`;
+}
+
+/** The goals the newest sessions of a mission are shared toward, one for each goal and version they have. */
+function missionGoals(c: Clean, workspace: UiWorkspace | null | undefined, sessions: readonly SessionDbRow[], now: number): UiGoal[] {
+  if (!workspace) return [];
+  const goals = new Map<string, SessionGoal>();
+  for (const s of sessions.filter((x) => x.status !== "ended").slice(0, GOAL_SESSIONS_MAX)) {
+    const g = tolerant(null, () => workspace.goalOf(s.harness, s.session_id, now), null);
+    if (g && !goals.has(`${g.id} ${g.version}`)) goals.set(`${g.id} ${g.version}`, g);
+  }
+  return [...goals.values()].slice(0, UI_GOALS_MAX)
+    .map((g) => ({ title: line(c, g.title, UI_TITLE_MAX), version: g.version, newer: g.version === g.current ? null : g.current, url: g.url }));
+}
+
+function buildMission(db: Db, c: Clean, verifier: ProofVerifier, m: MissionDbRow, now: number, dayStart: number, waits: readonly Waits[], workspace: UiWorkspace | null | undefined): UiMission {
   const id = m.mission_id;
-  const sessions = tolerant(() => stmt(db,
-    `SELECT session_id, harness, model, status, pause_origin, paused_by, last_active_at FROM sessions WHERE mission_id = ?
-     ORDER BY last_active_at DESC, session_id LIMIT ${SESSIONS_READ_MAX}`,
+  const sessions = tolerant(db, () => stmt(db,
+    `SELECT session_id, harness, capture_tier, model, status, pause_origin, paused_by, last_active_at, session_goal
+       FROM sessions WHERE mission_id = ? ORDER BY last_active_at DESC, session_id LIMIT ${SESSIONS_READ_MAX}`,
   ).all(id) as unknown as SessionDbRow[], []);
-  const counts = tolerant(() => stmt(db,
+  const counts = tolerant(db, () => stmt(db,
     `SELECT SUM(status = 'paused') AS paused, SUM(status IN ${LIVE_SESSION_STATUSES} AND last_active_at >= ?) AS live FROM sessions WHERE mission_id = ?`,
   ).get(now - MISSION_LIVE_WINDOW_MS, id) as { paused: number | null; live: number | null }, { paused: 0, live: 0 });
   const liveSince = now - MISSION_LIVE_WINDOW_MS;
-  const isLive = (s: SessionDbRow): boolean => (s.status === "active" || s.status === "waiting_for_input" || s.status === "idle") && Number(s.last_active_at) >= liveSince;
+  // A pause does not stop these: each counts as what it does, whatever its row says of a pause.
+  const logOnly = new Set(sessions.filter((s) => s.status !== "ended" && !tolerant(null, () => pauseStops(workspace, s), true)).map((s) => s.session_id));
+  const isLive = (s: SessionDbRow): boolean => s.status !== "ended" && (s.status !== "paused" || logOnly.has(s.session_id)) && Number(s.last_active_at) >= liveSince;
 
   const byHarness = new Map<string, { model: string | null; live: boolean }>();
   for (const s of sessions) {
@@ -386,18 +548,24 @@ function buildMission(db: Db, c: Clean, verifier: ProofVerifier, m: MissionDbRow
     }));
 
   const paused: UiPausedSession[] = [];
+  let resumable = false;
   for (const s of sessions) {
-    if (s.status !== "paused" || paused.length >= UI_PAUSED_SHOWN_MAX) continue;
-    const reason = s.pause_origin === "breaker"
-      ? tolerant(() => (stmt(db, "SELECT reason FROM latches WHERE session_id = ?").get(s.session_id) as { reason: string | null } | undefined)?.reason ?? null, null)
-      : null;
-    paused.push({ session: line(c, s.session_id, UI_TITLE_MAX), harness: line(c, harnessLabel(s.harness), 40), paused_by_label: pausedByLabel(s.pause_origin, s.paused_by, reason), at: Number(s.last_active_at) });
+    if (s.status !== "paused") continue;
+    const latch = tolerant(db, () => stmt(db, "SELECT reason, updated_at FROM latches WHERE session_id = ?").get(s.session_id) as { reason: string | null; updated_at: number } | undefined, undefined);
+    const at = Number(latch?.updated_at ?? s.last_active_at);
+    const resume = resumeCommand(s.pause_origin, s.session_id);
+    resumable ||= resume === null;
+    if (paused.length >= UI_PAUSED_SHOWN_MAX) continue;
+    paused.push({
+      session: line(c, s.session_id, UI_TITLE_MAX), harness: line(c, harnessLabel(s.harness), 40), paused_by_label: pausedByLabel(s.pause_origin, s.paused_by, latch?.reason ?? null), at,
+      ...(logOnly.has(s.session_id) ? { resume: null, note: "Align only reads its log, so the pause does not stop it" } : { resume }),
+    });
   }
 
   const win = { label: "24h", from: now - UI_VERIFY_WINDOW_MS, to: now + 1 };
   const where = missionWhere(id);
-  const v = tolerant(() => verificationFor(db, where, win, now), null);
-  const spans = tolerant(() => stmt(db, `SELECT SUM(commands_run) AS c, SUM(commands_failed) AS f FROM exec_spans WHERE ${where.sql} AND ended_at >= ? AND started_at < ?`)
+  const v = tolerant(db, () => verificationFor(db, where, win, now), null);
+  const spans = tolerant(db, () => stmt(db, `SELECT SUM(commands_run) AS c, SUM(commands_failed) AS f FROM exec_spans WHERE ${where.sql} AND ended_at >= ? AND started_at < ?`)
     .get(...where.args, win.from, win.to) as { c: number | null; f: number | null }, { c: null, f: null });
   const ran = Number(spans.c) || 0;
   const failed = Number(spans.f) || 0;
@@ -405,46 +573,54 @@ function buildMission(db: Db, c: Clean, verifier: ProofVerifier, m: MissionDbRow
     state: v?.state ?? "idle",
     check: v?.last_check ? orNull(line(c, v.last_check.command ?? "", 60)) ?? "a check" : null,
     at: v?.last_check?.at ?? null,
+    ...(v?.last_check ? { passed: v.last_check.status === "ok" } : {}),
+    ...(v?.state === "stuck_loop" ? { loop: agentLine(c, m.repo_root ? String(v.loop_reason ?? "").replaceAll(`${m.repo_root}${c.platform === "win32" ? "\\" : "/"}`, "") : v.loop_reason, UI_DETAIL_MAX) || "the same step" } : {}),
     tally: ran > 0 ? `${ran} ${ran === 1 ? "command" : "commands"} run${failed ? `, ${failed} failed` : ""}` : null,
+    ...(v?.open_check ? { no_result: orNull(line(c, v.open_check.command ?? "", 60)) ?? "a check", ...(v.open_check.why !== "no_result" ? { no_result_why: v.open_check.why } : {}) } : {}),
+    ...(v?.beside.length ? { beside: line(c, besideText(v, () => ""), UI_DETAIL_MAX) } : {}),
+    ...(v?.checkouts ? { checkouts: checkoutsText(v.checkouts) } : {}),
   };
 
-  const sp = tolerant(() => stmt(db,
+  const sp = tolerant(db, () => stmt(db,
     `SELECT COUNT(*) AS n, SUM(CASE WHEN pricing_basis IN ('metered','estimated') THEN COALESCE(cost_micros, 0) ELSE 0 END) AS priced,
             SUM(pricing_basis = 'unpriced') AS unpriced
        FROM spend_events WHERE session_id IN (SELECT session_id FROM sessions WHERE mission_id = ?) AND ts >= ?`,
   ).get(id, dayStart) as { n: number; priced: number | null; unpriced: number | null }, { n: 0, priced: null, unpriced: null });
   const spendRows = Number(sp.n) || 0;
 
-  const st = tolerant(() => modeStatus(db, verifier, { session_id: null, mission_id: id, workstream_id: null, repo_root: m.repo_root }, now), null);
+  const st = tolerant(db, () => modeStatus(db, verifier, { session_id: null, mission_id: id, workstream_id: null, repo_root: m.repo_root }, now), null);
   const top = st?.effective[0] ?? null;
   const pass_until = st?.pass_until ?? null;
 
-  const pending = tolerant(() => Number((stmt(db, "SELECT COUNT(*) AS n FROM external_actions WHERE mission_id = ? AND status = 'pending_approval' AND ts > ?")
-    .get(id, now - PENDING_TTL_MS) as { n: number }).n), 0);
-  const questions = tolerant(() => Number((stmt(db, "SELECT COUNT(*) AS n FROM escalations WHERE status = 'open' AND kind <> 'owner_question' AND session_id IN (SELECT session_id FROM sessions WHERE mission_id = ?)")
-    .get(id) as { n: number }).n), 0);
-  const failover = tolerant(() => !!stmt(db, "SELECT 1 FROM failovers WHERE mission_id = ? AND status = 'prompted' AND created_at > ? LIMIT 1").get(id, now - PENDING_TTL_MS), false);
+  const failover = waits.some((w) => w.what === "failover");
   const pr = missionPr(db, m);
 
   const attention: string[] = [];
-  if (pending) attention.push(`${pending} held ${pending === 1 ? "send waits" : "sends wait"} for your approval`);
+  const count = (kind: Waits["what"]): number => waits.filter((w) => w.what === kind).length;
+  const pending = count("send");
+  const questions = count("question");
   if (questions) attention.push(`${questions} open ${questions === 1 ? "question" : "questions"} from agents`);
+  if (pending) attention.push(`${pending} held ${pending === 1 ? "send waits" : "sends wait"} for your approval`);
   if (failover) attention.push("A coding app hit its limit; choose where the work goes on");
-  if (verification.state === "failing") attention.push(`The last check failed${verification.check ? `: ${verification.check}` : ""}`);
-  else if (verification.state === "stuck_loop") attention.push("An agent is repeating a step that keeps failing");
-  else if (verification.state === "unverified") attention.push("Code changed since the last passing check");
   if (pr?.ci === "failing") attention.push(`Checks are failing on pull request #${pr.number}`);
   if (m.status === "stalled") attention.push("No progress lately");
 
-  const live = Number(counts.live) || 0;
+  const marked = sessions.filter((s) => s.status === "paused" && logOnly.has(s.session_id));
+  const live = (Number(counts.live) || 0) + marked.filter(isLive).length;
+  const unstopped = sessions.filter((s) => isLive(s) && logOnly.has(s.session_id)).length;
+  const locks = new Set((st?.effective ?? []).map((r) => r.mode));
   const actions: UiAction[] = [{ id: "handoff", label: "Handoff notes", relaxing: false, command: null }];
-  if (pass_until === null) actions.push({ id: "pass", label: "Mission Pass for 24 hours", relaxing: true, command: ownCommand("mission pass", id, "24h").command });
-  else actions.push({ id: "revoke_pass", label: "End Mission Pass", relaxing: false, command: commandText(["mission", "pass", id, "off"]) });
-  if (live > 0) actions.push({ id: "pause", label: "Pause mission", relaxing: false, command: null });
+  if (live > unstopped) actions.push({ id: "pause", label: "Pause mission", relaxing: false, command: null });
+  if (resumable) actions.push({ id: "resume", label: "Resume mission", relaxing: false, command: null });
+  // A pass changes only what a gated lock asks for (modes.ts checkModes), so without one there is nothing to offer.
+  if (pass_until !== null) actions.push({ id: "revoke_pass", label: "End Mission Pass", relaxing: false, command: commandText(["mission", "pass", id, "off"]) });
+  else if (locks.has("gated") && !locks.has("design_only") && !locks.has("draft_only")) {
+    actions.push({ id: "pass", label: "Mission Pass for 24 hours", relaxing: true, command: ownCommand("mission pass", id, "24h").command });
+  }
   // Tightening (pr6.md choice 4): offered until a design-only lock holds here. From a surface it is an agent's lock that
   // ends after the agent time (ui/routes.ts); the command is the person's own, which stays until they end it. A Windows
   // lock needs an end time (D21, locks-cli.ts endTime), so there the command names one, as the /ui mode route's reply does.
-  if (!(st?.effective ?? []).some((r) => r.mode === "design_only")) {
+  if (!locks.has("design_only")) {
     const ttl = c.platform === "win32" ? ["--ttl", "8h"] : [];
     actions.push({ id: "mode", label: "Lock to design only", relaxing: false, command: commandText(["mode", "design-only", "--scope", "mission", "--target", id, ...ttl]) });
   }
@@ -453,9 +629,12 @@ function buildMission(db: Db, c: Clean, verifier: ProofVerifier, m: MissionDbRow
   return {
     id,
     title: agentLine(c, m.title, UI_TITLE_MAX) || "Untitled mission",
+    task: orNull(agentLine(c, sessions.find((s) => s.session_goal)?.session_goal, UI_DETAIL_MAX)),
+    goals: missionGoals(c, workspace, sessions, now),
     repo: m.repo_root ? orNull(line(c, m.repo_root, UI_TITLE_MAX)) : null,
     branch: m.git_branch ? orNull(line(c, m.git_branch, UI_TITLE_MAX)) : null,
     status: (MISSION_STATUSES as readonly string[]).includes(m.status) ? (m.status as UiMission["status"]) : "active",
+    now: missionNow(db, id, sessions[0], logOnly, waits, now),
     harnesses,
     verification,
     pr,
@@ -464,8 +643,9 @@ function buildMission(db: Db, c: Clean, verifier: ProofVerifier, m: MissionDbRow
     mode: top ? { mode: top.mode, human: top.set_by.startsWith("human_"), expires_at: top.expires_at } : null,
     pass_until,
     live_sessions: live,
-    paused_sessions: Number(counts.paused) || 0,
+    paused_sessions: (Number(counts.paused) || 0) - marked.length,
     paused,
+    log_only: logOnlyText(unstopped, live),
     attention: attention.slice(0, UI_ATTENTION_MAX),
     actions,
   };
@@ -476,18 +656,17 @@ function buildMission(db: Db, c: Clean, verifier: ProofVerifier, m: MissionDbRow
 function receipts(db: Db, c: Clean, dayStart: number, titles: Map<string, string | null>): UiReceipt[] {
   // Dated by the result (resultAt): a send held yesterday and sent today is one of today's receipts, and shows the time
   // it was sent. Its row's ts is the hold time, so the read starts RESULT_LOOKBACK_MS before the day.
-  const rows = tolerant(() => listActions(db, { since: dayStart - RESULT_LOOKBACK_MS, status: ["sent", "drafted", "failed"], limit: LIST_ACTIONS_MAX }), [] as ActionRow[])
+  const rows = tolerant(db, () => listActions(db, { since: dayStart - RESULT_LOOKBACK_MS, status: ["sent", "drafted", "failed"], limit: LIST_ACTIONS_MAX }), [] as ActionRow[])
     .filter((r) => resultAt(r) >= dayStart)
     .sort((a, b) => resultAt(b) - resultAt(a) || (a.action_id < b.action_id ? 1 : a.action_id > b.action_id ? -1 : 0))
     .slice(0, UI_RECEIPTS_MAX);
   return rows.map((r) => {
-    const channel = Object.hasOwn(CHANNEL_LABELS, r.channel) ? CHANNEL_LABELS[r.channel] : CHANNEL_LABELS.other;
     const url = typeof r.receipt_url === "string" && r.receipt_url.length <= 400 && ACTION_URL.test(r.receipt_url) ? r.receipt_url : null;
     return {
       id: r.action_id,
       at: resultAt(r),
       channel: r.channel,
-      label: line(c, `${channel} ${String(r.operation ?? "send").replace(/_/g, " ")}`, UI_TITLE_MAX),
+      label: line(c, sendLabel(r), UI_TITLE_MAX),
       status: r.status as UiReceipt["status"],
       target: agentLine(c, maskRecipient(String(r.recipient_or_target ?? "")), UI_TITLE_MAX) || "an unknown recipient",
       url,
@@ -498,11 +677,11 @@ function receipts(db: Db, c: Clean, dayStart: number, titles: Map<string, string
 
 /** Resources from the newest stored snapshot (engine/resources.ts) and today's spend; null when nothing was measured. */
 function storedResources(db: Db, now: number, dayStart: number): UiResources | null {
-  const snap = tolerant(() => latestResourcesSnapshot(db, undefined, now), null);
-  const sp = tolerant(() => stmt(db,
+  const snap = tolerant(db, () => latestResourcesSnapshot(db, undefined, now), null);
+  const sp = tolerant(db, () => stmt(db,
     `SELECT COUNT(*) AS n, SUM(CASE WHEN pricing_basis IN ('metered','estimated') THEN COALESCE(cost_micros, 0) ELSE 0 END) AS priced FROM spend_events WHERE ts >= ?`,
   ).get(dayStart) as { n: number; priced: number | null }, { n: 0, priced: null });
-  const idle = tolerant(() => Number((stmt(db, "SELECT COUNT(*) AS n FROM watches WHERE kind = 'cloud_vm_lease' AND status = 'active' AND last_state_hash = 'running'")
+  const idle = tolerant(db, () => Number((stmt(db, "SELECT COUNT(*) AS n FROM watches WHERE kind = 'cloud_vm_lease' AND status = 'active' AND last_state_hash = 'running'")
     .get() as { n: number }).n), 0);
   if (!snap && !(Number(sp.n) > 0) && !idle) return null;
   const burn = snap ? snap.temp_burn.reduce((n, b) => n + b.usd_24h, 0) : 0;
@@ -528,6 +707,28 @@ function gaugesOf(g: UiResources): UiResources {
   };
 }
 
+// ---- The first day --------------------------------------------------------------------------------------------------
+
+const APPS = ["Claude Code", "Codex", "Cursor", "Gemini CLI", "Antigravity", "OpenCode"];
+
+/** What to do next while no session was ever seen: hooks, a first session, and the team's plan. */
+function firstSteps(apps: HookedApps | null, plan_url: string | null): UiStep[] {
+  if (!apps) return [];
+  const missing = hooksMissingText(apps) !== null;
+  const steps: UiStep[] = [];
+  if (missing) {
+    const into = apps.unhooked.length ? listed(apps.unhooked) : `a coding app: ${listed(APPS, "or")}`;
+    steps.push({ text: `Install Align's hooks in ${into}. Align uses them to pause an agent, hold a send and give it your team's plan.`, command: commandText(["install"]) });
+  }
+  const start = missing ? apps.unhooked : apps.hooked;
+  steps.push({
+    text: `Start ${listed(start, "or") || "your coding app"} in a git repository and give it a task. It shows here a few seconds later.${start.includes("Codex") ? " In Codex, first open /hooks and trust the Align hooks." : ""}`,
+    command: null,
+  });
+  if (!plan_url) steps.push({ text: "To give your agents your team's plan, open the web app and sign this computer in.", command: commandText(["start"]) });
+  return steps;
+}
+
 // ---- Building -------------------------------------------------------------------------------------------------------
 
 /** The JSON size of a state, in UTF-8 bytes. */
@@ -535,11 +736,23 @@ export function uiStateBytes(state: UiStateV1): number {
   return Buffer.byteLength(JSON.stringify(state), "utf8");
 }
 
-/** Drop missions from the end, raising more_missions, until the state's JSON fits `maxBytes`. Changes `state`. */
+/**
+ * Make the state's JSON fit `maxBytes`: rows of needs_call past the first UI_NEEDS_CALL_FIRST go from the end, then the
+ * long texts of held sends are cut (their card names the command that prints all of it), then missions go. What is left
+ * out is counted in more_needs_call and more_missions. Changes `state`.
+ */
 export function capUiState(state: UiStateV1, maxBytes: number = UI_STATE_MAX_BYTES): UiStateV1 {
-  while (state.missions.length && uiStateBytes(state) > maxBytes) {
-    state.missions.pop();
-    state.more_missions += 1;
+  while (uiStateBytes(state) > maxBytes) {
+    const long = state.needs_call.findLast((n) => (n.send?.text?.length ?? 0) > UI_SEND_TEXT_SHORT);
+    if (state.needs_call.length > UI_NEEDS_CALL_FIRST) {
+      state.needs_call.pop();
+      state.more_needs_call += 1;
+    } else if (long?.send) {
+      long.send = { ...long.send, text: clipText(long.send.text!, UI_SEND_TEXT_SHORT), note: `This is the start of it. ${commandText(["approve-action", long.id])} prints all of it before it asks you.` };
+    } else if (state.missions.length) {
+      state.missions.pop();
+      state.more_missions += 1;
+    } else break;
   }
   return state;
 }
@@ -553,13 +766,30 @@ export function buildUiState(db: Db, input: UiStateInput): UiStateV1 {
   const c: Clean = { home: input.home, platform: input.platform };
   const verifier = input.verifier ?? dbProofVerifier(db);
   const titles = new Map<string, string | null>();
-  const fleet = tolerant(() => readFleet(db), { on_a_call: false, since: null, paused: [] });
-  const badge = tolerant(() => badgeCounts(db, now), { needs_call: 0, high: 0 });
-  const ms = tolerant(() => missionRows(db), { rows: [] as MissionDbRow[], total: 0 });
-  const missions = ms.rows.map((m) => buildMission(db, c, verifier, m, now, input.dayStart));
+  const fleet = tolerant(db, () => readFleet(db), { on_a_call: false, since: null, paused: [] });
+  const waiting = needsYou(db, now);
+  const waits = new Map<string, Waits[]>();
+  const wait = (id: string | null, w: Waits): void => void (id && waits.set(id, [...(waits.get(id) ?? []), w]));
+  for (const q of waiting.questions) wait(q.mission_id, { what: q.kind === "failover" ? "failover" : "question", at: q.at });
+  for (const w of waiting.sends) wait(w.mission_id, { what: "send", at: w.at });
+  const ms = tolerant(db, () => missionRows(db, now, waits), { rows: [] as MissionDbRow[], total: 0 });
+  const missions = ms.rows.map((m) => buildMission(db, c, verifier, m, now, input.dayStart, waits.get(m.mission_id) ?? [], input.workspace));
   for (const m of missions) titles.set(m.id, m.title);
+  const calls = needsCall(db, c, waiting, titles);
   const warnings: string[] = [];
-  if (!input.service.guardrails) warnings.push(GUARDRAILS_OFF_WARNING);
+  if (input.ledger) warnings.push(input.ledger);
+  if (!input.service.guardrails && !input.offline && tolerant(db, () => !!stmt(db, "SELECT 1 FROM guardrails WHERE active = 1 LIMIT 1").get(), false)) {
+    warnings.push(input.installed ? GUARDRAILS_OFF_INSTALLED_WARNING : GUARDRAILS_OFF_WARNING);
+  }
+  if (input.mission_off) warnings.push(input.mission_off);
+  const apps = input.workspace ? tolerant(null, () => input.workspace!.apps(), null) : null;
+  const plan_url = input.workspace ? tolerant(null, () => input.workspace!.planUrl(), null) : null;
+  const seen = tolerant(db, () => !!stmt(db, "SELECT 1 FROM sessions LIMIT 1").get(), true);
+  const unhooked = seen && apps ? hooksMissingText(apps) : null;
+  if (unhooked) {
+    warnings.push(unhooked);
+    for (const m of missions) m.log_only = null; // the warning says it of all of them
+  }
   const state: UiStateV1 = {
     v: 1,
     generated_at: now,
@@ -571,13 +801,16 @@ export function buildUiState(db: Db, input: UiStateInput): UiStateV1 {
       service: { guardrails: input.service.guardrails === true, steering: input.service.steering === true, wake: input.service.wake === true },
     },
     warnings,
-    badge: { needs_call: badge.needs_call, high: badge.high },
+    badge: needsYouCounts(waiting),
     fleet: { on_a_call: fleet.on_a_call, since: fleet.since, paused_by_call: fleet.paused.length },
-    needs_call: needsCall(db, c, now, titles),
+    needs_call: calls.rows,
+    more_needs_call: calls.more,
     missions,
     more_missions: Math.max(0, ms.total - missions.length),
     receipts: receipts(db, c, input.dayStart, titles),
     resources: input.gauges ? gaugesOf(input.gauges) : storedResources(db, now, input.dayStart),
+    first_steps: seen ? [] : firstSteps(apps, plan_url),
+    plan_url,
   };
   return capUiState(state);
 }
@@ -607,8 +840,11 @@ export function readOnlyState(file: string, input: Omit<UiStateInput, "gauges">)
   try {
     db = openDbReadOnly(file);
     if (!db) return null;
-    return buildUiState(db, { ...input, gauges: null, offline: input.offline ?? true });
-  } catch {
+    const state = buildUiState(db, { ...input, gauges: null, offline: input.offline ?? true });
+    if (metDamage(db)) state.warnings.unshift(ledgerFaultText("damaged", file));
+    return state;
+  } catch (err) {
+    if (ledgerFaultOf(err) === "damaged") throw new Error(ledgerFaultText("damaged", file));
     return null;
   } finally {
     try {

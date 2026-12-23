@@ -50,6 +50,8 @@ import { PROOF_GATE_FLAG } from "../lock-refusal.ts";
 import { scrubPrefix, truncateBytes } from "../scrub.ts";
 import { redactSecrets } from "./text-checks.ts";
 import { untrusted } from "../untrusted.ts";
+import { resolveRepo } from "../workstream.ts";
+import { ranNoTests } from "./check-words.ts";
 import { knownWorkstreamId } from "./workstream-name.ts";
 import { codeFileSql, isCodeFile } from "./codefiles.ts";
 import { commandWords, dropRedirects, gateReadings, isVerifyCommand, maskedVerify, programWords, scanHeredocs, segments, shellWriteInfo, splitOps, stripHeredocs, stripWrappers, substitutionTexts, tokens, type GateReading } from "./commands.ts";
@@ -65,6 +67,7 @@ import { COPY_WRITERS, FILE_WRITERS, inPlaceEdits } from "./mode-rules.ts";
 import { archiveExtracts, findDeletes, fixerWrites, INFLATERS, optionWrites, PS_DELETERS, psWriterRun, psWrittenPaths, unwrapRunner } from "./tree-writers.ts";
 import { dbProofVerifier } from "./modes.ts";
 import { enqueueNotification } from "./notify.ts";
+import { followed } from "./places.ts";
 
 /** B2. What the gate decides at a stop. */
 export type GateVerdict = { kind: "none" } | { kind: "pass"; event_id: number; at: number } | { kind: "pending"; command: string }
@@ -576,11 +579,12 @@ function matchAt(spec: VerifySpec, segs: Seg[], s: number, flags: ShellFlags): b
  * (the person's command run as written runs what the person chose). Then the run may start with setup segments (`cd
  * <dir>` joined by `&&`, option-only `set` joined by `;`, a newline or `&&`), and from any point in that setup the
  * mission command must follow (matchAt). A setup `cd` must keep the run in the repository it is filed under
- * (folderInRepo with `repoRoot`): `cd /tmp/fake && npm test` runs another folder's tests. A `set` counts only where it
+ * (folderInRepo with `repoRoot`): `cd /tmp/fake && npm test` runs another folder's tests. `followed` says that the
+ * line's folders were followed on disk and stay in it, whatever way they are written. A `set` counts only where it
  * surely ran before the check: in the check's own `&&` list, or in an earlier list with no `cd` before it (`cd x && set
  * -o pipefail; check | tail` runs the check without pipefail when the cd fails).
  */
-function matchClean(spec: VerifySpec, text: string | null, repoRoot: string | null): boolean {
+function matchClean(spec: VerifySpec, text: string | null, repoRoot: string | null, followed?: () => boolean): boolean {
   if (typeof text !== "string" || text.trim() === "") return false;
   if (text.endsWith(CUT_MARKER) || Buffer.byteLength(text, "utf8") > TARGET_MAX_BYTES) return false;
   const t = text.trim();
@@ -597,7 +601,7 @@ function matchClean(spec: VerifySpec, text: string | null, repoRoot: string | nu
     if (matchAt(spec, segs, s, withFlags(committed, list))) return true;
     if (s === segs.length - 1) break; // no later segment for a cd or set to apply to
     const seg = segs[s];
-    if (isCd(seg.words) && seg.op === "&&" && rawHead(seg.seg) === "cd" && folderInRepo(seg.words[1], repoRoot)) {
+    if (isCd(seg.words) && seg.op === "&&" && rawHead(seg.seg) === "cd" && (folderInRepo(seg.words[1], repoRoot) || followed?.())) {
       cdInList = true;
       continue;
     }
@@ -619,8 +623,8 @@ function matchClean(spec: VerifySpec, text: string | null, repoRoot: string | nu
 }
 
 /**
- * matchClean's answers for the gate's reads (runsAfter), per mission command (spec), run folder and stored run text.
- * matchClean reads no file and depends on nothing else, so an answer holds as long as the spec object lives. A stop
+ * matchClean's answers for the gate's reads (runsAfter), per mission command (spec), run folder (followed or not) and
+ * stored run text. matchClean reads no file and depends on nothing else, so an answer holds as long as the spec object lives. A stop
  * reads the same runs again at every bounce, and the sessions of a workstream repeat their commands; a full shell parse
  * per candidate was about a third of a read at the page cap. Bounded: at MATCH_MEMO_MAX answers in all, it starts over.
  * A null or empty folder is one key: matchClean treats both as no repository.
@@ -629,12 +633,12 @@ const MATCH_MEMO = new Map<VerifySpec, Map<string, Map<string, boolean>>>();
 const MATCH_MEMO_MAX = 4096;
 let matchMemoSize = 0;
 
-function matchMemo(spec: VerifySpec, text: string | null, repoRoot: string | null): boolean {
+function matchMemo(spec: VerifySpec, text: string | null, repoRoot: string | null, followed = false): boolean {
   if (typeof text !== "string") return false;
-  const root = repoRoot ?? "";
+  const root = `${followed ? "\n" : ""}${repoRoot ?? ""}`;
   const known = MATCH_MEMO.get(spec)?.get(root)?.get(text);
   if (known !== undefined) return known;
-  const hit = matchClean(spec, text, repoRoot);
+  const hit = matchClean(spec, text, repoRoot, () => followed);
   if (matchMemoSize >= MATCH_MEMO_MAX) {
     MATCH_MEMO.clear();
     matchMemoSize = 0;
@@ -665,7 +669,7 @@ function matchMemo(spec: VerifySpec, text: string | null, repoRoot: string | nul
  * a harmless `CI=1` may differ). The run may put more setup in front: `cd <dir>` segments joined by `&&` and
  * option-only `set` segments, which is how pipefail is turned on. Such a `cd` must stay in the repository: a relative
  * folder with no `..`, `~` or `-`, or an absolute one inside `ctx.repo_root` (the run row's repository; with none
- * given, no absolute folder is accepted).
+ * given, no absolute folder is accepted), or any that `ctx.followed` found to be in it (engine/places.ts).
  *
  * The program must be the same program: words are compared after commandWords reduces the program to its base name,
  * and the program word as written must be equal too, so `./other/check.sh` is not `./scripts/check.sh` and
@@ -684,10 +688,10 @@ function matchMemo(spec: VerifySpec, text: string | null, repoRoot: string | nul
  *
  * A verify command with no words, a segment that runs nothing (`command -v x`), or nothing but setup never matches.
  */
-export function runMatches(verify: string[][], target: string | null, ops?: readonly (string | null)[], ctx?: { repo_root?: string | null }): boolean {
+export function runMatches(verify: string[][], target: string | null, ops?: readonly (string | null)[], ctx?: { repo_root?: string | null; followed?: () => boolean }): boolean {
   const spec = specFor(verify, ops);
   if (!spec || typeof target !== "string" || target.trim() === "") return false;
-  return matchClean(spec, cleanCommand(target), ctx?.repo_root ?? null);
+  return matchClean(spec, cleanCommand(target), ctx?.repo_root ?? null, ctx?.followed);
 }
 
 /** verifyWords per command text, for the ingest and stop paths. Small: a machine has a handful of mission commands. */
@@ -1022,6 +1026,17 @@ export function isMissionVerify(db: Db, session_id: string, fullCommand: string 
   return missionVerifyInfo(db, session_id, fullCommand, args).matches;
 }
 
+/** Whether a stored run is a run of the check command `cmd` in `repo_root`, as the gate reads it; `followed` as in matchClean. */
+export function runsCheckCommand(cmd: string, target: string | null, repo_root: string | null, followed = false): boolean {
+  const spec = specFor(cachedWords(cmd), undefined);
+  return spec !== null && matchMemo(spec, target, repo_root, followed);
+}
+
+/** Whether the session's mission has a check command, so its stops are judged (proofGate). */
+export function hasCheckCommand(db: Db, session_id: string): boolean {
+  return !!stmt(db, "SELECT 1 FROM sessions s JOIN missions m ON m.mission_id = s.mission_id WHERE s.session_id = ? AND m.verify_cmd IS NOT NULL").get(session_id);
+}
+
 /** The check words of each mission command text (verifyCheckWords), for judgeCheck at ingest. */
 const CHECK_WORDS_CACHE = new Map<string, readonly string[][]>();
 
@@ -1030,9 +1045,10 @@ const CHECK_WORDS_CACHE = new Map<string, readonly string[][]>();
  * task 3): `matches` is exactly isMissionVerify's answer; `checkWords` is verifyCheckWords(verify_cmd) (setup segments
  * left out, so `cd x;` is never judged as a masked check), the `extra` judgeCheck takes, or null when the session has no
  * mission command. A command that is blank, or a session that is unknown, gives { matches: false, checkWords: null }
- * without a query.
+ * without a query. `followed`: whether the folders the line names are known (engine/places.ts), so the command counts as
+ * a run of the check in whichever checkout that is; the gate then judges for itself where it ran.
  */
-export function missionVerifyInfo(db: Db, session_id: string, fullCommand: string | null, args?: unknown): { matches: boolean; checkWords: readonly string[][] | null } {
+export function missionVerifyInfo(db: Db, session_id: string, fullCommand: string | null, args?: unknown, followed?: () => boolean): { matches: boolean; checkWords: readonly string[][] | null } {
   if (!session_id || typeof fullCommand !== "string" || fullCommand.trim() === "") return { matches: false, checkWords: null };
   const row = stmt(db, "SELECT m.verify_cmd AS verify_cmd, s.repo_root AS repo_root FROM sessions s JOIN missions m ON m.mission_id = s.mission_id WHERE s.session_id = ?")
     .get(session_id) as { verify_cmd: string | null; repo_root: string | null } | undefined;
@@ -1046,7 +1062,7 @@ export function missionVerifyInfo(db: Db, session_id: string, fullCommand: strin
   }
   const root = row?.repo_root ?? null;
   if (args !== undefined && argsVerdict(args, root) === "other") return { matches: false, checkWords };
-  return { matches: runMatches(cachedWords(cmd), fullCommand, undefined, { repo_root: root }), checkWords };
+  return { matches: runMatches(cachedWords(cmd), fullCommand, undefined, { repo_root: root, followed }), checkWords };
 }
 
 /**
@@ -1058,12 +1074,13 @@ export type GateEvidence =
   | Exclude<GateVerdict, { kind: "bounce" | "exhausted" }>
   | { kind: "fail"; command: string; tail: string | null; at: number }
   | { kind: "missing"; command: string }
-  | { kind: "unconfirmed"; command: string }
+  | { kind: "unconfirmed"; command: string; ran_no_tests?: true }
   | { kind: "unmatchable"; command: string; reason: string };
 
 /**
  * Code edits looked at for the cutoff. The newest by event id come first through ev_session_kind; the cutoff is the
- * latest time among them, so an edit ingested slightly out of order (a transcript read after a hook) still counts.
+ * latest time among them, so an edit ingested slightly out of order still counts. A transcript read later can store
+ * many old edits after a new one (workers/tailer.ts), so a session's edits past that time are looked up too (`later`).
  */
 const LAST_EDITS_SCANNED = 16;
 /** Candidate runs read per page, newest first, and the most pages read before the verdict is "missing". */
@@ -1081,6 +1098,9 @@ interface EditScope {
   readonly last: string;
   /** The same, leaving out the file_edit items of one tool call (call ids "<id>#<i>" in [<id>#, <id>$)). */
   readonly exceptCall: string;
+  /** Edits newer than a time, newest first; absent where `last` is newest by time already. */
+  readonly later?: string;
+  readonly laterExceptCall?: string;
   /** The file_edit items of that one tool call (index ev_call). A call writes a handful of files; the cap only bounds a freak. */
   readonly sameCall: string;
   /** The parameters in front of the call range, in the order the WHERE names them. */
@@ -1095,6 +1115,8 @@ const WS_EDITS_WHERE = `workstream_id = ? AND ${EDIT_KIND} AND ${codeFileSql()} 
 const SESSION_EDITS = {
   last: `SELECT ts FROM exec_events WHERE ${EDITS_WHERE} ORDER BY event_id DESC LIMIT ${LAST_EDITS_SCANNED}`,
   exceptCall: `SELECT ts FROM exec_events WHERE ${EDITS_WHERE} AND (call_id IS NULL OR call_id < ? OR call_id >= ?) ORDER BY event_id DESC LIMIT ${LAST_EDITS_SCANNED}`,
+  later: `SELECT ts FROM exec_events INDEXED BY ev_session_ts WHERE ${EDITS_WHERE} AND ts > ? ORDER BY ts DESC LIMIT 1`,
+  laterExceptCall: `SELECT ts FROM exec_events INDEXED BY ev_session_ts WHERE ${EDITS_WHERE} AND (call_id IS NULL OR call_id < ? OR call_id >= ?) AND ts > ? ORDER BY ts DESC LIMIT 1`,
   sameCall: `SELECT ts, target, file_hash_before, repo_root FROM exec_events WHERE ${EDITS_WHERE} AND call_id >= ? AND call_id < ? LIMIT 256`,
 } as const;
 const WORKSTREAM_EDITS = {
@@ -1162,15 +1184,15 @@ function runsSql(words: number): string {
   const has = Array.from({ length: words }, () => " AND instr(target, ?) > 0").join("");
   // `ts <= ?` repeats the page's upper bound as a plain range term: the keyset OR alone leaves ev_ws_ts bounded only
   // below, so each later page would walk again every row the earlier pages read.
-  return `SELECT event_id, ts, target, repo_root FROM exec_events WHERE workstream_id = ? AND kind IN ('shell','git') AND ts >= ? AND ts <= ? AND status <> 'denied'${has} AND (ts < ? OR (ts = ? AND event_id < ?)) ORDER BY ts DESC, event_id DESC LIMIT ${RUNS_PAGE}`;
+  return `SELECT event_id, ts, target, repo_root, check_dirs FROM exec_events WHERE workstream_id = ? AND kind IN ('shell','git') AND ts >= ? AND ts <= ? AND status <> 'denied'${has} AND (ts < ? OR (ts = ? AND event_id < ?)) ORDER BY ts DESC, event_id DESC LIMIT ${RUNS_PAGE}`;
 }
 
 /** The rest of a candidate run whose text matched, with its stored failure tail. */
-const RUN_DETAIL_SQL = "SELECT duration_ms, status, call_id, args_redacted, verify_tail FROM exec_events WHERE event_id = ?";
-interface RunDetail { duration_ms: number | null; status: string; call_id: string | null; args_redacted: string | null; verify_tail: string | null }
+const RUN_DETAIL_SQL = "SELECT duration_ms, status, call_id, args_redacted, error_summary, verify_tail FROM exec_events WHERE event_id = ?";
+interface RunDetail { duration_ms: number | null; status: string; call_id: string | null; args_redacted: string | null; error_summary: string | null; verify_tail: string | null }
 
 /** A page row of runsSql, in its column order. */
-type RunCandidate = [event_id: number, ts: number, target: string | null, repo_root: string | null];
+type RunCandidate = [event_id: number, ts: number, target: string | null, repo_root: string | null, check_dirs: string | null];
 
 /** runsSql's statement, returning rows as arrays (the SQL is this module's own, so the cached statement is not shared). */
 function runPage(db: Db, sql: string): StatementSync {
@@ -1185,8 +1207,8 @@ function prefilterWords(spec: VerifySpec): string[] {
   return all.sort((a, b) => b.length - a.length || (a < b ? -1 : 1)).slice(0, PREFILTER_WORDS);
 }
 
-/** A tool response that starts by saying the command went on in the background (Antigravity, Cursor wording). */
-const BACKGROUND_TEXT = /^\s*(?:Background command ID:|Command (?:is )?(?:running|started) in (?:the )?background\b)/i;
+/** A tool response that starts by saying the command went on in the background (Antigravity, Cursor, Gemini CLI wording). */
+const BACKGROUND_TEXT = /^\s*(?:Background command ID:|Command (?:is )?(?:running|started|moved) (?:in|to) (?:the )?background\b)/i;
 
 /**
  * For the PR 4 ingest wiring (hooks/handler.ts postTool, see the header): whether a shell tool's response says the
@@ -1326,10 +1348,9 @@ function evidenceIn(db: Db, scope: EditScope, workstream_id: string, raw: string
   const anyRun = opts.anyRun === true;
   const since = opts.since ?? Number.MIN_SAFE_INTEGER;
   const root = opts.root ?? null;
-  const edits = stmt(db, scope.last).all(...scope.params) as { ts: number }[];
-  if (!edits.length && !anyRun) return { kind: "none" };
-  let lastEdit = edits.length ? edits[0].ts : since;
-  for (const e of edits) if (e.ts > lastEdit) lastEdit = e.ts;
+  const newest = newestEdit(db, scope);
+  if (newest === null && !anyRun) return { kind: "none" };
+  let lastEdit = newest ?? since;
   // Another change to the files than a code edit (a lane's tree-changing git command, a session's `rm src/a.ts`)
   // moves the cutoff too.
   const floor = opts.floor ?? null;
@@ -1346,6 +1367,16 @@ function evidenceIn(db: Db, scope: EditScope, workstream_id: string, raw: string
   return later !== null && later > lastEdit ? runsAfter(db, scope, workstream_id, spec, command, later, now, root) : found;
 }
 
+/** The time of the newest code edit of the scope, leaving out one call's own (`except`, its id range), or null. */
+function newestEdit(db: Db, scope: EditScope, except?: [string, string]): number | null {
+  const args = [...scope.params, ...(except ?? [])];
+  const edits = stmt(db, except ? scope.exceptCall : scope.last).all(...args) as { ts: number }[];
+  if (!edits.length) return null;
+  const at = edits.reduce((m, e) => Math.max(m, e.ts), Number.NEGATIVE_INFINITY);
+  const later = except ? scope.laterExceptCall : scope.later;
+  return (later ? (stmt(db, later).get(...args, at) as { ts: number } | undefined)?.ts : undefined) ?? at;
+}
+
 /** The newest run of `spec` in the workstream that started after `lastEdit` (the cutoff), judged; evidenceIn's search. */
 function runsAfter(db: Db, scope: EditScope, workstream_id: string, spec: VerifySpec, command: string, lastEdit: number, now: number, root: RootScope | null): GateEvidence {
   const words = prefilterWords(spec);
@@ -1356,9 +1387,8 @@ function runsAfter(db: Db, scope: EditScope, workstream_id: string, spec: Verify
     const hash = typeof callId === "string" ? callId.lastIndexOf("#") : -1;
     if (hash < 0) return lastEdit;
     const root = (callId as string).slice(0, hash);
-    const range = [`${root}#`, `${root}$`];
-    const others = stmt(db, scope.exceptCall).all(...scope.params, ...range) as { ts: number }[];
-    let cutoff = others.reduce((m, e) => (e.ts > m ? e.ts : m), Number.NEGATIVE_INFINITY);
+    const range: [string, string] = [`${root}#`, `${root}$`];
+    let cutoff = newestEdit(db, scope, range) ?? Number.NEGATIVE_INFINITY;
     const same = stmt(db, scope.sameCall).all(...scope.params, ...range) as { ts: number; target: string | null; file_hash_before: string | null; repo_root: string | null }[];
     for (const e of same) {
       if (e.ts > cutoff && !isRunReport(e.target, e.file_hash_before, e.repo_root)) cutoff = e.ts;
@@ -1370,11 +1400,11 @@ function runsAfter(db: Db, scope: EditScope, workstream_id: string, spec: Verify
   let beforeId = Number.MAX_SAFE_INTEGER;
   for (let page = 0; page < RUNS_MAX_PAGES; page++) {
     const runs = runPage(db, sql).all(workstream_id, lastEdit, beforeTs, ...words, beforeTs, beforeTs, beforeId) as unknown as RunCandidate[];
-    for (const [event_id, ts, target, repo_root] of runs) {
+    for (const [event_id, ts, target, repo_root, check_dirs] of runs) {
       // Each test below only drops a row, so their order cannot change which row decides: the folder and text tests,
       // which need nothing more than the page brought back, go first.
       if (root !== null && !inRoot(root, repo_root)) continue;
-      if (!matchMemo(spec, target, repo_root)) continue;
+      if (!matchMemo(spec, target, repo_root, followed(check_dirs, ""))) continue;
       const r = stmt(db, RUN_DETAIL_SQL).get(event_id) as RunDetail | undefined;
       if (!r || r.status === "denied") continue;
       if (ts - (r.duration_ms ?? 0) <= cutoffFor(ts, r.call_id)) continue;
@@ -1387,7 +1417,7 @@ function runsAfter(db: Db, scope: EditScope, workstream_id: string, spec: Verify
         case "error":
           return { kind: "fail", command, tail: r.verify_tail ?? null, at: ts };
         case "unconfirmed":
-          return { kind: "unconfirmed", command };
+          return { kind: "unconfirmed", command, ...(ranNoTests(r) ? { ran_no_tests: true } : {}) };
         case "started":
           if (now - ts > STARTED_STALE_MS) continue;
           return { kind: "pending", command };
@@ -1546,11 +1576,10 @@ function failText(cmd: string, tail: string | null, at: number, label: string | 
   return `Align: \`${cmd}\` failed at ${clockTime(at)} after your last edit.${lines}Fix it and run \`${cmd}\` again before you stop.${counter}`;
 }
 
-function unconfirmedText(cmd: string, n: number, label: string | null = null): string {
-  if (label) {
-    return `Align could not see whether the mission's check command (${label}) passed. Run it again so its exit status shows.${counterText(n)}${cmdBlock(cmd, label)}`;
-  }
-  return `Align could not see whether \`${cmd}\` passed. Run it again so its exit status shows.${counterText(n)}`;
+function unconfirmedText(cmd: string, n: number, label: string | null = null, ran_no_tests = false): string {
+  const name = label ? `the mission's check command (${label})` : `\`${cmd}\``;
+  const what = ran_no_tests ? `Align: ${name} ran no tests, so it checked nothing. Run it again so that its tests run.` : `Align could not see whether ${name} passed. Run it again so its exit status shows.`;
+  return `${what}${counterText(n)}${cmdBlock(cmd, label)}`;
 }
 
 /**
@@ -1773,7 +1802,7 @@ function holdStop(db: Db, row: GateRow, ev: Extract<GateEvidence, { kind: "missi
   const text =
     ev.kind === "missing" ? missingText(ev.command, attempt, label)
       : ev.kind === "fail" ? failText(ev.command, ev.tail, ev.at, label, counterText(attempt))
-        : unconfirmedText(ev.command, attempt, label);
+        : unconfirmedText(ev.command, attempt, label, ev.ran_no_tests);
   const next: ProofGateState = ev.kind === "unconfirmed" || usedUnconfirmed ? "bounced_unconfirmed" : "bounced";
   stmt(db, "UPDATE sessions SET proof_gate_retries = ?, proof_gate_state = ?, proof_gate_at = ? WHERE session_id = ?").run(attempt, next, now, row.session_id);
   return { kind: "bounce", text, attempt };
@@ -2435,6 +2464,15 @@ function outsideLaneEdit(db: Db, wt: string, ws: string, from: number): number |
   return best;
 }
 
+/** Whether the newest run of the check another session made in this checkout after `from` (`cd <lane> && npm test`) failed. */
+function failedFromElsewhere(db: Db, folder: string, cmd: string, from: number, now: number): boolean {
+  const checkout = resolveRepo(folder, now).repo_root;
+  if (checkout === null) return false;
+  const runs = stmt(db, "SELECT target, status, check_dirs FROM exec_events WHERE checkout = ? AND ts > ? AND is_verify = 1 AND status IN ('ok','error') ORDER BY ts DESC LIMIT 100")
+    .all(checkout, from) as { target: string | null; status: string; check_dirs: string | null }[];
+  return runs.find((r) => followed(r.check_dirs, checkout) && runsCheckCommand(cmd, r.target, null, true))?.status === "error";
+}
+
 /**
  * laneEvidence, with the start of the passing run it rests on (its ts less its duration; null unless 'verified' or
  * 'checked_by_agent_command'), so `align lane land` can ask git whether the lane's branch was rewritten after it.
@@ -2473,6 +2511,7 @@ export function laneEvidenceDetail(db: Db, lane: LaneRow, verifier: ProofVerifie
   }
   if (ev.kind === "fail") return no("failing");
   if (ev.kind !== "pass" || passStart === null) return no("unverified");
+  if (failedFromElsewhere(db, lane.worktree_path, raw, passStart, opts.now)) return no("failing");
   const source = effectiveVerifySource(db, m, verifier);
   if (source !== null && HUMAN_SET_BY.has(source)) return { evidence: "verified", passStart };
   if (source === "repo_file" && typeof opts.base_verify === "string") {

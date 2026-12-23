@@ -42,8 +42,8 @@ test("a crowded wide brief (12 groups, attention, since_last_brief) drops counts
   const env = (src: string, n: number) => `<untrusted-text source="${src}">${"x".repeat(n)}</untrusted-text>`;
   const group = (i: number) => ({
     id: `synthetic-project-${i}`, workstreams: [`synthetic-project-${i}@main`],
-    narrative: `Verified: 1 live session, 10 files edited, 226 commands (1 failed) in 15 work spans, last 1m ago; npm test passed 14m ago, after the last edit; latest check output: "${"o".repeat(80)}".`,
-    projection: "verified after npm test; still working", latest_pivot: env("user_prompt", 140), verification_state: "verified",
+    narrative: `Check passed: 1 live session, 10 files edited, 226 commands (1 failed) in 15 work spans, last 1m ago; npm test passed 14m ago, after the last edit; latest check output: "${"o".repeat(80)}".`,
+    projection: "npm test passed after the last edit; still working", latest_pivot: env("user_prompt", 140), verification_state: "check_passed",
     sessions: { total: 1, live: 1 }, actual_work: { file_edits: 13, shell: 221, shell_failed: 1, git: 5, subagent_spawn: 2 },
     spend: { usd: 16.2259, requests: 238 }, max_context_tokens: 261176, latest_output: env("assistant_output", 240),
   });

@@ -44,7 +44,7 @@ async function world(): Promise<World> {
     const arrived: InboxEntry[] = [], drafts: InboxEntry[] = [];
     const relay = openRelay(s.rt, server.wire(device), {
       server: SERVER, workspaces: () => [{ id: WS, name: "Team" }],
-      onArrived: entry => { arrived.push(entry); }, onDraftRequest: entry => { drafts.push(entry); },
+      onArrived: entry => { arrived.push(entry); }, makeDraft: async entry => { drafts.push(entry); return true; },
     });
     // What `align v3 on` does. The approval key is registered by its owner in a browser, never by the computer alone.
     const asked = await turnOn(relay);

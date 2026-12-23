@@ -85,14 +85,15 @@ export function collectStamps(ctx: Ctx): number {
     "INSERT OR IGNORE INTO stamps(local_id, commit_sha, workspace_id, patch_id, epoch_id, goal_id, goal_version, model, at, ambiguous) VALUES(?,?,?,?,?,?,?,?,?,?)",
   );
   let n = 0;
-  for (const { lid, acts, verdicts } of sessions) {
+  for (const { lid, acts } of sessions) {
     const share = ctx.db.prepare("SELECT workspace_id FROM shares WHERE local_id=?").get(lid) as { workspace_id: string } | undefined;
     const accepted = share ? commitsAccepted(ctx.home, share.workspace_id) : null;
     if (!share || accepted === null) continue;
+    const sent = verdictsOf(acts, true);
     const named = new Map(acts.filter((a) => a.t === "ran" && a.p === COMMIT && a.u && a.k).map((a) => [a.u as string, a.k as string]));
     for (const a of acts) {
       if (n >= MAX_PER_PASS) return n;
-      if (a.t !== "commit" || !a.g || !a.d || Date.parse(a.at) <= accepted || verdictFor(a, verdicts) !== true) continue;
+      if (a.t !== "commit" || !a.g || !a.d || Date.parse(a.at) <= accepted || verdictFor(a, sent) !== true) continue;
       // Requests up to this pass's start are in the ledger; a later commit waits, so its model is the right one.
       if (ctx.passStartedAt && Date.parse(a.at) >= ctx.passStartedAt) continue;
       const sha = named.get(a.u as string) ?? attributedCommit(a);

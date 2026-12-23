@@ -1112,10 +1112,10 @@ test("a win32 pause latch with mode 0666 is honored by localPauseReason (the hom
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.writeFileSync(file, JSON.stringify({ session_id: session, local_supervision: true, reason: "synthetic hold" }));
   fs.chmodSync(file, 0o666);
-  assert.equal(localPauseReason(home, session, "win32"), "Align: this session is paused locally (synthetic hold). Resume it from the terminal.");
+  assert.equal(localPauseReason(home, session, "win32"), "Align: this session is paused locally (synthetic hold). The person can resume it from Mission Control (`align open`).");
   for (const platform of ["darwin", "linux"] as const) assert.equal(localPauseReason(home, session, platform), null, platform);
   fs.chmodSync(file, 0o600);
-  assert.equal(localPauseReason(home, session, "darwin"), "Align: this session is paused locally (synthetic hold). Resume it from the terminal.");
+  assert.equal(localPauseReason(home, session, "darwin"), "Align: this session is paused locally (synthetic hold). The person can resume it from Mission Control (`align open`).");
 });
 
 test("perms.ts text has no em or en dashes, and its header marks the Windows paths as not verified on Windows", () => {

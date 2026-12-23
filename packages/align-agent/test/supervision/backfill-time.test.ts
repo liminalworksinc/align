@@ -83,7 +83,7 @@ test("five quick edits to a doc or memory file are not a spin loop; to code they
   assert.equal(spins.length, 1);
 });
 
-test("a docs-only workstream is idle, and doc edits after a passing check keep it verified", () => {
+test("a docs-only workstream is idle, and doc edits after a passing check keep it passed", () => {
   const { db } = tmpDb();
   put(db, { at: T0, session_id: "docs", repo_root: "/synthetic/docs", kind: "file_edit", target: "/synthetic/docs/guide.md" });
   const docs = (brief(db, { window: "24h", group_by: "workstream" }, T0 + MIN) as any).workstreams.find((w: any) => w.id === "docs@main");
@@ -93,7 +93,7 @@ test("a docs-only workstream is idle, and doc edits after a passing check keep i
   put(db, { at: T0 + MIN, session_id: "code", kind: "shell", target: "npm test", status: "ok", exit_code: 0 });
   put(db, { at: T0 + 2 * MIN, session_id: "code", kind: "file_edit", target: "/synthetic/repo/CHANGELOG.md" });
   const code = (brief(db, { window: "24h", group_by: "workstream" }, T0 + 3 * MIN) as any).workstreams.find((w: any) => w.id === "repo@main");
-  assert.equal(code.verification_state, "verified");
+  assert.equal(code.verification_state, "check_passed");
 });
 
 test("quoted redirect targets lose their quotes; a stray quote is not a file", async () => {

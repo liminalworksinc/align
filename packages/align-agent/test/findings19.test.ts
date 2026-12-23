@@ -12,6 +12,7 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { sessionKey } from "../src/keys.ts";
 import { pathHash, repoIdentity, type Act, type PodFeed } from "../src/hooks/siblings.ts";
+import { answerCommits } from "../src/shared/commits-notice.ts";
 import { shortId } from "../src/shared/envelope.ts";
 import { readJson } from "../src/shared/fsx.ts";
 import { layout, localId } from "../src/shared/layout.ts";
@@ -248,6 +249,7 @@ describe("A2-local-4: several siblings changed a file: one hold names them all",
 describe("A2-local-5: a commit counts only once it was made", () => {
   test("a failed `git commit -m` (PostToolUseFailure), a Codex commit that never ran, and one fed to an older plugin's hook never go up; a real Codex commit does", async () => {
     const { fake, t } = await world();
+    answerCommits(t.home, "ws_acme", true);
     const repo = gitRepo(t, "commits");
     const B = await shared(t, repo, "new");
     const C = await shared(t, repo, "codex");
@@ -275,6 +277,7 @@ describe("A2-local-5: a commit counts only once it was made", () => {
 
   test("a Codex commit counts from the reflog lines logged after its call, whatever date GIT_COMMITTER_DATE gives them; an older commit with that subject does not", async () => {
     const { fake, t } = await world();
+    answerCommits(t.home, "ws_acme", true);
     const repo = gitRepo(t, "dated");
     const C = await shared(t, repo, "codex");
     const old = { ...process.env, GIT_COMMITTER_DATE: "1970-01-01T00:00:00Z", GIT_AUTHOR_DATE: "1970-01-01T00:00:00Z" };
@@ -294,6 +297,37 @@ describe("A2-local-5: a commit counts only once it was made", () => {
     const commits = fake.activity.filter((a) => a.kind === "commit" && a.mine).map((a) => a.text);
     assert.deepEqual(commits, ["Dated long ago"]);
   });
+
+  test("nothing about a commit goes up, not even its time, unless the person accepted the notice before it", async () => {
+    const { fake, t } = await world();
+    const repo = gitRepo(t, "asked");
+    const S = await shared(t, repo, "new");
+    const work = (name: string) => {
+      const file = path.join(repo, `${name}.md`);
+      ran(t, S, "Write", { file_path: file, content: `${name}\n` }, () => fs.writeFileSync(file, `${name}\n`));
+      ran(t, S, "Bash", { command: `git add ${name}.md && git commit -m 'Add ${name}'` }, () => {
+        execFileSync("git", ["-C", repo, "add", `${name}.md`]);
+        execFileSync("git", ["-C", repo, "commit", "-qm", `Add ${name}`]);
+      });
+    };
+    const sent = () => fake.activity.filter((a) => a.mine && a.kind !== "task").map((a) => (a.kind === "commit" ? a.text : a.path));
+    work("unanswered");
+    await sync(t);
+    answerCommits(t.home, "ws_acme", false);
+    work("refused");
+    fake.offline = true;
+    assert.match((await runCli(t, ["sync"])).stderr, / 1 activity item /, "the edit waits, and no commit is said to");
+    fake.offline = false;
+    await sync(t);
+    assert.deepEqual(sent(), ["unanswered.md", "refused.md"]);
+    assert.doesNotMatch(fake.raw.map((r) => r.text).join("\n"), /"kind":"commit"|Add unanswered|Add refused/);
+    answerCommits(t.home, "ws_acme", true);
+    await sync(t);
+    assert.equal(sent().length, 2, "a yes does not cover what came before it");
+    work("accepted");
+    await sync(t);
+    assert.deepEqual(sent(), ["unanswered.md", "refused.md", "accepted.md", "Add accepted"]);
+  });
 });
 
 describe("A2-local-6: the git pass credits a change once, to the right session", () => {
@@ -304,7 +338,7 @@ describe("A2-local-6: the git pass credits a change once, to the right session",
     const B = await shared(t, repo, "new");
     await sync(t); // the baseline
     lastActive(t, A, new Date());
-    fs.writeFileSync(path.join(repo, "docs", "trig1.md"), "written by a script\n");
+    ran(t, A, "Bash", { command: "node trig.mjs" }, () => fs.writeFileSync(path.join(repo, "docs", "trig1.md"), "written by a script\n"));
     await sync(t);
     assert.equal(editsOf(fake, "docs/trig1.md").length, 1, "credited once by git");
     lastActive(t, B, new Date(Date.now() + 1000));

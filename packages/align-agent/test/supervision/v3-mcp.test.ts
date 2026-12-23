@@ -104,6 +104,13 @@ test("the daemon's own home decides: the marker `align v3 on` writes turns the t
   assert.deepEqual((await listed(db, "supervisor", true, home)).tools.map(t => t.name), [...OBSERVATION_TOOLS, ...V3_TOOLS]);
   fs.rmSync(path.join(home, "v3", "enabled"));
   assert.deepEqual((await listed(db, "supervisor", true, home)).tools.map(t => t.name), OBSERVATION_TOOLS);
+
+  // A coding app that listed them before `align off` still calls them. It is told that Align is off, and by whom it is turned on.
+  const { V3_TOOL_MAP } = await import("../../src/supervision/v3/tools.ts");
+  for (const name of V3_TOOL_MAP.keys()) {
+    const off = await call(db, await connect(db, "antigravity-client"), name, { prompt: "Review add.", cwd: scratch }, true);
+    assert.deepEqual([off.isError, off.text], [true, "Align is off, so nothing was sent or changed. The person at this computer can turn it on with `align on`."], name);
+  }
 });
 
 test("a review and a change through the MCP server: one call each, results marked as untrusted text", async () => {
@@ -297,8 +304,8 @@ test("a session in a repository Align cannot read cannot point cwd at another re
 
 test("a finished result is kept for its caller however long the work took, and a lost one is not asked again blindly", async () => {
   // A relay whose sends are refused at once, so each job ends as soon as it starts and the clock decides the rest.
-  setV3RuntimeForTests({ cfg: { home: path.join(scratch, "unused") }, paused: () => false } as unknown as Parameters<typeof setV3RuntimeForTests>[0]);
-  setV3RelayForTests({ rt: { paused: () => true, cfg: {}, db: {} }, client: {}, options: {} } as unknown as Parameters<typeof setV3RelayForTests>[0]);
+  setV3RuntimeForTests({ cfg: { home: path.join(scratch, "unused") }, stopped: () => null } as unknown as Parameters<typeof setV3RuntimeForTests>[0]);
+  setV3RelayForTests({ rt: { stopped: () => "paused", cfg: {}, db: {} }, client: {}, options: {} } as unknown as Parameters<typeof setV3RelayForTests>[0]);
   const ctx = { db: { prepare: () => ({ get: () => undefined }) }, mcp_session_id: null, home: null } as unknown as ToolCtx;
   const send = V3_TOOL_MAP.get("align_send")!, wait = V3_TOOL_MAP.get("align_wait")!;
   const realNow = Date.now;

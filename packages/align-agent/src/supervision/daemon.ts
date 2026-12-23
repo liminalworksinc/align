@@ -14,17 +14,20 @@ import { SteeringDelivery } from "./hooks/steering-delivery.ts";
 import { removeBlockRecord, writeBlockRecord } from "./engine/block-record.ts";
 import { HandoffDelivery } from "./hooks/handoff-delivery.ts";
 import type { SteeringOffer } from "./workspace-hook.ts";
-import { MISSION_MODE_CACHE_MS, MISSION_OFF_TEXT, missionEnabled, readMissionMode, setMissionModeCheck } from "./mission-mode.ts";
+import { keepMissionOff, MISSION_MODE_CACHE_MS, MISSION_OFF_TEXT, missionEnabled, missionKeptOffText, missionOffText, missionStoppedNotice, readMissionMode, setMissionModeCheck } from "./mission-mode.ts";
 import { setLeaseGate } from "./engine/leases.ts";
-import { dropNoticesBefore } from "./engine/notify.ts";
+import { dropNoticesBefore, NOTIFY_QUEUE_MAX_MS } from "./engine/notify.ts";
 import { packetHome, refreshPackets } from "./engine/handoff.ts";
 import { dispatchTick, peerWakeHold, reapSpawned, type PushChecks } from "./engine/dispatch.ts";
 import { backfillMissionSlice, BACKFILL_WINDOW_MS } from "./engine/missions.ts";
 import { CALL_PAUSE_TEXT, localPauseReason } from "./pause.ts";
-import { anyVerifier, v3ProofVerifier, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
+import { anyVerifier, keyAccepted, v3ProofVerifier, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
+import { setBreakerMessages } from "./engine/breakers.ts";
+import type { Enrollment } from "./v3/rules.ts";
 import { guardVerifier, setGuardVerifier } from "./engine/mission-guard.ts";
 import { writeLockMirror } from "./engine/lock-mirror.ts";
-import { syncProofGateFlag } from "./engine/verify-gate.ts";
+import { hasCheckCommand, syncProofGateFlag } from "./engine/verify-gate.ts";
+import { noteLogsRead, noteServiceSeen, noteServiceStart, takeMissed } from "./engine/missed.ts";
 import { missionModeCheck, startLockWatch, type LockWatch } from "./engine/lock-watch.ts";
 import { latchFor, type MessageRow } from "./engine/mailbox.ts";
 import { latchDenyUncounted } from "../hooks/handlers.ts";
@@ -36,7 +39,7 @@ import { readBody, sendJson } from "./http-io.ts";
 import { readSendEnv, SEND_ENV_HEADER } from "./engine/send-env.ts";
 import { newTokenKey, remoteVerifier } from "./remote/tokens.ts";
 import { questionRoute } from "./questions.ts";
-import { Tailer, type TailerOptions } from "./workers/tailer.ts";
+import { HOOK_GRACE_MS, Tailer, type TailerOptions } from "./workers/tailer.ts";
 import { ingestNote } from "./workers/tailer-health.ts";
 import type { MissionControl, MissionControlPorts } from "./workers/watchdog.ts";
 import { defaultRoots } from "./workers/transcripts.ts";
@@ -45,6 +48,7 @@ import { loadTierOverrides, plainConfigText } from "./spend/tiers.ts";
 import { classifierConfig, classifyPass } from "./engine/projects.ts";
 import { findOnPath, probeBlockedSessions, probeQuietSessions, pushMessage, realWakeDeps, type WakeDeps, type WakeGate, type WakeTarget } from "./engine/wake.ts";
 import { watchOnce } from "./workers/watcher.ts";
+import { ledgerFaultText, ledgerTrouble, noteLedgerFault } from "./db/ledger-fault.ts";
 import { openDb, journalMode, stmt, type Db } from "./db/open.ts";
 import { sweep } from "./engine/compactor.ts";
 import { CODEX_DISCOVER_MS, MISSION_LOOP_MS, RESOURCES_INTERVAL_MS } from "./engine/mc-thresholds.ts";
@@ -85,6 +89,8 @@ export interface DaemonContext {
    * handoff offers, and offers of messages between agent sessions in observe mode without --steering.
    */
   missionOn: (now?: number) => boolean;
+  /** What every view says while no notice goes out: the switch is off where it was on, or this align-d was started without them. */
+  missionOff: (now?: number) => string | null;
   /** Handoff offers for a new session on a mission (spec 5.1); acknowledged through /steering/ack like a mailbox offer. */
   handoff: HandoffDelivery;
   /**
@@ -339,6 +345,7 @@ function routeTable(
     }
     const input = parseHookInput(decodeURIComponent(m[1]), decodeURIComponent(m[2]), body, ctx.manifests);
     if (!input) return sendJson(res, 404, { error: `unknown harness or event: ${m[1]}/${m[2]}` });
+    if (input.session_id) ctx.ui?.workspace?.sawHook(input.session_id);
     if (url.searchParams.get("legacy") === "1") input.legacy = true;
     try {
       const workspaceDenied = observeOnly && req.headers["x-align-workspace-denied"] === "1";
@@ -357,6 +364,8 @@ function routeTable(
       const readsMission = req.headers["x-align-mission"] === "1";
       const now = Date.now();
       const sink: HookSink = { taken: [], evaluated: false };
+      // The Proof Gate judges the record, so a check whose hook was lost is read from the session's log first.
+      if (input.event === "stop" && !input.agent_id && (readsMission || !observeOnly) && hasCheckCommand(ctx.db, input.session_id)) ctx.tailer?.catchUp(input.session_id, now);
       const result = handleHook(ctx.db, ctx.layout.home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate, enforceMission, { sink, readsMission, sendEnv: readSendEnv(req.headers[SEND_ENV_HEADER]) });
       /** Runs `fn` when this answer never reaches the hook client: gone already (its close may have been seen before this
        * handler ran), or closed before the whole reply was written. */
@@ -416,6 +425,7 @@ function routeTable(
       const checked = enforceGuardrails && input.event === "pre_tool";
       return sendJson(res, 200, { ...result, ...(offer ? { offer } : {}), ...(checked ? { guardrails_checked: true } : {}) });
     } catch (err) {
+      noteLedgerFault(ctx.db, err);
       // Logging failed. A paused session still fails closed; anything else fails open.
       if (!observeOnly && input.event === "pre_tool" && input.session_id && latchFor(ctx.db, input.session_id).paused) return sendJson(res, 200, denyOutput(input.flavor, pausedText(ctx.db, input.session_id)));
       process.stderr.write(`align-d: hook ${input.harness}/${input.native_event} failed open: ${(err as Error).message}\n`);
@@ -504,8 +514,9 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   };
   // D33: the key is pinned and the lock rows are snapshotted before anything reads a proof, so every reader, the guard
   // included, uses the pinned verifier from the first hook on.
-  const baseVerifier: ClosableProofVerifier = v3ProofVerifier(lay.home);
-  const lockWatch = startLockWatch({ db, home: lay.home, base: baseVerifier });
+  const accepts = (key: Enrollment) => keyAccepted(key, platform, env);
+  const baseVerifier: ClosableProofVerifier = v3ProofVerifier(lay.home, { accepts });
+  const lockWatch = startLockWatch({ db, home: lay.home, base: baseVerifier, accepts });
   // Mission Control: a button press on a phone is proved with a key that lives only in this process (remote/tokens.ts).
   // align-d's verifier accepts those proofs next to the pinned approval key, so the one path that loosens a lock
   // (engine/relax.ts) and every reader of an approval see the same verifier. The lock watch keeps the pinned one for
@@ -538,6 +549,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     db, layout: lay, startedAt: Date.now(), manifests: loaded.manifests, manifestErrors: loaded.errors, tailer: null, prices: loadPrices(), wake,
     maintenance: { fold_started: null, retention: null, vacuum: null },
     missionOn,
+    missionOff: (now = Date.now()) => missionOffText(lay.home, now) ?? (opts.privateSocket && !mcPorts && missionOn(now) ? missionKeptOffText(ctx.ui?.installed === true) : null),
     handoff: new HandoffDelivery({ enabled: () => missionOn(Date.now()) }),
     verifier,
     lockWatch,
@@ -550,6 +562,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   // The mission guard and the mission tools read proofs with align-d's verifier (B4.2), and the hook clients' offline
   // copy of the locks starts from the ledger as it is now.
   setGuardVerifier(verifier);
+  setBreakerMessages(!opts.privateSocket || steering);
   writeLockMirror(db, lay.home, verifier, Date.now());
   // The stop hooks wait for the Proof Gate only while some mission has a check command (lock-refusal.ts PROOF_GATE_FLAG).
   syncProofGateFlag(db, lay.home);
@@ -563,7 +576,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   // loopback guard checks no Origin), and after /hook so the hook route is matched as before. The module loads only here.
   const uiOpts = opts.privateSocket && opts.ui !== false ? (opts.ui ?? {}) : null;
   if (uiOpts) {
-    const [{ createUiRuntime, handleUi }, { daemonConfirmPort }] = await Promise.all([import("./ui/routes.ts"), import("./ui/confirm.ts")]);
+    const [{ createUiRuntime, handleUi }, { daemonConfirmPort }, { installedService }] = await Promise.all([import("./ui/routes.ts"), import("./ui/confirm.ts"), import("./install/unified.ts")]);
     // Messages a loosening queued (a call that ended, an approved send) are pushed the way /wake pushes them.
     const wakeMessages = (ids: readonly string[], now: number): void => {
       const w = ctx.wake;
@@ -580,6 +593,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       perms,
       userHome: env.HOME || os.homedir(),
       packetHome: packetHome(env),
+      workspaceEnv: wakeEnv,
+      installed: installedService(lay.home, platform)?.atLogin === true,
       wakeMessages,
       ...(uiOpts.idleMs !== undefined ? { idleMs: uiOpts.idleMs } : {}),
       ...(uiOpts.codeTtlMs !== undefined ? { codeTtlMs: uiOpts.codeTtlMs } : {}),
@@ -642,8 +657,12 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
           // Which wake CLIs align-d itself can run, from its own PATH (null when active push is off).
           wake: ctx.wake ? { claude: findOnPath("claude", ctx.wake.env.PATH), codex: findOnPath("codex", ctx.wake.env.PATH) } : null,
           maintenance: ctx.maintenance,
+          // What is wrong with the ledger file, in words for a person; null while Align can read and write it.
+          ledger: ledgerTrouble(db, lay.db),
           // Counts and states of the Mission Control worker, never a token, an id or a path; null when it is off.
           mission_control: ctx.missionControl ? ctx.missionControl.health() : null,
+          // Why no notice goes out, in words for a person; null while they do, and where Mission Control never was on.
+          mission_off: ctx.missionOff(),
         });
       }
       for (const [prefix, handler] of routes) {
@@ -656,7 +675,8 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       sendJson(res, 404, { error: "not found" });
     } catch (err) {
       const status = (err as { status?: number }).status ?? 500;
-      if (!res.headersSent) sendJson(res, status, { error: status === 500 ? "internal error" : (err as Error).message });
+      const fault = noteLedgerFault(db, err);
+      if (!res.headersSent) sendJson(res, status, { error: fault ? ledgerFaultText(fault, lay.db) : status === 500 ? "internal error" : (err as Error).message });
       else res.end();
     }
   });
@@ -734,6 +754,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       try {
         fn();
       } catch (err) {
+        noteLedgerFault(db, err);
         process.stderr.write(`align-d: background task failed: ${(err as Error).message}\n`);
       }
       slow(name, t0);
@@ -741,7 +762,14 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     t.unref();
     timers.push(t);
   };
-  every(opts.sweepMs ?? 30_000, () => sweep(db), "sweep");
+  const startedAt = Date.now();
+  const readsLogs = opts.workers ?? env.ALIGN_WORKERS !== "0";
+  (readsLogs ? noteServiceStart : noteServiceSeen)(db, startedAt);
+  every(opts.sweepMs ?? 30_000, () => {
+    noteServiceSeen(db, Date.now());
+    sweep(db);
+  }, "sweep");
+  every(opts.sweepMs ?? 30_000, () => takeMissed(db, lay.home, Date.now(), ctx.tailer?.readTo ?? null, (id) => ctx.tailer?.readsAll(id) ?? false), "missed calls");
   if (guardrails) every(opts.sweepMs ?? 30_000, () => writeBlockRecord(db, lay.home), "block record");
   // Fold call pairs stored by earlier versions: one 15 ms slice every 250 ms until done (a few percent of one core).
   const fold = { done: false, folded: 0, cursor: 0, end: 0, max_slice_ms: 0 };
@@ -834,13 +862,13 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     every(opts.blockedProbeMs ?? 120_000, probe, "blocked probe");
   }
   every(opts.pricesMs ?? 30_000, () => (ctx.prices = loadPrices(ctx.prices)), "prices");
-  const workers = opts.workers ?? env.ALIGN_WORKERS !== "0";
-  if (workers) {
+  if (readsLogs) {
     const roots = { ...defaultRoots(env), ...(opts.roots ?? {}) };
     ctx.tailer = new Tailer(db, { ...roots, manifests: ctx.manifests }, { ...opts.tailer, log: (line) => process.stderr.write(`align-d: ${new Date().toISOString()} ${line}\n`) });
     // Time-budgeted tailing: at most ~150 ms of work per tick so hooks are answered promptly during a catch-up; while
     // data remains the next tick follows 25 ms later, otherwise after tailMs.
     let linesAtOptimize = 0;
+    let unread = true;
     const tick = async () => {
       if (stopped) return;
       let more = false;
@@ -848,6 +876,11 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         const r = await track(ctx.tailer!.pollAsync(Date.now(), 150));
         if (stopped) return;
         more = r.more;
+        // The first round may leave a line that waits for its hook. A log that cannot be read holds this up no longer than two minutes.
+        if (unread && (ctx.tailer!.readTo > startedAt + HOOK_GRACE_MS || Date.now() > startedAt + 120_000)) {
+          noteLogsRead(db);
+          unread = false;
+        }
         // Only a long synchronous slice could have delayed a hook; time spent yielding does not count.
         if (r.maxSliceMs > 500) process.stderr.write(`align-d: ${new Date().toISOString()} slow tailer slice: ${Math.round(r.maxSliceMs)} ms\n`);
         if (ctx.tailer!.stats.lines - linesAtOptimize > 50_000 || (!more && ctx.tailer!.stats.lines - linesAtOptimize > 5_000)) {
@@ -857,6 +890,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
           linesAtOptimize = ctx.tailer!.stats.lines;
         }
       } catch (err) {
+        noteLedgerFault(db, err);
         process.stderr.write(`align-d: tailer pass failed: ${(err as Error).message}\n`);
       }
       // Unread data, or a cycle over the known files still unfinished: continue shortly. Otherwise idle until tailMs.
@@ -966,23 +1000,32 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       every(ms, fn, name);
       own.push(timers.at(-1)!);
     };
-    const stopWorker = (): void => {
+    const stopWorker = (last?: { title: string; body: string } | null): void => {
       const mc = ctx.missionControl;
       ctx.missionControl = null;
       for (const t of own) clearInterval(t);
       own = [];
-      if (mc) void track(mc.close()).catch(() => {});
+      if (mc) void track(mc.close(last ?? undefined)).catch(() => {});
     };
+    // An agent's shell turned it off while align-d was down, or stopped align-d before it saw that: nobody was told yet.
+    const off = readMissionMode(lay.home);
+    let untold = off?.by_agent === true && !switchedOn() && off.changed_at > Date.now() - NOTIFY_QUEUE_MAX_MS
+      && !stmt(db, "SELECT 1 FROM notifications WHERE dedupe_key = 'mission:off' AND created_at >= ? LIMIT 1").get(off.changed_at);
     let busy = false;
     const follow = async (): Promise<void> => {
-      if (busy || stopped || mcOn() === (ctx.missionControl !== null)) return;
-      if (ctx.missionControl) return stopWorker();
+      if (busy || stopped || (mcOn() || untold) === (ctx.missionControl !== null)) return;
+      if (ctx.missionControl) {
+        const last = missionStoppedNotice(lay.home);
+        keepMissionOff(lay.home);
+        return stopWorker(last);
+      }
       busy = true;
       try {
         const [{ startMissionControl }, ports] = await Promise.all([import("./workers/watchdog.ts"), typeof mcPorts === "function" ? mcPorts() : mcPorts]);
         // The switch may have gone off, or align-d may have stopped, while the module loaded.
-        if (stopped || !mcOn()) return;
-        dropNoticesBefore(db, readMissionMode(lay.home)?.changed_at ?? 0);
+        if (stopped || !(mcOn() || untold)) return;
+        dropNoticesBefore(db, untold ? Date.now() : (readMissionMode(lay.home)?.changed_at ?? 0));
+        untold = false;
         ctx.missionControl = startMissionControl({
           db, home: lay.home, wake: ctx.wake, steering: !opts.privateSocket || steering, verifier: { current: verifier }, key: tokenKey,
           every: mcEvery, track, isStopped: () => stopped, push: { gate, delivery },
@@ -992,10 +1035,12 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       }
     };
     await follow();
+    // A worker started only for that notice sends it and stops here, before its first pass.
+    await follow();
     every(opts.missionControlMs ?? MISSION_MODE_CACHE_MS, () => {
       void track(follow()).catch((err) => process.stderr.write(`align-d: Mission Control did not start: ${(err as Error).message}\n`));
     }, "mission switch");
-    closers.push(stopWorker);
+    closers.push(() => stopWorker());
   }
 
   return {
@@ -1031,6 +1076,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       await new Promise<void>((r) => server.close(() => r()));
       lockWatch.stop();
       setMissionModeCheck(lay.home, null);
+      noteServiceSeen(db, Date.now());
       db.close();
       if (guardVerifier() === verifier) setGuardVerifier(null);
       baseVerifier.close();

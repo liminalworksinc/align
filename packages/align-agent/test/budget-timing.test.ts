@@ -6,11 +6,11 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { credentialsFile, CLOCK_TOLERANCE_MS, saveCredentials } from "../src/api.ts";
 import { cacheBudgetRead, cacheTerminalBudget, refreshSessionBudgets } from "../src/budgets.ts";
-import { budgetNotes, BUDGET_FRESH_MS, observedCrossings, type BudgetSnapshot } from "../src/shared/budget-notes.ts";
+import { budgetNotes, BUDGET_FRESH_MS, claimBudgetNotes, observedCrossings, type BudgetSnapshot } from "../src/shared/budget-notes.ts";
 import { readJson, writeJsonAtomic } from "../src/shared/fsx.ts";
 import { layout } from "../src/shared/layout.ts";
 import type { HotState } from "../src/shared/types.ts";
-import { CLI, PKG, ctxFor, makeEnv, shareSession } from "./helpers.ts";
+import { CLI, PKG, ctxFor, makeEnv, shareSession, type TestEnv } from "./helpers.ts";
 
 const NOW = Date.parse("2026-11-12T12:00:00.000Z"), month = "2026-11";
 const team = { id: "pod_build", name: "Build" };
@@ -38,18 +38,47 @@ for (const [ahead, offset] of [[5_000, 0], [3 * 60_000, 3 * 60_000], [-3 * 60_00
       const hot = readJson<HotState>(layout.hot(t.home, lid));
       assert.match(budgetNotes(t.home, lid, hot, NOW, "message").join(""), /80%/);
       assert.deepEqual(budgetNotes(t.home, lid, hot, NOW, "message"), []);
-      cacheBudgetRead(ctx, "ws_1", team.id, { ...value, estimated_spend_usd_micros: 10 }, NOW);
+      cacheBudgetRead(ctx, "ws_1", team.id, { ...value, estimated_spend_usd_micros: 85 }, NOW);
       assert.deepEqual(readJson<BudgetSnapshot>(file)?.crossings, first.crossings, "later figures preserve server-dated pending crossings");
-      assert.match(budgetNotes(t.home, lid, hot, NOW + 2 * 24 * 3600000).join(""), /80%/);
+      cacheBudgetRead(ctx, "ws_1", team.id, { ...value, estimated_spend_usd_micros: 10 }, NOW);
+      assert.deepEqual(readJson<BudgetSnapshot>(file)?.crossings, [], "one below the threshold takes the crossing away");
+      assert.deepEqual(budgetNotes(t.home, lid, hot, NOW), []);
+      cacheBudgetRead(ctx, "ws_1", team.id, { ...value, estimated_spend_usd_micros: 85 }, NOW);
+      assert.match(budgetNotes(t.home, lid, hot, NOW + 2 * 24 * 3600000).join(""), /85%/);
       assert.deepEqual(budgetNotes(t.home, lid, hot, NOW + 2 * 24 * 3600000), []);
       // Snapshots predating explicit crossings use the same clock rules when reconstructing a crossing.
       fs.rmSync(path.join(t.home, "budget-shown"), { recursive: true });
       const legacy = { ...first, clock_offset_ms: offset }; delete legacy.crossings; writeJsonAtomic(file, legacy);
       assert.equal(budgetNotes(t.home, lid, hot, NOW).length, 1);
-      assert.deepEqual(observedCrossings({ ...first, estimated_spend_usd_micros: 10 }, legacy, NOW), first.crossings);
+      assert.deepEqual(observedCrossings({ ...first, estimated_spend_usd_micros: 85 }, legacy, NOW), first.crossings);
     } finally { Date.now = realNow; globalThis.fetch = fetchBefore; ctx.db.close(); t.cleanup(); }
   });
 }
+
+test("the times the server recorded reach the session: the same one is told once, a new one after a raise is told again", async () => {
+  const t = makeEnv(), ctx = ctxFor(t), fetchBefore = globalThis.fetch, realNow = Date.now, lid = shareSession(ctx, "claude-code", "recorded-times");
+  let now = NOW, answer: Record<string, unknown> = {};
+  /** The server's answer: what it recorded, as { threshold: minutes after the start }. */
+  const figures = (spent: number, budget: number, recorded: Record<number, number>) => ({ ...figure(now), effective_budget_usd_micros: budget, estimated_spend_usd_micros: spent,
+    crossings: Object.entries(recorded).map(([threshold, at]) => ({ threshold: Number(threshold), observed_at: new Date(NOW + at * 60_000).toISOString() })) });
+  /** The percentages the session's lines name now, the model's first. */
+  const told = () => { const { context, messages } = claimBudgetNotes(t.home, lid, readJson<HotState>(layout.hot(t.home, lid)), now); return [...context, ...messages].map((n) => /\((\d+)%\)/.exec(n)?.[1]).join(); };
+  /** A later sync, when the last answers are no longer reused. */
+  const synced = async (...args: Parameters<typeof figures>) => { now += 6 * 60_000; answer = figures(...args); await refreshSessionBudgets(ctx, () => now); return told(); };
+  try {
+    Date.now = () => now; credentials(t.home);
+    globalThis.fetch = async (url) => Response.json(String(url).includes("/sessions/") ? { epoch_id: "ep_1", team, month } : answer);
+    assert.equal(await synced(80, 100, { 80: 1 }), "80,80");
+    assert.equal(await synced(85, 100, { 80: 1 }), "");
+    assert.equal(await synced(85, 200, {}), "", "the budget was raised");
+    assert.equal(await synced(170, 200, { 80: 20 }), "85,85", "reached again by work");
+    assert.equal(await synced(180, 200, { 80: 20 }), "");
+    // The same through `align budget` in the terminal.
+    cacheBudgetRead(ctx, "ws_1", team.id, figures(200, 200, { 80: 20, 100: 30 }), now); assert.equal(told(), "100,100");
+    cacheBudgetRead(ctx, "ws_1", team.id, figures(200, 200, { 80: 20, 100: 30 }), now); assert.equal(told(), "");
+    cacheBudgetRead(ctx, "ws_1", team.id, figures(300, 300, { 80: 31, 100: 31 }), now); assert.equal(told(), "100,100");
+  } finally { Date.now = realNow; globalThis.fetch = fetchBefore; ctx.db.close(); t.cleanup(); }
+});
 
 test("server-time freshness uses the offset; local fetch and attribution times stay strict", () => {
   const t = makeEnv(), ctx = ctxFor(t), realNow = Date.now, offset = 10 * 60_000;
@@ -111,7 +140,7 @@ test("rejected figures preserve every snapshot and pending crossing, and retry n
     reads = 0; await refreshSessionBudgets(ctx, () => NOW); assert.equal(reads, 1, "a valid next pass can retry");
     await refreshSessionBudgets(ctx, () => NOW); assert.equal(reads, 1, "the valid figure is reused for the remaining session");
     assert.equal(readJson<BudgetSnapshot>(layout.budgetCache(t.home, lids[0]))?.crossings?.length, 2);
-    assert.equal(budgetNotes(t.home, lids[0], readJson(layout.hot(t.home, lids[0])), NOW).length, 2);
+    assert.match(budgetNotes(t.home, lids[0], readJson(layout.hot(t.home, lids[0])), NOW).join("|"), /^[^|]*100%[^|]*$/);
   } finally { Date.now = realNow; globalThis.fetch = fetchBefore; ctx.db.close(); t.cleanup(); }
 });
 
@@ -162,11 +191,32 @@ test("terminal local database, credential and attribution failures never throw o
   } finally { Date.now = realNow; globalThis.fetch = fetchBefore; t.cleanup(); }
 });
 
+/** Runs the real `align budget` with a stand-in for the server that answers with `budget` and lists each request in `calls`. */
+function budgetCommand(t: TestEnv, budget: Record<string, unknown>, calls: string) {
+  const preload = path.join(t.root, "budget-fetch.mjs");
+  fs.writeFileSync(preload, `import fs from 'node:fs';
+    let printed = ''; const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = (chunk, ...args) => { printed += chunk; return write(chunk, ...args); };
+    globalThis.fetch = async (input) => {
+      const url = new URL(String(input)); fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(url.pathname + url.search) + '\\n');
+      if (url.pathname === '/api/v2/me') return Response.json({ device: { id: 'dv_budget' }, workspaces: [{ id: 'ws_1', name: 'Acme' }] });
+      if (url.pathname.endsWith('/goals')) return Response.json({ version: '1', goals: [] });
+      if (url.pathname.endsWith('/spend/teams')) return Response.json({ teams: [${JSON.stringify(team)}] });
+      if (url.pathname.includes('/sessions/')) {
+        if (!printed.includes('Spend:')) throw new Error('Local update ran before figures were printed');
+        return Response.json({ epoch_id: 'ep_1', team: ${JSON.stringify(team)}, month: ${JSON.stringify(budget.month)} });
+      }
+      if (url.pathname.endsWith('/teams/pod_build/budget')) return Response.json(${JSON.stringify(budget)});
+      throw new Error('Unexpected request ' + url.pathname);
+    };`);
+  return spawnSync(process.execPath, ["--import", preload, CLI, "budget", "--workspace", "ws_1", "--team", "Build"], { env: t.env, cwd: PKG, encoding: "utf8", timeout: 10000 });
+}
+
 for (const blocked of ["unwritable", "locked", "available"] as const) {
   test(`the real budget command prints figures and succeeds with ${blocked} local caching`, () => {
     const t = makeEnv(), ctx = ctxFor(t), now = Date.now(), currentMonth = new Date(now).toISOString().slice(0, 7);
     const lid = shareSession(ctx, "claude-code", "cli-current"), cacheDir = path.join(t.home, "budgets-cache"), lock = path.join(t.home, "sync.lock");
-    const calls = path.join(t.root, "calls.jsonl"), preload = path.join(t.root, "budget-fetch.mjs");
+    const calls = path.join(t.root, "calls.jsonl");
     try {
       credentials(t.home); // Use an unexpired local token for this real-time subprocess.
       saveCredentials(t.home, { ...readJson<any>(credentialsFile(t.home)), access_expires_at: new Date(now + 3600000).toISOString() });
@@ -175,26 +225,11 @@ for (const blocked of ["unwritable", "locked", "available"] as const) {
       const budget = { ...figure(now), month: currentMonth, budget: { amount_usd_micros: 100_000_000 },
         effective_budget_usd_micros: 100_000_000, estimated_spend_usd_micros: 80_000_000, remaining_usd_micros: 20_000_000,
         forecast_usd_micros: 90_000_000, allowance_remaining_usd_micros: null, pricing_note: "Estimates at list price." };
-      fs.writeFileSync(preload, `import fs from 'node:fs';
-        let printed = ''; const write = process.stdout.write.bind(process.stdout);
-        process.stdout.write = (chunk, ...args) => { printed += chunk; return write(chunk, ...args); };
-        globalThis.fetch = async (input) => {
-          const url = new URL(String(input)); fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(url.pathname + url.search) + '\\n');
-          if (url.pathname === '/api/v2/me') return Response.json({ device: { id: 'dv_budget' }, workspaces: [{ id: 'ws_1', name: 'Acme' }] });
-          if (url.pathname.endsWith('/goals')) return Response.json({ version: '1', goals: [] });
-          if (url.pathname.endsWith('/spend/teams')) return Response.json({ teams: [${JSON.stringify(team)}] });
-          if (url.pathname.includes('/sessions/')) {
-            if (!printed.includes('Spend:')) throw new Error('Local update ran before figures were printed');
-            return Response.json({ epoch_id: 'ep_1', team: ${JSON.stringify(team)}, month: ${JSON.stringify(currentMonth)} });
-          }
-          if (url.pathname.endsWith('/teams/pod_build/budget')) return Response.json(${JSON.stringify(budget)});
-          throw new Error('Unexpected request ' + url.pathname);
-        };`);
       if (blocked === "unwritable") fs.chmodSync(cacheDir, 0o500);
       else if (blocked === "locked") fs.writeFileSync(lock, "running-sync");
       const before = fs.statSync(layout.budgetCache(t.home, lid));
       ctx.db.close();
-      const r = spawnSync(process.execPath, ["--import", preload, CLI, "budget", "--workspace", "ws_1", "--team", "Build"], { env: t.env, cwd: PKG, encoding: "utf8", timeout: 10000 });
+      const r = budgetCommand(t, budget, calls);
       assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /Build, .* UTC/);
       assert.match(r.stdout, /Base budget: \$100\.00/); assert.match(r.stdout, /Spend: \$80\.00\. Remaining: \$20\.00\. Month-end forecast: \$90\.00/);
       assert.match(r.stdout, /Remaining monthly allowance: no allowance/); assert.match(r.stdout, /estimates at list price/i);
@@ -217,3 +252,18 @@ for (const blocked of ["unwritable", "locked", "available"] as const) {
     } finally { fs.chmodSync(cacheDir, 0o700); try { ctx.db.close(); } catch { /* already closed */ } t.cleanup(); }
   });
 }
+
+test("the real budget command says what the month before had when this month has no budget", () => {
+  const t = makeEnv(), ctx = ctxFor(t), today = new Date();
+  const first = (back: number) => new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - back, 1));
+  const [current, before] = [0, 1].map((back) => ({ month: first(back).toISOString().slice(0, 7), name: new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long" }).format(first(back)) }));
+  try {
+    saveCredentials(t.home, { server_url: "http://127.0.0.1:3100", device_id: "dv_budget", access_token: "unit-token", access_expires_at: new Date(today.getTime() + 3600000).toISOString(), refresh_token: "unit-refresh", user: null, clock_offset_ms: 0 });
+    ctx.db.close();
+    const r = budgetCommand(t, { ...figure(today.getTime()), team: { ...team, name: "Bu\u200bild\u0007" }, month: current.month, budget: null, effective_budget_usd_micros: null, remaining_usd_micros: null,
+      forecast_usd_micros: null, allowance_remaining_usd_micros: null, previous_budget: { month: before.month, amount_usd_micros: 10_500_000 } }, path.join(t.root, "calls.jsonl"));
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.stdout.split("\n").includes(`Build has no budget for ${current.name}. ${before.name}'s was $10.50.`), r.stdout);
+    assert.doesNotMatch(r.stdout, /No team budget for this month/);
+  } finally { t.cleanup(); }
+});

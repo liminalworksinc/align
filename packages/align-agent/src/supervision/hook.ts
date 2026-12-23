@@ -16,6 +16,7 @@ import path from "node:path";
 import { sendEnvHeader } from "./engine/send-env.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, inputFolders } from "./block-rules.ts";
 import { FALLBACK_TEXT, lockMirrorPresent, offlineRefusal } from "./lock-refusal.ts";
+import { missedWhat, noteMissed } from "./missed-calls.ts";
 import { localPauseReason } from "./pause.ts";
 import { ipcEndpoint } from "./platform/ipc.ts";
 import { gateArmed } from "./v3/armed.ts";
@@ -159,16 +160,18 @@ if (mode === "--observe" && harness === "antigravity" && observationHome) {
   const preTool = event === "PreToolUse";
   const mustCheck = preTool && !paused && !gate && blockRuleMayApply(observationHome, sessionId, () => foldersOf(body));
   let reply;
+  let taken: boolean | null = null;
   try {
     const { observeHook, acknowledgeSteering } = await import("./workspace-hook.ts");
     const steerable = preTool || event === "PreInvocation" || event === "Stop";
     // Every Stop asks for the Proof Gate's answer (B4.6 PR 4 row); align-d holds only a main agent's stop.
     reply = await observeHook(socketPath, harness, event, body.length ? body.toString("utf8") : "{}", paused ? "pause" : gate ? "gate" : null, true, preTool, steerable && !paused && !gate, observationHome, event === "Stop",
-      mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined);
+      mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined, (t) => (taken = t));
     if (reply?.offer) confirm = acknowledgeSteering.bind(null, socketPath, reply.offer.token);
   } catch {
     /* The agent keeps working if its collector is down, unless a block rule was left unchecked. */
   }
+  if (!taken) noteMissed(observationHome, { app: harness, what: missedWhat(event === "PostToolUse" ? "post_tool" : event === "Stop" ? "stop" : null, true), session: sessionId, cwd: foldersOf(body)[0], unsent: taken === false });
   paused ||= localPauseReason(observationHome, sessionId);
   const unchecked = mustCheck && !reply?.checked ? UNCHECKED_BLOCK_RULE : null;
   // align-d did not answer, or did not check the call: the mirrored locks decide.

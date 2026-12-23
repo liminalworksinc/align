@@ -51,7 +51,7 @@ describe("HarnessAdapter alias normalization and capability honesty", () => {
     assert.equal(HOT_ADAPTERS.cursor.capabilities.midTurnContextInject, false);
 
     assert.equal(HOT_ADAPTERS["gemini-cli"].capabilities.enforcementTier, "hard_fail_closed");
-    assert.equal(HOT_ADAPTERS["gemini-cli"].capabilities.nativeCrashFailClosed, true);
+    assert.equal(HOT_ADAPTERS["gemini-cli"].capabilities.nativeCrashFailClosed, false);
     assert.equal(HOT_ADAPTERS["gemini-cli"].capabilities.localMetering, "exact_tokens");
 
     assert.equal(HOT_ADAPTERS.opencode.capabilities.localMetering, "plugin_reported");

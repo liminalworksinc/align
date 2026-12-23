@@ -7,13 +7,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Ctx } from "./context.ts";
-import { api, clockOffset, postTimed, type Resp } from "./api.ts";
+import { api, clockOffset, loadCredentials, postTimed, type Resp } from "./api.ts";
 import { kvGet, kvSet } from "./db.ts";
 import { epochFor, getSession } from "./ledger.ts";
 import { activityBase, confirming, liveGoalId, madeActs, pathHash, rawActs, record, relTo, repoIdentity, type Act, type PodFeed, type RemoteItem } from "./hooks/siblings.ts";
 import { privateActivity, sharedNow } from "./hooks/private.ts";
+import { inTurn, lastChange, turnsOf } from "./hooks/turns.ts";
 import { activityLids, PENDING_MS, settle, verdictFor, verdictsOf } from "./hooks/evidence.ts";
 import { gitInfo } from "./shared/anchors.ts";
+import { commitCounts } from "./shared/commits-notice.ts";
 import { readJson, writeJsonAtomic } from "./shared/fsx.ts";
 import { getShare } from "./hot.ts";
 import { matchRule, readRules } from "./shared/rules.ts";
@@ -52,6 +54,8 @@ interface GitSnap {
   head: string | null;
   files: Record<string, number>;
   at: number;
+  /** Changed files whose turn may still be running: its next hook decides. */
+  wait?: string[];
 }
 
 function git(top: string, args: string[]): string {
@@ -122,9 +126,9 @@ function addCover(ctx: Ctx, edits: Act[]): void {
 
 /**
  * Decide, by their evidence, the waiting edits and commits of every session that recorded activity here (those whose
- * own next hook has not come yet): made ones only, the rest wait for that hook or for their hour (A2-local-1); a Claude
- * Code call whose PostToolUse has not come within a minute (its session was killed or interrupted mid-tool) is decided
- * from its content evidence too (A3-local-5).
+ * own next hook has not come yet): only those made before their turn's last hook, the rest wait for the next one or for
+ * their hour (A2-local-1); a Claude Code call whose PostToolUse has not come within a minute (its session was killed or
+ * interrupted mid-tool) is decided from its content evidence too (A3-local-5).
  */
 export function settleActivity(ctx: Ctx): number {
   let n = 0;
@@ -203,9 +207,11 @@ function goalNow(ctx: Ctx, lid: string): string | null {
 }
 
 /**
- * Files changed in a shared session's repo since the previous pass (working tree, and commits made since), recorded as
- * edits of the session most recently active there, with the goal it counts toward then (A3-cross-4). Hooks see edit
- * tools and plain shell writes; this catches the rest (a script, a code-mode tool). The first pass only takes a
+ * Files changed in a shared session's repo since the previous pass (working tree, and commits made since) while one of
+ * its turns was running, recorded as its edits (of the session most recently active, when several were), with the goal
+ * it counts toward then (A3-cross-4). Hooks see edit tools and plain shell writes; this catches the rest (a script, a
+ * code-mode tool). A file changed at any other time is the person's and is left out; one changed after the last hook of
+ * an open turn waits for the next hook, which shows whether the turn went on. The first pass only takes a
  * baseline, so earlier changes are never attributed. A file whose latest change a hook already recorded, in any session
  * here, is never credited again, whenever it is committed (A1-local-2, A2-local-6); nor is one an earlier pass already
  * credited or left alone, when it is committed later (A2-local-6: a committed file that was already changed, with the
@@ -234,7 +240,7 @@ export function detectGitEdits(ctx: Ctx): number {
     kvSet(ctx.db, key, JSON.stringify(cur));
     if (!prevRaw) continue;
     const prev = JSON.parse(prevRaw) as GitSnap;
-    const changed = new Set(Object.keys(cur.files).filter((f) => cur.files[f] !== prev.files[f]));
+    const changed = new Set([...(prev.wait ?? []), ...Object.keys(cur.files).filter((f) => cur.files[f] !== prev.files[f])]);
     if (prev.head && cur.head && prev.head !== cur.head) {
       try {
         for (const f of git(top, ["diff", "--name-only", prev.head, cur.head]).split("\n")) {
@@ -253,9 +259,20 @@ export function detectGitEdits(ctx: Ctx): number {
       }
     }
     if (!changed.size) continue;
-    const owner = sessions.filter((s) => s.last && Date.parse(s.last) >= prev.at - 120_000).sort((a, b) => Date.parse(b.last!) - Date.parse(a.last!))[0];
-    if (!owner) continue;
-    if (othersActive(ctx, top, prev.at, owner.ws)) continue;
+    const working = sessions
+      .map((s) => ({ ...s, turns: turnsOf(ctx.home, s.lid) }))
+      .filter((s) => s.turns.length)
+      .sort((a, b) => (Date.parse(b.last ?? "") || 0) - (Date.parse(a.last ?? "") || 0));
+    const candidates = [...changed].flatMap((f) => {
+      const at = lastChange(path.join(top, f));
+      if (at === null) return []; // gone meanwhile
+      const during = working.map((s) => inTurn(s.turns, at));
+      const sure = during.includes(true);
+      const owner = working[during.indexOf(sure ? true : null)];
+      return owner && (sure || Date.now() - at < KEEP_MS) ? [{ f, p: path.join(top, f), owner, sure }] : [];
+    });
+    const others = new Map([...new Set(candidates.map((c) => c.owner.ws))].map((ws) => [ws, othersActive(ctx, top, prev.at, ws)]));
+    if (![...others.values()].includes(false)) continue;
     // A change a hook already recorded, in any session here (shared now or not), is that session's edit and goes up
     // with it once: one recorded since the last pass, one recorded earlier whose file was only written later (an edit
     // approved after a pass read it, C4-5), or one an earlier pass took as made, while the file has not changed since
@@ -275,16 +292,18 @@ export function detectGitEdits(ctx: Ctx): number {
         return false;
       }
     };
+    const left = candidates.filter((c) => !others.get(c.owner.ws) && !seen.has(c.p) && !covered(c.p));
+    const wait = left.filter((c) => !c.sure).map((c) => c.f);
+    if (wait.length) kvSet(ctx.db, key, JSON.stringify({ ...cur, wait }));
     const at = new Date().toISOString();
-    const g = goalNow(ctx, owner.lid);
-    const acts: Act[] = [...changed]
-      .map((f) => path.join(top, f))
-      .filter((p) => !seen.has(p) && !covered(p))
-      .map((p) => ({ t: "edit", at, p, via: "git", g }));
-    record(ctx.home, owner.lid, acts);
-    // Credited once: a commit of the same change later credits nobody (A2-local-6).
-    addCover(ctx, acts);
-    found += acts.length;
+    for (const owner of new Set(left.filter((c) => c.sure).map((c) => c.owner))) {
+      const g = goalNow(ctx, owner.lid);
+      const acts = left.filter((c) => c.sure && c.owner === owner).map((c): Act => ({ t: "edit", at, p: c.p, via: "git", g }));
+      record(ctx.home, owner.lid, acts);
+      // Credited once: a commit of the same change later credits nobody (A2-local-6).
+      addCover(ctx, acts);
+      found += acts.length;
+    }
   }
   return found;
 }
@@ -357,6 +376,9 @@ function saveOffset(ctx: Ctx, lid: string, next: number): void {
   }
 }
 
+/** Nothing about a commit goes up, not even when it was made, unless the person accepted the notice about commits first. */
+const maySend = (ctx: Ctx, ws: string) => (a: Act): boolean => a.t !== "commit" || commitCounts(ctx.home, ws, a.at);
+
 /** Activity items this machine's shared sessions recorded that wait to upload (what the next pass would send, branch
  *  label aside): counted when a pass could not reach the server, so its message does not say nothing waits. */
 export function waitingActivity(ctx: Ctx): number {
@@ -370,15 +392,34 @@ export function waitingActivity(ctx: Ctx): number {
     const repo = repoIdentity(s.workspace_id, cwd);
     if (!repo) continue;
     const named = signalsAllowed(ctx, s.local_id);
-    const v = verdictsOf([...rawActs(ctx.home, s.local_id), ...all]);
+    const v = verdictsOf([...rawActs(ctx.home, s.local_id), ...all], true);
     const made = madeActs(all, confirming(ctx.home, s.local_id), v);
     // Edits and commits held for their call's verdict (or their file's change) wait as well, until they are decided.
-    for (const a of [...made, ...stillUndecided(all, made, v)]) {
+    for (const a of [...made, ...stillUndecided(all, made, v)].filter(maySend(ctx, s.workspace_id))) {
       if ((a.t === "edit" || a.t === "claim") && a.p) n += relTo(repo.toplevel, a.p) ? 1 : 0;
       else if (a.t === "commit" || (a.t === "task" && named && a.s)) n++;
     }
   }
   return n;
+}
+
+/** A line for each reason why the names of files that this computer may share did not leave it, for `align sync`,
+ *  `align status` and `align data-sharing`: the person's choice on the web counts as well, and it starts at no again when
+ *  a server is updated to the version that asks for each send. */
+export function namesHeldLines(ctx: Ctx): string[] {
+  const server = loadCredentials(ctx.home)?.server_url ?? ctx.config.server_url;
+  const held = (ctx.db.prepare("SELECT local_id, workspace_id FROM shares WHERE state='shared'").all() as { local_id: string; workspace_id: string }[])
+    .filter((s) => signalsAllowed(ctx, s.local_id)).map((s) => ({ ws: s.workspace_id, why: kvGet(ctx.db, `names_held:${s.local_id}`) }));
+  const count = (n: number) => `allowed on this computer for ${n} shared session${n === 1 ? "" : "s"}, and not sent`;
+  const off = held.filter(({ why }) => why === "capability_not_released").length;
+  const asks = held.filter(({ why }) => why === "consent_required");
+  return [
+    ...[...new Set(asks.map(({ ws }) => ws))].map((ws) => {
+      const n = asks.filter((s) => s.ws === ws).length;
+      return `${count(n)}. Press "Share file names" for ${n === 1 ? "it" : "each"} at ${server}/app/w/${ws}/sessions`;
+    }),
+    ...(off ? [`${count(off)}, because this Align server does not take file names`] : []),
+  ];
 }
 
 export async function uploadActivity(ctx: Ctx): Promise<number> {
@@ -394,9 +435,10 @@ export async function uploadActivity(ctx: Ctx): Promise<number> {
     const all = [...undecidedEdits(ctx, s.local_id), ...fresh.acts];
     // Verdicts on the session's tool calls: an edit or commit counts once its own call is known to have made it
     // (A1-local-1, A2-local-1, 5); the pass decided what it could just before (`settleActivity`).
-    const v = verdictsOf([...rawActs(ctx.home, s.local_id), ...fresh.acts]);
-    const acts = madeActs(all, confirming(ctx.home, s.local_id), v);
-    const waiting = stillUndecided(all, acts, v);
+    const v = verdictsOf([...rawActs(ctx.home, s.local_id), ...fresh.acts], true);
+    const made = madeActs(all, confirming(ctx.home, s.local_id), v);
+    const waiting = stillUndecided(all, made, v).filter(maySend(ctx, s.workspace_id));
+    const acts = made.filter(maySend(ctx, s.workspace_id));
     addCover(ctx, acts.filter((a) => a.t === "edit" && !a.via && a.p));
     const cwd = getSession(ctx.db, s.local_id)?.cwd ?? null;
     const repo = repoIdentity(s.workspace_id, cwd);
@@ -455,6 +497,7 @@ export async function uploadActivity(ctx: Ctx): Promise<number> {
       const unnamed = epoch !== null && (grantRefused(r) || r?.status === 403 || r?.status === 404);
       ok = unnamed || (!!r && r.status >= 200 && r.status < 300);
       if (!ok) continue;
+      if (epoch !== null) kvSet(ctx.db, `names_held:${s.local_id}`, unnamed ? String(r?.json?.error ?? "") : refused.some(({ reason }) => reason === "work_signals_off") ? "consent_required" : "");
       if (!unnamed) sent += batch.length - refused.length;
       const hashOnly = (unnamed ? batch : refused.filter(({ reason }) => reason === "work_signals_off").map(({ index }) => batch[index])).flatMap((item) => metadata(item) ?? []);
       if (hashOnly.length) {

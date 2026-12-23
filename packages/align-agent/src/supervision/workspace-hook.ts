@@ -74,6 +74,8 @@ function missionStopText(result: unknown): string | null {
  * home whose lock mirror makes a checked PreToolUse wait longer (observationTimeout); null keeps the short wait.
  * `readsMission` (a Stop or idle event, B4.6 PR 4 row): ask for the Proof Gate's answer (x-align-mission: 1), wait
  * MISSION_STOP_TIMEOUT_MS for it, and return it as reply.mission. The gate's answer wins over a steering offer.
+ * `onTaken` runs with true once align-d has recorded the event, and with false when it was not sent (align-d is off, or
+ * the event is too large). Without it align-d may still record the event late. The caller notes the loss (missed-calls.ts).
  */
 export function observeHook(
   socketPath: string,
@@ -87,10 +89,10 @@ export function observeHook(
   lockHome: string | null = null,
   readsMission = false,
   waitMs?: number,
+  onTaken?: (taken: boolean) => void,
 ): Promise<HookReply | null> | undefined {
-  if (!isPrivateSocket(socketPath)) return;
   const length = Buffer.byteLength(body);
-  if (length > MAX_BODY) return;
+  if (!isPrivateSocket(socketPath) || length > MAX_BODY) return void onTaken?.(false);
   // A hook set without completion events must leave tool call accounting to the tailer.
   const query = postToolInstalled ? "" : "?legacy=1";
   const timeout = Math.max(waitMs ?? 0, observationTimeout(evaluateGuardrails, lockHome, readsMission));
@@ -117,6 +119,7 @@ export function observeHook(
         },
       },
       (response) => {
+        if (response.statusCode === 200) onTaken?.(true);
         response.on("error", done);
         response.on("aborted", done);
         if ((evaluateGuardrails || steering || readsMission) && response.statusCode === 200) {
@@ -172,7 +175,10 @@ export function observeHook(
         }
       },
     );
-    request.on("error", done);
+    request.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "ENOENT" || err.code === "ECONNREFUSED") onTaken?.(false);
+      done();
+    });
     request.end(body);
   });
 }

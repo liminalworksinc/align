@@ -25,6 +25,7 @@ import { recordedSupervisionHome, supervisionHomeNote } from "./supervision/v3/a
 import { loadV3Config, providerKeyPath, readProviderKey } from "./supervision/v3/config.ts";
 import { createProvider } from "./supervision/v3/provider.ts";
 import { readRelayLink } from "./supervision/v3/relay-host.ts";
+import { listRules } from "./supervision/v3/rules.ts";
 import { findDockerCli, hostIsLocal } from "./supervision/v3/runner.ts";
 import { dailyLimitMicros, dayKey, spentMicros } from "./supervision/v3/spend.ts";
 import type { ProviderKind } from "./supervision/v3/types.ts";
@@ -168,6 +169,8 @@ export interface ServiceHealth {
   version: string | null;
   journalMode: string | null;
   guardrails: boolean | null;
+  /** Why the service sends no notices, in words for a person (daemon.ts missionOff); null when it does. */
+  missionOff: string | null;
   error: string | null;
 }
 
@@ -292,7 +295,7 @@ function findDockerHostForEnv(homeDir: string, v3Home: string, env: NodeJS.Proce
   return statEntry("/var/run/docker.sock").isSocket ? "unix:///var/run/docker.sock" : null;
 }
 
-function inspectHooksReadOnly(env: NodeJS.ProcessEnv, distDir?: string): HooksInspect {
+export function inspectHooksReadOnly(env: NodeJS.ProcessEnv, distDir?: string): HooksInspect {
   const paths = resolvePaths(env);
   const hPaths = resolveHarnessPaths(paths, env);
   const home = paths.alignHome;
@@ -507,6 +510,7 @@ export async function probeServiceHealth(socketPath: string, timeoutMs = 250, pl
     version: null,
     journalMode: null,
     guardrails: null,
+    missionOff: null,
     error: null,
   };
   if (!st.exists || !st.isSocket) return base;
@@ -531,6 +535,7 @@ export async function probeServiceHealth(socketPath: string, timeoutMs = 250, pl
             version?: string;
             journal_mode?: string;
             guardrails?: boolean;
+            mission_off?: string | null;
           };
           if (res.statusCode === 200 && parsed?.ok) {
             finish({
@@ -540,6 +545,7 @@ export async function probeServiceHealth(socketPath: string, timeoutMs = 250, pl
               version: typeof parsed.version === "string" ? parsed.version : null,
               journalMode: typeof parsed.journal_mode === "string" ? parsed.journal_mode : null,
               guardrails: typeof parsed.guardrails === "boolean" ? parsed.guardrails : null,
+              missionOff: typeof parsed.mission_off === "string" ? parsed.mission_off : null,
             });
             return;
           }
@@ -785,11 +791,10 @@ export function inspectLocalTopologySync(env: NodeJS.ProcessEnv = process.env, o
       const limit = dailyLimitMicros(db, v3Cfg, today);
       dailyLimit = Number.isFinite(limit) && limit > 0 ? limit : v3Cfg.limits.dailyMicros;
 
-      const ruleRows = db.prepare("SELECT kind, COUNT(*) AS n FROM v3_rules WHERE revoked_at IS NULL GROUP BY kind").all() as { kind: string; n: number }[];
-      for (const r of ruleRows) {
-        if (r.kind === "repo") repoRules = Number(r.n) || 0;
-        else if (r.kind === "person") personRules = Number(r.n) || 0;
-      }
+      // Counted as `align permissions` lists them, not as rows: Align goes by no other ones.
+      const rules = listRules(db);
+      repoRules = rules.filter(rule => rule.kind === "repo").length;
+      personRules = rules.length - repoRules;
 
       const txRow = db.prepare("SELECT COUNT(*) AS n FROM v3_transfers").get() as { n: number } | undefined;
       transfersCount = Number(txRow?.n) || 0;
@@ -853,6 +858,7 @@ export function inspectLocalTopologySync(env: NodeJS.ProcessEnv = process.env, o
     version: null,
     journalMode: null,
     guardrails: null,
+    missionOff: null,
     error: null,
   };
 

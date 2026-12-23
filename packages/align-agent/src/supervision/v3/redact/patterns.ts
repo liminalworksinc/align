@@ -1,6 +1,7 @@
 // Pattern tables, character classes, key classification, and limits for v3 egress redaction.
 // Every pattern starts at a literal and carries no nested quantifier so scanning stays linear.
-import { REDACTED } from "../../../redact.ts";
+
+export const REDACTED = "[redacted]";
 
 export type RedactionKind =
   | "private_key" | "anthropic_key" | "openai_key" | "github_token" | "gitlab_token" | "aws_access_key"
@@ -142,6 +143,14 @@ export function readsAsWords(token: string): boolean {
   return pairs > 0 && hits >= WORD_PAIR_SHARE * pairs;
 }
 
+const OPTION = /^--?([A-Za-z][\w.:-]*)(?:=|$)/;
+
+/** `-v`, `--level=2`, `-Dapp.mode=dev`: the next option of a command. A random string that starts with `-` is none. */
+export function isOption(token: string): boolean {
+  const name = OPTION.exec(token)?.[1];
+  return name !== undefined && (name.length < 8 || readsAsWords(name));
+}
+
 /**
  * A template whose expansions break its literal text into short pieces or plain words, such as a name, a label or a
  * path (`${base}/authentication/tokens`), rather than one long literal that hides a secret.
@@ -240,9 +249,13 @@ export const TOKEN_RULES: readonly TokenRule[] = [
   { kind: "sendgrid_key", hints: ["SG."], re: /(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g },
   {
     // Tokens that are a prefix and then hex. The random test leaves 40 and 64 hex characters alone as digests, so
-    // only the prefix says what these are: DigitalOcean, Supabase, Pulumi, SonarQube and Shippo.
-    kind: "vendor_token", hints: ["_v1_", "sbp_", "pul-", "sqp_", "squ_", "sqa_", "shippo_"],
-    re: /(?<![A-Za-z0-9])(?:do[opr]_v1_[0-9a-f]{64}|sbp_(?:oauth_|v0_)?[0-9a-f]{40}|pul-[0-9a-f]{40}|sq[pua]_[0-9a-f]{40}|shippo_(?:live|test)_[0-9a-f]{40})(?![A-Za-z0-9])/g,
+    // only the prefix says what these are: DigitalOcean, Supabase, Pulumi, SonarQube, Shippo, Sentry and Buildkite.
+    kind: "vendor_token", hints: ["_v1_", "sbp_", "pul-", "sqp_", "squ_", "sqa_", "shippo_", "sntryu_", "bkua_"],
+    re: /(?<![A-Za-z0-9])(?:do[opr]_v1_[0-9a-f]{64}|sbp_(?:oauth_|v0_)?[0-9a-f]{40}|pul-[0-9a-f]{40}|sq[pua]_[0-9a-f]{40}|shippo_(?:live|test)_[0-9a-f]{40}|sntryu_[0-9a-f]{64}|bkua_[0-9a-f]{40})(?![A-Za-z0-9])/g,
+  },
+  {
+    // Airtable: an id of 14 characters, a dot and 64 hex characters.
+    kind: "vendor_token", hints: ["pat"], re: /(?<![A-Za-z0-9])pat[A-Za-z0-9]{14}\.[0-9a-f]{64}(?![A-Za-z0-9])/g,
   },
   { kind: "vendor_token", hints: ["GOCSPX-"], re: /(?<![A-Za-z0-9])GOCSPX-[A-Za-z0-9_-]{24,}/g },
   {
@@ -251,6 +264,8 @@ export const TOKEN_RULES: readonly TokenRule[] = [
     re: /(?<![A-Za-z0-9])(?:\$(?:apr1|[156])\$(?:rounds=\d{1,9}\$)?[.\/A-Za-z0-9]{1,16}\$[.\/A-Za-z0-9]{22,86}|\{SHA\}[A-Za-z0-9+\/]{27}=)/g,
   },
   { kind: "jwt", hints: ["eyJ"], re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*/g },
+  // An encrypted one has five parts, and the second is empty when the key is agreed on beforehand.
+  { kind: "jwt", hints: ["eyJ"], re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]{8,}){3}/g },
   {
     kind: "bearer_token", hints: ["earer", "EARER"],
     re: /(?<![A-Za-z0-9])bearer[ \t]+([A-Za-z0-9._~+\/-]{8,}={0,2})/gi, tail: true,
@@ -272,7 +287,7 @@ export const KEEP_WORDS = new Set([
   "null", "none", "nil", "undefined", "true", "false", "yes", "no", "on", "off", "nan", "empty", "unset", "default",
   "disabled", "enabled", "required", "optional", "basic", "bearer", "digest", "oauth", "oauth2", "ntlm", "negotiate",
   "string", "str", "number", "boolean", "bool", "int", "integer", "float", "bytes", "buffer", "object", "any",
-  "unknown", "never", "void", "self", "this", "await", "new", "typeof", "keyof", "readonly", "function", "async",
+  "unknown", "never", "void", "self", "this", "await", "new", "typeof", "keyof", "readonly", "function", "async", "range",
   "lambda", "not", "yield", "return", "redacted", "omitted", "hidden", "masked", "removed", "expired", "invalid",
   "failed", "failure", "rejected", "denied", "missing", "incorrect", "wrong", "valid", "success", "accepted", "revoked",
   "unauthorized", "forbidden", "error", "mismatch", "timeout", "refused", "present", "absent", "changed", "updated",
@@ -315,7 +330,7 @@ export const XML_NAME_ATTR = /(?:^|\s)(?:key|name)[ \t]{0,2}=[ \t]{0,2}["']$/i;
 export const XML_KEY_ATTR = /\skey[ \t]{0,2}=[ \t]{0,2}["']$/i;
 export const XML_VALUE_ATTR = /\svalue[ \t]{0,2}=[ \t]{0,2}(?=["'])/i;
 /** The child or the next element that holds the value in `<setting><value>`, Java properties XML and plists. */
-export const XML_VALUE_ELEMENT = /^<(value|string|data)>/;
+export const XML_VALUE_ELEMENT = /^<(value|string|data)>/i;
 /** HTML elements that React gives a `key`. In JSX, `key` names the list item and `value` is a form value. */
 export const HTML_TAGS = new Set([
   "option", "optgroup", "input", "select", "button", "textarea", "label", "li", "ul", "ol", "a", "div", "span", "p",
@@ -356,7 +371,8 @@ export const DECLARED = /(?:^|[\s(;{])(?:const|let|var|val|final|static|readonly
 export const TERNARY = /\?\s{0,4}\\?["'`]?$/;
 export const MORE_PAIRS = /^[ \t]+[A-Za-z_][A-Za-z0-9_.-]{0,64}=/;
 export const TRAILING_COMMENT = /^[ \t]+(?:#|\/\/)/;
-export const STRING_PREFIX = /^[rRbBuUfF@$]{1,2}(?=["'])/;
+/** `b"..."`, `f"..."`, C#'s `@"..."`, C's `L"..."`, and SQL's `N'...'` and `E'...'`. */
+export const STRING_PREFIX = /^[rRbBuUfFLNE@$]{1,2}(?=["'])/;
 export const CODE_AFTER_QUOTE = /^[ \t]{0,2}(?:[,;)\]}+.]|\r?\n|$)/;
 export const YAML_BLOCK_HEADER = /^[|>](?:[+-]?\d?|\d[+-]?)(?:[ \t]+#.*)?[ \t]*$/;
 export const YAML_NESTED_KEY = /^[A-Za-z0-9_.-]+(?:["']?):(?:\s|$)/;
@@ -392,6 +408,7 @@ export const HEX_ONLY = /^[0-9a-fA-F]+$/;
 export const LOWER_HEX_ONLY = /^[0-9a-f]+$/;
 export const INTEGRITY = /^sha(?:1|256|384|512)-[A-Za-z0-9+\/]+$/;
 export const UUID_INSIDE = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g;
+export const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 /** Words before a hex string that say it is a content hash: commit ids, digests, lockfile checksums, refs. */
 export const DIGEST_WORDS = new Set([
@@ -448,16 +465,22 @@ export interface KeyInfo {
   readonly codeRoot: boolean;
   /** The name has a dot: a property or a member such as `e.CONNECTION_TOKEN_CHARS`, never an env variable. */
   readonly dotted: boolean;
-  /** The whole name is `pass`, which counts tests as often as it holds a password. The value or its neighbours decide. */
+  /** The whole name is `pass` or `pw`, which count tests and widths as often as they hold a password. The value or its neighbours decide. */
   readonly bare: boolean;
 }
 
-export const KEY_HINT = /secret|token|pass|pwd|key|auth|cred|dsn|sig/gi;
+/** Letters and digits, long enough to have been chosen as a password. */
+export const CHOSEN = /^(?=[^A-Za-z]*[A-Za-z])(?=\D*\d)[\x21-\x7e]{8,}$/;
+
+export const KEY_HINT = /secret|token|pass|pwd|pw(?![a-z])|psk|key|auth|cred|dsn|sig/gi;
 const SUFFIX_WORDS = [
   "secret", "secrets", "token", "tokens", "password", "passwords", "passwd", "passphrase", "credential", "credentials",
   "creds", "apikey", "apikeys", "accesskey", "privatekey", "secretkey", "authkey", "pwd", "dsn",
+  // Written as one word. `pass` alone as a suffix would take `bypass` and `compass` too.
+  "dbpass", "userpass", "rootpass", "adminpass", "storepass", "keypass", "smtppass", "mailpass", "requirepass", "masterauth",
+  "rootpw", "bindpw", "dbpw", "userpw", "adminpw",
 ];
-const EXACT_WORDS = new Set(["auth", "authorization", "oauth", "cred", "sig", "signature"]);
+const EXACT_WORDS = new Set(["auth", "authorization", "oauth", "cred", "sig", "signature", "pass", "pw", "psk"]);
 const KEY_QUALIFIERS = new Set([
   "api", "access", "private", "secret", "signing", "encryption", "encrypt", "master", "shared", "account", "auth", "ssh",
   "deploy", "app", "service", "role", "session", "jwt", "hmac", "aes", "cipher", "cookie", "webhook", "client", "admin",
@@ -467,7 +490,10 @@ const TOKEN_QUALIFIERS = new Set([
   "api", "access", "auth", "refresh", "bearer", "secret", "session", "personal", "deploy", "bot", "app", "oauth", "csrf",
   "xsrf", "jwt", "id",
 ]);
-const PASSWORDISH = new Set(["password", "passwords", "passwd", "pwd", "pass", "passphrase", "secret", "secrets"]);
+const PASSWORDISH = new Set([
+  "password", "passwords", "passwd", "pwd", "pass", "pw", "psk", "passphrase", "secret", "secrets", "dbpass", "userpass", "rootpass",
+  "adminpass", "storepass", "keypass", "smtppass", "mailpass", "requirepass", "masterauth", "rootpw", "bindpw", "dbpw", "userpw", "adminpw",
+]);
 /** A name ending in one of these describes the secret (its type, size, location, lifetime) and does not hold it. */
 const DESCRIPTORS = new Set([
   "type", "types", "kind", "count", "counts", "len", "length", "size", "bytes", "ttl", "expiry", "expires", "expiration",
@@ -508,8 +534,9 @@ function classifyKeyUncached(name: string): KeyInfo | null {
   for (let i = 0; i < words.length; i++) {
     const word = words[i];
     if (EXACT_WORDS.has(word)) { if (i === words.length - 1) at = i; }
-    else if (word === "pass") { if (i === words.length - 1) at = i; }
     else if ((word === "key" || word === "keys") && i > 0 && KEY_QUALIFIERS.has(words[i - 1])) at = i;
+    // Yarn's `npmAuthIdent` is `name:password`.
+    else if (word === "ident" && i > 0 && words[i - 1] === "auth") at = i;
     // Plural "tokens" is nearly always a count (input_tokens, max_tokens) unless a qualifier says otherwise.
     else if (word === "tokens") { if (i > 0 && TOKEN_QUALIFIERS.has(words[i - 1])) at = i; }
     else if (SUFFIX_WORDS.some((suffix) => word.endsWith(suffix))) at = i;
@@ -533,18 +560,22 @@ function classifyKeyUncached(name: string): KeyInfo | null {
     workingDirectory: flat === "pwd" || flat === "oldpwd",
     codeRoot: CODE_ROOT.test(name),
     dotted: name.includes("."),
-    bare: words.length === 1 && last === "pass",
+    bare: words.length === 1 && (last === "pass" || last === "pw"),
   };
 }
 
 /** A user name, a mail host or a login beside `pass`, on its line or the few lines before it. */
-const LOGIN_FIELD = /(?:^|[^A-Za-z])(?:user|users|username|user_name|userName|login|email|smtp|imap|auth|credentials)["']?\s{0,4}[:=]/i;
+const LOGIN_FIELD = /(?:^|[^A-Za-z])(?:user|users|username|user_name|userName|login|email|smtp|imap|auth|credentials|ssid)["']?\s{0,4}[:=]/i;
 
-/** Whether `pass` names a password here: a login field stands near it, or the value looks chosen as one. */
-export function passIsPassword(before: string, value: string): boolean {
+/**
+ * Whether `pass` names a password here: a login field stands near it, or the value looks chosen as one. `sure`: the
+ * name is not one that counts things (`pw`, or `PASS=` in an env file), so a word and a number are enough.
+ */
+export function passIsPassword(before: string, value: string, sure = false): boolean {
   if (/^\d+$/.test(value) || /\s/.test(value)) return false;
   if (LOGIN_FIELD.test(before)) return true;
-  return value.length >= 8 && /^[\x21-\x7e]+$/.test(value) && /[A-Za-z]/.test(value) && /\d/.test(value) && (/[^A-Za-z0-9._\/-]/.test(value) || !readsAsWords(value));
+  if (!CHOSEN.test(value)) return false;
+  return /[^A-Za-z0-9._\/-]/.test(value) || !readsAsWords(value) || (sure && /^[A-Za-z0-9]+$/.test(value));
 }
 
 export function valueKind(info: KeyInfo, value: string): RedactionKind {

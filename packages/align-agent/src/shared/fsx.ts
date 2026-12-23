@@ -39,6 +39,19 @@ export function readJsonStrict<T>(file: string): { state: "absent" } | { state: 
   }
 }
 
+/** With less room than this Align's database cannot be opened or written: it failed with 2.8 MB free, and worked with 4.4. */
+const ROOM = 4 * 1024 * 1024;
+
+/** Whether the disk that holds `dir` is full, so that nothing the server sends can be saved there. */
+export function diskFull(dir: string): boolean {
+  try {
+    const s = fs.statfsSync(dir);
+    return s.bavail * s.bsize < ROOM;
+  } catch {
+    return false;
+  }
+}
+
 export function ensureDir(dir: string, mode = 0o700): void {
   fs.mkdirSync(dir, { recursive: true, mode });
 }
@@ -78,6 +91,31 @@ export function writeFileAtomic(file: string, data: string | Buffer, mode = 0o60
 
 export function writeJsonAtomic(file: string, value: unknown, mode = 0o600): void {
   writeFileAtomic(file, JSON.stringify(value, null, 2) + "\n", mode);
+}
+
+/** Runs `change`, which reads `file` and writes it, with no other such change at the same time, so none writes over what
+ *  another just wrote. A lock left by a process that died is taken over after a moment, so a change is never lost. */
+export function oneWriter<T>(file: string, change: () => T): T {
+  const dir = `${file}.lock`;
+  ensureDir(path.dirname(file));
+  for (const until = Date.now() + 2_000; ; ) {
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 });
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") break;
+      if (Date.now() > until) {
+        fs.rmSync(dir, { recursive: true, force: true });
+        continue;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+  try {
+    return change();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 export function removeFile(file: string): void {

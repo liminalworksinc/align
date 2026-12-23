@@ -9,9 +9,10 @@ import path from "node:path";
 import { openDb, type Db } from "../../src/supervision/db/open.ts";
 import {
   CALL_DONE_TEXT, CALL_PAUSE_TEXT, FLEET_RESUMED_TEXT, NETWORK_WINDOW_MS, PAUSE_IDLE_WINDOW_MS, callOff, callOn, callResumeIds, isBrowserMcp, isNetworkHeavyCall,
-  isNetworkHeavyCommand, joinCall, networkHeavySessions, pauseAll, pauseMission, readFleet, resumeAll,
+  isNetworkHeavyCommand, joinCall, networkHeavySessions, pauseAll, pauseMission, readFleet, resumeAll, resumeMission,
 } from "../../src/supervision/engine/fleet.ts";
-import { CALL_PAUSE_RESUME_TEXT, FLEET_PAUSE_RESUME_TEXT, SteerError, control, latchFile } from "../../src/supervision/engine/mailbox.ts";
+import { CALL_PAUSE_RESUME_TEXT, FLEET_PAUSE_RESUME_TEXT, SteerError, control, latchFile, openEscalation } from "../../src/supervision/engine/mailbox.ts";
+import { markIdle } from "../../src/supervision/engine/ingest.ts";
 import type { OutboundCall } from "../../src/supervision/engine/outbound.ts";
 import { callTool } from "../../src/supervision/mcp/server.ts";
 import { supervise } from "../../src/supervision/cli.ts";
@@ -459,6 +460,71 @@ test("pauseMission pauses the live sessions of one mission with an ordinary paus
   assert.equal(stateOf(db, "ses_m_1").status, "active");
 });
 
+test("pauseMission leaves a session alone that a pause does not stop, and is told what the session is", posixOnly, () => {
+  const { db, home } = tmpDb();
+  const mission = "ms_00000000000000aa";
+  seedSession(db, { session_id: "ses_hooked", mission_id: mission, last_active_at: NOW });
+  seedSession(db, { session_id: "ses_log", mission_id: mission, harness: "codex", capture_tier: "watcher", last_active_at: NOW - MIN });
+  const asked: unknown[] = [];
+  const paused = pauseMission(db, home, mission, NOW, "agent_cli", "synthetic", (s) => {
+    asked.push({ ...s });
+    return s.capture_tier !== "watcher";
+  });
+  assert.deepEqual(asked, [{ session_id: "ses_hooked", harness: "claude-code", capture_tier: "native" }, { session_id: "ses_log", harness: "codex", capture_tier: "watcher" }]);
+  assert.deepEqual(paused, ["ses_hooked"]);
+  assert.equal(stateOf(db, "ses_log").status, "active");
+  assert.equal(latchJson(home, "ses_log"), null, "and no hook would ever find a pause file for it");
+});
+
+test("Resume knows which turns had ended: those sessions wait at their prompt, and one that had finished before the pause is not told to go on", posixOnly, () => {
+  for (const [name, stop, go] of [
+    ["a mission", (db: Db, home: string) => pauseMission(db, home, "ms_00000000000000aa", NOW, "agent_cli"), (db: Db, home: string) => resumeMission(db, home, "ms_00000000000000aa", NOW + 5 * MIN)],
+    ["every session", (db: Db, home: string) => pauseAll(db, home, NOW, "human_cli"), (db: Db, home: string) => resumeAll(db, home, NOW + 5 * MIN)],
+  ] as const) {
+    const { db, home } = tmpDb();
+    for (const id of ["ses_finished", "ses_ends", "ses_works", "ses_in_call"]) seedSession(db, { session_id: id, mission_id: "ms_00000000000000aa", last_active_at: NOW - 40 * MIN });
+    markIdle(db, "ses_finished", NOW - 2 * MIN);
+    // Housekeeping marked it idle after 30 quiet minutes; its call is still running.
+    const call = seedEvent(db, { session_id: "ses_in_call", ts: NOW - 40 * MIN, status: "started", exit_code: null });
+    db.prepare("INSERT INTO open_calls (session_id, call_id, event_id, ts) VALUES ('ses_in_call', 'toolu_synthetic', ?, ?)").run(call, NOW - 40 * MIN);
+    db.prepare("UPDATE sessions SET status = 'idle', idle_since = ? WHERE session_id = 'ses_in_call'").run(NOW - 5 * MIN);
+
+    assert.equal(stop(db, home).length, 4, name);
+    // The next tool call of ses_ends is refused, and the agent ends its turn.
+    markIdle(db, "ses_ends", NOW + MIN);
+    assert.equal(stateOf(db, "ses_ends").status, "paused", "the end of a turn ends no pause");
+    const r = go(db, home);
+    assert.deepEqual([...r.resumed].sort(), ["ses_ends", "ses_finished", "ses_in_call", "ses_works"], name);
+    if ("waiting" in r) assert.deepEqual([...r.waiting].sort(), ["ses_ends", "ses_finished"]);
+    const told = db.prepare("SELECT to_session_id FROM mailbox_messages WHERE body = ? ORDER BY to_session_id").all(FLEET_RESUMED_TEXT) as { to_session_id: string }[];
+    assert.deepEqual(told.map((m) => m.to_session_id), ["ses_ends", "ses_in_call", "ses_works"], name);
+    db.close();
+  }
+});
+
+test("a prompt typed into a paused session is refused and starts no turn: after Resume the session still waits, and a question it asked stays open", posixOnly, () => {
+  for (const observeOnly of [true, false]) {
+    const { db, home } = tmpDb();
+    for (const id of ["ses_finished", "ses_ends"]) seedSession(db, { session_id: id, mission_id: "ms_00000000000000aa", last_active_at: NOW - 5 * MIN });
+    markIdle(db, "ses_finished", NOW - 2 * MIN);
+    openEscalation(db, { session_id: "ses_finished", harness: "claude-code", workstream_id: "synthetic@main", kind: "clarification", question: "Synthetic question?" }, NOW - 2 * MIN);
+    pauseMission(db, home, "ms_00000000000000aa", NOW, "agent_cli");
+    markIdle(db, "ses_ends", NOW + MIN);
+    const prompt = (id: string, at: number) =>
+      handleHook(db, null, parseHookInput("claude", "UserPromptSubmit", { session_id: id, cwd: "/synthetic/repo", prompt: "Synthetic: go on" }, new Map())!, at, observeOnly);
+    for (const id of ["ses_finished", "ses_ends"]) prompt(id, NOW + 2 * MIN);
+    const asked = () => (db.prepare("SELECT status FROM escalations").get() as { status: string }).status;
+    assert.equal(asked(), "open");
+    const r = resumeMission(db, home, "ms_00000000000000aa", NOW + 5 * MIN);
+    assert.deepEqual([...r.waiting].sort(), ["ses_ends", "ses_finished"], `observeOnly ${observeOnly}`);
+    assert.deepEqual(r.messages.map((m) => m.session_id), ["ses_ends"], "one that had finished before the pause is not told to go on");
+    prompt("ses_finished", NOW + 6 * MIN);
+    const { works } = db.prepare("SELECT last_active_at > idle_since AS works FROM sessions WHERE session_id = 'ses_finished'").get() as { works: number };
+    assert.deepEqual([asked(), works], ["dismissed", 1], "the next prompt does start one");
+    db.close();
+  }
+});
+
 test("control() without options keeps today's behavior: a manual pause with no actor, cleared on resume", posixOnly, () => {
   const { db, home } = tmpDb();
   seedSession(db, { session_id: "ses_plain" });
@@ -499,8 +565,8 @@ test("a win32 latch file written 0666 is honored; the same file is refused on PO
   write("ses_win_plain", { session_id: "ses_win_plain", reason: "synthetic hold", origin: "manual", local_supervision: true });
   write("ses_win_old", { session_id: "ses_win_old", reason: "written before origins", local_supervision: true });
   assert.equal(localPauseReason(home, "ses_win_call", "win32"), CALL_PAUSE_TEXT);
-  assert.equal(localPauseReason(home, "ses_win_plain", "win32"), "Align: this session is paused locally (synthetic hold). Resume it from the terminal.");
-  assert.equal(localPauseReason(home, "ses_win_old", "win32"), "Align: this session is paused locally (written before origins). Resume it from the terminal.");
+  assert.equal(localPauseReason(home, "ses_win_plain", "win32"), "Align: this session is paused locally (synthetic hold). The person can resume it from Mission Control (`align open`).");
+  assert.equal(localPauseReason(home, "ses_win_old", "win32"), "Align: this session is paused locally (written before origins). The person can resume it from Mission Control (`align open`).");
   for (const id of ["ses_win_call", "ses_win_plain", "ses_win_old"]) {
     assert.equal(localPauseReason(home, id, "darwin"), null, `${id}: 0666 is not private on POSIX`);
     assert.equal(localPauseReason(home, id, "linux"), null, id);

@@ -278,7 +278,7 @@ describe("A2-cross-3: everything a running session is told about arrives in that
     const { ctx, lid, g1, prompt } = asksWorld();
     setGoal(ctx, lid, { ...snap(g1), version: 2, limits: LIMITS });
     const note = prompt();
-    assert.match(note, /is now v2 \(active\)\. New limit: Must "Keep the old ledger cluster readable until the cutover is verified\." \(\+2 more, listed below\.\) No added authority\./);
+    assert.match(note, /is now v2 \(active\)\. Added limit: Must "Keep the old ledger cluster readable until the cutover is verified\." \(\+2 more, listed below\.\) The rest of the goal is unchanged\. No added authority\./);
     assert.match(note, /^Limits set in this goal version by the people who approve it/m);
     for (const l of LIMITS) assert.ok(note.includes(l.text), l.text);
     assert.doesNotMatch(note, /goal context/);

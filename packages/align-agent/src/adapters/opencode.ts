@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { OPENCODE_HOT } from "./hot.ts";
 import { binaryOnPath, isAlignMcpEntry } from "./shared/config-editor.ts";
+import { openCodeHooksOff, openCodeVersion, type OpenCodeVersion } from "./shared/hooks-off.ts";
 import type {
   AdapterDoctorContext,
   AdapterInstallContext,
@@ -145,19 +146,28 @@ export const opencodeAdapter: HarnessAdapter = {
     return lines;
   },
 
+  hooksOff: (_paths, env) => openCodeHooksOff(openCodeVersion(env)),
+
   async doctor(ctx: AdapterDoctorContext): Promise<DoctorCheck[]> {
     const pluginFile = path.join(ctx.paths.opencodeDir, "plugins", "align.ts");
     if (!fs.existsSync(pluginFile)) {
       return [{ level: "warn", name: "opencode plugin", detail: "not installed" }];
     }
-    const ok = isOurOpenCodePlugin(pluginFile);
-    return [
-      {
-        level: ok ? "ok" : "warn",
-        name: "opencode plugin",
-        detail: ok ? `installed (${pluginFile}; plugin-reported metering)` : `${pluginFile} is not managed by Align`,
-      },
-    ];
+    let version: OpenCodeVersion | null = null;
+    const check = (level: DoctorCheck["level"], detail: string): DoctorCheck[] => [{ level, name: "opencode plugin", detail, off: openCodeHooksOff(version) }];
+    if (!isOurOpenCodePlugin(pluginFile)) return check("warn", `${pluginFile} is not managed by Align`);
+    version = openCodeVersion(ctx.env);
+    if (!version) {
+      return check("warn", `installed (${pluginFile}), but \`opencode --version\` gives no version here. The plugin is for OpenCode 1.18.29 or later and OpenCode 2`);
+    }
+    if (version[0] > 2) {
+      return check("warn", `installed (${pluginFile}), but not built for OpenCode ${version.join(".")}, only for OpenCode 1 and 2. Look for a newer Align`);
+    }
+    // `align supervise install` of an Align from before this one wrote a file that names only the OpenCode 1 function.
+    if (version[0] === 2 && !/\bdefault\b/.test(fs.readFileSync(pluginFile, "utf8"))) {
+      return check("fail", `OpenCode ${version.join(".")} does not load ${pluginFile}, which is for OpenCode 1. Run \`align install --opencode\``);
+    }
+    return check("ok", `installed for OpenCode ${version.join(".")} (${pluginFile}; the plugin reports the tokens)`);
   },
 
   discoverTranscripts(): TranscriptSource[] {

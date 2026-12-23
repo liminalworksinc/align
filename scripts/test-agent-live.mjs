@@ -29,6 +29,8 @@
 //   question (LIM-2505) off until a person turns it on; two turns that cross a limit become one question; only the goal's
 //            owner answers; Continue reaches the next turn once and `applied` follows; Steer is a replan request;
 //            withdrawal, no audit row, deletion with the session's history
+//   approvals (fixtures/agent-approvals.mjs) two people, each with a software key, answering in a pseudo-terminal: what
+//            `align ask` and `align approve` sign there is taken by this server
 // Usage: node scripts/test-agent-live.mjs <port> [--no-build]   (from a worktree root; refuses 3100, the main checkout
 //                                                                 and a busy port; --no-build reuses the app's build)
 
@@ -40,6 +42,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { approvalChecks } from "./fixtures/agent-approvals.mjs";
 
 const PORT = Number(process.argv[2]);
 const BUILD = !process.argv.includes("--no-build");
@@ -387,8 +390,8 @@ try {
   sync();
   const cached2 = existsSync(asksFile) ? JSON.parse(readFileSync(asksFile, "utf8")) : null;
   check(
-    "asks feed: the cached ETag revalidates against the server (the device's If-None-Match -> 304); the next sync keeps the cached list and only moves fetched_at",
-    inm.status === 304 && inm.headers.get("etag") === cached?.etag && cached2?.fetched_at !== fetched1 && JSON.stringify({ ...cached2, fetched_at: "" }) === JSON.stringify({ ...cached, fetched_at: "" }),
+    "asks feed: the cached ETag revalidates against the server (the device's If-None-Match -> 304); the next sync keeps the cached list and only moves its two times",
+    inm.status === 304 && inm.headers.get("etag") === cached?.etag && cached2?.fetched_at !== fetched1 && cached2.asked_at > cached.asked_at && JSON.stringify({ ...cached2, fetched_at: "", asked_at: 0 }) === JSON.stringify({ ...cached, fetched_at: "", asked_at: 0 }),
     `${inm.status} ${inm.headers.get("etag")} ${cached?.etag}`,
   );
 
@@ -452,7 +455,7 @@ try {
     check("budget: a long-turn tool warning is user-only and delivered once", budgetTool.json?.systemMessage?.includes("80%") && !budgetTool.context?.includes("80%") && !budgetToolAgain.stdout.includes("80%"), budgetTool.stdout + budgetToolAgain.stdout);
     const budgetNote = hook("UserPromptSubmit", { session_id: SID, prompt_id: "budget-next", prompt: "Continue", cwd: repo });
     const budgetAgain = hook("UserPromptSubmit", { session_id: SID, prompt_id: "budget-again", prompt: "Continue", cwd: repo });
-    check("budget: the next turn receives an informational 80 percent note once, with no command or authority", budgetNote.context?.includes('[Align] "Platform" reached 80%') && budgetNote.context.includes("Work continues.") && budgetNote.context.includes("grants no authority") && !budgetNote.context.includes("align budget") && !budgetAgain.stdout.includes("80%"), budgetNote.stdout + budgetAgain.stdout);
+    check("budget: the next turn receives an informational 80 percent note once, with no command or authority", budgetNote.context?.includes('[Align] "Platform" used $0.0080 of $0.01 (80%) of its team budget') && budgetNote.context.includes("Work continues.") && budgetNote.context.includes("grants no authority") && !budgetNote.context.includes("align budget") && !budgetAgain.stdout.includes("80%"), budgetNote.stdout + budgetAgain.stdout);
     sdb((d) => d.prepare("UPDATE v2_usage SET est_list_usd_micros = 10000 WHERE ws_id = ? AND request_key = ?").run(W, savedEstimate.request_key));
     await ws(L, "PUT", `/teams/${PLATFORM}/budget`, { amount_usd: 0.01 });
     sync(); // Observe 100 percent without delivering it.
@@ -501,7 +504,7 @@ try {
     "limit delta: the owner proposes a third limit, the lead approves and then launches it (version 2); nothing reaches the session before the CLI syncs; after `align sync` (one goal_version directive, received) the next prompt names the new limit, once",
     cr.status === 201 && appr.status === 200 && appr.json?.state === "approved" && launch.json?.launch === "launched" && launch.json.version === 2 && beforeSync.stdout === "" &&
       sdb((d) => d.prepare("SELECT COUNT(*) AS n FROM v2_directives WHERE ws_id = ? AND kind = 'goal_version' AND goal_id = ? AND seq > ?").get(W, G.id, seqBeforeApprove).n) === 1 && JSON.parse(dirRow?.goal_json ?? "{}").limits?.length === 3 && received &&
-      delta.context === `[Align] Goal "${GOAL_TITLE}" is now v2 (active). New limit: Must "${LIM3}" No added authority.` && delta.json?.systemMessage === undefined && deltaAgain.stdout === "",
+      delta.context === `[Align] Goal "${GOAL_TITLE}" is now v2 (active). Added limit: Must "${LIM3}" The rest of the goal is unchanged. No added authority.` && delta.json?.systemMessage === undefined && deltaAgain.stdout === "",
     `${cr.status} ${cr.text.slice(0, 200)} ${appr.status} ${appr.text.slice(0, 200)} before=${beforeSync.stdout} received=${received} delta=${delta.stdout} again=${deltaAgain.stdout}`,
   );
   check("limit delta: the next sync posts the applied receipt to the server", receipt("applied"), dirRow?.id);
@@ -922,7 +925,7 @@ try {
   const Q2 = startQ("q2");
   const HOLD_CANARY = `HOLD-CANARY-${randomBytes(4).toString("hex")}`;
   const REASON = `Security review of the replica keys ${HOLD_CANARY}`;
-  const HOLD_WORDS = `Align: Lena Lead paused all agents on goal "${RQ_TITLE}": "${REASON}". Work resumes when they release it. Your work so far is saved. Tell the user and wait for instructions.`;
+  const HOLD_WORDS = `Align: Lena Lead paused all agents on goal "${RQ_TITLE}": "${REASON}". Work resumes when they release it. Your changes so far stay in place. Tell the user and wait for instructions.`;
   const holdDirs = (key) =>
     sdb((d) =>
       d.prepare("SELECT d.id FROM v2_directives d JOIN v2_directive_targets t ON t.directive_id = d.id WHERE d.ws_id = ? AND d.kind = 'hold' AND d.goal_id = ? AND t.session_key = ? ORDER BY d.seq").all(W, GQ?.id, key),
@@ -2027,6 +2030,9 @@ try {
       removeDir(local);
     }
   }
+
+  // ======== approvals: what a person signs in a terminal, and this server's answer to it ========
+  await approvalChecks({ base: BASE, cli: CLI, call, check, signUp, read: (sql, ...args) => sdb((d) => d.prepare(sql).all(...args)), tmpRoot });
 
   // ======== canaries across everything the agent printed or put into context ========
   const all = outputs.join("\n");

@@ -1652,14 +1652,14 @@ test("landLane on real git refuses a lane whose evidence is not verified, says w
   const land = () => landLane(db, realDeps(), lane, { allowUnverified: false, verifier: fakeVerifier() });
   const anyway = "land it anyway with align lane land relay-a --unverified (this asks for your approval key)";
   assert.deepEqual(await land(), {
-    ok: false, reason: "Lane ln_relay-a's mission has no check command, so Align cannot tell whether its work passes.", next: `Give the mission a check command, or ${anyway}.`,
+    ok: false, reason: "Lane ln_relay-a's mission has no check command, so Align cannot tell whether its work passes.", next: `Set one with align mission check ${mission_id} "<command>", for example "npm test", and land the lane once that command passed there, or ${anyway}.`,
   });
   // An agent's command that passed in the lane.
   assert.deepEqual(setVerifyCmd(db, mission_id, "npm test", "agent_mcp", null, MC_T0), { ok: true });
   laneEdit(db, lane);
   laneCheck(db, lane, "npm test");
   assert.deepEqual(await land(), {
-    ok: false, reason: "`npm test` passed in lane ln_relay-a, but an agent chose that check command, so it does not count as verified.", next: `Set the mission's check command yourself, or ${anyway}.`,
+    ok: false, reason: "`npm test` passed in lane ln_relay-a, but an agent chose that check command, so the lane was not landed.", next: `Set the mission's check command yourself with align mission check ${mission_id} "<command>", or ${anyway}.`,
   });
   // The person's command, not run since the edit.
   await personCheck(db, mission_id, CHECK);
@@ -1705,8 +1705,8 @@ test("landLane on real git: a check command from the repository file verifies a 
   const refused = await landLane(db, realDeps(), a, { allowUnverified: false, verifier: fakeVerifier() });
   assert.deepEqual(refused, {
     ok: false,
-    reason: "`npm test` passed in lane ln_relay-a, but the check command came from the repository file and does not match the one in .align/verify.json on main, so it does not count as verified.",
-    next: "Set the mission's check command yourself, or land it anyway with align lane land relay-a --unverified (this asks for your approval key).",
+    reason: "`npm test` passed in lane ln_relay-a, but the check command came from the repository file and does not match the one in .align/verify.json on main, so the lane was not landed.",
+    next: `Set the mission's check command yourself with align mission check ${missionA} "<command>", or land it anyway with align lane land relay-a --unverified (this asks for your approval key).`,
   });
   // The base branch holds the same command: verified.
   const repoB = path.join(path.dirname(repoA), "relay-refactor-b");

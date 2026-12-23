@@ -28,18 +28,19 @@ import { neutralizeEnvelopeTags, untrusted } from "../untrusted.ts";
 import { branchSha, gitCommonDirFor, gitDirFor, headSha, resolveRepo } from "../workstream.ts";
 import { knownWorkstreamId } from "./workstream-name.ts";
 import { LIST_ACTIONS_MAX, listActionsByResult, resultAt } from "./actions.ts";
+import { looksOnly } from "./commands.ts";
 import { harnessLabel } from "./mailbox.ts";
 import type { ProofVerifier } from "./confirm.ts";
 import { getMission, MISSION_ID, repoMissionKey, touchMission, type MissionRow } from "./missions.ts";
 import { dbProofVerifier, missionConstraints, type ModeName } from "./modes.ts";
-import { latestOutcome, verificationFor, type Where } from "./status.ts";
+import { besideText, checkTail, checkoutName, checkoutsText, latestOutcome, otherCheckText, partialRecordFor, partialText, verificationFor, type Failure, type Where } from "./status.ts";
 import { effectiveVerifySource, verifySourceLabel } from "./verify-gate.ts";
 
 export const PACKET_JSON_MAX_BYTES = 2400;
 export const PACKET_MD_MAX_CHARS = 2200;
 export const HANDOFF_HEADER = "[Align handoff]";
 export const HANDOFF_DIRECTIVE =
-  "[Align Handoff: Verified mission state above. Do not grep raw ~/.claude, ~/.codex, or antigravity transcripts unless explicitly asked.]";
+  "[Align Handoff: recorded mission state above. Do not grep raw ~/.claude, ~/.codex, or antigravity transcripts unless explicitly asked.]";
 /** Every section reads the 24 hours that end at the build time. */
 export const HANDOFF_WINDOW_MS = DAY;
 /** The only packet_key form written (B7). */
@@ -70,7 +71,22 @@ export interface HandoffPacketV1 {
     /** Align-observed commits, newest first, max 3 */
     commits: { sha: string; subject: string; at: string }[];
     last_check: { command: string | null; exit_code: number | null; status: "ok" | "error"; at: string; tail: string | null } | null;
-    verification_state: "verified" | "failing" | "stuck_loop" | "unverified" | "idle";
+    verification_state: "check_passed" | "failing" | "stuck_loop" | "unverified" | "idle";
+    /** A check since the last edit that proves nothing: no result Align saw, or `no_result_why`. Left out when there is none. */
+    no_result?: string;
+    no_result_why?: "no_tests" | "failures_in_output";
+    /** Checks that do not decide the state (status.ts besideText). Left out when there are none. */
+    does_not_count?: string;
+    /**
+     * Its checkouts by state ("1 failing, 2 with checks passed", empty for one its sessions only reached into), the one
+     * the state and last_check are about, and the newest check in another when that one has none. Left out when it
+     * worked in its own checkout only.
+     */
+    checkouts?: { states: string; last_check_from: string | null; other_check?: string };
+    /** All it did was in checkouts that landed, were dropped or were removed since. Left out otherwise. */
+    checkout_over?: true;
+    /** What this record lacks (status.ts partialText, or that align-d is off and since when). Left out when nothing is missing. */
+    not_recorded?: string;
     /** newest edited files, ~ paths, harness tags, max 8 */
     files: { path: string; by: string[] }[];
     /** external_actions, newest first, max 3 */
@@ -408,6 +424,7 @@ function missionWhere(db: Db, m: MissionRow, repo: MissionRepo): Where {
   return {
     sql: `workstream_id IN (${marks(ws.length)}) AND (${own} OR (git_branch IS ? AND repo_root IN (${marks(repo.roots.length)})))`,
     args: [...ws, m.mission_id, m.git_branch, ...repo.roots],
+    mission_id: m.mission_id,
   };
 }
 
@@ -520,15 +537,22 @@ function commitsFor(db: Db, w: Where, win: ResolvedWindow, home: string): Handof
 function lastCheckFor(db: Db, w: Where, win: ResolvedWindow, now: number, home: string) {
   const v = verificationFor(db, w, win, now);
   const lc = v.last_check;
-  if (!lc) return { state: v.state, last_check: null };
+  const why = v.open_check?.why;
+  const when = (at: number): string => `at ${iso(at)!.slice(11, 16)} UTC`;
+  const other = v.checkouts?.other_check;
+  const more = {
+    failures: v.failures,
+    ...(v.open_check ? { no_result: (v.open_check.command ? plain(v.open_check.command, 80, home) : "") || "a check" } : {}),
+    ...(why && why !== "no_result" ? { no_result_why: why } : {}),
+    ...(v.checkouts ? { checkouts: { states: checkoutsText(v.checkouts), last_check_from: ident(checkoutName(v.checkouts), 60, home) || null, ...(other ? { other_check: plain(otherCheckText(other, when), 160, home) } : {}) } } : {}),
+    ...(v.beside.length ? { does_not_count: plain(besideText(v, when), 240, home) } : {}),
+    ...(v.over ? { checkout_over: true as const } : {}),
+  };
+  if (!lc) return { state: v.state, last_check: null, ...more };
   // The check's own output first (PR 4 task 10): ingest stores the scrubbed tail of every check run on its event
   // (exec_events.verify_tail); the last two lines are enough here. A run recorded before PR 4 has none, and its span's
   // outcome_tail (the newest output of the span the check ran in) is read instead.
-  let tail: string | null = tolerant(() => {
-    const r = stmt(db, `SELECT verify_tail FROM exec_events WHERE ${w.sql} AND is_verify = 1 AND ts = ? AND verify_tail IS NOT NULL ORDER BY event_id DESC LIMIT 1`)
-      .get(...w.args, lc.at) as { verify_tail: string | null } | undefined;
-    return r?.verify_tail ? r.verify_tail.split(/\r?\n/).filter((l) => l.trim()).slice(-2).join(" | ") || null : null;
-  }, null);
+  let tail: string | null = tolerant(() => (lc.event_id === undefined ? null : checkTail(db, lc.event_id)), null);
   if (!tail) tail = latestOutcome(db, w, win, lc).tail;
   return {
     state: v.state,
@@ -539,6 +563,7 @@ function lastCheckFor(db: Db, w: Where, win: ResolvedWindow, now: number, home: 
       at: iso(lc.at)!,
       tail: tail ? plain(tail, 200, home) || null : null,
     },
+    ...more,
   };
 }
 
@@ -574,20 +599,21 @@ const mismatchLine = (harness: string, asked: string, ran: string): string => `$
 const article = (word: string): string => (/^[aeiou]/i.test(word) ? "an" : "a");
 const MISMATCH_LINE = / was asked for .+ but ran \S/;
 
-function unresolvedFor(db: Db, mission_id: string, w: Where, win: ResolvedWindow, home: string): HandoffPacketV1["unresolved"] {
-  // A failure that a passing check came after is resolved.
-  const lastPass = (stmt(db, `SELECT MAX(ts) AS t FROM exec_events WHERE ${w.sql} AND is_verify = 1 AND status = 'ok' AND ts >= ? AND ts < ?`)
-    .get(...w.args, win.from, win.to) as { t: number | null }).t ?? 0;
-  // Failing work: a span with a test, build, lint or typecheck run that failed after the last passing check
-  // (exec_events.is_test or is_verify, status error, joined on span_id), or a waste span. Not any failed command: a
-  // grep or rg that found nothing, `test -f` on a missing file and `git diff --quiet` with changes all exit non-zero,
-  // and they count in commands_failed and set span status 'failing' (compactor.ts persist) without anything having
-  // failed. Not only a span whose last command failed either: a failed test run followed by `git status` stays listed.
+function unresolvedFor(db: Db, mission_id: string, w: Where, win: ResolvedWindow, home: string, failures: readonly Failure[]): HandoffPacketV1["unresolved"] {
+  // A loop, or a file edited again and again, that a passing check came after is over. A formatter's pass ends neither.
+  const lastPass = (stmt(db, `SELECT ts, target FROM exec_events WHERE ${w.sql} AND is_verify = 1 AND status = 'ok' AND ts >= ? AND ts < ? ORDER BY +ts DESC LIMIT 50`)
+    .all(...w.args, win.from, win.to) as { ts: number; target: string | null }[]).find((r) => !looksOnly(r.target))?.ts ?? 0;
+  // Failing work: a span with a failed check that no later pass answered (status.ts verificationFor), or a waste span.
+  // Not any failed command: a grep or rg that found nothing, `test -f` on a missing file and `git diff --quiet` with
+  // changes all exit non-zero, and they count in commands_failed and set span status 'failing' (compactor.ts persist)
+  // without anything having failed.
+  const spans = [...new Set(failures.slice(0, 20).flatMap((f) => (stmt(db,
+    `SELECT DISTINCT span_id FROM exec_events WHERE ${w.sql} AND is_verify = 1 AND status = 'error' AND target IS ? AND ts > ? AND ts <= ? AND span_id IS NOT NULL ORDER BY +ts DESC LIMIT 3`,
+  ).all(...w.args, f.text, Math.max(f.since, win.from - 1), f.at) as { span_id: string }[]).map((r) => r.span_id)))];
   const failing = (stmt(db,
-    `SELECT summary FROM exec_spans sp WHERE ${w.sql} AND ended_at >= ? AND started_at < ? AND ended_at > ? AND (is_waste = 1
-       OR EXISTS (SELECT 1 FROM exec_events e WHERE e.span_id = sp.span_id AND e.status = 'error' AND (e.is_test = 1 OR e.is_verify = 1) AND e.ts > ?))
+    `SELECT summary FROM exec_spans WHERE ${w.sql} AND ended_at >= ? AND started_at < ? AND ((is_waste = 1 AND ended_at > ?) OR span_id IN (${spans.map(() => "?").join(",")}))
      ORDER BY ended_at DESC LIMIT 3`,
-  ).all(...w.args, win.from, win.to, lastPass, lastPass) as { summary: string }[]).map((r) => plain(r.summary || "a failing work span", 160, home));
+  ).all(...w.args, win.from, win.to, lastPass, ...spans) as { summary: string }[]).map((r) => plain(r.summary || "a failing work span", 160, home));
 
   const pairs = stmt(db,
     `SELECT target, session_a, session_b, edits, last_ts FROM collisions WHERE last_ts >= ? AND first_ts < ?
@@ -609,7 +635,7 @@ function unresolvedFor(db: Db, mission_id: string, w: Where, win: ResolvedWindow
      WHERE ${w.sql} AND ended_at >= ? AND ended_at > ? AND thrashed_file IS NOT NULL AND (max_file_edits >= 4 OR poll_count >= 5)
      GROUP BY thrashed_file ORDER BY last DESC LIMIT 3`,
   ).all(...w.args, win.from, lastPass) as { f: string; n: number; last: number }[])
-    .map((r) => `${identPath(r.f, 120, home)} (${plural(Number(r.n) || 0, "edit")} without a passing test)`);
+    .map((r) => `${identPath(r.f, 120, home)} (${plural(Number(r.n) || 0, "edit")} without a passing check)`);
 
   const escalations = (stmt(db,
     `SELECT question_text FROM escalations WHERE status = 'open' AND kind <> 'owner_question' AND created_at >= ? AND session_id IN (${MISSION_SESSIONS}) ORDER BY created_at DESC LIMIT 3`,
@@ -704,6 +730,7 @@ export function collectPacket(
   const w = missionWhere(db, m, repo);
   const head = missionHead(m, repo, now);
   const check = lastCheckFor(db, w, win, now, home);
+  const partial = tolerant(() => partialRecordFor(db, { sql: "mission_id = ?", args: [mission_id] }, win), null);
   const packet: HandoffPacketV1 = {
     v: 1,
     mission: {
@@ -720,10 +747,16 @@ export function collectPacket(
       commits: commitsFor(db, w, win, home),
       last_check: check.last_check,
       verification_state: check.state,
+      ...(check.no_result ? { no_result: check.no_result } : {}),
+      ...(check.no_result_why ? { no_result_why: check.no_result_why } : {}),
+      ...(check.does_not_count ? { does_not_count: check.does_not_count } : {}),
+      ...(check.checkouts ? { checkouts: check.checkouts } : {}),
+      ...(check.checkout_over ? { checkout_over: true as const } : {}),
+      ...(partial ? { not_recorded: partialText(partial) } : {}),
       files: filesFor(db, w, win, home),
       receipts: receiptsFor(db, mission_id, win, home),
     },
-    unresolved: unresolvedFor(db, mission_id, w, win, home),
+    unresolved: unresolvedFor(db, mission_id, w, win, home, check.failures),
     agent_reported: agentReportedFor(db, mission_id, win, home),
   };
   return { packet, meta: { workstream_id: newest?.workstream_id ?? null, repo_root: repo.shown, git_branch: m.git_branch, last_active_at: newest?.last_active_at ?? null } };
@@ -757,6 +790,11 @@ export function packetSha(p: HandoffPacketV1): string {
 function timeOf(isoTime: string, asOf: string): string {
   return isoTime.slice(0, 10) === asOf.slice(0, 10) ? hm(isoTime) : `${isoTime.slice(5, 10)} ${hm(isoTime)}`;
 }
+
+const NO_RESULT_LINES: Record<string, string> = {
+  no_tests: "The newest test run since the last edit ran no tests",
+  failures_in_output: "A check since the last edit exited 0 while its output reports failures",
+};
 
 /**
  * The Markdown a new session reads: header line (mission id and build date and time only), constraints, what Align
@@ -803,7 +841,12 @@ export function renderMarkdown(p: HandoffPacketV1, home: string = packetHome()):
   const lc = s.last_check;
   lines.push(lc
     ? `- Last check ${lc.status === "ok" ? "passed" : "failed"}${lc.exit_code != null ? ` (exit ${Number(lc.exit_code)})` : ""} at ${timeOf(lc.at, asOf)}; state: ${words(token(s.verification_state))}.`
-    : `- No check run in the last 24 h; state: ${words(token(s.verification_state))}.`);
+    : `- No ${s.does_not_count ? "test, build or type check" : "check"} ${s.no_result ? "result" : "run"} in the last 24 h${s.checkouts?.other_check ? " in the checkout this is about" : ""}; state: ${words(token(s.verification_state))}.`);
+  if (s.checkout_over) lines.push("- That was in a checkout that landed or was removed since, so nothing is left to check there.");
+  if (s.checkouts) lines.push(`- ${s.checkouts.states ? `It has several checkouts: ${ident(s.checkouts.states, 120, home)}. The line above is about the one` : "The line above is about a checkout its sessions do not sit in,"} named in the repo_and_logs block.`);
+  if (s.no_result) lines.push(`- ${NO_RESULT_LINES[String(s.no_result_why)] ?? "A check run since the last edit has no result Align can see"}; its command is in the repo_and_logs block.`);
+  if (s.does_not_count) lines.push("- Other checks ran and do not change that; they are in the repo_and_logs block.");
+  if (s.not_recorded) lines.push(`- ${ident(s.not_recorded, 400, home)}.`);
   // File names are chosen by agents, so they are listed only inside the repo_and_logs block, never in this part.
   const files = s.files ?? [];
   lines.push(files.length ? "- Edited files: newest first in the repo_and_logs block." : "- No file edits in the last 24 h.");
@@ -831,6 +874,10 @@ export function renderMarkdown(p: HandoffPacketV1, home: string = packetHome()):
   if (commits.length) logs.push(`Commits: ${commits.map((x) => `${token(x.sha, 12)} ${x.subject}`).join("; ")}`);
   if (files.length) logs.push(`Edited files, newest first: ${files.map((f) => `${identPath(f.path, 160, home)}${f.by?.length ? ` (${f.by.map((h) => token(h)).join(", ")})` : ""}`).join("; ")}`);
   if (lc && (lc.command || lc.tail)) logs.push(`Last check: ${lc.command ?? "a check"}${lc.tail ? `; output: ${lc.tail}` : ""}`);
+  if (s.checkouts?.last_check_from) logs.push(`Last check and state are about the checkout: ${ident(s.checkouts.last_check_from, 60, home)}`);
+  if (s.no_result) logs.push(`No result for: ${plain(s.no_result, 80, home)}`);
+  if (s.checkouts?.other_check) logs.push(`Check in another checkout: ${plain(s.checkouts.other_check, 160, home)}`);
+  if (s.does_not_count) logs.push(`Other checks: ${plain(s.does_not_count, 240, home)}`);
   if (u.failing?.length) logs.push(`Failing: ${u.failing.join("; ")}`);
   if (u.collisions?.length) logs.push(`Edited by more than one session: ${u.collisions.map((x) => ident(x, 160, home)).join("; ")}`);
   if (u.thrashing?.length) logs.push(`Edited again and again: ${u.thrashing.map((x) => ident(x, 160, home)).join("; ")}`);
@@ -904,6 +951,12 @@ const STEPS: readonly (readonly [string, (p: HandoffPacketV1) => void])[] = [
   ["no lanes, 3 boundaries", (p) => {
     p.constraints.lanes = [];
     p.constraints.boundaries = p.constraints.boundaries.slice(0, 3);
+  }],
+  ["no checkout counts", (p) => void delete p.source_verified.checkouts],
+  ["no unfinished check", (p) => {
+    delete p.source_verified.no_result;
+    delete p.source_verified.no_result_why;
+    delete p.source_verified.does_not_count;
   }],
   ["no check tail", (p) => {
     const lc = p.source_verified.last_check;
@@ -992,6 +1045,13 @@ export function buildHandoff(db: Db, mission_id: string, now: number, home: stri
   const bytes = Buffer.byteLength(json);
   if (bytes > PACKET_JSON_MAX_BYTES) return null;
   return { packet, json, md, sha256: packetSha(packet), bytes, ...got.meta };
+}
+
+/** The packet with one more thing said about what its record lacks (align handoff while align-d is off). */
+export function withNotRecorded(p: HandoffPacketV1, note: string, home: string = packetHome()): { packet: HandoffPacketV1; json: string; md: string } {
+  const said = p.source_verified.not_recorded;
+  const packet = fitPacket({ ...p, source_verified: { ...p.source_verified, not_recorded: said ? `${note}; ${said}` : note } }, home);
+  return { packet, json: packetJson(packet), md: renderMarkdown(packet, home) };
 }
 
 // ---- storing -----------------------------------------------------------------------------------------------------------

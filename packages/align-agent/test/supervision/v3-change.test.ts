@@ -9,13 +9,17 @@ import { after, test } from "node:test";
 import { review } from "../../src/supervision/v3/ask.ts";
 import { change, hookDirectories, undo } from "../../src/supervision/v3/change.ts";
 import type { ChangeRequest } from "../../src/supervision/v3/change.ts";
+import { branchInTheWay } from "../../src/supervision/v3/land.ts";
 import { redactForEgress } from "../../src/supervision/v3/redact.ts";
 import { loadRunnerConfig, Runner } from "../../src/supervision/v3/runner.ts";
 import { createRuntime, pause } from "../../src/supervision/v3/runtime.ts";
+import { setDailyLimit, worstCaseMicros } from "../../src/supervision/v3/spend.ts";
 import { V3Refusal } from "../../src/supervision/v3/types.ts";
+import type { MockReply } from "../../src/supervision/v3/transport.ts";
 import type { RefusalCode } from "../../src/supervision/v3/types.ts";
 import { isAppSettings } from "../../src/supervision/v3/validate-changes.ts";
 import { endPause, lateReply, makeStack, scratchDir, stopStacks, storedBlobs, syntheticRepo, textReply, toolReply } from "./v3-support/stack.ts";
+import type { Stack } from "./v3-support/stack.ts";
 
 const scratch = scratchDir("align-v3-change-");
 after(() => { stopStacks(); fs.rmSync(scratch, { recursive: true, force: true }); });
@@ -50,6 +54,7 @@ test("a clean change is on disk after one call, git diff is exactly the patch, a
 
   assert.equal(s.helper.calls.length, 1, "exactly one approval window");
   assert.match(s.helper.calls[0].statement, /The first request is a change: 2 files/);
+  assert.match(s.helper.calls[0].statement, new RegExp(`chooses which files it reads, in up to ${s.rt.cfg.limits.stepsPerChange} requests\\. .* Named paths limit edits only\\.`));
   assert.equal(result.landed, "applied");
   assert.equal(result.files_changed, 1);
   assert.equal(result.can_undo, true);
@@ -106,12 +111,12 @@ test("asking for a branch keeps tracked uncommitted work as its own commit and l
     "src/app.ts": APP,
     "src/wip.ts": "export const wip = 1;\n",
     "docs/old.md": "old\n",
-    "src/tracked-secret.txt": "placeholder\n",
+    "src/tracked-values.txt": "placeholder\n",
   });
   repo.write("src/wip.ts", "export const wip = 2;\n"); // tracked dirty file (in seed.files)
   repo.write("src/extra.ts", "export const extra = 1;\n"); // unrelated untracked file
-  repo.write("src/tracked-secret.txt", `${PLANTED_TOKEN}\n`); // tracked dirty mostly_redacted file
-  repo.write("src/untracked-secret.txt", `${PLANTED_TOKEN}\n`); // untracked mostly_redacted file
+  repo.write("src/tracked-values.txt", `${PLANTED_TOKEN}\n`); // tracked dirty mostly_redacted file
+  repo.write("src/untracked-values.txt", `${PLANTED_TOKEN}\n`); // untracked mostly_redacted file
   fs.rmSync(path.join(repo.root, "docs/old.md")); // deleted, not committed
   s.replies.push(...fixAdd());
 
@@ -123,8 +128,8 @@ test("asking for a branch keeps tracked uncommitted work as its own commit and l
   const log = repo.git("log", "--format=%s", result.branch!).split("\n");
   assert.deepEqual(log, ["Fix the add function.", "Uncommitted work at the time of the request", "Synthetic first commit"]);
   assert.equal(repo.git("show", `${result.branch}~1:src/wip.ts`), "export const wip = 2;");
-  assert.equal(repo.git("show", `${result.branch}~1:src/tracked-secret.txt`), "placeholder", "mostly_redacted edit must never be staged");
-  assert.equal(repo.git("ls-tree", "-r", "--name-only", result.branch!), "src/app.ts\nsrc/tracked-secret.txt\nsrc/wip.ts");
+  assert.equal(repo.git("show", `${result.branch}~1:src/tracked-values.txt`), "placeholder", "mostly_redacted edit must never be staged");
+  assert.equal(repo.git("ls-tree", "-r", "--name-only", result.branch!), "src/app.ts\nsrc/tracked-values.txt\nsrc/wip.ts");
   assert.deepEqual(repo.git("show", "--name-only", "--format=", result.branch!).split("\n"), ["src/app.ts"]);
 });
 
@@ -191,6 +196,33 @@ test("edits to .git, hooks, secret files, links and binaries are left out and re
   assert.match(result.result, /linked: a link or special file/);
   assert.match(result.result, /blob\.bin: a binary file/);
   assert.match(result.result, /2 generated files that git ignores were not included\./);
+});
+
+test("a path that was named and not shared is named to the model and in the result, with the reason", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, {
+    "src/app.ts": APP, "config/database.yml": "development:\n  pool: 5\n", "config/passwords.txt": "synthetic list\n", "docs/logo.bin": "x\0y",
+    ".gitignore": ".env\n",
+  });
+  repo.write(".env", "PORT=3000\n");
+  s.replies.push(...fixAdd());
+
+  const result = await change(s.rt, ask(repo.root, { paths: ["src/app.ts", "config", ".env", "src/new.ts"] }));
+
+  const listed = "its name is on Align's list of files that usually hold credentials";
+  const names = `.env (git ignores it), config/database.yml (${listed}), config/passwords.txt (${listed}).`;
+  const sent = JSON.stringify(s.sentJson()[0]);
+  assert.ok(sent.includes(`Named and not in your copy: ${names}`), sent.slice(0, 2_000));
+  assert.ok(result.result.includes(`Named in the request and never shared: ${names}`), result.result);
+  assert.doesNotMatch(result.result, /logo\.bin|src\/new\.ts/, "neither a file nobody named nor one the change could add");
+  assert.match(result.result, /3 files were never shared/);
+  assert.match(s.helper.calls[0].statement, /4 files left out\./, "the three, and the one git ignores");
+  assert.equal(result.landed, "applied");
+
+  // Naming nothing, or the whole repository, keeps the count alone.
+  s.replies.push(textReply("Nothing to do."));
+  const all = await change(s.rt, ask(repo.root, { session: "session-all", paths: ["."] }));
+  assert.doesNotMatch(all.result, /Named in the request/);
 });
 
 test("a hooks folder counts however core.hooksPath names it: absolute, relative, or the repository itself", async () => {
@@ -341,12 +373,12 @@ test("secrets never enter the container, and an edit near one keeps the real val
   const config = `export const token = "${PLANTED_TOKEN}";\n\n\n\nexport const port = 8080;\n`;
   const other = `// key: ${PLANTED_TOKEN}\nexport const x = 1;\nexport const y = 2;\nexport function describe(): string {\n  return "synthetic module";\n}\n`;
   const mostlySecret = `${PLANTED_TOKEN}\n`;
-  const repo = syntheticRepo(scratch, { "src/config.ts": config, "src/other.ts": other, "src/only-secret.txt": mostlySecret });
+  const repo = syntheticRepo(scratch, { "src/config.ts": config, "src/other.ts": other, "src/only-values.txt": mostlySecret });
   s.replies.push(
     toolReply("run", { command: "cat src/config.ts | base64" }),
     toolReply("apply_patch", { path: "src/config.ts", action: "edit", edits: [{ old: "port = 8080", new: "port = 9090" }] }),
     toolReply("apply_patch", { path: "src/other.ts", action: "write", content: "// key: gone\nexport const x = 2;\n" }),
-    toolReply("apply_patch", { path: "src/only-secret.txt", action: "write", content: "overwritten\n" }),
+    toolReply("apply_patch", { path: "src/only-values.txt", action: "write", content: "overwritten\n" }),
     textReply("Changed the port."),
   );
 
@@ -356,8 +388,8 @@ test("secrets never enter the container, and an edit near one keeps the real val
   assert.equal(repo.read("src/other.ts"), other, "an edit over a removed secret is not applied");
   assert.match(result.result, /src\/other\.ts: the edit touched a line where a secret had been removed/);
   // A file that is mostly secret is never put in the container, so a file the model writes at that path is not applied.
-  assert.equal(repo.read("src/only-secret.txt"), mostlySecret);
-  assert.match(result.result, /src\/only-secret\.txt: it exists in the repository but was not part of what was shared/);
+  assert.equal(repo.read("src/only-values.txt"), mostlySecret);
+  assert.match(result.result, /src\/only-values\.txt: it exists in the repository but was not part of what was shared/);
   assert.equal(result.files_changed, 1);
   assert.ok(result.secrets_removed >= 2);
   const encoded = Buffer.from(PLANTED_TOKEN).toString("base64").slice(0, 24);
@@ -395,6 +427,96 @@ test("at the step limit the model must answer in text and the unfinished work go
   assert.equal(s.sentJson()[1].tool_choice, "none", "the last step may not call a tool");
   assert.match(result.result, /because the work stopped at a limit before it was finished/);
   assert.equal(repo.read("src/app.ts"), APP);
+});
+
+/** A day's limit that has room for one model request at its full price, and not for two. */
+function limitToOne(s: Stack): void {
+  const { cfg, db } = s.rt;
+  assert.ok(setDailyLimit(db, cfg, Math.round(worstCaseMicros(cfg, 8_000, cfg.limits.outputTokens) * 1.6)));
+}
+/** The same reply, reported by the provider as having used all the output one request may use. */
+function atFullPrice(s: Stack, reply: MockReply): MockReply {
+  if (reply.kind !== "response" || typeof reply.body !== "string") throw new Error("test setup: only a plain response");
+  return { ...reply, body: JSON.stringify({ ...JSON.parse(reply.body) as object, usage: { input_tokens: 1_000, output_tokens: s.rt.cfg.limits.outputTokens } }) };
+}
+
+test("work that reaches today's spending limit midway is kept as a branch, and the result says why it stopped", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  const [read, patch, done] = fixAdd();
+  limitToOne(s);
+  s.replies.push(read, atFullPrice(s, patch), done);
+  s.helper.script("always", "cancel");
+
+  const result = await change(s.rt, ask(repo.root));
+
+  assert.deepEqual(s.helper.calls.map(c => c.kind), ["repo_rule", "raise_limit"]);
+  assert.equal(s.sentJson().length, 2, "the third step was not sent");
+  assert.equal(result.landed, "branch");
+  assert.equal(result.incomplete, true);
+  assert.match(result.result, /^Today's spending limit was reached after 2 model requests \(\$[0-9.]+\), so the work is not finished\. Raise it with `align limit`, then ask for the rest\./);
+  assert.match(result.result, /\nSaved as the branch align\/fix-the-add-function-[0-9a-f]{4} because the work stopped at a limit before it was finished\. The working tree was not touched\.\n/);
+  assert.equal(repo.git("show", `${result.branch}:src/app.ts`), FIXED.trimEnd(), "what was paid for is on the branch");
+  assert.equal(repo.read("src/app.ts"), APP);
+
+  // With no file changed yet there is nothing to keep, and the refusal says so.
+  const t = await makeStack(scratch, { localRunner: true });
+  const other = syntheticRepo(scratch, { "src/app.ts": APP });
+  limitToOne(t);
+  t.replies.push(atFullPrice(t, read), patch, done);
+  t.helper.script("always", "cancel");
+  await assert.rejects(change(t.rt, ask(other.root)), (err: unknown) => err instanceof V3Refusal && err.code === "spend_cap_reached" &&
+    /^Today's spending limit was reached after 1 model request \(\$[0-9.]+\)\. No file had been changed yet, so nothing was kept\.$/.test(err.message));
+  assert.equal(other.git("branch", "--list", "align/*"), "");
+});
+
+test("work asked for from the last commit neither sends nor saves what is not committed", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP, "src/other.ts": "export const other = 1;\n" });
+  repo.write("src/app.ts", `// half-written idea\n${APP}`);
+  repo.write("src/other.ts", "export const staged = 2;\n");
+  repo.git("add", "src/other.ts");
+  repo.write("plan.md", "An untracked note.\n");
+  s.replies.push(...fixAdd());
+
+  const result = await change(s.rt, ask(repo.root, { land: "branch", committed: true, title: "Make add() add" }));
+
+  assert.match(result.branch ?? "", /^align\/make-add-add-[0-9a-f]{4}$/, "the branch is named after the title");
+  assert.equal(repo.git("log", "--format=%s", `main..${result.branch}`), "Make add() add", "one commit, with no uncommitted work under it");
+  assert.equal(repo.git("diff", "--name-only", "main", result.branch!), "src/app.ts");
+  assert.equal(repo.git("show", `${result.branch}:src/app.ts`), FIXED.trimEnd());
+  assert.doesNotMatch(JSON.stringify(s.sentJson()), /half-written idea|const staged|untracked note|plan\.md/, "none of it was sent");
+  assert.equal(repo.read("src/app.ts"), `// half-written idea\n${APP}`);
+  assert.equal(repo.git("diff", "--cached", "--name-only"), "src/other.ts", "and it is all still there");
+  assert.equal(repo.read("plan.md"), "An untracked note.\n");
+});
+
+test("a branch named align is reported before anything is sent, because no branch could hold the work", async () => {
+  const s = await makeStack(scratch, { localRunner: true });
+  // On a disk that ignores case, Align is in the way as well, also when git keeps its branches in one packed file.
+  for (const [name, packed] of [["align", false], ["Align", false], ["Align", true]] as const) {
+    const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+    repo.git("config", "core.ignorecase", "true");
+    repo.git("branch", name);
+    if (packed) repo.git("pack-refs", "--all");
+    // A change that is meant for the files may have to end on a branch too: the person may save one of them meanwhile.
+    for (const land of ["branch", "auto"] as const) {
+      await assert.rejects(change(s.rt, ask(repo.root, { land })), (err: unknown) => err instanceof V3Refusal && err.code === "apply_failed" &&
+        err.message.startsWith(`This repository has a branch named ${name}. `) && err.next === `Rename that branch with \`git branch -m ${name} <new name>\`, then ask again.`, `${name} ${packed} ${land}`);
+    }
+    repo.git("branch", "-m", name, "renamed");
+    assert.equal(branchInTheWay(repo.root), null, "the command it names is enough");
+  }
+  assert.equal(s.transport.sent.length, 0);
+  assert.equal(s.helper.calls.length, 0, "and no window was shown");
+
+  const repo = syntheticRepo(scratch, { "src/app.ts": APP });
+  repo.git("branch", "Align");
+  repo.git("branch", "align-notes");
+  repo.git("config", "core.ignorecase", "false");
+  assert.equal(branchInTheWay(repo.root), null, "where case counts, only align itself is in the way");
+  repo.git("config", "--unset", "core.ignorecase");
+  assert.equal(branchInTheWay(repo.root), null);
 });
 
 test("a change outside the paths that were asked for shows the scope window", async () => {

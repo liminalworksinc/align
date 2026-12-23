@@ -48,6 +48,7 @@ import { parseOptions } from "./mc-cli.ts";
 import { McStop, requirePersonFor } from "./mc-person.ts";
 import { layout } from "./paths.ts";
 import { realExec, type ExecPort } from "./platform/exec.ts";
+import { serviceOffNote, serviceOffRefusal, type ServiceOff } from "./service-off.ts";
 import { GH_PR_MAX } from "./platform/gh.ts";
 import { DAY, resolveWindow, type ResolvedWindow } from "./time.ts";
 import { gitCommonDirFor } from "./workstream.ts";
@@ -97,6 +98,8 @@ export interface UpdateCliDeps {
   platform?: NodeJS.Platform;
   /** The folder `.` and --post-pr read (default process.cwd()). */
   cwd?: string;
+  /** align-d is off, so newer work is missing: the text says so, and nothing is posted (mc-cli.ts). */
+  serviceOff?: ServiceOff | null;
 }
 
 class Usage extends Error {}
@@ -330,6 +333,13 @@ export interface PostPrInput {
   readonly platform: NodeJS.Platform;
 }
 
+/** A receipt other people read is not posted from a record that may lack the newest work. */
+export function refusePostWhileOff(off: ServiceOff | null | undefined): void {
+  if (!off) return;
+  const no = serviceOffRefusal(off, "nothing was posted");
+  throw new McStop(no.message, 1, no.hint);
+}
+
 /** The approval window's statement for a receipt post: the repository, the pull request and the text's hash. */
 export function postPrStatement(repo: string, pr: number, sha: string): string {
   return `Post Align's receipt as a comment on pull request #${pr} of ${repo} on GitHub, from your GitHub account? `
@@ -550,6 +560,7 @@ async function run(argv: readonly string[], env: NodeJS.ProcessEnv, deps: Update
   // before anything is printed.
   if (pr !== null) {
     requirePersonFor("align update --post-pr", env, deps.personPresent);
+    refusePostWhileOff(deps.serviceOff);
     confirmPreflight(env, { platform: deps.approvalPort?.platform ?? platform }, postPrPreflight("update_post_pr"));
   }
 
@@ -579,9 +590,9 @@ async function run(argv: readonly string[], env: NodeJS.ProcessEnv, deps: Update
         return 2;
       }
       m = ref;
-      const facts = gatherUpdateFacts(db, m, { now, window: win, home, platform, audience: aud });
-      const o: HygieneOptions = { audience: aud, home, platform, stripTerms, blocked: blockedMatcher(db, verifier, now), redactBlocked: p.flags.has("redact-blocked") };
       const what = aud === "pr" ? "receipt" : aud === "jira" ? "review" : "update";
+      const facts = gatherUpdateFacts(db, m, { now, window: win, home, platform, audience: aud, ...(deps.serviceOff ? { off: serviceOffNote(deps.serviceOff, what) } : {}) });
+      const o: HygieneOptions = { audience: aud, home, platform, stripTerms, blocked: blockedMatcher(db, verifier, now), redactBlocked: p.flags.has("redact-blocked") };
       if (aud === "jira") {
         const j = cleanJiraReview(renderJira(facts, now), o);
         body = j.markdown;

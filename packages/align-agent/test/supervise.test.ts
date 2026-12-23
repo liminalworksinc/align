@@ -24,6 +24,7 @@ test("a packaged command fails when the supervisor rejects a request", async (t)
     { phase: "initialize", status: 403, reply: "", message: /HTTP 403/ },
     { phase: "initialize", status: 200, reply: '{"jsonrpc":"2.0","id":1,"result":{}}', message: /did not open an MCP session/ },
     { phase: "tools/call", status: 404, reply: "", message: /HTTP 404/ },
+    { phase: "tools/call", status: 500, reply: '{"error":"Align cannot save to its ledger."}', message: /^align: Align cannot save to its ledger\.\n$/ },
     { phase: "tools/call", status: 200, reply: '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid arguments"}}', message: /invalid arguments/ },
     { phase: "tools/call", status: 200, reply: "invalid JSON", message: /invalid JSON response/ },
     { phase: "tools/call", status: 200, reply: '{"jsonrpc":"2.0","id":2,"result":{}}', message: /no tool output/ },
@@ -40,6 +41,7 @@ test("a packaged command fails when the supervisor rejects a request", async (t)
           methods.push(req.method);
           return res.writeHead(200).end();
         }
+        if (req.url === "/health") return res.writeHead(200).end("{}"); // a brief that failed asks whether the ledger is the cause
         let body = "";
         req.setEncoding("utf8");
         for await (const chunk of req) body += chunk;

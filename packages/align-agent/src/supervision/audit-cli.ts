@@ -9,6 +9,8 @@
 // Default mode reads the ledger and then transcript data the background service has not recorded yet, newest file
 // first, until 12 s after the start. --cold reads every transcript in the window from its start (compressed Codex
 // rollouts too when this Node build can open them), with no time limit, and prints its progress to stderr every 5 s.
+// Without a ledger (the background service has never run here) the default is the same as --cold, and the report says
+// where its figures come from.
 //
 // env is the supervision environment (supervisionEnv: ALIGN_HOME is the supervision home; HOME, CLAUDE_CONFIG_DIR and
 // CODEX_HOME locate the transcripts).
@@ -42,10 +44,11 @@ import { McStop, requirePersonFor } from "./mc-person.ts";
 import type { ExecPort } from "./platform/exec.ts";
 import { layout } from "./paths.ts";
 import { platformAdapter, type PlatformAdapter } from "./platform/os.ts";
+import { serviceOffNote, type ServiceOff } from "./service-off.ts";
 import { loadPriceOverrides } from "./spend/overrides.ts";
 import { loadTierOverrides, plainConfigText } from "./spend/tiers.ts";
 import { resolveWindow } from "./time.ts";
-import { blockedMatcher, cleanForPeople, postPrPreflight, postPrReceipt, prNumberOf, readStripTerms } from "./update-cli.ts";
+import { blockedMatcher, cleanForPeople, postPrPreflight, postPrReceipt, prNumberOf, readStripTerms, refusePostWhileOff } from "./update-cli.ts";
 import { defaultRoots, type TranscriptRoots } from "./workers/transcripts.ts";
 import { gitCommonDirFor } from "./workstream.ts";
 
@@ -80,6 +83,8 @@ export interface AuditCliDeps {
   confirmClock?: () => number;
   /** --post-pr: how gh runs (default realExec). */
   exec?: ExecPort;
+  /** align-d is off, so newer edits, checks and commits are missing: the report says so, and nothing is posted (mc-cli.ts). */
+  serviceOff?: ServiceOff | null;
 }
 
 /** Milliseconds between --cold progress lines on stderr. */
@@ -90,8 +95,8 @@ export const AUDIT_UNKNOWN_MISSION = "No mission with that id. Run align mission
 /** What align audit --pr-receipt or --rubric prints outside a git repository without --mission (exit 2). */
 export const AUDIT_NOT_IN_REPO = "Run this inside the repository the pull request belongs to, or pass --mission <id>.";
 /**
- * --pr-receipt or --rubric with --cold and no ledger: which sessions belong to the repository is known only from the
- * ledger, so with none every request would be left out and the receipt would show $0 and no work.
+ * --pr-receipt or --rubric with no ledger: which sessions belong to the repository is known only from the ledger, so
+ * with none every request would be left out and the receipt would show $0 and no work.
  */
 export const AUDIT_RECEIPT_NEEDS_LEDGER = "A receipt counts only this repository's agent sessions, and only the Align ledger records which sessions those are. There is no ledger yet, so nothing could be counted. Start the Align background service with align supervise up (or align supervise install --start), then try again.";
 
@@ -186,11 +191,11 @@ export function coldRunner(io: McIo, opts: { threads?: number; workers?: (thread
 }
 
 /**
- * Run `align audit <argv>`. Returns 0 with the report on stdout, 1 when the ledger is missing (default mode) or cannot
- * be read read-only, or a --post-pr post was refused or failed, 2 on a usage error (an unknown option, a window outside
- * 1 minute to 365 days, a mission id that is not one, a mission the ledger does not hold, or --pr-receipt or --rubric
- * outside a git repository without --mission), 3 when a receipt or review holds a blocked term or fails the last check
- * (nothing printed or posted).
+ * Run `align audit <argv>`. Returns 0 with the report on stdout, 1 when the ledger cannot be read read-only, a receipt
+ * or review has no ledger to read, or a --post-pr post was refused or failed, 2 on a usage error (an unknown option, a
+ * window outside 1 minute to 365 days, a mission id that is not one, a mission the ledger does not hold, or
+ * --pr-receipt or --rubric outside a git repository without --mission), 3 when a receipt or review holds a blocked term
+ * or fails the last check (nothing printed or posted).
  */
 export async function auditCommand(argv: string[], env: NodeJS.ProcessEnv, deps: AuditCliDeps = {}): Promise<0 | 1 | 2 | 3> {
   const io = deps.io ?? defaultIo;
@@ -230,6 +235,7 @@ async function audit(argv: string[], env: NodeJS.ProcessEnv, deps: AuditCliDeps,
   // before anything is printed.
   if (opts.postPr !== null) {
     requirePersonFor("align audit --post-pr", env, deps.personPresent);
+    refusePostWhileOff(deps.serviceOff);
     confirmPreflight(env, { platform: deps.approvalPort?.platform ?? platformName }, postPrPreflight("audit_post_pr"));
   }
   // A receipt is about one repository: the one this runs in, unless --mission names the sessions.
@@ -249,11 +255,8 @@ async function audit(argv: string[], env: NodeJS.ProcessEnv, deps: AuditCliDeps,
       io.err(`align audit: could not read the Align ledger at ${lay.db} read-only (${(err as Error).message}). Align did not change it.\n`);
       return 1;
     }
-  } else if (!opts.cold) {
-    io.err(`No Align ledger yet at ${lay.db}. Start the Align background service with align supervise up (or align supervise install --start), or run align audit --cold to read transcripts directly.\n`);
-    return 1;
   }
-  // A mission lives in the ledger: without one (a --cold audit with no ledger) or without that mission, stop here.
+  // A mission lives in the ledger: without one, or without that mission, stop here.
   if (opts.mission && !(db && auditMissionOf(db, opts.mission))) {
     db?.close();
     io.err(`${AUDIT_UNKNOWN_MISSION}\n`);
@@ -263,6 +266,7 @@ async function audit(argv: string[], env: NodeJS.ProcessEnv, deps: AuditCliDeps,
     io.err(`align audit: ${AUDIT_RECEIPT_NEEDS_LEDGER}\n`);
     return 1;
   }
+  const cold = opts.cold || !db;
 
   try {
     // Prices and model tiers from the operator's prices.json (read only; a null ledger means nothing is repriced). A file
@@ -293,10 +297,10 @@ async function audit(argv: string[], env: NodeJS.ProcessEnv, deps: AuditCliDeps,
       const s = `${((t - started) / 1000).toFixed(0)} s`;
       const what = stage === "totals"
         ? reached ? `${files(reached)}; adding up the results` : "adding up the results"
-        : reached ? files(reached) : "reading the Align ledger and listing transcript files";
+        : reached ? files(reached) : `${db ? "reading the Align ledger and " : ""}listing transcript files`;
       io.err(`align audit: ${what} (${s})\n`);
     };
-    const progress = opts.cold
+    const progress = cold
       ? (done: number, total: number) => {
           reached = { done, total };
           const t = clock();
@@ -305,10 +309,10 @@ async function audit(argv: string[], env: NodeJS.ProcessEnv, deps: AuditCliDeps,
       : undefined;
     // A ticker as well, so a line still appears every `every` ms while the ledger is read, the files are listed, one
     // large file is read, or the results are added up: a file finishing is the only other moment progress is reported.
-    // The ticker can only run when the audit gives the event loop a turn, so --cold asks for yields (sliceYield) between
+    // The ticker can only run when the audit gives the event loop a turn, so a cold read asks for yields (sliceYield) between
     // ledger slices, while files are listed and stat'ed, and while rows are added up. It checks 5 times per interval, so
     // a line is at most a fifth of the interval late (plus one slice), and never keeps the process alive.
-    const ticker = opts.cold
+    const ticker = cold
       ? setInterval(() => {
           const t = clock();
           if (t - shownAt >= every) show(t);
@@ -322,24 +326,27 @@ async function audit(argv: string[], env: NodeJS.ProcessEnv, deps: AuditCliDeps,
     try {
       const report = await runAudit(
         {
-          window: opts.window, cold: opts.cold, now, budgetMs: AUDIT_DELTA_BUDGET_MS, progress,
+          window: opts.window, cold, now, budgetMs: AUDIT_DELTA_BUDGET_MS, progress,
           ...(opts.mission ? { mission: opts.mission } : sessions ? { sessions, repo: commonDir! } : {}),
-          ...(opts.cold ? { sliceYield: true, stage: (next: AuditStage) => void (stage = next) } : {}),
+          ...(cold ? { sliceYield: true, stage: (next: AuditStage) => void (stage = next) } : {}),
         },
         {
           db, dbFile: lay.db, pricesFile: "", roots, platform, readTranscripts: true, home, retentionFile: path.join(lay.home, "retention.json"),
-          runner: deps.runner ?? (opts.cold ? coldRunner(io, { threads: deps.coldThreads, workers: deps.workers }) : undefined),
+          runner: deps.runner ?? (cold ? coldRunner(io, { threads: deps.coldThreads, workers: deps.workers }) : undefined),
         },
       );
+      const missing = db && deps.serviceOff
+        ? `${serviceOffNote(deps.serviceOff, opts.prReceipt ? "receipt" : opts.rubric ? "review" : "audit")}, only its spend, which is read from the coding apps' own logs` : null;
       if (!forPeople) {
+        if (missing) report.coverage.notes.unshift(`${missing}.`);
         io.out(opts.json ? `${JSON.stringify(report, null, 2)}\n` : renderAuditText(report));
         return 0;
       }
       const mission = opts.mission && db ? getMission(db, opts.mission) : null;
       const title = mission ? mission.title : repoTitle(commonDir!);
       const raw = opts.prReceipt
-        ? renderAuditReceipt(report, { title })
-        : `${opts.postPr !== null ? `${AUDIT_RECEIPT_MARKER}\n` : ""}${renderAuditRubric(report, { title })}`;
+        ? renderAuditReceipt(report, { title, ...(missing ? { missing } : {}) })
+        : `${opts.postPr !== null ? `${AUDIT_RECEIPT_MARKER}\n` : ""}${renderAuditRubric(report, { title, ...(missing ? { missing } : {}) })}`;
       const ownVerifier = deps.verifier ? null : v3ProofVerifier(lay.home, deps.now ? { now: deps.now } : {});
       let body: string;
       try {

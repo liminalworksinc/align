@@ -7,12 +7,13 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { FAMILIES, type DiscoveredRule } from "../src/audit/discover.ts";
+import type { DiscoveredRule } from "../src/audit/discover.ts";
 import type { Session } from "../src/audit/read.ts";
-import { RULE_LABELS } from "../src/audit/rules.ts";
 import { MAX_FOLDERS, localFolders } from "../src/audit/standing.ts";
-import { MAX_LINE_CHARS } from "../src/audit/read.ts";
-import { STANDING_LABELS, changeToTry, freeTextFindings, pickTarget, standingMentions, type Target } from "../src/audit/target.ts";
+import { adviceSentences } from "../src/audit/opening.ts";
+import { LABELS, TOOL_LABELS } from "../src/audit/statements.ts";
+import { AUDIT_LINE_MAX_BYTES } from "../src/supervision/engine/mc-thresholds.ts";
+import { freeTextFindings, pickTarget, standingMentions, type Target } from "../src/audit/target.ts";
 import { makeEnv, runCli, type TestEnv } from "./helpers.ts";
 
 const PKG = path.resolve(import.meta.dirname, "..");
@@ -63,7 +64,7 @@ function seed(t: TestEnv, n = 3, newest = Date.now() - HOUR): string {
       { at: base + 60_000, text: "Verify that the tests pass before you say done." },
       { at: base + 120_000, text: OWN_WORDS },
     ];
-    if (i === n - 1) turns.push({ at: base + 180_000, text: "no, did you verify that? its unverified" });
+    if (i === n - 1) turns.push({ at: base + 180_000, text: "no, the tests do not pass" });
     writeLog(t, `s${i}`, turns.flatMap((x) => exchange(repo, x.at as number, x.text)), base + 200_000);
   }
   return repo;
@@ -87,29 +88,29 @@ test("default output: counts and code-written labels, with one change to try; no
     const r = await runCli(t, ["audit"]);
     assert.equal(r.code, 0, r.stderr);
     assert.match(r.stdout, /Nothing was sent and nothing was written/);
-    assert.match(r.stdout, /Sessions read: 3 \(3 Claude Code, 0 Codex\) from 3 log files\./);
-    assert.match(r.stdout, /Your turns in them run from \d{4}-\d\d-\d\d to \d{4}-\d\d-\d\d \(the sessions you spoke in most recently, each read whole/);
-    assert.match(r.stdout, /Possible corrections: 1 \(1 facts\)\. These are your turns that open by rejecting or redirecting/);
-    assert.match(r.stdout, /It includes time the agent worked on its own, and sessions that ran at the same time are each counted, so it is not your time\./);
-    assert.match(r.stdout, /"verify before relying on it": stated 3 times across 3 sessions; 1 later turn may have been a correction about it\./);
-    assert.match(r.stdout, /1 more instruction in your own words/);
-    assert.match(r.stdout, /wording like "verify before relying on it" is on 2 lines in 2 of the 2 instruction files checked/);
-    assert.match(r.stdout, /This is a keyword match: it does not show that the agent loaded those files\./);
-    assert.match(r.stdout, /One change to try: You repeated "verify before relying on it" 3 times across 3 sessions, and similar wording is on 2 lines in 2 of your instruction files\. Check whether those files apply/);
+    assert.match(r.stdout, /Read: 10 turns of yours in 3 sessions \(3 Claude Code, 0 Codex\), from 3 log files\./);
+    assert.match(r.stdout, /\n1 of your turns may be a correction\.\n {2}Checked by hand in one person's logs, about 7 in 10 of these were corrections, and at least as many others were missed\.\n/);
+    assert.match(r.stdout, /\nYou gave one instruction 3 times, in 3 sessions: verify before relying on it\.\n {2}2 instruction files were checked: 2 lines in 2 of them already say it\.\n/);
+    assert.match(r.stdout, /Also repeated in 3 or more sessions: 1 in your own words\./);
+    assert.match(r.stdout, /A line that says it in other words can be missed, and a line that is there may not have been loaded\./);
+    assert.match(r.stdout, /\nTry first: check that your agents load the file that says "verify before relying on it"\./);
+    assert.match(r.stdout, /\nCheck it: notice whether you still have to say it\. You said it in too few sessions for a before and after comparison to show a drop\.\n/);
     assert.match(r.stdout, /it cannot show that a rule was broken/);
     assert.equal(/\bbreaks?\b|will not hold/i.test(r.stdout), false, "no claim that a rule was broken or cannot hold");
     noSecrets(r, "default output");
   } finally { t.cleanup(); }
 });
 
-test("--show-text adds the person's own instruction and folder names", async () => {
+test("--show-text adds the person's own instruction, the turns that may be corrections, and folder names", async () => {
   const t = makeEnv();
   try {
     seed(t);
     const r = await runCli(t, ["audit", "--show-text"]);
     assert.equal(r.code, 0, r.stderr);
-    assert.ok(r.stdout.includes(`In your words, "${OWN_WORDS}": 3 times across 3 sessions`));
-    assert.ok(r.stdout.includes(FOLDER));
+    assert.ok(r.stdout.includes(`\n- in your words, "${OWN_WORDS}": 3 times in 3 sessions.\n`));
+    assert.match(r.stdout, /\n- verify before relying on it: 3 times in 3 sessions; 1 later turn may be a correction about it\.\n {2}"Verify that the tests pass before you say done\."\n/, "the label with the sentence it was read from, once");
+    assert.match(r.stdout, new RegExp(`\\nTurns that may be corrections:\\n- [A-Z][a-z]{2} \\d{1,2}, ${FOLDER}: "no, the tests do not pass"\\n`));
+    assert.ok(r.stdout.includes(`\nPossible corrections by folder: ${FOLDER} 1 in 3 sessions.\n`));
   } finally { t.cleanup(); }
 });
 
@@ -121,13 +122,14 @@ test("--json: the same counts with the reader's diagnostics, numbered projects, 
     assert.equal(r.code, 0, r.stderr);
     const j = JSON.parse(r.stdout);
     assert.equal(j.format, "align-audit/1");
-    assert.deepEqual(j.window, { last: 10 });
-    assert.equal(j.sessions, 3);
+    assert.deepEqual(j.window, { days: 30 });
+    assert.deepEqual([j.sessions, j.turns, j.spend], [3, 10, null]);
     assert.equal(j.log_files_looked_at, 3);
     assert.deepEqual([j.unreadable_lines, j.turns_without_a_timestamp, j.log_folders_not_readable], [0, 0, 0]);
     assert.equal(j.other_restated_rules, 1);
     assert.deepEqual(j.rules_restated, [{ rule: "verify before relying on it", sessions: 3, statements: 3, later_possible_corrections: 1 }]);
-    assert.deepEqual([j.possible_corrections, j.possible_corrections_by_kind.facts], [1, 1]);
+    assert.deepEqual([j.possible_corrections, j.possible_corrections_by_kind.other], [1, 1]);
+    assert.deepEqual(j.possible_corrections_checked_by_hand, { read: 18, corrections: 13, others_read: 150, missed: 7 });
     assert.equal(/break|broken/.test(r.stdout), false, "nothing in the JSON says a rule was broken");
     assert.deepEqual([j.target.instruction_files_checked, j.target.instruction_files_matching, j.target.instruction_lines_matching, j.target.instruction_files_not_readable, j.target.instruction_files_left_unread, j.target.session_folders_not_checked], [2, 2, 2, 0, 0, 0]);
     assert.match(j.earliest_turn, /^\d{4}-\d\d-\d\d$/);
@@ -166,7 +168,7 @@ test("the audit module loads and runs with network and child-process modules blo
     const script = `const m = await import(${JSON.stringify(path.join(PKG, "dist", "audit", "cli.js"))}); process.exit(await m.auditCommand(["--last", "5"], process.env));`;
     const r = spawnSync(process.execPath, ["--import", path.join(PKG, "test", "fixtures", "block-net.mjs"), "--input-type=module", "-e", script], { env: t.env, encoding: "utf8", timeout: 20_000 });
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /Sessions read: 3/);
+    assert.match(r.stdout, /Read: 10 turns of yours in 3 sessions/);
   } finally { t.cleanup(); }
 });
 
@@ -177,11 +179,11 @@ test("--last keeps the sessions the person spoke in most recently; an automated 
     writeLog(t, "sdk", [userLine(repo, Date.now(), "scripted", { entrypoint: "sdk-cli" })], Date.now());
     const r = await runCli(t, ["audit", "--last", "2"]);
     assert.equal(r.code, 0, r.stderr);
-    assert.match(r.stdout, /your 2 most recent sessions\n/);
-    assert.match(r.stdout, /Sessions read: 2 \(2 Claude Code, 0 Codex\) from 6 log files\. Skipped: 1 automated, 3 older than requested\./);
+    assert.match(r.stdout, /^Align audit, your 2 most recent sessions \(/);
+    assert.match(r.stdout, /in 2 sessions \(2 Claude Code, 0 Codex\), from 6 log files\. Other logs: 1 automated, 3 older than those\./);
     // The only correction is in the newest session: it is counted only if the newest two were kept, not the oldest two.
-    assert.match(r.stdout, /Possible corrections: 1 /);
-    assert.match(r.stdout, /Instructions you keep repeating: none found in 3 or more sessions/);
+    assert.match(r.stdout, /\n1 of your turns may be a correction\./);
+    assert.match(r.stdout, /\nNo instruction was found in 3 or more sessions\.\n/);
   } finally { t.cleanup(); }
 });
 
@@ -195,10 +197,10 @@ test("--days keeps only what happened inside the window", async () => {
     writeLog(t, "long-lived", [...exchange(repo, old, "start"), ...exchange(repo, old + 5000, "no, wrong file"), userLine(repo, Date.now() - 2 * HOUR, "carry on")], Date.now());
     const r = await runCli(t, ["audit", "--days", "2"]);
     assert.equal(r.code, 0, r.stderr);
-    assert.match(r.stdout, /the last 2 days\n/);
+    assert.match(r.stdout, /^Align audit, last 2 days \(/);
     // 3 seeded + the long-lived one; both logs with only old turns are outside, whatever their file times say.
-    assert.match(r.stdout, /Sessions read: 4 \(4 Claude Code, 0 Codex\) from 6 log files\. Skipped: 2 outside window\./);
-    assert.match(r.stdout, /Possible corrections: 1 /); // the long-lived session's old correction is not counted
+    assert.match(r.stdout, /in 4 sessions \(4 Claude Code, 0 Codex\), from 6 log files\. Other logs: 2 outside these days\./);
+    assert.match(r.stdout, /\n1 of your turns may be a correction\./); // the long-lived session's old correction is not counted
   } finally { t.cleanup(); }
 });
 
@@ -216,12 +218,14 @@ test("usage: the limits are 1 to 200 sessions and 1 to 365 days; anything else e
   } finally { t.cleanup(); }
 });
 
-test("no sessions: says so, with what it looked at, and exits 0", async () => {
+test("no sessions: says so, with where it looked and what it does not read, and exits 0", async () => {
   const t = makeEnv();
   try {
     const r = await runCli(t, ["audit"]);
     assert.equal(r.code, 0, r.stderr);
-    assert.match(r.stdout, /No coding-agent sessions with a person in them were found .*0 log files looked at/);
+    assert.match(r.stdout, /No session of yours was found\. Looked at 0 log files in \$CLAUDE_CONFIG_DIR\/projects and \$CODEX_HOME\/sessions\.\n/);
+    assert.match(r.stdout, /This report reads Claude Code and Codex\. For what Gemini CLI and Antigravity used: align audit --spend\n/);
+    assert.equal(r.stdout.includes("$0"), false);
     const j = JSON.parse((await runCli(t, ["audit", "--json"])).stdout);
     assert.deepEqual([j.format, j.sessions, j.log_files_looked_at, j.log_folders_not_readable], ["align-audit/1", 0, 0, 0]);
   } finally { t.cleanup(); }
@@ -243,9 +247,9 @@ test("a log that cannot be read, a folder named like a log and a log with no tim
         noSecrets(r, args.join(" "));
       }
       const r = await runCli(t, ["audit"]);
-      assert.match(r.stdout, /Sessions read: 4 \(4 Claude Code, 0 Codex\) from 6 log files\./);
-      assert.match(r.stdout, /Skipped: [^.]*1 unreadable/);
-      assert.match(r.stdout, /Skipped: [^.]*1 no timestamps/);
+      assert.match(r.stdout, /in 4 sessions \(4 Claude Code, 0 Codex\), from 6 log files\./);
+      assert.match(r.stdout, /Other logs: [^.]*1 not readable/);
+      assert.match(r.stdout, /Other logs: [^.]*1 with no dates/);
       assert.match(r.stdout, /1 turn had no timestamp and took the nearest one in the same log/);
       const j = JSON.parse((await runCli(t, ["audit", "--json"])).stdout);
       assert.deepEqual([j.skipped.unreadable, j.skipped.no_timestamps, j.turns_without_a_timestamp], [1, 1, 1]);
@@ -278,7 +282,7 @@ test("a logs folder that cannot be listed is reported, not passed off as no sess
     try {
       const r = await runCli(t, ["audit"]);
       assert.equal(r.code, 0, r.stderr);
-      assert.match(r.stdout, /No coding-agent sessions .*1 log folder could not be read, so sessions may be missing/);
+      assert.match(r.stdout, /No session of yours was found\. .*1 log folder could not be read, so sessions may be missing/);
       assert.equal(JSON.parse((await runCli(t, ["audit", "--json"])).stdout).log_folders_not_readable, 1);
     } finally { fs.chmodSync(projects, 0o700); }
   } finally { t.cleanup(); }
@@ -295,13 +299,13 @@ test("Codex rollouts are read through the command, a subagent rollout is skipped
     const expected = JSON.parse(fs.readFileSync(path.join(FIXTURES, "expected.json"), "utf8"));
     const theirs: string[] = (expected.codex as { file: string; turns: string[] }[]).find((x) => x.file === "codex/rollout-desktop-request.jsonl")?.turns ?? [];
     assert.ok(theirs.length > 0, "the fixture has human turns to look for");
-    for (const args of [["audit"], ["audit", "--json"]]) {
+    for (const args of [["audit", "--last", "10"], ["audit", "--last", "10", "--json"]]) {
       const r = await runCli(t, args);
       assert.equal(r.code, 0, r.stderr);
       noSecrets(r, args.join(" "), [...theirs, "/work/project"]);
     }
-    assert.match((await runCli(t, ["audit"])).stdout, /Sessions read: 1 \(0 Claude Code, 1 Codex\) from 2 log files\. Skipped: 1 subagent\./);
-    assert.deepEqual(JSON.parse((await runCli(t, ["audit", "--json"])).stdout).sessions_by_tool, { claude: 0, codex: 1 });
+    assert.match((await runCli(t, ["audit", "--last", "10"])).stdout, /in 1 session \(0 Claude Code, 1 Codex\), from 2 log files\. Other logs: 1 from subagents\./);
+    assert.deepEqual(JSON.parse((await runCli(t, ["audit", "--last", "10", "--json"])).stdout).sessions_by_tool, { claude: 0, codex: 1 });
   } finally { t.cleanup(); }
 });
 
@@ -321,7 +325,8 @@ test("instruction files: from the working folder up to one level above the proje
     try {
       const r = await runCli(t, ["audit"]);
       assert.equal(r.code, 0, r.stderr);
-      assert.match(r.stdout, /Already written down: wording like "verify before relying on it" is on 2 lines in 2 of the 3 instruction files checked \([^)]*\)\. This is a keyword match[^.]*\. 1 more file could not be read\./);
+      assert.match(r.stdout, /\n {2}3 instruction files were checked: 2 lines in 2 of them already say it\.\n/);
+      assert.match(r.stdout, /may not have been loaded\. 1 more file could not be read\./);
     } finally { fs.chmodSync(path.join(repo, "CLAUDE.md"), 0o600); }
   } finally { t.cleanup(); }
 });
@@ -329,16 +334,15 @@ test("instruction files: from the working folder up to one level above the proje
 test("`align audit --help` and the main help list the command", async () => {
   const t = makeEnv();
   try {
-    assert.match((await runCli(t, ["audit", "--help"])).stdout, /align audit \[--last <n> \| --days <n>\] \[--show-text\] \[--json\]/);
+    assert.match((await runCli(t, ["audit", "--help"])).stdout, /align audit \[--days <n> \| --last <n>\] \[--show-text\] \[--json\]/);
     assert.match((await runCli(t, ["help"])).stdout, /align audit /);
   } finally { t.cleanup(); }
 });
 
-// ---- Units: the target, the instruction-file keywords, the fixed table, the JSON self-check ----
+// ---- Units: the target, the instruction-file lines, the JSON self-check (the advice is in audit-opening.test.ts) ----
 
-const rule = (label: string, known: boolean, statements: number, sessions = 3): DiscoveredRule => ({ label, known, statements, sessions, laterCorrections: 0, sessionIds: [] });
+const rule = (label: string, known: boolean, statements: number, sessions = 3): DiscoveredRule => ({ label, known, examples: [], statements, sessions, laterCorrections: 0, sessionIds: [] });
 const target = (label: string): Target => ({ label, sessions: 3, statements: 3, laterCorrections: 0, sessionIds: [] });
-const NONE = { files: 0, mentions: 0, checked: 0, unreadable: 0, notRead: 0, foldersSkipped: 0 };
 
 test("the target is the code-labelled rule restated most; never the person's own sentence, and never a 'broken' rule", () => {
   const picked = pickTarget([rule("a sentence in their words", false, 40), rule("ask before acting", true, 4), rule("verify before relying on it", true, 6)]);
@@ -346,23 +350,42 @@ test("the target is the code-labelled rule restated most; never the person's own
   assert.equal(pickTarget([rule("a sentence in their words", false, 40)]), null);
 });
 
-test("every label that can be a target has instruction-file keywords, and they match a plain statement of the rule", () => {
-  const labels = [...Object.values(RULE_LABELS), ...FAMILIES.map((f) => f.label)];
-  assert.deepEqual([...STANDING_LABELS].sort(), [...labels].sort());
+test("for every label, a line of an instruction file that states it plainly is recognised", () => {
   const samples: Record<string, string> = {
+    "run the tests before saying it is done": "Run the test suite before you call a task finished.",
     "verify before relying on it": "Verify at the source before asserting status.",
+    "don't commit unless I say so": "NEVER commit changes unless the user explicitly asks.",
     "ask before acting": "Ask me first before you change the schema.",
+    "change only what I asked for": "Prefer minimal diffs.",
+    "keep answers short": "Be concise.",
+    "reuse what is already there": "Prefer reusing existing helpers over writing new ones.",
+    "stay away from production": "Do not run anything against prod.",
+    "don't edit the lockfile": "- **Never** edit `package-lock.json` by hand.",
+    "don't edit existing migrations": "Do not change existing migrations; add a new one.",
+    "keep out of .env": "Never open .env files.",
     "keep AI attribution out of commits and PRs": "Do not add Co-Authored-By lines to commits.",
-    "don't send, post or push without a go": "Don't push or merge without my go.",
+    "don't send, post or push without my approval": "Don't push or merge without my go.",
     "no em dashes or AI-sounding writing": "No em dashes anywhere.",
     "work from the sources I gave you": "Only use the sources provided; don't invent figures.",
     "a plan means a plan, not an implementation": "Plan mode: do not implement until I approve.",
   };
-  for (const label of labels) {
-    assert.equal(standingMentions(target(label), `# Rules\n${samples[label]}\nKeep changes small.\n`), 1, label);
-    assert.equal(standingMentions(target(label), "Keep changes small.\n\nUse tabs.\n"), 0, label);
+  for (const label of TOOL_LABELS) samples[label] = `This repo uses ${label.slice("use ".length).toLowerCase()} everywhere.`;
+  for (const label of LABELS) {
+    assert.equal(standingMentions(target(label), `# Rules\n${samples[label]}\nComments are in English.\n`), 1, label);
+    assert.equal(standingMentions(target(label), "Comments are in English.\n\nUse tabs.\n"), 0, label);
   }
-  assert.equal(standingMentions(target("a label with no pattern"), "\n\nanything\n"), 0);
+  for (const line of ["Package manager: pnpm", "- Use `pnpm`, not `npm`.", "The package manager is pnpm."]) assert.equal(standingMentions(target("use pnpm"), line), 1, line);
+  assert.equal(standingMentions(target("don't commit unless I say so"), "Ask me before you commit."), 1);
+  // An instruction file written on a Mac or a phone can hold curly apostrophes.
+  assert.equal(standingMentions(target("don't commit unless I say so"), "Don\u2019t commit.\n"), 1);
+  // Lines that hold a rule's words and say something else.
+  for (const [label, line] of [
+    ["stay away from production", "NODE_ENV=production npm run build"],
+    ["don't edit existing migrations", "Run migrations with npm run migrate."],
+    ["keep out of .env", "Copy .env.example to .env to start."],
+    ["run the tests before saying it is done", "Tests live in test/. Run one file with node --test."],
+    ["use pnpm", "We moved from pnpm to npm. Never use pnpm."],
+  ]) assert.equal(standingMentions(target(label), line), 0, `"${line}" does not say: ${label}`);
   // A line that merely uses an em dash does not state the rule against them.
   assert.equal(standingMentions(target("no em dashes or AI-sounding writing"), "Keep it short \u2014 then stop.\n"), 0);
 });
@@ -375,21 +398,6 @@ test("which session folders the instruction-file check may look in: local and ab
   assert.deepEqual(localFolders([s("/home/x/a"), s("/home/x/a"), s("/home/x/b/../b")]), { folders: ["/home/x/a", "/home/x/b"], skipped: 0 });
   const many = localFolders(Array.from({ length: MAX_FOLDERS + 3 }, (_, i) => s(`/home/x/p${i}`)));
   assert.deepEqual([many.folders.length, many.skipped], [MAX_FOLDERS, 3]);
-});
-
-test("the change to try is a hypothesis from a fixed table, and can only carry a code-written label", () => {
-  const restated: Target = { label: "verify before relying on it", sessions: 5, statements: 14, laterCorrections: 0, sessionIds: [] };
-  const found = changeToTry(restated, { ...NONE, files: 9, mentions: 42, checked: 11 });
-  assert.match(found, /^You repeated "verify before relying on it" 14 times across 5 sessions, and similar wording is on 42 lines in 9 of your instruction files\. Check whether those files apply to the agents doing this work\. If they do, try enforcing it at the point of action/);
-  assert.match(found, /After ten new sessions, run `align audit --since` with the date of your change to see whether you repeat it less\.$/);
-  assert.equal(/will not hold|broken|make it a mechanism/i.test(found), false);
-  assert.match(changeToTry(restated, { ...NONE, checked: 4 }), /was not found in the 4 instruction files checked\. If it is not written down anywhere, try writing it once/);
-  for (const gap of [{ unreadable: 1 }, { notRead: 1 }, { foldersSkipped: 2 }]) assert.match(changeToTry(restated, { ...NONE, checked: 4, ...gap }), /checked\. Some instruction files were not read, so look there first\./);
-  assert.match(changeToTry(null, NONE), /No rule stands out/);
-  // A label that is not on the fixed list never reaches the sentence, whatever is passed in.
-  const tainted = changeToTry({ ...restated, label: "never touch the billing module without asking Priya" }, { ...NONE, checked: 2 });
-  assert.match(tainted, /^You repeated one instruction 14 times/);
-  assert.equal(/billing|Priya/.test(tainted), false);
 });
 
 test("the JSON check: schema keys, allowed values, and the person's text in values; it says where and not what", () => {
@@ -427,7 +435,7 @@ test("repeated instructions with no agent activity: zero possible corrections an
     assert.ok(j.rules_restated.length >= 1, "the repeated instructions are still reported as repeated");
     for (const r of j.rules_restated) assert.equal(r.later_possible_corrections, 0);
     const text = (await runCli(t, ["audit"])).stdout;
-    assert.match(text, /Possible corrections: 0\./);
+    assert.match(text, /\nNo correction was found in your 9 turns in 3 sessions\.\n/);
     assert.equal(/broken at least|broken \d+ times?|breaks are undercounted/i.test(text), false);
   } finally { t.cleanup(); }
 });
@@ -501,8 +509,9 @@ test("a person who pasted this audit's own advice into a session still gets --js
   const t = makeEnv();
   try {
     seed(t);
-    const advice = (await runCli(t, ["audit"])).stdout.split("\n").find((l) => l.startsWith("One change to try: "))!.slice("One change to try: ".length);
-    writeLog(t, "pasted", [userLine(makeRepo(t), Date.now() - 60_000, advice), userLine(makeRepo(t), Date.now() - 50_000, "No rule stands out in these sessions, so there is nothing to change yet. Run it again over a longer window with --days 30.")]);
+    // The whole block, as it says one can, and each piece of advice that this person did not get.
+    const block = (await runCli(t, ["audit"])).stdout.split("\nThe lines above name")[0];
+    writeLog(t, "pasted", [userLine(makeRepo(t), Date.now() - 60_000, block), ...adviceSentences({ days: 30 }).map((x, i) => userLine(makeRepo(t), Date.now() - 50_000 + i, x))]);
     const r = await runCli(t, ["audit", "--json"]);
     assert.equal(r.code, 0, r.stderr);
     assert.equal(JSON.parse(r.stdout).sessions, 4);
@@ -603,11 +612,11 @@ test("two project folders with the same name are reported as two", async () => {
     for (const client of ["client-one", "client-two"]) {
       const repo = path.join(t.root, client, "api");
       fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
-      writeLog(t, client, exchange(repo, at, "start"));
+      writeLog(t, client, [...exchange(repo, at, "start"), ...exchange(repo, at + 60_000, "no, undo that")]);
     }
     const j = JSON.parse((await runCli(t, ["audit", "--json"])).stdout);
     assert.deepEqual(j.possible_corrections_per_session_by_project.map((p: { sessions: number }) => p.sessions), [1, 1]);
-    assert.match((await runCli(t, ["audit"])).stdout, /Where: 2 project folders;/);
+    assert.match((await runCli(t, ["audit", "--show-text"])).stdout, /by folder: api 1 in 1 session, api 1 in 1 session\./);
   } finally { t.cleanup(); }
 });
 
@@ -617,7 +626,7 @@ test("a line too long to hold is dropped as it is read, mid-log or unterminated 
     const repo = makeRepo(t);
     const at = Date.now() - HOUR;
     const file = writeLog(t, "huge", [...exchange(repo, at, "start")]);
-    const tooLong = "x".repeat(MAX_LINE_CHARS + 1024);
+    const tooLong = "x".repeat(AUDIT_LINE_MAX_BYTES + 1024);
     fs.appendFileSync(file, tooLong + "\n");
     fs.appendFileSync(file, userLine(repo, at + 5000, "no, wrong file") + "\n");
     fs.appendFileSync(file, tooLong); // no newline: the log ends inside it

@@ -3,11 +3,24 @@
 import http from "node:http";
 import { readRecord, alignHomeFor } from "./install/install.ts";
 import { DEFAULT_PORT } from "./version.ts";
-import { endpointName, requestOptions, type Endpoint } from "./endpoint.ts";
+import { requestOptions, type Endpoint } from "./endpoint.ts";
+import type { BriefInput } from "./engine/brief.ts";
 import { harnessLabel } from "./engine/mailbox.ts";
 import { ago, stallText } from "./engine/status.ts";
 import { ingestNote } from "./workers/tailer-health.ts";
+import { stripUnsafeText } from "./engine/text-checks.ts";
 import { openEnvelope } from "./untrusted.ts";
+
+/** A request the service failed: what it says about its ledger (db/ledger-fault.ts), else only the status. */
+function failed(status: number, body: string): Error {
+  let said: unknown;
+  try {
+    said = JSON.parse(body)?.error;
+  } catch {
+    /* not JSON */
+  }
+  return new Error(typeof said === "string" && said.startsWith("Align") ? said : `Align's background service answered HTTP ${status}.`);
+}
 
 function post(port: Endpoint, body: unknown, sid: string | null): Promise<{ sid: string | null; result: unknown }> {
   return new Promise((resolve, reject) => {
@@ -21,7 +34,7 @@ function post(port: Endpoint, body: unknown, sid: string | null): Promise<{ sid:
         res.on("error", reject);
         res.on("end", () => {
           const status = res.statusCode ?? 0;
-          if (status < 200 || status >= 300) return reject(new Error(`Supervisor returned HTTP ${status}.`));
+          if (status < 200 || status >= 300) return reject(failed(status, t));
           let reply: { result?: unknown; error?: { message?: unknown } } | null;
           try {
             reply = JSON.parse(t);
@@ -38,7 +51,7 @@ function post(port: Endpoint, body: unknown, sid: string | null): Promise<{ sid:
         });
       },
     );
-    r.on("timeout", () => r.destroy(new Error("timeout")));
+    r.on("timeout", () => r.destroy(new Error("Align's background service did not answer in time.")));
     r.on("error", reject);
     r.end(data);
   });
@@ -78,12 +91,17 @@ export const fetchBrief = (port: Endpoint, args: Record<string, unknown>): Promi
 
 export const cliPort = (env: NodeJS.ProcessEnv): number => Number(env.ALIGN_PORT) || readRecord(alignHomeFor(env))?.port || DEFAULT_PORT;
 
-/** Text out of an <untrusted-text> envelope, for display to a human. */
-export const plain = (v: unknown): string => openEnvelope(String(v ?? "")) ?? String(v ?? "");
+/**
+ * Text out of an <untrusted-text> envelope, for display to a human: one line, with terminal codes and characters that
+ * hide or reorder text removed, so a prompt or a commit message cannot add a line to the brief or act on the terminal.
+ */
+export const plain = (v: unknown): string => stripUnsafeText(openEnvelope(String(v ?? "")) ?? String(v ?? ""), false);
 
 const money = (n: number) => `$${n.toFixed(2)}`;
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, n - 3) + "..." : s);
 const hhmm = (isoTs: string) => new Date(isoTs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const dayTime = (isoTs: string) => new Date(isoTs).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const sameDay = (a: string, b: string) => new Date(a).toDateString() === new Date(b).toDateString();
 
 /**
  * The words for a session whose provider refuses it (detectors.ts quotaOrOverload): the same words the failover
@@ -119,7 +137,7 @@ function attentionLine(a: any, now: number): string {
 export function renderBrief(b: any): string {
   const out: string[] = [];
   const s = b.summary;
-  out.push(`Align brief, ${b.window.label === "custom" ? "custom window" : `last ${b.window.label}`} (${hhmm(b.window.from)} to ${hhmm(b.window.to)})`);
+  out.push(`Align brief, ${b.window.label === "custom" ? "custom window" : `last ${b.window.label}`} (${dayTime(b.window.from)} to ${sameDay(b.window.from, b.window.to) ? hhmm(b.window.to) : dayTime(b.window.to)})`);
   if (s) {
     const sp = s.spend;
     out.push(
@@ -131,7 +149,7 @@ export function renderBrief(b: any): string {
   }
   const d = b.since_last_brief;
   if (d) {
-    out.push("", `Since your last brief (${hhmm(d.since)})`);
+    out.push("", `Since your last brief (${dayTime(d.since)})`);
     for (const c of d.commits ?? []) out.push(`  committed  ${plain(c.workstream_id)} ${c.sha.slice(0, 7)} "${short(plain(c.subject), 70)}"`);
     for (const p of d.now_passing ?? []) out.push(`  passing    ${plain(p.workstream_id)}${p.outcome_tail ? ` "${short(plain(p.outcome_tail), 70)}"` : ""}`);
     for (const p of d.now_failing ?? []) out.push(`  failing    ${plain(p.workstream_id)}${p.outcome_tail ? ` "${short(plain(p.outcome_tail), 70)}"` : ""}`);
@@ -147,9 +165,9 @@ export function renderBrief(b: any): string {
   if (b.workstreams) {
     out.push("", b.workstreams.length ? `${b.group_by === "project" ? "Projects" : `Workstreams (by ${b.group_by})`}` : "Nothing active in this window");
     for (const w of b.workstreams) {
-      out.push(`  ${w.label ? `${plain(w.label)} (${plain(w.id)})` : plain(w.id)}  [${w.verification_state}]  ${plain(w.projection)}`.trimEnd());
+      out.push(`  ${w.label ? `${plain(w.label)} (${plain(w.id)})` : plain(w.id)}  [${plain(w.verification_state).replace(/_/g, " ")}]  ${plain(w.projection)}`.trimEnd());
       out.push(`    ${plain(w.narrative)}`);
-      if (w.session_goal) out.push(`    Goal: "${short(plain(w.session_goal), 160)}"`);
+      if (w.session_goal) out.push(`    Task: "${short(plain(w.session_goal), 160)}"`);
       if (w.latest_pivot) out.push(`    Now: "${short(plain(w.latest_pivot), 160)}"${w.pivot_at ? ` (${ago(Date.parse(w.pivot_at), Date.parse(b.generated_at))})` : ""}`);
       if (w.top_edited_files?.length) out.push(`    Files: ${w.top_edited_files.map((f: any) => `${plain(f.path).split("/").slice(-2).join("/")} x${f.edits}`).join(", ")}`);
     }
@@ -185,6 +203,23 @@ export function backfillNote(b: any, h: any, now = Date.now()): string | null {
   return h ? ingestNote(h.tailer, Date.parse(b.window.from), now) : null;
 }
 
+/**
+ * The brief read from the ledger file, without what changed since the last one: a service whose disk is full fails to
+ * give one, because it saves when a brief was read. Null when the file cannot be read either.
+ */
+async function briefFromFile(home: string, args: BriefInput): Promise<any> {
+  const [{ openDbReadOnly }, { brief }, { layout }] = await Promise.all([import("./db/open.ts"), import("./engine/brief.ts"), import("./paths.ts")]);
+  let db: ReturnType<typeof openDbReadOnly> = null;
+  try {
+    db = openDbReadOnly(layout(home).db);
+    return db && brief(db, { ...args, include: ["summary", "attention", "workstreams", "steering_changes", "pending_deliveries"] });
+  } catch {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
 export async function briefCommand(argv: string[], env: NodeJS.ProcessEnv = process.env, endpoint?: Endpoint): Promise<number> {
   const opt = (name: string) => {
     const i = argv.indexOf(name);
@@ -193,16 +228,20 @@ export async function briefCommand(argv: string[], env: NodeJS.ProcessEnv = proc
   const window = opt("--window") ?? "24h";
   const group_by = opt("--group-by");
   const port = endpoint ?? cliPort(env);
-  let b: any;
-  try {
-    b = await fetchBrief(port, { window, ...(group_by ? { group_by } : {}) });
-  } catch (err) {
-    process.stderr.write(`align supervise brief: ${(err as Error).message} (is align-d running on ${endpointName(port)}? try \`align supervise doctor\`)\n`);
+  const args = { window, ...(group_by ? { group_by } : {}) } as BriefInput & Record<string, unknown>;
+  let failure: unknown;
+  let b = await fetchBrief(port, args).catch((err) => void (failure = err));
+  const h = await health(port);
+  if (!b && typeof h?.ledger === "string") b = await briefFromFile(alignHomeFor(env), args);
+  if (!b) {
+    process.stderr.write(`align: ${(await import("./ui/tui.ts")).clientErrorText(failure)}\n`);
     return 1;
   }
-  const note = backfillNote(b, await health(port));
-  if (argv.includes("--json")) process.stdout.write(JSON.stringify(note ? { ...b, ingest_note: note } : b, null, 2) + "\n");
-  else process.stdout.write(renderBrief(b) + (note ? `\n\n${note}` : "") + "\n");
+  const trouble = typeof h?.ledger === "string" ? h.ledger : null;
+  const note = backfillNote(b, h);
+  const off = (await import("./mission-cli.ts")).missionOffNow(alignHomeFor(env)) ?? (typeof h?.mission_off === "string" ? h.mission_off : null);
+  if (argv.includes("--json")) process.stdout.write(JSON.stringify({ ...b, ...(note ? { ingest_note: note } : {}), ...(off ? { mission_note: off } : {}), ...(trouble ? { ledger_note: trouble } : {}) }, null, 2) + "\n");
+  else process.stdout.write([trouble, renderBrief(b), note, off].filter(Boolean).join("\n\n") + "\n");
   return 0;
 }
 

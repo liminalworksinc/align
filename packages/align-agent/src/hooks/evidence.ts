@@ -11,7 +11,8 @@
 //   older Claude Code plugin), and for a Claude Code call whose PostToolUse never came (the session was killed or
 //   interrupted mid-tool): the content the call was to write is in the file and was not at PreToolUse (`v`), no other
 //   session's edit, no unshared session's work and no change the git pass found explains it, and it appeared before
-//   the session's next hook.
+//   the session's next hook. It is uploaded only if the file (HEAD's reflog, for a commit) last changed while the turn
+//   that made the call was running (`turns.ts`): after that the person may have done it by hand, having refused the call.
 // Local files only: hook-safe.
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -22,6 +23,7 @@ import { layout } from "../shared/layout.ts";
 import type { Harness, HotState } from "../shared/types.ts";
 import { privateChecker } from "./private.ts";
 import { rawActs, type Act } from "./siblings.ts";
+import { inTurn, lastChange, turnsOf, type Turn } from "./turns.ts";
 
 /** What a call is to change in one file, checked after it:
  *  - `w`: regions of lines the file is to hold afterwards, each `<lines>:<first line hash>:<hash>`, contiguous (blank
@@ -311,13 +313,14 @@ export type Verdicts = Map<string, boolean>;
 /** The `p` of a verdict on the commit a shell command made (its file writes have their own). */
 export const COMMIT = "#commit";
 
-/** Verdicts recorded in a session's activity: `ran` (made) wins over `failed` for the same call and file. */
-export function verdictsOf(acts: Act[]): Verdicts {
+/** Verdicts recorded in a session's activity: `ran` (made) wins over `failed` for the same call and file. `toSend`: for
+ *  what leaves this computer, where a change or a commit the person may have made (`o`) counts as not made. */
+export function verdictsOf(acts: Act[], toSend = false): Verdicts {
   const out: Verdicts = new Map();
   for (const a of acts) {
     if ((a.t !== "ran" && a.t !== "failed") || !a.u) continue;
     const k = a.p ? `${a.u}\0${a.p}` : a.u;
-    if (a.t === "ran") out.set(k, true);
+    if (a.t === "ran" && !(toSend && a.o)) out.set(k, true);
     else if (!out.has(k)) out.set(k, false);
   }
   return out;
@@ -367,9 +370,12 @@ export function happened(a: Act, v: Verdicts, confirmed: boolean, lazy: Lazy | n
     if (d && a.sh && a.u && !v.has(`${a.u}\0${a.p}`)) return changedSince(a);
     return d;
   }
-  if (a.c || (confirmed && a.u && !a.v)) return false; // waits for its own PostToolUse
-  if (a.v) return !!lazy && Date.now() - Date.parse(a.at) < PENDING_MS && shows(a.p, a.v) && !(lazy.explains ??= explainer(lazy.home, lazy.lid))(a);
-  return changedSince(a); // a line an older build wrote
+  const age = Date.now() - Date.parse(a.at);
+  // It waits for its own PostToolUse. When none came (the session was killed mid-tool) it still counts for a card or a
+  // hold on this computer; nothing without a verdict is uploaded.
+  if ((a.c && !(lazy && age >= NO_VERDICT_MS)) || (confirmed && a.u && !a.v)) return false;
+  if (a.v) return !!lazy && age < PENDING_MS && shows(a.p, a.v) && !(lazy.explains ??= explainer(lazy.home, lazy.lid))(a);
+  return !!lazy && changedSince(a); // a line an older build wrote: anyone may have changed the file since
 }
 
 /** One listing of the activity folder, reused for the rest of a hook, which lives under a second and asks several times. */
@@ -470,13 +476,19 @@ function gitDir(dir: string): string | null {
 /** The byte length of HEAD's reflog in the repo at `dir` now (null: no repo or no reflog yet, counted as 0 when a repo
  *  exists), recorded with a commit at its PreToolUse so the check below reads only what was logged after it. */
 export function reflogMark(dir: string): number | null {
-  const g = gitDir(dir);
-  if (!g) return null;
+  const log = headLog(dir);
+  if (!log) return null;
   try {
-    return fs.statSync(path.join(g, "logs", "HEAD")).size;
+    return fs.statSync(log).size;
   } catch {
     return 0;
   }
+}
+
+/** HEAD's reflog in the repo `dir` is in. */
+function headLog(dir: string): string | null {
+  const g = gitDir(dir);
+  return g && path.join(g, "logs", "HEAD");
 }
 
 /**
@@ -487,12 +499,11 @@ export function reflogMark(dir: string): number | null {
  * minute, counts. A reflog shorter than the mark (expired or rewritten) falls back to the dates.
  */
 function matchingCommits(dir: string, subject: string, at: string, mark?: number): string[] {
-  const g = gitDir(dir);
-  if (!g) return [];
+  const file = headLog(dir);
+  if (!file) return [];
   let text = "";
   let byMark = false;
   try {
-    const file = path.join(g, "logs", "HEAD");
     const size = fs.statSync(file).size;
     byMark = typeof mark === "number" && mark <= size;
     const from = byMark ? Math.max(mark as number, size - 256 * 1024) : Math.max(0, size - 256 * 1024);
@@ -547,6 +558,14 @@ export function attributedCommit(a: Act): string | null {
  */
 export type SettleBy = { by: "hook"; agent: string | null } | { by: "final" } | { by: "pass" };
 
+/** When a file last changed, at the latest: for one that is gone, when the folder it was in last did. */
+function changedBy(file: string): number {
+  for (let p = file; ; p = path.dirname(p)) {
+    const at = lastChange(p);
+    if (at !== null || p === path.dirname(p)) return at ?? Infinity;
+  }
+}
+
 /** The verdict on a commit from HEAD's reflog (one recorded without its folder: what the command's exit said). */
 export function commitMade(a: Act, exitOk: boolean): boolean {
   return a.d && a.s ? committed(a.d, a.s, a.at, a.rl) : exitOk;
@@ -563,6 +582,9 @@ export function commitMade(a: Act, exitOk: boolean): boolean {
  * - Waiting for its own PostToolUse (`c`), which never comes for a call refused at the prompt or one whose session was
  *   killed or interrupted mid-tool (A3-local-5): the same, from the session's next hook (its later calls run after it),
  *   and the pass, a minute on, records it made when its content shows.
+ * What a call did after its turn's last hook looks the same as what the person did after refusing it. So an edit whose
+ * file, or a commit whose reflog, changed since that hook waits for the session's next one, which marks it `o` when the
+ * turn was cut short.
  * Returns how many were decided.
  */
 export function settle(home: string, lid: string, when: SettleBy, record: (acts: Act[]) => void): number {
@@ -572,6 +594,7 @@ export function settle(home: string, lid: string, when: SettleBy, record: (acts:
   const out: Act[] = [];
   const at = new Date().toISOString();
   let explains: ((a: Act) => boolean) | null = null;
+  let turns: Turn[] | null = null;
   for (const a of acts) {
     const age = now - Date.parse(a.at);
     if (!a.u || age >= PENDING_MS || verdictFor(a, v) !== null) continue;
@@ -582,7 +605,9 @@ export function settle(home: string, lid: string, when: SettleBy, record: (acts:
     const over = when.by === "final" || (when.by === "hook" && age >= GRACE_MS && (a.ai ?? null) === when.agent);
     if (a.c && !(over || (when.by === "pass" && age >= NO_VERDICT_MS))) continue;
     const made = edit ? shows(a.p as string, a.v as Expect) && !(explains ??= explainer(home, lid))(a) : committed(a.d as string, a.s as string, a.at, a.rl);
-    if (made) out.push(edit ? { t: "ran", at, u: a.u, p: a.p } : commitVerdict(home, lid, a, at));
+    const sure = made && inTurn((turns ??= turnsOf(home, lid)), changedBy(edit ? (a.p as string) : (headLog(a.d as string) as string)), Date.parse(a.at));
+    if (made && !sure && !over) continue;
+    if (made) out.push({ ...(edit ? { t: "ran" as const, at, u: a.u, p: a.p } : commitVerdict(home, lid, a, at)), ...(sure ? {} : { o: 1 as const }) });
     else if (over) out.push({ t: "failed", at, u: a.u, p: edit ? a.p : COMMIT });
   }
   if (out.length) record(out);
