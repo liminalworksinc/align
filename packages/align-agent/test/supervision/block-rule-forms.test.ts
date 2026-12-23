@@ -11,7 +11,7 @@ import { writeBlockRecord } from "../../src/supervision/engine/block-record.ts";
 import { addGuardrail, checkGuardrails, type AddGuardrailInput } from "../../src/supervision/engine/guardrails.ts";
 import { normalizeTool } from "../../src/supervision/engine/normalize.ts";
 import { shellCommands } from "../../src/supervision/engine/shell-actions.ts";
-import { put, tmpDb, tmpHome } from "./helpers.ts";
+import { limitHere, put, tmpDb, tmpHome } from "./helpers.ts";
 
 const git = (root: string, branch: string, config = "") => {
   fs.mkdirSync(path.join(root, ".git", "refs", "heads"), { recursive: true });
@@ -317,7 +317,7 @@ describe("reading a command", () => {
       decide({ rule_type: "deny_path_glob", rule_spec: { globs: ["never/**", "**/*.never"], ops: ["edit", "read"] } }, onMain, cmd);
       const rules = cpu(from);
       t.diagnostic(`${JSON.stringify(head.slice(0, 20) + shape)}: read in ${best.toFixed(1)} ms, checked against two rules in ${rules.toFixed(1)} ms`);
-      assert.ok(best < 100 && rules < 1000, `${JSON.stringify(shape)}: ${best} ms, ${rules} ms`);
+      assert.ok(best < limitHere(100) && rules < limitHere(1000), `${JSON.stringify(shape)}: ${best} ms, ${rules} ms`);
     }
   });
 
