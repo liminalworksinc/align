@@ -10,7 +10,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { MIN, tmpDb, tmpDir } from "./helpers.ts";
+import { MIN, tmpDb, tmpRepoDir } from "./helpers.ts";
 import { MC_T0, fakeVerifier, fakeWorktreeRepo, seedEvent } from "./mc-support/fixtures.ts";
 import type { Db } from "../../src/supervision/db/open.ts";
 import { gateReadings, shellWriteInfo } from "../../src/supervision/engine/commands.ts";
@@ -73,7 +73,7 @@ function placed(command: string, cwd: string, base: string): { caps: Capability[
 
 /** Two folders A and B (with src/) under a temporary base, for `placed`. */
 function folders() {
-  const base = fs.realpathSync(tmpDir("align-mc-r1b5-units-"));
+  const base = fs.realpathSync(tmpRepoDir("align-mc-r1b5-units-"));
   const A = path.join(base, "A");
   const B = path.join(base, "B");
   for (const d of [A, B]) fs.mkdirSync(path.join(d, "src"), { recursive: true });
@@ -106,7 +106,7 @@ function locked(on: "A" | "B", mode: "design_only" | "draft_only") {
   const { db, home } = tmpDb();
   const V = fakeVerifier();
   setGuardVerifier(V);
-  const base = fs.realpathSync(tmpDir("align-mc-r1b5-"));
+  const base = fs.realpathSync(tmpRepoDir("align-mc-r1b5-"));
   const A = fakeWorktreeRepo("relay", "main", base).main;
   fs.mkdirSync(path.join(A, "src"), { recursive: true });
   fs.writeFileSync(path.join(A, "src", "x.ts"), "1\n");

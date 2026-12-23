@@ -21,7 +21,7 @@ import { handleRpc } from "../../src/supervision/mcp/server.ts";
 import { localMissionDenial } from "../../src/supervision/mission-lock.ts";
 import { clearCommonDirCache, clearRepoCache } from "../../src/supervision/workstream.ts";
 import { fakeVerifier } from "./mc-support/fixtures.ts";
-import { fakeRepo, put, T0, tmpDb, tmpHome } from "./helpers.ts";
+import { fakeRepo, limitHere, put, T0, tmpDb, tmpHome } from "./helpers.ts";
 
 const one = (db: Db | DatabaseSync, sql: string, ...args: (string | number)[]) => ({ ...(db.prepare(sql).get(...args) as Record<string, unknown>) });
 
@@ -171,7 +171,7 @@ describe("reading a command", () => {
   });
 
   // About 250 ms at most on a quiet Mac; the limit leaves room for a machine four times slower.
-  const LIMIT_MS = 1200;
+  const LIMIT_MS = limitHere(1200);
   const fill = (s: string) => s.repeat(Math.ceil((64 * 1024) / s.length));
   const js = fill("const r = await fetch(url, { method: 'POST', body: JSON.stringify({ a: [1, 2] }) });\nif (r.ok) { fs.writeFileSync(path.join(dir, 'out.json'), await r.text()); }\n");
   const py = fill("import os, subprocess\nfor name in os.listdir('.'):\n    with open(os.path.join('out', name), 'w') as f:\n        f.write(str(len(name)))\nsubprocess.run(['git', 'status'])\n");
