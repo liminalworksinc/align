@@ -665,7 +665,7 @@ test("statement helpers surface honest execution_tier labels and pass isSafeStat
   assert.equal(isSafeStatement(ruleWithTier.statement), true);
   assert.doesNotMatch(ruleWithTier.statement, /\u2014/);
   assert.match(ruleWithTier.statement, /Anthropic may review and edit this repository\./);
-  assert.match(ruleWithTier.statement, new RegExp(executionTierLabel("patch_worktree").replace(/[()]/g, "\\$&")));
+  assert.match(ruleWithTier.statement, new RegExp(executionTierLabel("patch_worktree").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 });
 
 test("validate-changes blocks .gitattributes, .vscode/tasks.json, and .envrc; worktree preview neutralizes arbitrary git filters", () => {

@@ -317,7 +317,7 @@ test("`align inbox` says that nothing new is fetched while the service is stoppe
   // It is on the server and no service has asked for it, so nobody can say that nothing was sent.
   const { id } = server.handoffs[0]!;
   const empty = await terminal("inbox");
-  assert.match(empty.text, new RegExp(`^${stopped.replace(/[.`]/g, "\\$&")}\nNo request has reached this computer\\.\n`));
+  assert.match(empty.text, new RegExp(`^${stopped.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\nNo request has reached this computer\\.\n`));
   assert.equal(JSON.parse((await terminal("inbox", "--json")).text).fetching, false);
   assert.equal((await terminal("inbox", id)).text, `align: There is no request with that id on this computer. ${stopped}`);
 

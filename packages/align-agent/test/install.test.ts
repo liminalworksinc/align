@@ -181,7 +181,7 @@ describe("server default", () => {
     const t = installed();
     const r = await runCli(t, ["config"]);
     assert.equal(r.code, 0, r.stderr);
-    assert.match(r.stdout, new RegExp(`server ${HOSTED.replace(/[.]/g, "\\.")}`));
+    assert.match(r.stdout, new RegExp(`server ${HOSTED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
     assert.doesNotMatch(r.stdout, /127\.0\.0\.1/);
     assert.equal("server_url" in JSON.parse(fs.readFileSync(configFile(t), "utf8")), false, "the build's default applies until a login chooses one");
   });

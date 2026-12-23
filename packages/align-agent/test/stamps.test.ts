@@ -599,9 +599,10 @@ describe("the notice about commits", () => {
     const { fake, t } = await world();
     const line = `The Align server at ${fake.url} can't keep these records yet, so nobody else sees them. They stay on this computer (\`align stamp <commit>\` shows one) and are sent once that server is updated.`;
     fake.schemaVersion = 40;
-    const on = (await runCliAsPerson(t, ["data-sharing", "commits", "on"])).stdout;
+    const question = "Record this for what this computer shares with Acme?";
+    const on = (await runCliAsPerson(t, ["data-sharing", "commits", "on"], {}, { to: question, type: "n" })).stdout;
     assert.ok(on.includes(line), on);
-    assert.ok(on.indexOf(line) < on.indexOf("Record this for what this computer shares with Acme?"), on);
+    assert.ok(on.indexOf(line) < on.indexOf(question), on);
     assert.ok((await runCli(t, ["data-sharing", "commits"])).stdout.includes(line));
     fake.schemaVersion = 41;
     assert.doesNotMatch((await runCli(t, ["data-sharing", "commits"])).stdout, /can't keep these records/);

@@ -83,7 +83,7 @@ export function runCli(t: TestEnv, args: string[], extraEnv: NodeJS.ProcessEnv =
 /** Run the CLI as a person at a terminal: under a real pseudo-terminal (`script`) with no agent markers, the only way to
  *  pass the person checks on turning a consent on (spec #117). There is deliberately no environment switch for this:
  *  one would let an agent pass too. The terminal merges stderr into stdout, so both are in `stdout`. */
-export function runCliAsPerson(t: TestEnv, args: string[], extraEnv: NodeJS.ProcessEnv = {}): Promise<{ stdout: string; stderr: string; code: number | null }> {
+export function runCliAsPerson(t: TestEnv, args: string[], extraEnv: NodeJS.ProcessEnv = {}, answer?: { to: string; type: string }): Promise<{ stdout: string; stderr: string; code: number | null }> {
   const env: NodeJS.ProcessEnv = { ...t.env, ...extraEnv };
   // Every agent marker agentMayRead checks (src/hooks/siblings.ts AGENT_ENV_MARKERS); a person's shell has none.
   for (const k of AGENT_ENV_MARKERS) delete env[k];
@@ -93,9 +93,19 @@ export function runCliAsPerson(t: TestEnv, args: string[], extraEnv: NodeJS.Proc
     ? ["script", ["-q", "/dev/null", ...command]]
     : ["script", ["-qec", command.map(quote).join(" "), "/dev/null"]];
   return new Promise((resolve) => {
-    const p = spawn(file, scriptArgs, { env, stdio: ["ignore", "pipe", "pipe"] });
+    // A question nobody answers ends by itself on a Mac and waits forever on Linux: name it in `answer`.
+    // `script` on a Mac refuses the socket Node gives as input, so the answer goes through cat.
+    const p = answer
+      ? spawn("sh", ["-c", 'cat | "$@"', "sh", file, ...scriptArgs], { env, stdio: ["pipe", "pipe", "pipe"] })
+      : spawn(file, scriptArgs, { env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
-    p.stdout.on("data", (d) => (stdout += d));
+    let asked = false;
+    p.stdout.on("data", (d) => {
+      stdout += d;
+      if (!answer || asked || !stdout.includes(answer.to)) return;
+      asked = true;
+      p.stdin?.end(`${answer.type}\n`);
+    });
     p.stderr.on("data", (d) => (stdout += d));
     p.on("close", (code) => resolve({ stdout: stdout.replace(/^\^D\x08\x08/, "").replaceAll("\r\n", "\n"), stderr: "", code }));
   });

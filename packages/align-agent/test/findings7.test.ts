@@ -432,7 +432,7 @@ describe("cycle 6, section 5: works, but would confuse a developer", () => {
     local.setUTCMilliseconds(0);
     saveCredentials(t.home, { ...c, access_expires_at: local.toISOString(), clock_offset_ms: -600_000 });
     const r = await runCli(t, ["doctor"]);
-    assert.match(r.stdout, new RegExp(`sign-in +access token expires ${new Date(local.getTime() - 600_000).toISOString().replace(/[.]/g, "\\.")} \\(on the server's clock\\)`), r.stdout);
+    assert.match(r.stdout, new RegExp(`sign-in +access token expires ${new Date(local.getTime() - 600_000).toISOString().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(on the server's clock\\)`), r.stdout);
   });
 
   test("`align uninstall` removes the skills folder Align's install created when it is empty again; never one that was there before, or one the user put a skill in", async () => {

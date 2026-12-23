@@ -206,11 +206,11 @@ describe("C7-4: the access token's expiry once a clock skew is fixed", () => {
     // As a refresh under the skew left it: the expiry read on the skewed clock, with the offset the server's answer gave.
     saveCredentials(t.home, { ...c, clock_offset_ms: -600_000, access_expires_at: new Date(server + 600_000).toISOString() });
     const skewed = await runCli(t, ["doctor"]);
-    assert.match(skewed.stdout, new RegExp(`access token expires ${new Date(server).toISOString().replace(/\./g, "\\.")} \\(on the server's clock\\)`));
+    assert.match(skewed.stdout, new RegExp(`access token expires ${new Date(server).toISOString().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(on the server's clock\\)`));
     assert.equal((await runCli(t, ["goals", "--refresh"])).code, 0);
     assert.equal(loadCredentials(t.home)!.clock_offset_ms, undefined, "the offset is cleared");
     const fixed = await runCli(t, ["doctor"]);
-    assert.match(fixed.stdout, new RegExp(`access token expires ${new Date(server).toISOString().replace(/\./g, "\\.")}\\n`));
+    assert.match(fixed.stdout, new RegExp(`access token expires ${new Date(server).toISOString().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\n`));
   });
 });
 
@@ -341,7 +341,7 @@ describe("cycle 7, section 5: works, but would confuse a developer", () => {
     const cwd = path.join(t.root, "held-share");
     fs.mkdirSync(cwd, { recursive: true });
     start(t, sid, "startup", cwd);
-    assert.match(prompt(t, sid, "::align share Cut hook", cwd).reason, new RegExp(`Goal: Cut hook latency; counts from session start\\. ${HELD.replace(/[.()]/g, "\\$&")}`));
+    assert.match(prompt(t, sid, "::align share Cut hook", cwd).reason, new RegExp(`Goal: Cut hook latency; counts from session start\\. ${HELD.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
     prompt(t, sid, "::align share Cut hook", cwd);
     assert.equal(prompt(t, sid, "::align share Cut hook confirm", cwd).reason.split("\n\n")[0], `Align: sharing requested toward "Cut hook latency". The next sync asks the Align server for it (within a few seconds); once it is shared, your next prompt carries the goal. ${HELD}`);
     const sid2 = newSid();
@@ -349,7 +349,7 @@ describe("cycle 7, section 5: works, but would confuse a developer", () => {
     fs.mkdirSync(cwd2, { recursive: true });
     start(t, sid2, "startup", cwd2);
     prompt(t, sid2, "::align share --dir Cut hook", cwd2);
-    assert.match(prompt(t, sid2, "::align share --dir Cut hook confirm", cwd2).reason, new RegExp(HELD.replace(/[.()]/g, "\\$&")));
+    assert.match(prompt(t, sid2, "::align share --dir Cut hook confirm", cwd2).reason, new RegExp(HELD.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   });
 
   test("`align status` while the server is unreachable counts the rows of a share still waiting for the server", async () => {
@@ -392,7 +392,7 @@ describe("cycle 7, section 5: works, but would confuse a developer", () => {
     const none = prompt(t, sid, "::align share --dir none", dir).reason;
     assert.match(none, /with no goal, from its start\.\n {2}This replaces the current rule \(Acme, "Ship the v2 onboarding flow"\)\./);
     assert.match(none, /Type `::align share --dir none confirm` to turn it on\./);
-    assert.match(prompt(t, sid, "::align share --dir none confirm", dir).reason, new RegExp(`^Align: new sessions in ${dir.replace(/[.]/g, "\\.")} are now shared with Acme\\. This replaces the current rule \\(Acme, "Ship the v2 onboarding flow"\\)\\.`));
+    assert.match(prompt(t, sid, "::align share --dir none confirm", dir).reason, new RegExp(`^Align: new sessions in ${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} are now shared with Acme\\. This replaces the current rule \\(Acme, "Ship the v2 onboarding flow"\\)\\.`));
     assert.match((await runCli(t, ["rules"])).stdout, /Acme \/ no goal/);
   });
 

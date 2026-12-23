@@ -54,8 +54,9 @@ export async function approvalChecks({ base, cli, call, check, signUp, read, tmp
     function run(args, { answer = "once" } = {}) {
       const command = [process.execPath, cli, ...args];
       const quote = (s) => `'${s.replaceAll("'", "'\\''")}'`;
-      const inner = process.platform === "darwin" ? 'script -q /dev/null "$@"' : `script -qec ${quote(command.map(quote).join(" "))} /dev/null`;
-      const child = spawn("sh", ["-c", `cat | { ${inner}; echo "EXIT $?"; }`, "sh", ...command], { env, cwd: home, stdio: ["pipe", "pipe", "pipe"], detached: true });
+      // The command goes in as arguments, never as text of the shell's own script.
+      const [inner, words] = process.platform === "darwin" ? ['script -q /dev/null "$@"', command] : ['script -qec "$1" /dev/null', [command.map(quote).join(" ")]];
+      const child = spawn("sh", ["-c", `cat | { ${inner}; echo "EXIT $?"; }`, "sh", ...words], { env, cwd: home, stdio: ["pipe", "pipe", "pipe"], detached: true });
       let screen = "", seen = 0;
       const timer = setTimeout(() => { try { process.kill(-child.pid, "SIGKILL"); } catch {} }, 90_000);
       child.stderr.on("data", (d) => (screen += d));
