@@ -60,7 +60,7 @@ export async function adapterHook(home: string, operatorHome: string, args: stri
   paused ||= localPauseReason(home, normalized.session_id);
   const unchecked = mustCheck && !reply?.checked ? UNCHECKED_BLOCK_RULE : null;
   const offer = paused || gate || reply?.denial || unchecked ? undefined : reply?.offer;
-  const denial = gate || reply?.denial || ((preTool || normalized.event === "prompt") ? paused : null) || unchecked
+  const denial = gate || reply?.denial || unchecked || ((preTool || normalized.event === "prompt") ? paused : null)
     || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
   const context = (normalized.event === "pre_invocation" ? paused : null) || offer?.text;
   if (denial) output = { decision: "deny", deny: true, reason: denial };

@@ -27,24 +27,36 @@ export function workstreamId(repoRoot: string | null, branch: string | null, cwd
   return `${nogitName(cwd)}@nogit`;
 }
 
+/** The id a hook works out from the folder alone, without the ledger (engine/workstream-name.ts gives the ledger's). */
+export const plainWorkstreamId = (id: string): string => id.replace(/~[0-9a-f]{8}(?=@)/, "");
+
 /**
- * The name for a folder outside git: its own name, unless that is a generic leaf (report, logs, scripts, ...), in which
- * case the nearest of up to two parents that is neither generic, an umbrella folder (professional, research, ...),
- * nor the home folder or above. Pure string work: resolveRepo has already found no repository above this folder.
+ * The name for a folder outside git: the name of nogitFolder's folder ("root" for the file system root).
  */
 function nogitName(cwd: string | null | undefined): string {
+  return path.basename(nogitFolder(cwd)) || "root";
+}
+
+/**
+ * The folder a workstream outside git is named after: the folder itself, unless its name is a generic leaf (report,
+ * logs, scripts, ...), in which case the nearest of up to two parents that is neither generic, an umbrella folder
+ * (professional, research, ...), nor the home folder or above. Sessions in `notes/` and `notes/report/` share it; two
+ * folders elsewhere with the same name share the workstream id but not this folder. Pure string work: resolveRepo has
+ * already found no repository above this folder.
+ */
+export function nogitFolder(cwd: string | null | undefined): string {
   const dir = path.resolve(cwd || "unknown");
   const own = path.basename(dir) || "root";
-  if (!GENERIC_LEAF.has(own.toLowerCase())) return own;
+  if (!GENERIC_LEAF.has(own.toLowerCase())) return dir;
   const home = os.homedir();
   let d = path.dirname(dir);
   for (let i = 0; i < 2 && d !== path.dirname(d); i++, d = path.dirname(d)) {
     if (d === home || !(d + "/").startsWith(home + "/") && home.startsWith(d)) break;
     const name = path.basename(d);
     if (UMBRELLA.has(name.toLowerCase())) break;
-    if (!GENERIC_LEAF.has(name.toLowerCase())) return name;
+    if (!GENERIC_LEAF.has(name.toLowerCase())) return d;
   }
-  return own;
+  return dir;
 }
 
 /**
@@ -78,7 +90,7 @@ export function gitDirFor(root: string): string | null {
   return null;
 }
 
-function readHead(gitDir: string): { branch: string | null; head: string | null } {
+export function readHead(gitDir: string): { branch: string | null; head: string | null } {
   try {
     const raw = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
     const m = /^ref:\s*refs\/heads\/(.+)$/.exec(raw);
@@ -87,6 +99,132 @@ function readHead(gitDir: string): { branch: string | null; head: string | null 
   } catch {
     return { branch: null, head: null };
   }
+}
+
+/**
+ * The common dir of a git directory: `<gitDir>/commondir` resolved against gitDir for a linked worktree, else gitDir
+ * itself. Canonical (realpath), or null when that folder does not exist.
+ */
+function commonDirOf(gitDir: string): string | null {
+  let common = gitDir;
+  try {
+    const rel = fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim();
+    if (rel) common = path.resolve(gitDir, rel);
+  } catch {
+    /* not a linked worktree */
+  }
+  try {
+    return fs.realpathSync.native(common);
+  } catch {
+    return null;
+  }
+}
+
+const COMMON_CACHE_MS = 10_000;
+const commonCache = new Map<string, { at: number; dir: string | null }>();
+
+/**
+ * The canonical (realpath) git common dir of the repository holding `cwd`, shared by every worktree of that
+ * repository: the `.git` folder of the main checkout, or a bare repository's folder. Reads files only (`.git`, a
+ * `gitdir:` pointer file, `commondir`), never runs git. Walks up from `cwd` like resolveRepo. Cached 10 s per folder.
+ * Repo-scoped locks key on this path (D35), so it must be the realpath.
+ */
+export function gitCommonDirFor(cwd: string | null | undefined, now = Date.now()): string | null {
+  if (!cwd) return null;
+  const abs = path.resolve(cwd);
+  const hit = commonCache.get(abs);
+  if (hit && Math.abs(now - hit.at) < COMMON_CACHE_MS) return hit.dir;
+  let found: string | null = null;
+  try {
+    for (let dir = abs; ; ) {
+      const gitDir = gitDirFor(dir);
+      if (gitDir) {
+        found = commonDirOf(gitDir);
+        break;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+    found = null; // an unreadable .git pointer file
+  }
+  if (commonCache.size > 2000) commonCache.clear();
+  commonCache.set(abs, { at: now, dir: found });
+  return found;
+}
+
+/** Test seam (and for callers that just changed a repository on disk). */
+export function clearCommonDirCache(): void {
+  commonCache.clear();
+}
+
+const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/**
+ * The commit HEAD names in the worktree at `repoRoot`, read from files only: a detached HEAD's sha, else the branch's
+ * loose ref (the worktree's own git dir, then the common dir), else its line in the common dir's packed-refs. Never
+ * reads objects, never runs git. Null when any step is missing or malformed.
+ */
+export function headSha(repoRoot: string): string | null {
+  try {
+    const gitDir = gitDirFor(repoRoot);
+    if (!gitDir) return null;
+    const head = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
+    const ref = /^ref:\s*(\S+)$/.exec(head)?.[1] ?? null;
+    if (!ref) return SHA.test(head) ? head : null;
+    if (!/^refs\/[^\0\\]+$/.test(ref) || ref.split("/").some((p) => p === "" || p === "." || p === "..")) return null;
+    const common = commonDirOf(gitDir) ?? gitDir;
+    for (const d of [gitDir, common]) {
+      try {
+        const v = fs.readFileSync(path.join(d, ref), "utf8").trim();
+        if (SHA.test(v)) return v;
+      } catch {
+        /* not loose: maybe packed */
+      }
+    }
+    return packedRef(common, ref);
+  } catch {
+    return null;
+  }
+}
+
+/** A ref's sha from `<commonDir>/packed-refs`, or null. */
+function packedRef(commonDir: string, ref: string): string | null {
+  let packed: string;
+  try {
+    packed = fs.readFileSync(path.join(commonDir, "packed-refs"), "utf8");
+  } catch {
+    return null;
+  }
+  for (const line of packed.split("\n")) {
+    if (!line || line[0] === "#" || line[0] === "^") continue;
+    const sp = line.indexOf(" ");
+    if (sp > 0 && line.slice(sp + 1).trim() === ref) {
+      const sha = line.slice(0, sp);
+      return SHA.test(sha) ? sha : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * The commit a branch points at, read from the repository's common dir (`commonDir`, from gitCommonDirFor): the loose
+ * ref `refs/heads/<branch>`, else its line in packed-refs. Unlike headSha it does not depend on which branch any
+ * checkout has out, so a mission keyed on a branch reads that branch's tip from every worktree. Null when the branch
+ * name is not a plain ref name or the ref is missing or malformed. Files only, never git.
+ */
+export function branchSha(commonDir: string, branch: string): string | null {
+  if (!commonDir || !branch || branch.length > 255 || /[\0\\\s]/.test(branch) || branch.startsWith("/") || branch.endsWith("/")) return null;
+  if (branch.split("/").some((p) => p === "" || p === "." || p === ".." || p.endsWith(".lock"))) return null;
+  const ref = `refs/heads/${branch}`;
+  try {
+    const v = fs.readFileSync(path.join(commonDir, ref), "utf8").trim();
+    if (SHA.test(v)) return v;
+  } catch {
+    /* not loose: maybe packed */
+  }
+  return packedRef(commonDir, ref);
 }
 
 export function resolveRepo(cwd: string | null | undefined, now = Date.now()): RepoInfo {

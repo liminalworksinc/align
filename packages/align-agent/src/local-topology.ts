@@ -19,6 +19,8 @@ import { resolvePaths } from "./paths.ts";
 import { readJson } from "./shared/fsx.ts";
 import { layout } from "./shared/layout.ts";
 import type { MeFile } from "./shared/types.ts";
+import { requestOptions } from "./supervision/endpoint.ts";
+import { ipcEndpoint, isAlignPipe } from "./supervision/platform/ipc.ts";
 import { recordedSupervisionHome, supervisionHomeNote } from "./supervision/v3/armed.ts";
 import { loadV3Config, providerKeyPath, readProviderKey } from "./supervision/v3/config.ts";
 import { createProvider } from "./supervision/v3/provider.ts";
@@ -63,6 +65,11 @@ export interface SupervisionStoreInspect {
   installRecordExists: boolean;
   dbExists: boolean;
   dbMode: number | null;
+  /**
+   * Whether align.db's permissions keep other users out: mode with no group or other bits on macOS and Linux; always
+   * true on Windows, which has no mode bits (the home's access list covers the file; `align supervise doctor` reads it).
+   */
+  dbModeOk: boolean;
 }
 
 export interface V3StoreInspect {
@@ -187,12 +194,22 @@ export interface LocalTopology {
 }
 
 export interface InspectOptions {
-  /** Probe supervise.sock /health when the socket exists. Default true. */
+  /**
+   * Probe align-d's /health over its endpoint (the Unix socket in the supervision home on macOS and Linux, when it
+   * exists; the salted named pipe on Windows, when its name could be made). Default true.
+   */
   probeService?: boolean;
   /** Socket /health timeout in ms. Default 250. */
   serviceTimeoutMs?: number;
   /** Optional dist directory used for checking hook build drift. */
   distDir?: string;
+  /**
+   * Which platform's rules apply to the supervision store: its endpoint (socket or named pipe) and its permission
+   * check. Windows has no mode bits (Node reports 0o666 or 0o777 for any folder or file there), so on win32 the store's
+   * folder and align.db are not judged by mode; the access list align-d sets is reported by `align supervise doctor`.
+   * Default process.platform.
+   */
+  platform?: NodeJS.Platform;
 }
 
 const WORKSPACE_CREDENTIAL_FILES = ["device_key", "device_secret", "credentials.json"] as const;
@@ -370,7 +387,7 @@ function collectWarnings(t: Omit<LocalTopology, "warnings">): TopologyWarning[] 
       fixable: !t.stores.supervision.isSymlink,
     });
   }
-  if (t.stores.supervision.dbExists && t.stores.supervision.dbMode !== null && (t.stores.supervision.dbMode & 0o077) !== 0) {
+  if (t.stores.supervision.dbExists && t.stores.supervision.dbMode !== null && !t.stores.supervision.dbModeOk) {
     warnings.push({
       code: "supervision_db_mode",
       level: "fail",
@@ -472,11 +489,15 @@ function collectWarnings(t: Omit<LocalTopology, "warnings">): TopologyWarning[] 
 }
 
 /**
- * Probe the local supervision background service's `/health` endpoint over its Unix socket.
- * Read-only: never creates or deletes the socket file.
+ * Probe the local supervision background service's `/health` endpoint over its Unix socket, or on Windows over its
+ * named pipe. Read-only: never creates or deletes the socket file. On Windows there is no file to stat, so the stat
+ * gate is skipped for an Align pipe name and the request decides: it runs the D40 proof first (endpoint.ts
+ * requestOptions, with timeoutMs for the proof), and a pipe is never reported stale (it is gone when its server
+ * closes; a holder that fails the proof is reported as not running, with the reason in `error`).
  */
-export async function probeServiceHealth(socketPath: string, timeoutMs = 250): Promise<ServiceHealth> {
-  const st = statEntry(socketPath);
+export async function probeServiceHealth(socketPath: string, timeoutMs = 250, platform: NodeJS.Platform = process.platform): Promise<ServiceHealth> {
+  const win32 = platform === "win32";
+  const st = win32 ? { exists: isAlignPipe(socketPath), isSocket: isAlignPipe(socketPath) } : statEntry(socketPath);
   const base: ServiceHealth = {
     socketPath,
     socketExists: st.exists,
@@ -496,7 +517,7 @@ export async function probeServiceHealth(socketPath: string, timeoutMs = 250): P
       settled = true;
       resolve(next);
     };
-    const req = http.request({ socketPath, path: "/health", method: "GET", timeout: timeoutMs }, (res) => {
+    const req = http.request({ ...requestOptions(socketPath, { proofTimeoutMs: timeoutMs }), path: "/health", method: "GET", timeout: timeoutMs }, (res) => {
       let body = "";
       res.setEncoding("utf8");
       res.on("data", (chunk) => {
@@ -533,7 +554,7 @@ export async function probeServiceHealth(socketPath: string, timeoutMs = 250): P
     });
     req.on("error", (err: NodeJS.ErrnoException) => {
       const code = err?.code;
-      const stale = code === "ECONNREFUSED" || code === "ENOENT" || code === "ENOTSOCK";
+      const stale = !win32 && (code === "ECONNREFUSED" || code === "ENOENT" || code === "ENOTSOCK");
       finish({ ...base, staleSocket: stale, error: err?.message || String(err) });
     });
     req.end();
@@ -544,7 +565,8 @@ export async function probeServiceHealth(socketPath: string, timeoutMs = 250): P
  * Synchronous, strictly side-effect-free inspection of all 3 Align local state stores.
  * Does not probe the Unix domain socket; call `inspectLocalTopology` for live socket health.
  */
-export function inspectLocalTopologySync(env: NodeJS.ProcessEnv = process.env, options: Pick<InspectOptions, "distDir"> = {}): LocalTopology {
+export function inspectLocalTopologySync(env: NodeJS.ProcessEnv = process.env, options: Pick<InspectOptions, "distDir" | "platform"> = {}): LocalTopology {
+  const platform = options.platform ?? process.platform;
   const paths = resolvePaths(env);
   const workspaceHome = path.resolve(paths.alignHome);
   const defaultWorkspaceHome = path.resolve(path.join(paths.home, ".align"));
@@ -568,7 +590,8 @@ export function inspectLocalTopologySync(env: NodeJS.ProcessEnv = process.env, o
 
   const v3Source: "env" | "supervision" = env.ALIGN_V3_HOME ? "env" : "supervision";
   const v3Home = env.ALIGN_V3_HOME ? path.resolve(env.ALIGN_V3_HOME) : path.join(supervisionHome, "v3");
-  const socketPath = path.join(supervisionHome, "supervise.sock");
+  // The socket path on macOS and Linux; on Windows the pipe name made from <home>/ipc-salt (read only, never created).
+  const socketPath = ipcEndpoint(supervisionHome, platform);
 
   // Overlap and credential checks (mirrors supervisionEnv() without throwing).
   const physSup = physicalPath(supervisionHome);
@@ -612,12 +635,14 @@ export function inspectLocalTopologySync(env: NodeJS.ProcessEnv = process.env, o
     exists: supStat.exists && supStat.isDir,
     isSymlink: supStat.isSymlink,
     mode: supStat.mode,
-    modeOk: !supStat.exists || (!supStat.isSymlink && supStat.isDir && supStat.mode !== null && (supStat.mode & 0o077) === 0),
+    // Windows: no mode bits, so only the shape is checked here (see InspectOptions.platform).
+    modeOk: !supStat.exists || (!supStat.isSymlink && supStat.isDir && (platform === "win32" || (supStat.mode !== null && (supStat.mode & 0o077) === 0))),
     overlapsWorkspace,
     hasWorkspaceCredentials,
     installRecordExists: fs.existsSync(path.join(supervisionHome, "install.json")),
     dbExists: supDbStat.exists && supDbStat.isFile,
     dbMode: supDbStat.mode,
+    dbModeOk: platform === "win32" || supDbStat.mode === null || (supDbStat.mode & 0o077) === 0,
   };
 
   // Store 3: v3 vault (~/.align-local/v3)
@@ -817,7 +842,8 @@ export function inspectLocalTopologySync(env: NodeJS.ProcessEnv = process.env, o
     },
   };
 
-  const sockStat = statEntry(socketPath);
+  // A Windows pipe is not a file: "exists" there means the name could be made, and the /health probe decides.
+  const sockStat = platform === "win32" ? { exists: isAlignPipe(socketPath), isSocket: isAlignPipe(socketPath) } : statEntry(socketPath);
   const service: ServiceHealth = {
     socketPath,
     socketExists: sockStat.exists && sockStat.isSocket,
@@ -848,9 +874,9 @@ export function inspectLocalTopologySync(env: NodeJS.ProcessEnv = process.env, o
  * Never creates directories, mutates databases, or writes files.
  */
 export async function inspectLocalTopology(env: NodeJS.ProcessEnv = process.env, options: InspectOptions = {}): Promise<LocalTopology> {
-  const base = inspectLocalTopologySync(env, { distDir: options.distDir });
+  const base = inspectLocalTopologySync(env, { distDir: options.distDir, ...(options.platform ? { platform: options.platform } : {}) });
   if (options.probeService === false || !base.service.socketExists) return base;
-  const service = await probeServiceHealth(base.paths.socketPath, options.serviceTimeoutMs ?? 250);
+  const service = await probeServiceHealth(base.paths.socketPath, options.serviceTimeoutMs ?? 250, options.platform);
   const next: Omit<LocalTopology, "warnings"> = { ...base, service };
   return { ...next, warnings: collectWarnings(next) };
 }

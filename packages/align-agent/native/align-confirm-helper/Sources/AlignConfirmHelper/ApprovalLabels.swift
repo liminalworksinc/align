@@ -35,6 +35,7 @@ func approvalTitle(for kind: ApprovalKind) -> String {
     case .scope: return "Allow changes outside the usual files?"
     case .enroll: return "Use this Mac to approve Align requests?"
     case .resume: return "Allow Align requests again?"
+    case .relax: return "Loosen an Align safety setting?"
     }
 }
 
@@ -46,6 +47,7 @@ func alwaysButtonTitle(for kind: ApprovalKind) -> String {
     case .scope: return "Allow"
     case .enroll: return "Use this Mac"
     case .resume: return "Resume"
+    case .relax: return "Allow"
     }
 }
 
@@ -61,6 +63,7 @@ func approvalReason(kind: ApprovalKind, choice: ApprovalChoice) -> String {
     case (.scope, .once): return "approve changes outside the usual files once"
     case (.enroll, _): return "use this Mac to approve Align requests"
     case (.resume, _): return "allow Align requests again"
+    case (.relax, _): return "loosen an Align safety setting"
     }
 }
 

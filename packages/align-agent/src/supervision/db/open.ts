@@ -41,7 +41,7 @@ function initializeWritable(db: Db, file: string): void {
 
 /**
  * Open an existing Align database for reading only, or return null when the file does not exist. It never creates the
- * file, never runs the schema or a migration and never writes, so a reader leaves
+ * file, never runs the schema or a migration and never writes, so a reader (align audit, align top --offline) leaves
  * the ledger as it found it and also works on an older schema: check hasTable and PRAGMA table_info before touching
  * newer tables or columns.
  */

@@ -4,7 +4,8 @@ import http from "node:http";
 import { readRecord, alignHomeFor } from "./install/install.ts";
 import { DEFAULT_PORT } from "./version.ts";
 import { endpointName, requestOptions, type Endpoint } from "./endpoint.ts";
-import { ago } from "./engine/status.ts";
+import { harnessLabel } from "./engine/mailbox.ts";
+import { ago, stallText } from "./engine/status.ts";
 import { ingestNote } from "./workers/tailer-health.ts";
 import { openEnvelope } from "./untrusted.ts";
 
@@ -84,7 +85,20 @@ const money = (n: number) => `$${n.toFixed(2)}`;
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, n - 3) + "..." : s);
 const hhmm = (isoTs: string) => new Date(isoTs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-function attentionLine(a: any): string {
+/**
+ * The words for a session whose provider refuses it (detectors.ts quotaOrOverload): the same words the failover
+ * notice uses, with the reset time in local time when the log gave one that is still ahead.
+ */
+function providerLine(d: any, now: number): string {
+  const app = typeof d.harness === "string" && d.harness ? harnessLabel(d.harness) : "The coding app";
+  if (d.reason !== "usage_limit") return `${app} keeps failing with provider errors (${Number(d.failures) || 2} in the last 10m)`;
+  const at = typeof d.resets_at === "string" ? Date.parse(d.resets_at) : Number.NaN;
+  if (!Number.isFinite(at) || at <= now) return `${app} reached its usage limit`;
+  const day = new Date(at).toDateString() === new Date(now).toDateString() ? "" : ` on ${new Date(at).toLocaleDateString([], { month: "short", day: "numeric" })}`;
+  return `${app} reached its usage limit, resets at ${hhmm(d.resets_at)}${day}`;
+}
+
+function attentionLine(a: any, now: number): string {
   const who = plain(a.session_id ?? (a.sessions ? a.sessions.map(plain).join(" + ") : ""));
   const d = a.detail ?? {};
   const what =
@@ -94,9 +108,10 @@ function attentionLine(a: any): string {
     a.type === "file_collision" ? `${plain(d.file)} edited by ${d.edits ?? 2}+ edits from ${a.sessions?.length ?? 2} sessions` :
     a.type === "guardrail_violation" ? `${d.label ? plain(d.label) : d.rule_type} (${d.hits} hits, ${d.blocked} blocked)` :
     a.type === "steering_drift" ? `rules changed on disk: ${(d.changed ?? []).map((c: any) => plain(c.label)).join(", ")}` :
-    a.type === "stalled_session" ? `${d.reason === "tool_call_open" ? `tool call open ${d.minutes}m (${plain(d.oldest_tool ?? "tool")})` : `interrupt undelivered ${d.minutes}m`}` :
+    a.type === "stalled_session" ? plain(stallText(d)) :
     a.type === "promote_to_asset" ? `${d.steers_7d} steers in 7d${d.project_id ? ` to ${d.project_id}` : ""}: ${d.hint}` :
     a.type === "spend_spike" ? (d.reason === "session_30m_over_threshold" ? `${money(d.peak_30m_usd)} in 30m` : `span ${money(d.cost_usd)} vs median ${money(d.median_usd)}`) :
+    a.type === "quota_or_overload" ? providerLine(d, now) :
     JSON.stringify(d);
   return `  ${a.severity === "high" ? "HIGH" : a.severity === "medium" ? "med " : "low "}  ${a.type.padEnd(19)} ${short(who, 24).padEnd(24)} ${what}`;
 }
@@ -125,7 +140,8 @@ export function renderBrief(b: any): string {
   }
   if (b.attention) {
     out.push("", b.attention.length ? "Needs attention" : "Needs attention: nothing");
-    for (const a of b.attention) out.push(attentionLine(a));
+    const now = Date.parse(b.generated_at ?? b.window.to);
+    for (const a of b.attention) out.push(attentionLine(a, Number.isFinite(now) ? now : Date.now()));
     if (b.attention_more) out.push(`  (+ ${Object.entries(b.attention_more).map(([k, v]) => `${v} more ${k}`).join(", ")})`);
   }
   if (b.workstreams) {

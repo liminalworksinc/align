@@ -38,7 +38,7 @@ const ED25519_PUBLIC_KEY_CHARS = 52;
 const ED25519_KEY_ID_DOMAIN = Buffer.from("align-ed25519-v1\0", "utf8");
 // Every kind the approval helper signs. The server acts on person_rule only; the others are known so that they are
 // refused for what they are and not as malformed.
-const DECISION_KINDS = ["enroll", "repo_rule", "person_rule", "raise_limit", "scope", "resume"];
+const DECISION_KINDS = ["enroll", "repo_rule", "person_rule", "raise_limit", "scope", "resume", "relax"];
 const PAYLOAD_FIELDS_V1 = ["v", "kind", "challenge_id", "nonce", "statement_sha256", "decision", "device_id", "policy_rev",
   "decided_at", "helper_version"];
 const PAYLOAD_FIELDS_V2 = [...PAYLOAD_FIELDS_V1, "assurance"];

@@ -10,7 +10,7 @@ import { doctor, formatChecks } from "./install/doctor.ts";
 import { layout } from "./paths.ts";
 import { VERSION } from "./version.ts";
 
-const USAGE = `usage: align supervise <command>
+export const SUPERVISE_USAGE = `usage: align supervise <command>
 
   up [--guardrails] [--steering] [--wake] [--proxy] [--otlp]
                              run the local supervisor in the foreground
@@ -33,7 +33,8 @@ const USAGE = `usage: align supervise <command>
   control <json>             pause, resume or cancel a session's queued steering
   retention status           raw-event retention windows, rows per class, and where raw history is complete from
   compact                    checkpoint the write-ahead log and rewrite the database to return free space
-  mcp-stdio                  stdio MCP shim for clients without HTTP MCP support
+  mcp-stdio [--harness <id>]
+                             stdio MCP shim for clients without HTTP MCP support
   adapter-hook <id> <event>  send a mapped custom hook event from stdin
   ingress-url <target>       print a private URL for anthropic, openai, google or otlp
   version
@@ -58,6 +59,14 @@ function inside(parent: string, candidate: string): boolean {
   return relative === "" || (!path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..");
 }
 
+/**
+ * The signals that stop `align supervise up` cleanly (close() removes the pid file and closes the ledger). On Windows
+ * also Ctrl+Break (SIGBREAK) and a closed console window, which Node reports as SIGHUP.
+ */
+export function upStopSignals(platform: NodeJS.Platform): NodeJS.Signals[] {
+  return platform === "win32" ? ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"] : ["SIGINT", "SIGTERM"];
+}
+
 export function supervisionEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const workspace = resolvePaths(env);
   const directory = physicalPath(path.resolve(env.ALIGN_SUPERVISION_HOME || path.join(workspace.home, ".align-local")));
@@ -76,20 +85,29 @@ export function supervisionEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /** Run one tool on the ledger as the person at this computer. Works while the service is stopped. */
-async function localTool(lay: ReturnType<typeof layout>, name: string, args: unknown) {
+async function localTool(lay: ReturnType<typeof layout>, name: string, args: unknown, who: { actor?: "human_cli" | "agent_cli" } = {}) {
   const [{ openDb }, { callTool }] = await Promise.all([import("./db/open.ts"), import("./mcp/server.ts")]);
   const db = openDb(lay.db);
   try {
-    return await callTool({ db, home: lay.home, mcp_session_id: null, now: Date.now(), wake: null, localTerminal: true }, name, args);
+    return await callTool({ db, home: lay.home, mcp_session_id: null, now: Date.now(), wake: null, localTerminal: true, ...who }, name, args);
   } finally {
     db.close();
   }
 }
 
-export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = process.env): Promise<number> {
+/** What a test can give `supervise`. */
+export interface SuperviseDeps {
+  /**
+   * The person check's answer for `control` (mc-person.ts personPresentIn's override). Unset: the real check (both ends
+   * a terminal, no agent shell marker).
+   */
+  personPresent?: boolean;
+}
+
+export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = process.env, deps: SuperviseDeps = {}): Promise<number> {
   const [cmd, ...rest] = argv;
   if (!cmd || ["help", "--help", "-h"].includes(cmd) || rest.includes("--help")) {
-    process.stdout.write(USAGE);
+    process.stdout.write(SUPERVISE_USAGE);
     return 0;
   }
   if (cmd === "version" || cmd === "--version") {
@@ -150,15 +168,16 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
         home: lay.home, env, privateSocket: true, workspaceHome, ingress,
         guardrails: rest.includes("--guardrails"), steering: rest.includes("--steering"), enableWake: rest.includes("--wake"),
       });
-      process.stdout.write("Align supervision is listening at " + lay.socket + "\n");
+      // The endpoint startDaemon listened on: on Windows the pipe name it worked out after ipc-salt existed, which a
+      // layout() taken before the first start would give as the "unset" name.
+      process.stdout.write("Align supervision is listening at " + (d.socketPath ?? lay.socket) + "\n");
       await new Promise<void>((resolve, reject) => {
+        const signals = upStopSignals(process.platform);
         const stop = () => {
-          process.off("SIGINT", stop);
-          process.off("SIGTERM", stop);
+          for (const sig of signals) process.off(sig, stop);
           void d.close().then(resolve, reject);
         };
-        process.once("SIGINT", stop);
-        process.once("SIGTERM", stop);
+        for (const sig of signals) process.once(sig, stop);
       });
       return 0;
     }
@@ -205,7 +224,10 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
       }
       const args: unknown = JSON.parse(rest[guardrail ? 1 : 0] ?? "{}");
       if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("Arguments must be a JSON object.");
-      const result = await localTool(lay, "align_" + cmd, guardrail ? { ...args, action: rest[0] } : args);
+      // A pause records who paused (sessions.paused_by): a person at their own terminal, or an agent's shell. The
+      // terminal check alone is not proof of a person; it only labels the pause.
+      const actor = cmd === "control" ? ((await import("./mc-person.ts")).personPresentIn(parentEnv, deps.personPresent) ? "human_cli" : "agent_cli") : undefined;
+      const result = await localTool(lay, "align_" + cmd, guardrail ? { ...args, action: rest[0] } : args, actor ? { actor } : {});
       (result.isError ? process.stderr : process.stdout).write(result.content[0].text + "\n");
       return result.isError ? 1 : 0;
     }
@@ -254,12 +276,13 @@ export async function supervise(argv: string[], parentEnv: NodeJS.ProcessEnv = p
       return 0;
     }
     case "mcp-stdio": {
-      const { runStdio } = await import("./mcp-stdio.ts");
-      await runStdio(lay.socket);
+      // --home, when given, is always the last two words (taken off above), so --harness comes before it.
+      const { harnessFromArgv, runStdio } = await import("./mcp-stdio.ts");
+      await runStdio(lay.socket, false, process.cwd(), harnessFromArgv(rest, parentEnv));
       return 0;
     }
     default:
-      process.stderr.write(`align: unknown command "${cmd}"\n${USAGE}`);
+      process.stderr.write(`align: unknown command "${cmd}"\n${SUPERVISE_USAGE}`);
       return 2;
   }
 }

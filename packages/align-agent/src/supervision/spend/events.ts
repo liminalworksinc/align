@@ -46,6 +46,8 @@ export interface SessionEvent {
   ts: string | null;
   /** A subagent conversation's parent session: its folder is used when the subagent's own is unknown. */
   parent_session_id?: string | null;
+  /** The model the session runs, when the transcript names it (Codex rollouts). */
+  model?: string | null;
 }
 
 export interface GapEvent {
@@ -98,7 +100,66 @@ export interface AssistantTextEvent {
 /** Replies shorter than this ("Done.", "Running the tests now") say nothing about where the work stands. */
 export const MIN_ASSISTANT_CHARS = 20;
 
-export type ParsedEvent = UsageEvent | RootTurnEvent | SessionEvent | GapEvent | RetractEvent | ExecFromLog | PromptEvent | AssistantTextEvent;
+/**
+ * The provider refused or failed a model call (spec 5.2.3): a usage limit was reached, or the service was overloaded.
+ * It is not usage: nothing was billed, and no text of the transcript line is kept, only these fields. The tailer
+ * stores it as a `control` event (tool_name "ProviderError"), which engine/detectors.ts quotaOrOverload reads.
+ */
+export interface ProviderErrorEvent {
+  kind: "provider_error";
+  harness: Harness;
+  native_session_id: string;
+  ts: string | null;
+  /**
+   * The provider's short error name, lower case, `[a-z_]{1,40}` ("rate_limit", "overloaded_error", "usage_limit"),
+   * else "unknown". "connection_failed" (isConnectionCode) when the call never reached the provider.
+   */
+  code: string;
+  /** The HTTP status of the failed call (100 to 599), when the log gives one. */
+  http_status: number | null;
+  /** True when a usage limit was reached (waiting a minute does not help); false for a transient failure. */
+  quota: boolean;
+  /** When the limit resets (ms since the epoch), when the log gives it. */
+  resets_at: number | null;
+  /** Identifies the failure within its session, so reading the same line twice stores one row. */
+  ref: string;
+}
+
+/** The longest ProviderErrorEvent.ref kept (ids are far shorter). */
+export const PROVIDER_REF_MAX = 80;
+
+/** A provider error name as stored: lower case `[a-z_]{1,40}`, anything else "unknown". */
+export function providerCode(v: unknown): string {
+  const s = typeof v === "string" ? v.trim().toLowerCase() : "";
+  return /^[a-z_]{1,40}$/.test(s) ? s : "unknown";
+}
+
+/**
+ * Whether a provider error code (providerCode) says the call never reached the provider: the connection failed, the
+ * network is down, the name did not resolve. No other coding app cures that, so it is never counted as provider load.
+ */
+export function isConnectionCode(code: string): boolean {
+  return /connection|network|offline|unreachable|dns|socket/.test(code);
+}
+
+/** A ref safe to store in a call id: word characters, ".", ":" and "-" only, at most PROVIDER_REF_MAX; else null. */
+export function providerRef(v: unknown): string | null {
+  const s = typeof v === "string" ? v.trim() : typeof v === "number" && Number.isSafeInteger(v) ? String(v) : "";
+  return s.length > 0 && s.length <= PROVIDER_REF_MAX && /^[\w.:-]+$/.test(s) ? s : null;
+}
+
+/** The tool_name of the `control` event the tailer stores for a ProviderErrorEvent. */
+export const PROVIDER_ERROR_TOOL = "ProviderError";
+
+/**
+ * The stored error text of a provider error: "<code> <http status or -> <quota or transient>", for example
+ * "rate_limit 429 quota" or "overloaded_error 529 transient". Three plain words: nothing from the transcript line.
+ */
+export function providerErrorText(ev: Pick<ProviderErrorEvent, "code" | "http_status" | "quota">): string {
+  return `${providerCode(ev.code)} ${ev.http_status ?? "-"} ${ev.quota ? "quota" : "transient"}`;
+}
+
+export type ParsedEvent = UsageEvent | RootTurnEvent | SessionEvent | GapEvent | RetractEvent | ExecFromLog | PromptEvent | AssistantTextEvent | ProviderErrorEvent;
 
 export function isoOrNull(v: unknown): string | null {
   if (typeof v !== "string" || !v) return null;

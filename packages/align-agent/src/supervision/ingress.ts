@@ -7,6 +7,7 @@ import { handleOtlp } from "./otlp.ts";
 import { handleProxy, proxyUpstreams } from "./proxy.ts";
 import { jsonText, writeAtomic } from "./install/fsx.ts";
 import { sendJson } from "./http-io.ts";
+import { isPrivateFileStat } from "./platform/private-file.ts";
 
 export interface IngressOptions {
   proxy: boolean;
@@ -43,7 +44,8 @@ export function ingressEnvironment(options: IngressOptions, env: NodeJS.ProcessE
 function privateJson(file: string): unknown {
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return null;
-  if (!stat.isFile() || stat.size > 65536 || (stat.mode & 0o077) || (process.getuid && stat.uid !== process.getuid())) {
+  // POSIX: a regular file, at most 64 KB, no group or other bits, owned by this user. Windows: type and size (B9).
+  if (!isPrivateFileStat(stat, process.platform, 65536)) {
     throw new Error("Ingress settings must be a private regular file.");
   }
   return JSON.parse(fs.readFileSync(file, "utf8"));

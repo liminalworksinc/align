@@ -337,3 +337,31 @@ describe("Cursor, OpenCode, and unified CLI install flags", () => {
     assert.equal(fs.existsSync(path.join(userHome, ".gemini", "config", "hooks.json")), false, "dry run writes nothing");
   });
 });
+
+test("two Antigravity installs and uninstall preserve a mixed user configuration", () => {
+  const { home, env } = makeSandboxHome();
+  const paths = { ...resolveHarnessPaths(null, env), home };
+  const file = path.join(home, ".gemini", "config", "hooks.json");
+  const original = {
+    extra: { enabled: true },
+    hooks: {
+      Stop: [{ type: "command", command: "echo keep" }],
+      PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: "echo user" }] }],
+    },
+  };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(original));
+  const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+  const apply = () => install(paths, {
+    antigravity: true, dryRun: false, distDir: path.join(PKG, "dist"),
+    version: "0.3.0", nodePath: process.execPath, env,
+  });
+  apply();
+  const first = read();
+  assert.equal(first.hooks.Stop.length, 2);
+  assert.equal(first.hooks.PreToolUse.length, 2);
+  apply();
+  assert.deepEqual(read(), first);
+  uninstall(paths, { purge: false, env });
+  assert.deepEqual(read(), original);
+});

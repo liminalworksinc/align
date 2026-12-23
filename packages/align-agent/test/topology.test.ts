@@ -5,8 +5,10 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, test } from "node:test";
-import { findAlignAppDir } from "../src/commands/auth.ts";
-import { inspectLocalTopology, inspectLocalTopologySync } from "../src/local-topology.ts";
+import { applySafeDoctorFixes, findAlignAppDir } from "../src/commands/auth.ts";
+import crypto from "node:crypto";
+import { inspectLocalTopology, inspectLocalTopologySync, probeServiceHealth } from "../src/local-topology.ts";
+import { PIPE_PREFIX, ensureIpcSalt, ipcEndpoint, listenIpc } from "../src/supervision/platform/ipc.ts";
 import { openV3Store } from "../src/supervision/v3/store.ts";
 import { dayKey } from "../src/supervision/v3/spend.ts";
 import { makeEnv, runCli, type TestEnv } from "./helpers.ts";
@@ -251,6 +253,27 @@ describe("comprehensive align doctor (--online, --fix, --json)", () => {
     assert.ok(mismatchJson.checks.some((c: { name: string; level: string; detail: string }) => c.name === "state link" && c.level === "WARN" && /supervision-home/.test(c.detail)));
   });
 
+  test("doctor --fix on Windows makes and reports no chmod repair (no mode bits there); elsewhere it tightens the same stores", () => {
+    const t = freshEnv();
+    const supHome = path.join(t.root, "sup-win");
+    fs.mkdirSync(t.home, { recursive: true, mode: 0o755 });
+    fs.chmodSync(t.home, 0o755);
+    const { v3Home } = setupPopulatedV3(supHome, t.home);
+    fs.chmodSync(supHome, 0o755);
+    fs.writeFileSync(path.join(supHome, "align.db"), "", { mode: 0o644 });
+    fs.chmodSync(path.join(supHome, "align.db"), 0o644);
+    const env = { ...t.env, ALIGN_SUPERVISION_HOME: supHome };
+    const win = applySafeDoctorFixes(inspectLocalTopologySync(env, { platform: "win32" }), "win32");
+    assert.deepEqual(win.filter((f) => f.startsWith("chmod")), [], "no chmod line on Windows");
+    assert.equal(fs.statSync(supHome).mode & 0o777, 0o755, "nothing was changed");
+    assert.equal(fs.statSync(path.join(supHome, "align.db")).mode & 0o777, 0o644);
+    assert.equal(fs.statSync(t.home).mode & 0o777, 0o755);
+    const mac = applySafeDoctorFixes(inspectLocalTopologySync(env, { platform: "darwin" }), "darwin");
+    assert.ok(mac.includes(`chmod 700 ${supHome}`) && mac.includes(`chmod 600 ${path.join(supHome, "align.db")}`), mac.join("\n"));
+    assert.equal(fs.statSync(supHome).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(v3Home).mode & 0o777, 0o700);
+  });
+
   test("align doctor --fix repairs loose permissions, prunes stale socket, refreshes supervision-home, and preserves live sockets and data", async () => {
     const t = freshEnv();
     const supHome = path.join(t.root, "sup-fix");
@@ -410,5 +433,61 @@ describe("trimmed align --help, align advanced, and align start", () => {
     const launched = await runCli(t, ["start", "--prod"], { ALIGN_APP_DIR: defaultApp });
     assert.equal(launched.code, 0, launched.stderr);
     assert.match(launched.stdout, /MOCK_QUICKSTART:--prod/);
+  });
+});
+
+describe("Windows named pipe health probe (PR 6 B4.6, D40)", () => {
+  // The pipe name is redirected to a Unix socket under /tmp (net.createConnection and the server's listen are the only
+  // calls replaced), so the proof and the /health request run over a real connection. Homes, pids and versions are
+  // SYNTHETIC.
+  const posixOnly = { skip: process.platform === "win32" ? "Unix sockets are POSIX only (no Windows runner)" : false };
+
+  test("win32: the unset name is not running and is never connected to; nothing is ever reported stale", async (t) => {
+    const connect = t.mock.method(net, "createConnection", () => {
+      throw new Error("a probe must not connect to this name");
+    });
+    const health = await probeServiceHealth(PIPE_PREFIX + "unset", 250, "win32");
+    assert.equal(health.socketExists, false);
+    assert.equal(health.running, false);
+    assert.equal(health.staleSocket, false);
+    assert.equal(connect.mock.callCount(), 0);
+  });
+
+  test("win32: a proven align-d answers /health with no stat of the pipe; a holder that fails the proof is not running, not stale", posixOnly, async (t) => {
+    const dir = fs.mkdtempSync("/tmp/align-mc-");
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    ensureIpcSalt(dir, { secureFile: () => {} });
+    const pipe = ipcEndpoint(dir, "win32");
+    const alignSock = path.join(dir, "a.sock");
+    const squatSock = path.join(dir, "s.sock");
+    let target = alignSock;
+    const realConnect = net.createConnection;
+    t.mock.method(net, "createConnection", ((p: unknown, ...rest: unknown[]) => (realConnect as (...a: unknown[]) => net.Socket).call(net, p === pipe ? target : p, ...rest)) as typeof net.createConnection);
+    const server = http.createServer((req, res) => {
+      res.writeHead(req.url === "/health" ? 200 : 404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, pid: 4242, version: "0.0.0-synthetic", journal_mode: "wal", guardrails: false }));
+    });
+    (server as unknown as { listen: (p: string, cb: () => void) => void }).listen = (_p, cb) => {
+      net.Server.prototype.listen.call(server, alignSock, cb);
+    };
+    await listenIpc(server, pipe, "win32");
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const lstat = t.mock.method(fs, "lstatSync");
+    const stat = t.mock.method(fs, "statSync");
+    const up = await probeServiceHealth(pipe, 1000, "win32");
+    assert.deepEqual({ running: up.running, exists: up.socketExists, pid: up.pid, version: up.version, stale: up.staleSocket }, { running: true, exists: true, pid: 4242, version: "0.0.0-synthetic", stale: false });
+    assert.equal(lstat.mock.calls.filter((c) => c.arguments[0] === pipe).length + stat.mock.calls.filter((c) => c.arguments[0] === pipe).length, 0, "the pipe is never stat-ed");
+
+    const squatter = net.createServer((sock) => {
+      sock.on("error", () => {});
+      sock.once("data", () => sock.write(crypto.randomBytes(32)));
+    });
+    await new Promise<void>((resolve) => squatter.listen(squatSock, resolve));
+    cleanups.push(() => new Promise<void>((resolve) => squatter.close(() => resolve())));
+    target = squatSock;
+    const squatted = await probeServiceHealth(pipe, 1000, "win32");
+    assert.equal(squatted.running, false);
+    assert.equal(squatted.staleSocket, false);
+    assert.match(squatted.error ?? "", /^Align is not running at .*its answer was wrong/);
   });
 });

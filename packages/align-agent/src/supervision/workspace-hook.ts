@@ -1,8 +1,10 @@
+import { randomUUID } from "node:crypto";
 import http from "node:http";
-import { isPrivateSocket } from "./endpoint.ts";
+import { isPrivateSocket, requestOptions } from "./endpoint.ts";
+import { ipcProofLimit } from "./platform/ipc.ts";
 
 const MAX_BODY = 4 * 1024 * 1024;
-const OBSERVATION_TIMEOUT_MS = 75;
+export const OBSERVATION_TIMEOUT_MS = 75;
 const MAX_REPLY = 64 * 1024;
 
 export interface SteeringOffer {
@@ -44,7 +46,9 @@ export function observeHook(
     const done = () => resolve(null);
     const request = http.request(
       {
-        socketPath,
+        // { socketPath } on macOS and Linux (unchanged bytes); on Windows the pipe agent, which sends nothing until
+        // align-d passes the D40 proof within ipcProofLimit(waitMs) (50 ms of the 75 ms budget).
+        ...requestOptions(socketPath, { proofTimeoutMs: ipcProofLimit(waitMs) }),
         method: "POST",
         path: "/hook/" + encodeURIComponent(harness) + "/" + encodeURIComponent(event) + query,
         signal: AbortSignal.timeout(waitMs),
@@ -80,20 +84,21 @@ export function observeHook(
                 const decision = output?.hookSpecificOutput;
                 if (result.exit_code === 2 && decision?.hookEventName === "PreToolUse" && decision.permissionDecision === "deny"
                   && typeof decision.permissionDecisionReason === "string" && decision.permissionDecisionReason) {
-                  return resolve({ checked, denial: decision.permissionDecisionReason });
-                }
-              } else if (evaluateGuardrails && harness === "cursor") {
-                if (result.exit_code === 0 && output?.permission === "deny" && typeof output.agent_message === "string" && output.agent_message) {
-                  return resolve({ checked, denial: output.agent_message });
+                  return resolve({ ...(checked ? { checked } : {}), denial: decision.permissionDecisionReason });
                 }
               } else if (evaluateGuardrails && result.exit_code === 0 && output?.decision === "deny" && typeof output.reason === "string" && output.reason) {
-                return resolve({ checked, denial: output.reason });
+                return resolve({ ...(checked ? { checked } : {}), denial: output.reason });
+              } else if (evaluateGuardrails && result.exit_code === 0 && output?.permission === "deny") {
+                // Cursor's shape: { permission: "deny", user_message, agent_message }.
+                const reason = typeof output.agent_message === "string" && output.agent_message ? output.agent_message
+                  : typeof output.user_message === "string" && output.user_message ? output.user_message : null;
+                if (reason) return resolve({ ...(checked ? { checked } : {}), denial: reason });
               }
               const offer = result.offer;
               if (steering && offer && /^[a-f0-9-]{36}$/.test(offer.token)
                 && ["next_turn", "mid_turn_advisory", "mid_turn_interrupt", "stop_gate"].includes(offer.mode)
                 && typeof offer.text === "string" && offer.text.length > 0 && offer.text.length <= 9500) {
-                return resolve({ checked, offer });
+                return resolve({ ...(checked ? { checked } : {}), offer });
               }
               if (checked) return resolve({ checked });
             } catch {
@@ -112,18 +117,34 @@ export function observeHook(
   });
 }
 
-export async function acknowledgeSteering(socketPath: string, token: string): Promise<void> {
-  if (!isPrivateSocket(socketPath)) return;
-  await new Promise<void>((resolve) => {
+/** Resolve false only for transport failure or a server error. A 4xx is definitive. */
+function sendAcknowledgment(socketPath: string, token: string, key: string, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
     const request = http.request({
-      socketPath, method: "POST", path: "/steering/ack/" + token, signal: AbortSignal.timeout(OBSERVATION_TIMEOUT_MS),
+      ...requestOptions(socketPath, { proofTimeoutMs: ipcProofLimit(OBSERVATION_TIMEOUT_MS) }),
+      method: "POST",
+      path: "/steering/ack/" + token,
+      headers: { "x-align-retry-key": key },
+      signal,
     }, (response) => {
-      response.on("end", resolve);
-      response.on("error", resolve);
-      response.on("aborted", resolve);
+      const status = response.statusCode ?? 500;
+      // A refusal is definitive as soon as its headers arrive, even if the body breaks.
+      if (status >= 400 && status < 500) resolve(true);
+      response.on("end", () => resolve(response.complete && status < 500));
+      response.on("error", () => resolve(false));
+      response.on("aborted", () => resolve(false));
       response.resume();
     });
-    request.on("error", resolve);
+    request.on("error", () => resolve(false));
     request.end();
   });
+}
+
+export async function acknowledgeSteering(socketPath: string, token: string): Promise<void> {
+  if (!isPrivateSocket(socketPath)) return;
+  const key = randomUUID();
+  // One retry on an ambiguous reply, sharing the original hook time budget.
+  const signal = AbortSignal.timeout(OBSERVATION_TIMEOUT_MS);
+  if (await sendAcknowledgment(socketPath, token, key, signal)) return;
+  if (!signal.aborted && isPrivateSocket(socketPath)) await sendAcknowledgment(socketPath, token, key, signal);
 }

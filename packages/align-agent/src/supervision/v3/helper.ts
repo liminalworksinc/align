@@ -40,7 +40,7 @@ export const ASSURANCE_LABELS: Readonly<Record<ApprovalAssurance, string>> = Obj
   "software-key": "Software key (TTY confirmation)",
 });
 
-const DECISION_KINDS: readonly DecisionKind[] = ["enroll", "repo_rule", "person_rule", "raise_limit", "scope", "resume"];
+const DECISION_KINDS: readonly DecisionKind[] = ["enroll", "repo_rule", "person_rule", "raise_limit", "scope", "resume", "relax"];
 const DECISION_CHOICES: readonly DecisionChoice[] = ["always", "once"];
 const PAYLOAD_FIELDS_V1 = Object.freeze(["v", "kind", "challenge_id", "nonce", "statement_sha256", "decision", "device_id",
   "policy_rev", "decided_at", "helper_version"]);
@@ -373,7 +373,7 @@ function shown(line: Readonly<Record<string, unknown>>): { window?: WindowTiming
   return { window: { shownAt, activeAt: active } };
 }
 
-function decideOutcome(run: HelperRun): HelperOutcome {
+function decideOutcome(run: HelperRun, kind: DecisionKind): HelperOutcome {
   const { code, line } = run;
   if (!line) return UNAVAILABLE;
   if (code === 0) {
@@ -387,6 +387,13 @@ function decideOutcome(run: HelperRun): HelperOutcome {
   }
   // The helper refuses a challenge that expired before its window could open. That is a timeout, not a fault.
   if (code === 2 && line.status === "invalid" && line.reason === "expired") return { status: "timeout" };
+  // A helper built before a decision kind existed refuses that kind (ApprovalChallenge.swift, reason bad_kind). The
+  // helper also gives bad_kind when an enroll challenge is sent to --decide (ApprovalModes.swift runDecide), because
+  // a key already in use never signs an enrollment. That is a correct refusal, not an outdated helper, so only a
+  // decision kind other than enroll is reported as unsupported.
+  if (code === 2 && line.status === "invalid" && line.reason === "bad_kind" && kind !== "enroll") {
+    return { status: "unavailable", reason: "unsupported_kind" };
+  }
   return UNAVAILABLE;
 }
 
@@ -456,8 +463,8 @@ export function swiftHelper(options: SwiftHelperOptions): HelperPort {
     },
 
     decide(challenge: Challenge): Promise<HelperOutcome> {
-      return showWindow<HelperOutcome>(challenge, file => ["--decide", "--challenge", file, "--key", keyPath], decideOutcome,
-        UNAVAILABLE, { status: "timeout" });
+      return showWindow<HelperOutcome>(challenge, file => ["--decide", "--challenge", file, "--key", keyPath],
+        run => decideOutcome(run, challenge.kind), UNAVAILABLE, { status: "timeout" });
     },
   });
 }

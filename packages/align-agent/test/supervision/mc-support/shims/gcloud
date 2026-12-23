@@ -1,0 +1,8 @@
+#!/bin/sh
+# SYNTHETIC stand-in for "gcloud" in Mission Control tests (D39). mc-support/no-network.ts puts this folder first on
+# PATH so no test runs the real program. It appends "<name> <args>" to the marker file named by ALIGN_MC_SHIM_MARKER
+# (${TMPDIR:-/tmp}/align-mc-shim-unscoped.log when that is unset) and exits 97; the test file then fails.
+marker="${ALIGN_MC_SHIM_MARKER:-${TMPDIR:-/tmp}/align-mc-shim-unscoped.log}"
+printf '%s %s\n' "gcloud" "$*" >> "$marker" 2>/dev/null
+echo "align test shim: gcloud is not run in Mission Control tests (exit 97)" >&2
+exit 97

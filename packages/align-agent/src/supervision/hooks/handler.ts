@@ -1,5 +1,5 @@
 import path from "node:path";
-import { stmt } from "../db/open.ts";
+import { stmt, tx } from "../db/open.ts";
 // POST /hook/:harness/:event. Turns a native hook payload into exec events and returns what the hook script prints and
 // its exit code. Logging and advisory work fails open; pause latches, supervisor interrupts and block guardrails fail
 // closed (the call is denied).
@@ -8,12 +8,14 @@ import { callFolder } from "../block-rules.ts";
 import { checkGuardrails } from "../engine/guardrails.ts";
 import { gateArmed } from "../v3/armed.ts";
 import { gateCall } from "../v3/gate-local.ts";
-import { ingestEvent, markIdle, recordPrompt, touchSession, type EventStatus } from "../engine/ingest.ts";
-import { confirmRelayDelivery, drain, formatMessages, guardrailContext, latchFor, openEscalation, quotedMessageIds, resolveOpenEscalations, type Mode, type MessageRow } from "../engine/mailbox.ts";
-import { hashFile, isCodeModeScript, normalizeTool } from "../engine/normalize.ts";
+import { unwrapDoubleEncodedArgs } from "../../adapters/shared/hook-wire.ts";
+import { ingestEvent, markIdle, recordPrompt, toolEventRecorder, touchSession, type EventStatus } from "../engine/ingest.ts";
+import { confirmRelayDelivery, drain, formatMessages, guardrailContext, latchFor, openEscalation, peerLabels, quotedMessageIds, resolveOpenEscalations, type Mode, type MessageRow } from "../engine/mailbox.ts";
+import { hashFile, isCodeModeScript, normalizeTool, type ToolItem } from "../engine/normalize.ts";
+import { CALL_PAUSE_TEXT } from "../pause.ts";
 import { outputText } from "../engine/outcomes.ts";
 import { safeWakeUrl } from "../endpoint.ts";
-import { captureRepoRules, updateSessionSteering } from "../engine/steering.ts";
+import { captureRepoRules, updateSessionSteering, type SourceInput } from "../engine/steering.ts";
 import { ledgerWorkstreamId } from "../engine/workstream-name.ts";
 import { recordSpend } from "../spend/record.ts";
 import { providerForModel } from "../spend/provider.ts";
@@ -57,6 +59,8 @@ export interface HookInput {
   usage: unknown[] | null;
   /** The user's prompt text (UserPromptSubmit, Antigravity PreInvocation). */
   prompt: string | null;
+  /** Why a session started (SessionStart `source`: startup, resume, clear, compact), lower case; null when not sent. */
+  source: string | null;
   /**
    * Called through the compatibility shim by a session that loaded an earlier Align's hooks (no PostToolUse). Such a
    * session stays on the transcript tailer for its record; hooks only enforce pauses, guardrails and deliver steering.
@@ -129,6 +133,15 @@ function field(o: Record<string, unknown>, ...names: string[]): unknown {
 }
 const str = (v: unknown): string | null => (typeof v === "string" && v ? v : typeof v === "number" ? String(v) : null);
 
+/**
+ * Antigravity sends tool args with values JSON-encoded a second time ({ CommandLine: "\"git status\"" }), sometimes the
+ * whole args object as a JSON string: decode both. Only objects and strings are decoded; anything else passes through.
+ */
+function antigravityArgs(v: unknown): unknown {
+  if (typeof v === "string" || (v !== null && typeof v === "object" && !Array.isArray(v))) return unwrapDoubleEncodedArgs(v);
+  return v;
+}
+
 export function parseHookInput(harnessParam: string, eventParam: string, body: Record<string, unknown>, manifests: Map<string, Manifest>): HookInput | null {
   const known = HARNESS[harnessParam];
   const manifest = known ? null : manifests.get(harnessParam);
@@ -153,6 +166,10 @@ export function parseHookInput(harnessParam: string, eventParam: string, body: R
   const resolvedCwd = str(get("cwd", "workspace_root", "directory", "workspace")) ?? firstWorkspacePath;
   const isCursorShell = known?.flavor === "cursor" && eventParam.toLowerCase().replace(/[^a-z]/g, "") === "beforeshellexecution";
   const shellCmd = isCursorShell ? str(field(body, "command", "cmd")) : null;
+  const toolInput = get("tool_input", "args", "input", "tool_args", "arguments")
+    ?? (nestedCall ? field(nestedCall, "args", "tool_input", "input", "tool_args", "arguments") : undefined)
+    ?? (isCursorShell && shellCmd !== null ? (resolvedCwd ? { command: shellCmd, cwd: resolvedCwd } : { command: shellCmd }) : undefined)
+    ?? null;
   return {
     harness: known?.harness ?? manifest!.id,
     flavor: known?.flavor ?? "manifest",
@@ -164,10 +181,7 @@ export function parseHookInput(harnessParam: string, eventParam: string, body: R
     tool_name: str(get("tool_name", "tool"))
       ?? (nestedCall ? str(field(nestedCall, "name", "tool_name", "tool")) : null)
       ?? (isCursorShell ? "Shell" : null),
-    tool_input: get("tool_input", "args", "input", "tool_args", "arguments")
-      ?? (nestedCall ? field(nestedCall, "args", "tool_input", "input", "tool_args", "arguments") : undefined)
-      ?? (isCursorShell && shellCmd !== null ? (resolvedCwd ? { command: shellCmd, cwd: resolvedCwd } : { command: shellCmd }) : undefined)
-      ?? null,
+    tool_input: known?.flavor === "antigravity" ? antigravityArgs(toolInput) : toolInput,
     tool_response: get("tool_response", "tool_output", "output", "result") ?? null,
     call_id: str(get("tool_use_id", "call_id", "callID", "tool_call_id", "toolCallId", "generation_id", "id"))
       ?? (nestedCall ? str(field(nestedCall, "id", "tool_call_id", "call_id")) : null),
@@ -179,6 +193,7 @@ export function parseHookInput(harnessParam: string, eventParam: string, body: R
     system: Array.isArray(body.system) ? (body.system as unknown[]).map(String) : null,
     usage: Array.isArray(body.usage) ? (body.usage as unknown[]) : null,
     prompt: str(get("prompt", "user_prompt", "user_input", "user_message")),
+    source: str(get("source"))?.toLowerCase().slice(0, 32) ?? null,
     server_url: str(get("server_url")),
   };
 }
@@ -188,8 +203,8 @@ export function parseHookInput(harnessParam: string, eventParam: string, body: R
 const ok = (stdout = ""): HookOutput => ({ stdout, stderr: "", exit_code: 0 });
 const json = (v: unknown): HookOutput => ok(JSON.stringify(v));
 
-function cap(text: string, flavor: HookInput["flavor"]): string {
-  const n = CONTEXT_CAP[flavor];
+function cap(text: string, flavor: HookInput["flavor"], max: number = CONTEXT_CAP[flavor]): string {
+  const n = Math.min(CONTEXT_CAP[flavor], max);
   return text.length <= n ? text : text.slice(0, n - 40) + "\n[Align: message truncated]";
 }
 
@@ -209,6 +224,40 @@ export function denyOutput(flavor: HookInput["flavor"], reason: string): HookOut
     default:
       return json({ decision: "deny", deny: true, reason });
   }
+}
+
+/**
+ * Whether a hook output denies the tool call, in the harness's own words: Claude Code and Codex exit 2 with
+ * hookSpecificOutput.permissionDecision "deny"; Cursor answers permission "deny"; every other flavor decision "deny".
+ */
+export function isDenyOutput(flavor: HookInput["flavor"], out: HookOutput | null | undefined): boolean {
+  if (!out || typeof out.stdout !== "string" || !out.stdout) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(out.stdout);
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object") return false;
+  const o = parsed as Record<string, unknown>;
+  switch (flavor) {
+    case "claude":
+    case "codex": {
+      const h = o.hookSpecificOutput as Record<string, unknown> | undefined;
+      return out.exit_code === 2 && !!h && typeof h === "object" && h.permissionDecision === "deny";
+    }
+    case "cursor":
+      return o.permission === "deny";
+    default:
+      return o.decision === "deny";
+  }
+}
+
+/** The latch text for a paused session: CALL_PAUSE_TEXT when On a Call paused it, else the supervisor's pause text. */
+function latchText(db: Db, session_id: string, reason: string | null, tail: string): string {
+  const s = stmt(db, "SELECT pause_origin FROM sessions WHERE session_id = ?").get(session_id) as { pause_origin: string | null } | undefined;
+  if (s?.pause_origin === "on_a_call") return CALL_PAUSE_TEXT;
+  return `Align: this session is paused by the supervisor${reason ? ` (${reason})` : ""}.${tail}`;
 }
 
 function contextOutput(input: HookInput, text: string): HookOutput {
@@ -252,9 +301,21 @@ function stopContinue(input: HookInput, text: string): HookOutput {
 
 // ---- Delivery -------------------------------------------------------------------------------------------------------
 
+/**
+ * The steering source a delivered message adds to the session's record. A message from another agent session is kept
+ * as kind "agent_peer_message", labeled with its id and sender, with the text the session saw (the peer header and the
+ * untrusted envelope), so the record never shows it as something Align or the person said.
+ */
+function deliveredSource(db: Db, msg: MessageRow, captured_via: string): SourceInput {
+  if (msg.origin !== "agent_peer") return { kind: "align_injection", label: msg.message_id, content: msg.body, captured_via };
+  const label = peerLabels(db);
+  const who = label(msg);
+  return { kind: "agent_peer_message", label: `peer:${msg.message_id} from ${who ? `agent session ${who}` : "agent session"}`, content: formatMessages([msg], label), captured_via };
+}
+
 export function recordSteeringDelivery(db: Db, input: Pick<HookInput, "session_id" | "harness" | "native_event" | "cwd">, msg: MessageRow, now: number): void {
   ingestEvent(db, { ts: now, session_id: input.session_id, harness: input.harness, kind: "steer_delivered", tool_name: msg.mode, target: msg.message_id, status: "ok", cwd: input.cwd }, now);
-  updateSessionSteering(db, input.session_id, { append: { kind: "align_injection", label: msg.message_id, content: msg.body, captured_via: `${input.harness}:${input.native_event}` } }, now);
+  updateSessionSteering(db, input.session_id, { append: deliveredSource(db, msg, `${input.harness}:${input.native_event}`) }, now);
 }
 
 function deliver(db: Db, input: HookInput, modes: Mode[], now: number): MessageRow[] {
@@ -304,17 +365,30 @@ function failedFlag(resp: unknown): boolean {
 const callIdFor = (input: HookInput, i: number, n: number) => (input.call_id ? (n > 1 ? `${input.call_id}#${i}` : input.call_id) : null);
 
 function recordToolAttempt(db: Db, input: HookInput, tool: ReturnType<typeof normalizeTool>, now: number, status: EventStatus, error?: string) {
-  const base = { ts: now, session_id: input.session_id, subagent_id: input.agent_id, harness: input.harness, cwd: input.cwd, model: input.model, tool_name: input.tool_name, args: input.tool_input };
-  return tool.items.map((item, i) => ingestEvent(db, {
+  const record = toolEventRecorder(db, input.tool_input, now);
+  const base = { ts: now, session_id: input.session_id, subagent_id: input.agent_id, harness: input.harness, cwd: input.cwd, model: input.model, tool_name: input.tool_name };
+  // Gather file state outside the write lock, then commit all rows for this attempt together.
+  const hashes = tool.items.map(item => item.kind === "file_edit" ? hashFile(item.target) : null);
+  return tx(db, () => tool.items.map((item, i) => record({
     ...base, kind: item.kind, call_id: callIdFor(input, i, tool.items.length), target: item.target,
-    status, error, file_hash_before: item.kind === "file_edit" ? hashFile(item.target) : null,
-  }, now));
+    status, error, file_hash_before: hashes[i],
+  })));
 }
 
 export function recordSteeringInterrupt(db: Db, input: HookInput, now: number): void {
   const session = ensureSession(db, input, now);
   const tool = normalizeTool(input.tool_name, input.tool_input, session.cwd);
   recordToolAttempt(db, input, tool, now, "denied", "supervisor interrupt");
+}
+
+/**
+ * Every item a tool call names, as the guardrails check them: normalizeTool's items plus, for a
+ * Codex code-mode script, each command and file the script names (recorded once, checked in full). `base` is
+ * normalizeTool's items when the caller has them already.
+ */
+export function toolItems(input: Pick<HookInput, "tool_name" | "tool_input">, cwd: string | null, base?: readonly ToolItem[]): ToolItem[] {
+  const items = base ?? normalizeTool(input.tool_name, input.tool_input, cwd).items;
+  return [...items, ...(isCodeModeScript(input.tool_name, input.tool_input) ? normalizeTool(input.tool_name, input.tool_input, cwd, { expandCodeMode: true }).items : [])];
 }
 
 function preTool(db: Db, home: string | null, input: HookInput, now: number, observeOnly: boolean, deniedReason: string | null, enforceGuardrails: boolean, enforceGate: boolean): HookOutput {
@@ -330,7 +404,7 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
   if (!observeOnly) {
     const latch = latchFor(db, input.session_id);
     if (latch.paused) {
-      const reason = `Align: this session is paused by the supervisor${latch.reason ? ` (${latch.reason})` : ""}. Do not retry; wait for the supervisor to resume it.`;
+      const reason = latchText(db, input.session_id, latch.reason, " Do not retry; wait for the supervisor to resume it.");
       record("denied", "paused");
       return denyOutput(input.flavor, reason);
     }
@@ -339,7 +413,11 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
       const interrupts = deliver(db, input, ["mid_turn_interrupt"], now);
       if (interrupts.length) {
         record("denied", "supervisor interrupt");
-        return denyOutput(input.flavor, `${formatMessages(interrupts)}\n\nThis tool call was not run. Follow the supervisor's message before continuing.`);
+        // A message from another agent session is not the supervisor's: the closing line says where it came from.
+        const tail = interrupts.some((m) => m.origin === "agent_peer")
+          ? "This tool call was not run. Read the message above before continuing; a message marked as from another agent session did not come from the person."
+          : "This tool call was not run. Follow the supervisor's message before continuing.";
+        return denyOutput(input.flavor, `${formatMessages(interrupts, peerLabels(db))}\n\n${tail}`);
       }
     }
   }
@@ -357,8 +435,7 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
   if (!observeOnly || enforceGuardrails) {
     // A Codex code-mode script is recorded once (its nested calls fire their own hooks), but every command and file it
     // names is checked, so a blocked git push inside the script stops the whole script.
-    const checkItems = [...tool.items, ...(isCodeModeScript(input.tool_name, input.tool_input) ? normalizeTool(input.tool_name, input.tool_input, session.cwd, { expandCodeMode: true }).items : [])];
-    for (const it of checkItems) {
+    for (const it of toolItems(input, session.cwd, tool.items)) {
       const check = checkGuardrails(db, { session_id: input.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, cwd: callFolder(input.tool_input, input.cwd ?? session.cwd), harness: input.harness, model: input.model ?? session.model, kind: it.kind, tool_name: input.tool_name, target: it.target });
       if (check.decision === "deny") {
         record("denied", check.reason ?? "guardrail");
@@ -373,16 +450,19 @@ function preTool(db: Db, home: string | null, input: HookInput, now: number, obs
     openEscalation(db, { id: input.call_id ? `esc_${input.call_id}` : undefined, session_id: input.session_id, harness: input.harness, workstream_id: session.workstream_id, kind, question: tool.escalation.question, options: tool.escalation.options, context_span_id: rows[0]?.span_id }, now);
   }
   // Context injected into a subagent's call stays inside the subagent, so advisories wait for the main agent.
-  if (!observeOnly && (input.flavor === "claude" || input.flavor === "codex") && !input.agent_id) {
-    return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_advisory"], now)));
-  }
-  return input.flavor === "antigravity" || input.flavor === "opencode" || input.flavor === "manifest" ? json({}) : ok();
+  return !observeOnly && (input.flavor === "claude" || input.flavor === "codex") && !input.agent_id
+    ? contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_advisory"], now), peerLabels(db)))
+    : input.flavor === "antigravity" || input.flavor === "opencode" || input.flavor === "manifest" ? json({}) : ok();
 }
 
 function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): HookOutput {
   const session = ensureSession(db, input, now);
   const tool = normalizeTool(input.tool_name, input.tool_input, session.cwd);
   const code = exitCodeOf(input.tool_response);
+  // The raw arguments, as the started row and the transcript reader pass them (tailer.ts). A Codex code-mode script's
+  // arguments are its source text, not a call's, so they are left out as the tailer does.
+  const args = isCodeModeScript(input.tool_name, input.tool_input) ? null : input.tool_input;
+  const record = toolEventRecorder(db, args, now);
   tool.items.forEach((it, i) => {
     const t = it.target;
     const call_id = callIdFor(input, i, tool.items.length);
@@ -397,16 +477,16 @@ function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): 
     else if (it.kind === "file_edit" && input.flavor !== "claude") status = before && after && before === after ? "unconfirmed" : "ok"; // Codex has no success flag: confirm by content
     else if ((it.kind === "shell" || it.kind === "git") && code == null && input.flavor === "codex") status = "unconfirmed";
     else status = "ok";
-    ingestEvent(db, {
+    record({
       ts: now, session_id: input.session_id, subagent_id: input.agent_id, harness: input.harness, cwd: input.cwd, model: input.model, call_id, kind: it.kind, tool_name: input.tool_name,
       target: t, status, exit_code: it.via === "shell" ? null : code, error: status === "error" ? input.error ?? (typeof input.tool_response === "string" ? input.tool_response : null) ?? `exit ${code}` : null,
       file_hash_before: before, file_hash_after: after, output: it.kind === "shell" || it.kind === "git" || it.kind === "mcp" ? outputText(input.tool_response) : null,
-    }, now);
+    });
   });
   if (tool.escalation) resolveOpenEscalations(db, input.session_id, "answered", now, input.call_id ? `esc_${input.call_id}` : undefined);
   // A tool ran, so any permission prompt for this session was answered.
   stmt(db, "UPDATE escalations SET status = 'answered', resolved_at = ? WHERE session_id = ? AND status = 'open' AND kind = 'permission_block'").run(now, input.session_id);
-  if (!observeOnly && input.flavor === "claude" && !input.agent_id) return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_advisory"], now)));
+  if (!observeOnly && input.flavor === "claude" && !input.agent_id) return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_advisory"], now), peerLabels(db)));
   return input.flavor === "antigravity" || input.flavor === "opencode" || input.flavor === "manifest" ? json({}) : ok();
 }
 
@@ -473,10 +553,12 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       return ok();
     case "session_start": {
       ensureSession(db, input, now);
+      // A compacted session starts again with source "compact": count it. Nothing reads the count yet.
+      if (input.source === "compact") stmt(db, "UPDATE sessions SET compaction_count = compaction_count + 1 WHERE session_id = ?").run(input.session_id);
       captureRulesIfNew(db, input, now, true);
       if (observeOnly) return contextOutput(input, "");
       const g = guardrailContext(db, input.session_id).text;
-      const msgs = formatMessages(deliver(db, input, ["next_turn"], now));
+      const msgs = formatMessages(deliver(db, input, ["next_turn"], now), peerLabels(db));
       return contextOutput(input, [g, msgs].filter(Boolean).join("\n\n"));
     }
     case "prompt": {
@@ -489,7 +571,7 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       }
       const latch = latchFor(db, input.session_id);
       if (latch.paused) {
-        const reason = `Align: this session is paused by the supervisor${latch.reason ? ` (${latch.reason})` : ""}.`;
+        const reason = latchText(db, input.session_id, latch.reason, "");
         return input.flavor === "claude" || input.flavor === "codex" ? json({ decision: "block", reason }) : json({ decision: "deny", reason });
       }
       resolveOpenEscalations(db, input.session_id, "dismissed", now);
@@ -497,11 +579,11 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       // again. Other pending messages are delivered as usual.
       for (const id of quotedMessageIds(input.prompt)) {
         if (!confirmRelayDelivery(db, input.session_id, id, now)) continue;
-        const m = stmt(db, "SELECT mode, body FROM mailbox_messages WHERE message_id = ?").get(id) as { mode: string; body: string };
+        const m = stmt(db, "SELECT * FROM mailbox_messages WHERE message_id = ?").get(id) as unknown as MessageRow;
         ingestEvent(db, { ts: now, session_id: input.session_id, harness: input.harness, kind: "steer_delivered", tool_name: m.mode, target: id, status: "ok", cwd: input.cwd }, now);
-        updateSessionSteering(db, input.session_id, { append: { kind: "align_injection", label: id, content: m.body, captured_via: "claude:send_message" } }, now);
+        updateSessionSteering(db, input.session_id, { append: deliveredSource(db, m, "claude:send_message") }, now);
       }
-      return contextOutput(input, formatMessages(deliver(db, input, ["next_turn", "mid_turn_advisory"], now)));
+      return contextOutput(input, formatMessages(deliver(db, input, ["next_turn", "mid_turn_advisory"], now), peerLabels(db)));
     }
     case "pre_tool":
       return preTool(db, home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate);
@@ -513,7 +595,7 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       captureRulesIfNew(db, input, now);
       recordPrompt(db, input.session_id, input.prompt, now);
       if (observeOnly) return contextOutput(input, "");
-      return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_interrupt", "mid_turn_advisory", "next_turn"], now)));
+      return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_interrupt", "mid_turn_advisory", "next_turn"], now), peerLabels(db)));
     }
     case "system_transform": {
       ensureSession(db, input, now);
@@ -523,8 +605,8 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       }
       if (observeOnly) return json({});
       const latch = latchFor(db, input.session_id);
-      const msgs = formatMessages(deliver(db, input, ["mid_turn_interrupt", "mid_turn_advisory", "next_turn"], now));
-      const text = [latch.paused ? `Align: this session is paused by the supervisor${latch.reason ? ` (${latch.reason})` : ""}. Stop and wait.` : "", msgs].filter(Boolean).join("\n\n");
+      const msgs = formatMessages(deliver(db, input, ["mid_turn_interrupt", "mid_turn_advisory", "next_turn"], now), peerLabels(db));
+      const text = [latch.paused ? latchText(db, input.session_id, latch.reason, " Stop and wait.") : "", msgs].filter(Boolean).join("\n\n");
       return json(text ? { append_system: [cap(text, input.flavor)] } : {});
     }
     case "stop":
@@ -536,12 +618,15 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       if (observeOnly || input.continuation_active) return contextOutput(input, "");
       const modes: Mode[] = input.event === "idle" ? ["stop_gate", "next_turn"] : ["stop_gate"];
       const msgs = deliver(db, input, modes, now);
-      if (msgs.length) return stopContinue(input, formatMessages(msgs));
+      if (msgs.length) return stopContinue(input, formatMessages(msgs, peerLabels(db)));
       return input.flavor === "claude" || input.flavor === "codex" ? ok() : json({});
     }
     case "stop_failure": {
       ensureSession(db, input, now);
       ingestEvent(db, { ts: now, session_id: input.session_id, harness: input.harness, kind: "control", tool_name: "StopFailure", target: "turn", status: "error", error: input.error }, now);
+      // The turn ended, in an error: the session waits at its prompt as after any stop (no Stop hook follows this
+      // one), so it is marked idle and its open calls end. A subagent's failure does not end its parent's turn.
+      if (!input.agent_id) markIdle(db, input.session_id, now);
       return ok();
     }
     case "notification": {

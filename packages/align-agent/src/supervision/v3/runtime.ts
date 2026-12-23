@@ -16,6 +16,7 @@ import { createProvider, LOCAL_NO_KEY_ID } from "./provider.ts";
 import type { ReviewProvider } from "./provider.ts";
 import { pruneTransferBlobs, recordTransfer, TRANSFER_KEEP_MS, updateTransferOutcome } from "./receipts.ts";
 import { currentEnrollment } from "./rules.ts";
+import type { Enrollment } from "./rules.ts";
 import { loadRunnerConfig, Runner } from "./runner.ts";
 import type { StopReport } from "./runner.ts";
 import { actualMicros, actualUsageMicros, keepSpend, keepStaleReservations, releaseSpend, reserveSpend, settleSpend, worstCaseMicros } from "./spend.ts";
@@ -99,6 +100,34 @@ function desktopNotification(title: string, text: string): void {
   } catch { /* same */ }
 }
 
+/**
+ * The approval helper for the key folder `cfg.home`: the Touch ID helper when this is a Mac and its program is
+ * installed there or the enrolled key is a Touch ID key, else the software key read from the terminal. The program,
+ * the Touch ID key blob and the software key are all paths under `cfg.home`, so a second key folder (Mission
+ * Control's `approvals/`, D32) gets its own helper that never touches v3's key. `handoff` is true only for the daemon's
+ * v3 runtime: an approval it has no terminal to ask in then waits for `align approve` in the person's own.
+ */
+export function approvalHelperFor(cfg: V3Config, enrolled: Enrollment | null, env: NodeJS.ProcessEnv, handoff = false): HelperPort {
+  const swiftAvailable = process.platform === "darwin" && (
+    fs.existsSync(helperBinaryPath(cfg)) || enrolled?.assurance === "touch-id"
+  );
+  const approvalMode = enrolled?.assurance === "software-key"
+    ? "software-key"
+    : detectDefaultApprovalMode(process.platform, swiftAvailable);
+  return approvalMode === "touch-id"
+    ? createApprovalHelper({
+        mode: "touch-id",
+        swift: { binary: helperBinaryPath(cfg), keyPath: helperKeyPath(cfg), tmpDir: path.join(cfg.home, "tmp") },
+      })
+    : createApprovalHelper({
+        mode: "software-key",
+        tty: {
+          keyPath: softwareKeyPath(cfg), env, now: cfg.now,
+          ...(handoff ? { onHeadless: terminalHandoff({ home: cfg.home, now: cfg.now }) } : {}),
+        },
+      });
+}
+
 const REDACTED_CACHE_ENTRIES = 20_000;
 
 /**
@@ -133,25 +162,7 @@ export function createRuntime(options: RuntimeOptions = {}): V3Runtime {
   const provider = createProvider(cfg.destination, { allowLan: cfg.allowLan });
   const readKey = (): string | null => readProviderKey(cfg.home, cfg.destination.provider, env);
   const transport = options.transport ?? directTransport(provider, { readKey, allowLan: cfg.allowLan });
-  const enrolled = currentEnrollment(db);
-  const swiftAvailable = process.platform === "darwin" && (
-    fs.existsSync(helperBinaryPath(cfg)) || enrolled?.assurance === "touch-id"
-  );
-  const approvalMode = enrolled?.assurance === "software-key"
-    ? "software-key"
-    : detectDefaultApprovalMode(process.platform, swiftAvailable);
-  const helper = options.helper ?? (approvalMode === "touch-id"
-    ? createApprovalHelper({
-        mode: "touch-id",
-        swift: { binary: helperBinaryPath(cfg), keyPath: helperKeyPath(cfg), tmpDir: path.join(cfg.home, "tmp") },
-      })
-    : createApprovalHelper({
-        mode: "software-key",
-        tty: {
-          keyPath: softwareKeyPath(cfg), env, now: cfg.now,
-          ...(options.terminalHandoff ? { onHeadless: terminalHandoff({ home: cfg.home, now: cfg.now }) } : {}),
-        },
-      }));
+  const helper = options.helper ?? approvalHelperFor(cfg, currentEnrollment(db), env, options.terminalHandoff === true);
   const cacheSystemPrefix = cfg.destination.provider === "anthropic";
   const ports: BrokerPorts = {
     consumeGrant: (grant, claim, bytes, now) => consumeGrant(db, keys.publicKey, grant, claim, bytes, now),

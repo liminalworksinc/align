@@ -15,15 +15,31 @@ import { fileURLToPath } from "node:url";
 import { safeWakeUrl } from "./endpoint.ts";
 import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, callPlaces } from "./block-rules.ts";
 import { localPauseReason } from "./pause.ts";
+import { ipcEndpoint } from "./platform/ipc.ts";
 import { gateArmed, recordedSupervisionHome } from "./v3/armed.ts";
 import { gateCall } from "./v3/gate-local.ts";
 import { acknowledgeSteering, observeHook, type SteeringOffer } from "./workspace-hook.ts";
 
-const SELF = /^(.*)[\\/]bin[\\/]current[\\/](?:supervision[\\/])?opencode-plugin\.js$/.exec(fileURLToPath(import.meta.url));
+/**
+ * The Align home this plugin was installed in, from its own file URL (<home>/bin/current/[supervision/]
+ * opencode-plugin.js), or null for any other place. fileURLToPath, not URL.pathname: on Windows the pathname is
+ * "/C:/Users/Sample%20User/...", with a leading slash and percent escapes, which is no Windows path.
+ */
+export function alignHomeFromPluginUrl(url: string, platform: NodeJS.Platform = process.platform): string | null {
+  let file: string;
+  try {
+    file = fileURLToPath(url, { windows: platform === "win32" });
+  } catch {
+    return null;
+  }
+  return /^(.*)[\\/]bin[\\/]current[\\/](?:supervision[\\/])?opencode-plugin\.js$/.exec(file)?.[1] ?? null;
+}
+
+const SELF_HOME = alignHomeFromPluginUrl(import.meta.url);
 /** This plugin has no process of its own to start, so it can spend most of a hook's 300 ms on the answer. */
 const BLOCK_RULE_WAIT_MS = 240;
 const USER_HOME = process.env.HOME || os.homedir();
-const HOME = process.env.ALIGN_HOME || (SELF ? SELF[1] : path.join(USER_HOME, ".align"));
+const HOME = process.env.ALIGN_HOME || SELF_HOME || path.join(USER_HOME, ".align");
 
 function resolveSupervisionHome(): string {
   if (process.env.ALIGN_SUPERVISION_HOME?.trim()) {
@@ -50,7 +66,8 @@ interface PluginContext {
 
 function pluginHooks({ client, directory, serverUrl }: PluginContext, observationHome?: string) {
   const supHome = observationHome ?? resolveSupervisionHome();
-  const socketPath = path.join(supHome, "supervise.sock");
+  // The socket on macOS and Linux, the salted pipe on Windows (the D40 proof runs when observeHook connects).
+  const socketPath = ipcEndpoint(supHome);
   /** The Align home whose v3 directory this plugin guards: supervision home (~/.align-local/v3/enabled) with fallback to HOME. */
   const gateHomes = supHome === HOME ? [supHome] : [supHome, HOME];
   const call = async (event: string, body: { session_id: string } & Record<string, unknown>, steering = false, gated = false): Promise<any | null> => {

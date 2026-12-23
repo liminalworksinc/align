@@ -9,43 +9,111 @@ import type { Db } from "../db/open.ts";
 import { stmt, tx } from "../db/open.ts";
 import { DAY } from "../time.ts";
 
-interface StartedRow {
+interface CallRow {
+  session_id: string;
+  call_id: string;
   event_id: number;
   ts: number;
   workstream_id: string;
   repo_root: string | null;
   harness: string;
   kind: string;
+  target: string | null;
   subagent_id: string | null;
   tool_name: string | null;
   args_redacted: string | null;
   file_hash_before: string | null;
 }
 
-const STARTED_COLS = "event_id, ts, workstream_id, repo_root, harness, kind, subagent_id, tool_name, args_redacted, file_hash_before";
+const CALL_COLS = "session_id, call_id, event_id, ts, workstream_id, repo_root, harness, kind, target, subagent_id, tool_name, args_redacted, file_hash_before";
 
-/** Fold one started row into its terminal row: copy what only the start knew, repoint references, drop the start. */
-export function foldStarted(db: Db, s: StartedRow, terminal: { event_id: number; ts: number }): void {
+type StartFields = Pick<CallRow, "ts" | "args_redacted" | "file_hash_before" | "subagent_id" | "tool_name">;
+type Terminal = { event_id: number; ts: number };
+
+/** The terminal's own fields take precedence in either arrival order. */
+export function copyStartFields(db: Db, s: StartFields, terminal: Terminal): void {
   const duration = terminal.ts >= s.ts ? terminal.ts - s.ts : null;
   stmt(
     db,
     `UPDATE exec_events SET args_redacted = COALESCE(args_redacted, ?), file_hash_before = COALESCE(file_hash_before, ?), duration_ms = COALESCE(duration_ms, ?),
        subagent_id = COALESCE(subagent_id, ?), tool_name = COALESCE(tool_name, ?) WHERE event_id = ?`,
   ).run(s.args_redacted, s.file_hash_before, duration, s.subagent_id, s.tool_name, terminal.event_id);
+}
+
+type CallIdentity = Omit<CallRow, "event_id" | "args_redacted" | "file_hash_before">;
+
+type CallScope = Pick<CallIdentity, "session_id" | "call_id" | "harness" | "workstream_id" | "repo_root">;
+// Forward, late and historical events must agree on the same identifiers.
+const SAME_CALL = `session_id = ? AND call_id = ? AND harness = ? AND workstream_id = ? AND repo_root IS ?
+  AND kind = ? AND target IS ?
+  AND (subagent_id IS NULL OR ? IS NULL OR subagent_id = ?)
+  AND (tool_name IS NULL OR ? IS NULL OR tool_name = ?)`;
+
+function scopeArgs(call: CallScope) {
+  return [call.session_id, call.call_id, call.harness, call.workstream_id, call.repo_root] as const;
+}
+
+function identityArgs(call: CallIdentity) {
+  return [...scopeArgs(call), call.kind, call.target, call.subagent_id, call.subagent_id,
+    call.tool_name, call.tool_name] as const;
+}
+
+/** Do not guess between competing completions or treat a reused ID as a late start. */
+export function terminalForLateStart(db: Db, call: CallIdentity): (Terminal & { span_id: string }) | null {
+  const rows = stmt(db,
+    `SELECT ${CALL_COLS}, span_id FROM exec_events
+     WHERE ${SAME_CALL} AND ts > ? AND status <> 'started'
+       AND span_id IS NOT NULL
+     LIMIT 2`,
+  ).all(...identityArgs(call), call.ts) as unknown as (CallRow & { span_id: string })[];
+  // The incoming start is not stored yet. Count existing alternatives from
+  // the terminal's perspective, since it may lack the sender's worker ID.
+  if (rows.length !== 1 || matchingStarts(db, rows[0]).length) return null;
+  return rows[0];
+}
+
+/** Fold one started row into its terminal row: copy what only the start knew, repoint references, drop the start. */
+export function foldStarted(db: Db, s: CallRow, terminal: Terminal): void {
+  copyStartFields(db, s, terminal);
   stmt(db, "UPDATE guardrail_hits SET event_id = ? WHERE event_id = ?").run(terminal.event_id, s.event_id);
-  stmt(db, "UPDATE open_calls SET event_id = ? WHERE event_id = ?").run(terminal.event_id, s.event_id);
   stmt(db, "DELETE FROM exec_events WHERE event_id = ?").run(s.event_id);
+  stmt(db, "DELETE FROM open_calls WHERE session_id = ? AND event_id = ?").run(s.session_id, s.event_id);
   const day = Math.floor(s.ts / DAY);
   const key = [day, s.workstream_id, s.repo_root ?? "", s.harness, s.kind] as const;
   stmt(db, "UPDATE rollup_events SET n = n - 1 WHERE day = ? AND workstream_id = ? AND repo_root = ? AND harness = ? AND kind = ? AND status = 'started'").run(...key);
   stmt(db, "DELETE FROM rollup_events WHERE day = ? AND workstream_id = ? AND repo_root = ? AND harness = ? AND kind = ? AND status = 'started' AND n <= 0").run(...key);
 }
 
-/** At ingest: a terminal row for this call just landed; fold any started row of the same call into it. */
-export function foldStartedFor(db: Db, session_id: string, call_id: string, terminal: { event_id: number; ts: number }): number {
-  const rows = stmt(db, `SELECT ${STARTED_COLS} FROM exec_events WHERE session_id = ? AND call_id = ? AND status = 'started' AND event_id < ?`).all(session_id, call_id, terminal.event_id) as unknown as StartedRow[];
-  for (const s of rows) foldStarted(db, s, terminal);
-  return rows.length;
+/** The provider ID lives on exec_events. Index each open start separately.
+ * Matching and cleanup also work for legacy keys because they use event_id. */
+export function openCall(db: Db, sessionId: string, eventId: number, ts: number): void {
+  stmt(db, "INSERT INTO open_calls (session_id, call_id, event_id, ts) VALUES (?,?,?,?)")
+    .run(sessionId, `event:${eventId}`, eventId, ts);
+}
+
+function matchingStarts(db: Db, call: CallIdentity) {
+  return stmt(db, `SELECT ${CALL_COLS} FROM exec_events
+    WHERE ${SAME_CALL} AND status = 'started' AND ts <= ? LIMIT 2`)
+    .all(...identityArgs(call), call.ts) as unknown as CallRow[];
+}
+
+/** No ordering can disambiguate two compatible starts. Keep both for audit. */
+function uniqueStart(db: Db, call: CallIdentity) {
+  const starts = matchingStarts(db, call);
+  return starts.length === 1 ? starts[0] : null;
+}
+
+/** Use the same match for the live check and the subsequent event update. */
+export function pendingCompletion(db: Db, call: CallIdentity) {
+  const start = uniqueStart(db, call);
+  if (!start) return null;
+  const indexed = stmt(db, "SELECT 1 FROM open_calls WHERE session_id = ? AND event_id = ?");
+  return {
+    active: !!indexed.get(call.session_id, start.event_id),
+    finish(event_id: number) {
+      foldStarted(db, start, { event_id, ts: call.ts });
+    },
+  };
 }
 
 const CURSOR = "fold_started_cursor";
@@ -81,18 +149,19 @@ export function foldBackfillSlice(db: Db, budgetMs = 15, batch = 50): FoldProgre
   if (cursor >= end) return { done: true, cursor, end, folded: 0, ms: 0 };
   let folded = 0;
   tx(db, () => {
-    const find = stmt(db, `SELECT ${STARTED_COLS}, session_id, call_id FROM exec_events WHERE event_id > ? AND event_id <= ? AND status = 'started' AND call_id IS NOT NULL ORDER BY event_id LIMIT ?`);
-    const term = stmt(db, "SELECT event_id, ts FROM exec_events WHERE session_id = ? AND call_id = ? AND status <> 'started' AND event_id > ? ORDER BY event_id LIMIT 1");
+    const find = stmt(db, `SELECT ${CALL_COLS} FROM exec_events WHERE event_id > ? AND event_id <= ? AND status = 'started' AND call_id IS NOT NULL ORDER BY event_id LIMIT ?`);
+    const term = stmt(db, `SELECT ${CALL_COLS} FROM exec_events WHERE ${SAME_CALL} AND status <> 'started' AND event_id > ? AND ts >= ? LIMIT 2`);
     while (performance.now() - t0 < budgetMs) {
-      const rows = find.all(cursor, end, batch) as unknown as (StartedRow & { session_id: string; call_id: string })[];
+      const rows = find.all(cursor, end, batch) as unknown as CallRow[];
       if (!rows.length) {
         cursor = end;
         break;
       }
       for (const s of rows) {
-        const t = term.get(s.session_id, s.call_id, s.event_id) as { event_id: number; ts: number } | undefined;
-        if (t) {
-          foldStarted(db, s, t);
+        const candidates = term.all(...identityArgs(s), s.event_id, s.ts) as unknown as CallRow[];
+        const terminal = candidates.length === 1 ? candidates[0] : null;
+        if (terminal && uniqueStart(db, terminal)?.event_id === s.event_id) {
+          foldStarted(db, s, terminal);
           folded++;
         }
         cursor = s.event_id;
