@@ -12,7 +12,7 @@ import { readJson, writeJsonAtomic } from "../src/shared/fsx.ts";
 import { layout, listSpool, localId } from "../src/shared/layout.ts";
 import { setRule } from "../src/shared/rules.ts";
 import type { GoalSnapshot, Harness, HotState } from "../src/shared/types.ts";
-import { inputFolders } from "../src/supervision/block-rules.ts";
+import { inputFolders } from "../src/supervision/call-places.ts";
 import { startDaemon } from "../src/supervision/daemon.ts";
 import { removeBlockRecord, writeBlockRecord } from "../src/supervision/engine/block-record.ts";
 import { addGuardrail, checkGuardrails, type RuleType } from "../src/supervision/engine/guardrails.ts";

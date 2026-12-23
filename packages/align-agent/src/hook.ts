@@ -39,7 +39,7 @@ import {
   type HookOutput,
 } from "./hooks/handlers.ts";
 import { MIN_NODE, unsupportedNode } from "./node-version.ts";
-import { UNCHECKED_BLOCK_RULE, blockRuleMayApply, blockRuleWaitMs, inputFolders, uncheckedOnOldNode } from "./supervision/block-rules.ts";
+import { UNCHECKED_BLOCK_RULE, blockRecordFile, blockRuleMayApply, blockRuleWaitMs, uncheckedOnOldNode } from "./supervision/block-rules.ts";
 import { defaultSupervisionHome, FALLBACK_TEXT, HOME_GONE_TEXT, LOCKED_OBSERVATION_TIMEOUT_MS, lockMirrorPresent, notedHomeGone, noteLockSeen, offlineRefusal } from "./supervision/lock-refusal.ts";
 import { missedWhat, noteMissed } from "./supervision/missed-calls.ts";
 import { localPauseReason } from "./supervision/pause.ts";
@@ -559,6 +559,9 @@ async function readStdin(): Promise<string> {
 
 async function main(): Promise<void> {
   if (!adapter || !harness) return emitWire({ stdout: "", stderr: "", exitCode: 0 }, false);
+  // The command reader is most of the code a hook could load, and only a block rule needs it. Without it no folder of
+  // the call is known, so blockRuleMayApply counts the call as covered.
+  const places = fs.existsSync(blockRecordFile(supervisionHome)) ? await import("./supervision/call-places.ts").catch(() => undefined) : undefined;
   // Cursor on Windows can put a byte order mark before its JSON (https://forum.cursor.com/t/168407).
   const raw = (await readStdin()).replace(/^\uFEFF/, "");
   arrived = true;
@@ -578,7 +581,7 @@ async function main(): Promise<void> {
   canonicalEvent = canonical;
   sessionId = canonical.sessionId;
   let folders: string[] | undefined;
-  callFolders = () => (folders ??= [...inputFolders(rawObj), ...(canonical.cwd ? [canonical.cwd] : [])]);
+  if (places) callFolders = () => (folders ??= [...places.inputFolders(rawObj), ...(canonical.cwd ? [canonical.cwd] : [])]);
   const input = canonicalToHookInput(canonical);
   // A tool call while a lock is mirrored may wait for align-d's locked answer and then the offline check.
   if (canonical.kind === "pre_tool" && lockMirrorPresent(supervisionHome)) extendDeadline(LOCKED_DEADLINE_MS);

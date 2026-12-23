@@ -459,11 +459,16 @@ export async function refreshIfNeeded(ctx: Ctx, force = false, pairedOrigin?: st
     // a retry of a rotation whose answer was lost through only then (LIM-2441 H7a), now or at a later pass. A clock_skew
     // retry is not one: it signs with the server's time, earlier than a clock that runs ahead.
     let sentTs = 0;
-    const attempt = (offset: number, after = 0) => {
+    const attempt = async (offset: number, after = 0) => {
       sentTs = Math.max(Date.now() + offset, after + 1);
       const ts = new Date(sentTs).toISOString();
       const sig = key.sign(refreshMessage(c.device_id, c.refresh_token!, ts));
-      return rawRequest(c.server_url, "POST", "/api/v2/device/refresh", { pairedOrigin, deadline, body: { device_id: c.device_id, refresh_token: c.refresh_token, ts, sig } });
+      try {
+        return await rawRequest(c.server_url, "POST", "/api/v2/device/refresh", { pairedOrigin, deadline, body: { device_id: c.device_id, refresh_token: c.refresh_token, ts, sig } });
+      } finally {
+        // The next pass may start at once, in another process: by then the clock is past the time signed here.
+        if (Date.now() + offset <= sentTs) await new Promise((r) => setTimeout(r, 3));
+      }
     };
     let offset = Number(c.clock_offset_ms) || 0;
     // An answer lost in transit (no answer, or a 200 whose body did not arrive) may have rotated the token on the server:

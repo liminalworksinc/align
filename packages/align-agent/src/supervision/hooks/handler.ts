@@ -4,7 +4,7 @@ import { stmt, tx } from "../db/open.ts";
 // its exit code. Logging and advisory work fails open; pause latches, supervisor interrupts and block guardrails fail
 // closed (the call is denied).
 import type { Db } from "../db/open.ts";
-import { callFolder } from "../block-rules.ts";
+import { callFolder } from "../call-places.ts";
 import { checkGuardrails } from "../engine/guardrails.ts";
 import { gateArmed } from "../v3/armed.ts";
 import { gateCall } from "../v3/gate-local.ts";

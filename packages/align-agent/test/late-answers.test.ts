@@ -42,6 +42,8 @@ function lateAnswer(fake: FakeServer, path: string): { open: () => void; worked:
   let left = 1;
   fake.beforeReply = async (_method, p, status) => {
     if (p !== path || left-- <= 0) return;
+    // Which request is the later one is told by the millisecond it was made in.
+    await new Promise((r) => setTimeout(r, 3));
     worked(status);
     await gate;
   };
