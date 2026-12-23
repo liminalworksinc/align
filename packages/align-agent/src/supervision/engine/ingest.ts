@@ -1,6 +1,11 @@
 // The single write path for normalized exec events. Every adapter (hooks, transcript tailer, proxy, OTLP, MCP
 // check-ins) produces ExecEventInput; this module scrubs it, resolves the session and workstream, assigns the span,
 // records guardrail hits, and runs the spin-loop detector. Agent prose is never an input here: only tool activity.
+//
+// PR 4 (B4.4): a terminal shell, git or mcp row records the outbound calls it made (afterIngestLedger). It runs in the
+// same transaction under a savepoint, with no subprocess and no network, so a fault in it never undoes the event.
+import os from "node:os";
+import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { tx, stmt } from "../db/open.ts";
 import { redactArgs, redactError, scrubPrefix, truncateBytes } from "../scrub.ts";
@@ -14,6 +19,8 @@ import { compactEvent, hasLaterSpan, markWaste } from "./compactor.ts";
 import { checkGuardrails, recordHits, type CheckResult } from "./guardrails.ts";
 import { bumpEvent, detectCollision } from "./rollup.ts";
 import { copyStartFields, openCall, pendingCompletion, terminalForLateStart } from "./maintenance.ts";
+import { recordActionResult } from "./actions.ts";
+import { classifyEvent } from "./outbound.ts";
 
 export type EventKind = "file_edit" | "file_read" | "shell" | "mcp" | "git" | "search" | "subagent_spawn" | "model_step" | "steer_delivered" | "control";
 export type EventStatus = "started" | "ok" | "error" | "denied" | "unconfirmed";
@@ -132,14 +139,15 @@ export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.
       current_steering_id: moved ? null : existing.current_steering_id,
     };
   }
+  const mission_id = existing?.mission_id ?? null;
   const live = !ev.report && isRecent(ts, now);
   if (!existing) {
     const status = live ? "active" : "idle";
     stmt(db,
-      `INSERT INTO sessions (session_id, harness, capture_tier, repo_root, git_branch, workstream_id, cwd, model, transcript_path, current_steering_id, status, started_at, last_active_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?, ?, ?)`,
-    ).run(ev.session_id, ev.harness, ev.capture_tier ?? "native", repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ev.steering_snapshot_id ?? null, status, ts, ts);
-    return { session_id: ev.session_id, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? null, current_steering_id: ev.steering_snapshot_id ?? null, status, last_active_at: ts, mission_id: null, historical: ev.report };
+      `INSERT INTO sessions (session_id, harness, capture_tier, repo_root, git_branch, workstream_id, cwd, model, transcript_path, current_steering_id, status, started_at, last_active_at, mission_id)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?, ?, ?, ?)`,
+    ).run(ev.session_id, ev.harness, ev.capture_tier ?? "native", repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ev.steering_snapshot_id ?? null, status, ts, ts, mission_id);
+    return { session_id: ev.session_id, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? null, current_steering_id: ev.steering_snapshot_id ?? null, status, last_active_at: ts, mission_id, historical: ev.report };
   }
   stmt(db,
     `UPDATE sessions SET repo_root = ?, git_branch = ?, workstream_id = ?, cwd = ?, model = COALESCE(?, model),
@@ -149,7 +157,7 @@ export function touchSession(db: Db, ev: ExecEventInput, ts: number, now = Date.
      WHERE session_id = ?`,
   ).run(repo_root, git_branch, workstream_id, cwd, ev.model ?? null, ev.transcript_path ?? null, ts, live ? 1 : 0, live ? 1 : 0, ev.session_id);
   return {
-    ...existing, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? existing.model,
+    ...existing, repo_root, git_branch, workstream_id, cwd, model: ev.model ?? existing.model, mission_id,
     last_active_at: ts,
     status: live && (existing.status === "idle" || existing.status === "ended") ? "active" : existing.status,
   };
@@ -291,13 +299,90 @@ function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: st
 
     const spin = detectSpin(db, ev.session_id, ev.kind, status, target, ts);
     if (spin && !historical) markWaste(db, ev.session_id, spin);
+    // B4.4: a terminal shell, git or mcp row records the outbound calls it made.
+    if (TERMINAL.has(ev.status) && (isCommand || ev.kind === "mcp")) {
+      afterIngestSafely(db, "ledger", () => afterIngestLedger(db, ev, { ts, mission_id: session.mission_id, cwd: ev.cwd ?? session.cwd }));
+    }
+
     return { event_id, span_id, session_id: ev.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, guardrail, spin };
   });
 }
 
+/** The statuses of a call that ran: started has not ended yet, and denied never ran. */
+const TERMINAL: ReadonlySet<string> = new Set(["ok", "error", "unconfirmed"]);
+
+/** The user's home folder, for a `cd ~/...` in a command, or null. */
+function userHome(): string | null {
+  const h = process.env.HOME ?? process.env.USERPROFILE;
+  if (typeof h === "string" && h) return h;
+  try {
+    return os.homedir() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Sends recorded for one tool call. Each is looked up among the call's others, so thousands in one line took seconds. */
+const ACTIONS_PER_EVENT = 200;
+
+/**
+ * B4.4 (PR 4): record the result of each outbound call one terminal shell, git or mcp event made (classifyEvent, then
+ * actions.ts recordActionResult per call), so the call the hook saw and the transcript row of the same call id give
+ * one external_actions row. The status is the one the harness reported for the call (ev.status), not the judged
+ * status of a check run: judging reads test output, which says nothing about whether a send happened. Started and
+ * denied rows are skipped (the call has not run). Pure reads plus one write per outbound call; no subprocess, no
+ * network. Returns how many calls were recorded.
+ */
+export function afterIngestLedger(db: Db, ev: ExecEventInput, at: { ts: number; mission_id: string | null; cwd: string | null }): number {
+  if (!TERMINAL.has(ev.status)) return 0;
+  if (ev.kind !== "shell" && ev.kind !== "git" && ev.kind !== "mcp") return 0;
+  const calls = classifyEvent({ kind: ev.kind, target: ev.target ?? null, tool_name: ev.tool_name ?? null, args: ev.args, cwd: at.cwd }, userHome());
+  let n = 0;
+  // Every call of this event shares its call id: each takes its own row (two sends to one target in `a && b` stay two).
+  const taken = new Set<string>();
+  for (const call of calls.slice(0, ACTIONS_PER_EVENT)) {
+    const row = recordActionResult(db, {
+      session_id: ev.session_id, harness: ev.harness, mission_id: at.mission_id, call_id: ev.call_id ?? null, call,
+      status: ev.status as "ok" | "error" | "unconfirmed", output: ev.output ?? null, ts: at.ts,
+    }, taken);
+    if (row) n++;
+  }
+  return n;
+}
+
+const afterFaultLogged = new Set<string>();
+
+/**
+ * Run an after-ingest step (the ledger) so that a fault in it never undoes the event: under a
+ * savepoint inside the ingest transaction (rolled back alone on a throw), else in its own transaction. A fault is
+ * logged to stderr once per step per process.
+ */
+function afterIngestSafely(db: Db, step: string, fn: () => unknown): void {
+  try {
+    if (!db.isTransaction) {
+      tx(db, fn);
+      return;
+    }
+    db.exec("SAVEPOINT align_after_ingest");
+    try {
+      fn();
+      db.exec("RELEASE align_after_ingest");
+    } catch (err) {
+      db.exec("ROLLBACK TO align_after_ingest");
+      db.exec("RELEASE align_after_ingest");
+      throw err;
+    }
+  } catch (err) {
+    if (!afterFaultLogged.has(step)) {
+      afterFaultLogged.add(step);
+      process.stderr.write(`align: an after-ingest step (${step}) failed and was skipped: ${(err as Error)?.message ?? String(err)}\n`);
+    }
+  }
+}
+
 export const PROMPT_MAX_CHARS = 300;
 /** Harness-injected wrappers that arrive as "user" text but are not something the user typed. */
-const WRAPPER_PREFIXES = ["Goal check-in:", "[Align supervisor", "[Align workspace", "[Message from another agent session", "<cross-session-message", "<agent-message", "Another Claude session sent a message", "Stop hook feedback:", "This session is being continued from a previous conversation", "<bash-", "<task-notification", "<local-command", "<system-reminder", "<command-name", "<command-message", "<command-args", "<environment_context", "<user_instructions", "<turn_aborted", "[Request interrupted", "Caveat: The messages below were generated"];
+const WRAPPER_PREFIXES = ["Goal check-in:", "[Align supervisor", "[Align workspace", "[Align handoff", "[Message from another agent session", "<cross-session-message", "<agent-message", "Another Claude session sent a message", "Stop hook feedback:", "This session is being continued from a previous conversation", "<bash-", "<task-notification", "<local-command", "<system-reminder", "<command-name", "<command-message", "<command-args", "<environment_context", "<user_instructions", "<turn_aborted", "[Request interrupted", "Caveat: The messages below were generated"];
 
 /** The user's own words, scrubbed and bounded, or null for empty text and harness wrappers. */
 export function cleanPrompt(text: unknown): string | null {
@@ -382,7 +467,7 @@ export function markIdle(db: Db, session_id: string, now: number): void {
   endOpenCalls(db, session_id);
 }
 
-/** The turn ended, so no tool call of this session is still running: its open calls are cleared. */
+/** The turn ended, so no tool call of this session is still running: its open calls are cleared. markIdle does this. */
 export function endOpenCalls(db: Db, session_id: string): void {
   stmt(db, "DELETE FROM open_calls WHERE session_id = ?").run(session_id);
 }

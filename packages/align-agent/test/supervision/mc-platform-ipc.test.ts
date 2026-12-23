@@ -689,6 +689,39 @@ function win32Start(t: test.TestContext, check: (stage: "place" | "secure") => {
   return { sup, order, listened, start };
 }
 
+test("align-d on a fresh Windows home: the home check, then ipc-salt, then one pipe name for the pid check, the listen and socketPath", async (t) => {
+  const w = win32Start(t);
+  fs.mkdirSync(w.sup, { recursive: true, mode: 0o700 });
+  assert.equal(ipcEndpoint(w.sup, "win32"), UNSET, "before the start, the name is the unset one");
+  const d = await w.start();
+  try {
+    const salt = fs.readFileSync(path.join(w.sup, "ipc-salt"), "utf8").trim();
+    assert.match(salt, /^[a-f0-9]{64}$/);
+    assert.deepEqual(w.order, ["checkHome place home=true", "checkHome salt=false", "secureFile ipc-salt", "listen"]);
+    assert.match(d.socketPath!, PIPE_SHAPE);
+    assert.equal(d.socketPath, expectedPipe(w.sup, salt));
+    assert.deepEqual(w.listened, [d.socketPath], "one listen, on the salted name and never the unset one");
+    assert.equal(ipcEndpoint(w.sup, "win32"), d.socketPath, "every client works out the same name");
+    assert.equal(d.ctx.platform, "win32");
+    assert.equal(fs.readFileSync(path.join(w.sup, "align-d.pid"), "utf8"), `${process.pid}\n`);
+  } finally {
+    await d.close();
+  }
+  // A pid file left behind (a forced stop, a logoff, a reboot) that names a live process which is not align-d (here
+  // the test runner): on Windows the pid file is no sign of a running align-d, so the start goes on, listens, and
+  // writes its own pid. A running align-d is found by the listen instead (EADDRINUSE, then the D40 proof).
+  const other = process.ppid > 1 ? process.ppid : process.pid;
+  fs.writeFileSync(path.join(w.sup, "align-d.pid"), `${other}\n`, { mode: 0o600 });
+  w.listened.length = 0;
+  const again = await w.start();
+  try {
+    assert.equal(w.listened.length, 1, "it listened");
+    assert.equal(fs.readFileSync(path.join(w.sup, "align-d.pid"), "utf8"), `${process.pid}\n`);
+  } finally {
+    await again.close();
+  }
+});
+
 test("align supervise up stops cleanly on SIGHUP on Windows (a closed console window), and on SIGINT and SIGTERM everywhere", () => {
   assert.deepEqual(upStopSignals("win32"), ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"]);
   assert.deepEqual(upStopSignals("darwin"), ["SIGINT", "SIGTERM"]);

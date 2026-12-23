@@ -4,7 +4,7 @@
 // All repos, missions, people, hosts and payloads in this file are SYNTHETIC.
 import "./mc-support/no-network.ts";
 import {
-  EGRESS_FILE, SHIM_MARKER_ENV, SHIMS_DIR, assertNoShimRun, mcChildEnv, shimMarkerFile, shimRuns,
+  EGRESS_FILE, SHIM_EXIT_CODE, SHIM_MARKER_ENV, SHIM_NAMES, SHIMS_DIR, assertNoShimRun, mcChildEnv, shimMarkerFile, shimRuns,
   withEgressOption, withShimsPath,
 } from "./mc-support/no-network.ts";
 import { PROGRAM_GUARD_CODE, fixedPathProgram, isLocalHost, isLocalPath, isLocalUrl } from "./mc-support/no-egress.mjs";
@@ -260,6 +260,30 @@ test("the guard also loads next to block-net.mjs, which refuses imports of node:
   const r = await runNode(["--import", BLOCK_NET, "--input-type=module", "-e", "console.log('loaded')"], mcChildEnv({ ...process.env }));
   assert.equal(r.code, 0, r.stderr);
   assert.equal(r.stdout.trim(), "loaded");
+});
+
+test("each shimmed outside program exits 97 and leaves the marker; gh first", posixOnly, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "align-mc-shims-"));
+  const marker = path.join(dir, "marker.log");
+  try {
+    const env = mcChildEnv({ ...process.env, [SHIM_MARKER_ENV]: marker });
+    const gh = spawnSync("gh", ["pr", "view", "7"], { env, encoding: "utf8" });
+    assert.equal(gh.status, SHIM_EXIT_CODE, gh.stderr);
+    assert.deepEqual(shimRuns(marker), ["gh pr view 7"]);
+    for (const name of SHIM_NAMES) {
+      const file = path.join(SHIMS_DIR, name);
+      assert.equal(fs.statSync(file).mode & 0o111, 0o111, `${name} is executable`);
+      const r = spawnSync(name, ["--synthetic"], { env, encoding: "utf8" });
+      assert.equal(r.status, SHIM_EXIT_CODE, name);
+    }
+    assert.deepEqual(shimRuns(marker), ["gh pr view 7", ...SHIM_NAMES.map((n) => `${n} --synthetic`)]);
+    assert.throws(() => assertNoShimRun(marker), /ran an outside program/);
+    // This process's own marker is untouched.
+    assert.deepEqual(shimRuns(), []);
+    assertNoShimRun();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const FIXED_PATH_CHILD = `

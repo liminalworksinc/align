@@ -1603,7 +1603,8 @@ record. Codex hosted tools do not reach `PreToolUse`, so no rule covers them.
 wrappers with their options (`sudo`, `env`, `timeout`, `nice`, `time`, `nohup`, `xargs` and others), inside `if`, loops,
 `case`, functions, groups, subshells and substitutions, and in literal text given to a shell (`bash -c`, `eval`, `trap`,
 `watch`, `parallel`, a heredoc or pipe into `bash`). A heredoc body that is not given to a shell, quoted text, comments and arguments SHALL NOT count.
-`git push --help` and `git push -h` print help and SHALL NOT count.
+`git push --help` and `git push -h` print help and SHALL NOT count. When two readings of a command find different pushes, the
+rule SHALL be checked against all of them.
 
 A rule that names branches or remotes SHALL be checked against what the push would update: every refspec, `HEAD`, a
 deletion, and, when the command names no branch, the checked-out branch and the push settings in the repository's and the
