@@ -18,7 +18,8 @@ export interface Me {
   email: string;
   /** When this session signed in (ISO): sensitive actions need a recent sign-in. */
   signedInAt: string;
-  /** Offer to add a passkey: the person has none, has not said "Not now", and this page is on the passkey host. */
+  /** Offer to add a passkey: the person has none, has not said "Not now", is past their first run (lib/v2/account.ts),
+   *  and this page is on the passkey host. */
   passkeyPrompt: boolean;
 }
 
@@ -33,7 +34,8 @@ export async function currentUser(): Promise<Me | null> {
   // The passkey prompt only where a passkey can work: on the passkey host (Mode L: localhost, not 127.0.0.1, where the
   // README's link points). The Account page says where passkeys work.
   const onPasskeyHost = (h.get("host") ?? "").replace(/:\d+$/, "").toLowerCase() === passkeyParty().rpID;
-  return { id: s.user.id, name: s.user.name, email: s.user.email, signedInAt: new Date(s.session.createdAt).toISOString(), passkeyPrompt: onPasskeyHost && passkeyPromptDue(s.user.id) };
+  const signedInAt = new Date(s.session.createdAt);
+  return { id: s.user.id, name: s.user.name, email: s.user.email, signedInAt: signedInAt.toISOString(), passkeyPrompt: onPasskeyHost && passkeyPromptDue(s.user.id, signedInAt) };
 }
 
 /** The signed-in user, or a redirect to sign-in that comes back to `next`. */

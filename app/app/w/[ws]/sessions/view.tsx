@@ -1,441 +1,423 @@
 "use client";
-import { useLiveReload } from "../../../_ui/live";
-import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import Link from "next/link";
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api, ApiError, Btn, Err, Loading, Note, num, Pill, Shell, SignInAgain, useAction, useApi, when } from "../../../_ui/kit";
-import { Panel } from "../../../_ui/ds";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { PAGE_H1 } from "@/app/app/_ui/page-title";
+import { keepPlace } from "../../../_ui/action-status";
+import { useAddress } from "../../../_ui/address";
+import { api, ApiError, Btn, Card, Err, Loading, Note, num, sentence, Shell, SignInAgain, useAction, useApi, ReadErr } from "../../../_ui/kit";
+import { EmptyState, Panel, SelectInput, TextInput } from "../../../_ui/ds";
+import { useLiveReload } from "../../../_ui/live";
+import { HoldBanner, HoldControl, RELEASE_HINT, ReleaseControl, type Holds } from "../../../_ui/requests";
 import type { Me } from "../../../_ui/server";
-import { EvidencePill } from "../../../_ui/evidence";
-import { HoldBanner } from "../../../_ui/requests";
-import { receiptEvidence } from "@/lib/v2/home-core.mts";
-import { count } from "@/lib/v2/plural.mts";
-import { shareAgainWords } from "@/lib/v2/share-again.mts";
-import type { AnySession, GoalLabel, MySession, StopStatus } from "../../../_ui/types";
-import { epochOriginLabel } from "@/lib/v2/epoch-origin.mts";
-import { formatCodingApp } from "@/lib/v2/coding-app.mts";
-import { resolveSessionHonesty, type EnforcementTier, type MeteringFidelity, type SessionHonesty } from "@/lib/paste-lines";
+import { keepWish, useWish } from "../../../_ui/wish";
+import type { Agent, AgentList, AgentState } from "@/lib/v2/agents";
+import { agentsOnGoal } from "@/lib/v2/hold-words.mts";
+import { agentName } from "@/lib/v2/plan-words.mts";
+import { count, plural } from "@/lib/v2/plural.mts";
+import { AgentRow, type RowActions } from "./agent-row";
 
-type SessionWithCaps<T> = T & {
-  enforcement_tier?: EnforcementTier | string | null;
-  metering_fidelity?: MeteringFidelity | string | null;
-  bypasses_pre_tool?: readonly string[] | null;
-  bypasses_pre_tool_json?: string | null;
-};
-type MySessionView = SessionWithCaps<MySession>;
-type AnySessionView = SessionWithCaps<AnySession>;
+// Agents: every shared session this person may see, the one Align last heard from first, with search and filters kept in
+// the address; Stop and Resume on each; and Hold for each goal the person may hold. The rows and what each filter
+// offers come from GET .../agents (lib/v2/agents.ts), the holds from GET .../holds.
 
-function EnforcementBadges({ h }: { h: SessionHonesty }) {
-  return (
-    <>
-      {h.enforcementLabel && h.enforcementTier && (
-        <span data-enforcement-tier={h.enforcementTier} className="inline-flex max-w-full">
-          <Pill tone={h.enforcementTone}>{h.enforcementLabel}</Pill>
-        </span>
-      )}
-      {h.hostedToolCaveat && (
-        <span data-hosted-tool-caveat title={h.hostedToolCaveat} className="inline-flex max-w-full">
-          <Pill tone="neutral">Hosted tools outside hook</Pill>
-        </span>
-      )}
-      {h.spendUnmeteredLocally && h.meteringFidelity && h.meteringLabel && (
-        <span data-metering-fidelity={h.meteringFidelity} className="inline-flex max-w-full">
-          <Pill tone="amber">{h.meteringLabel}</Pill>
-        </span>
-      )}
-    </>
-  );
+type Data = AgentList & { names_available: boolean };
+
+/** What a Stop or Resume answers. `already`: the agent was stopped before, and that stop stands. */
+interface Sent {
+  already?: Agent["stop_status"];
 }
 
-const goalText = (g: GoalLabel | null | undefined) => (!g ? "no goal" : g.private ? "a goal you can't see" : g.title);
-
-/** How far a stop or resume got, with its evidence class (the checklist's §E2): a delivery receipt once the machine
- *  sent any receipt, else not observed. */
-function StopStatusPills({ s, stopped, ended = false }: { s: StopStatus | null; stopped: boolean; ended?: boolean }) {
-  const text = stopText(s, stopped, ended);
-  if (!text) return null;
-  return (
-    <>
-      <Pill tone={stopped ? "red" : "neutral"}>{text}</Pill>
-      <EvidencePill c={receiptEvidence(s?.receipts.length ?? 0)} />
-    </>
-  );
-}
-
-/** Plain words for how far a stop or resume got: sent, received by the machine, active there. A session whose machine
- *  signed out can't get either, so it never reads "sent". */
-function stopText(s: StopStatus | null, stopped: boolean, ended = false) {
-  if (ended) return stopped ? "Stopped; can't be resumed from here" : null;
-  if (!s) return stopped ? "Stop requested" : null;
-  const has = (x: string) => s.receipts.some((r) => r.state === x);
-  if (s.kind === "stop") return has("enforced") ? "Local stop active" : has("received") ? "Stop received by the machine" : "Stop sent, not yet received";
-  return has("applied") || has("received") ? "Resumed" : "Resume sent, not yet received";
-}
-
-/** How to share a session again that ended when its person left the workspace, by where its machine stands now (W7):
- *  the words the Stop and Resume refusal uses too (lib/v2/share-again.mts, E2E-WEB cycle 13 W1), with the machine's
- *  name wrapped anywhere and the Devices page linked. */
-function shareAgain(s: MySession): ReactNode {
-  return shareAgainWords(s.device, null).map((p, i) =>
-    typeof p === "string" ? (
-      p
-    ) : "device" in p ? (
-      <span key={i} className="[overflow-wrap:anywhere]">
-        {p.device}
-      </span>
-    ) : (
-      <Link key={i} href="/app/devices" className="text-(--accent-text) underline">
-        {p.devices_page}
-      </Link>
-    ),
-  );
-}
-
-/** Stop and Resume refusals that mean the session's sharing ended since the page loaded: the list is reloaded and the
+/** Stop and Resume refusals that mean the session's sharing ended since the page loaded: the list is read again and the
  *  refusal is shown at the session's row (E2E-WEB cycle 13 W2). */
 const ENDED_CODES = new Set(["member_removed", "device_signed_out", "sharing_stopped"]);
-
-/** A Stop or Resume refused because the session's sharing ended: at its row, as an alert that takes focus, so a
- *  keyboard or screen reader user hears why where they pressed. */
-function RowRefusal({ text }: { text: string }) {
-  const ref = useRef<HTMLParagraphElement | null>(null);
-  useEffect(() => {
-    ref.current?.focus();
-  }, [text]);
-  return (
-    <p
-      ref={ref}
-      tabIndex={-1}
-      role="alert"
-      data-row-refusal
-      className="my-2 w-full rounded-(--radius-s) border border-(--st-declined) bg-(--st-declined-soft) px-3 py-2 text-[15px] text-(--text-1) [overflow-wrap:anywhere] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus)"
-    >
-      {text}
-    </p>
-  );
-}
-
-/** The refused row: the session, where its row was in the owner's list (it leaves the list once reloaded, as an ended
- *  session does), and the refusal. */
 interface Refused {
-  key: string;
+  row: Agent;
   text: string;
-  row: AnySessionView | null;
   index: number;
 }
 
-/** How many sessions each list shows at first, and how many more each press of Show more adds. */
-const PAGE = 200;
-interface SessionLists {
-  mine: MySessionView[];
-  mine_total: number;
-  all: AnySessionView[] | null;
-  all_total: number | null;
-  names_available: boolean;
-}
+/** How many agents the list shows at first and adds with each Show more, and the most it shows (the server's limit). */
+const PAGE = 50;
+const MOST = 500;
+/** How many goals the Hold panel shows before "Show all". */
+const GOALS = 3;
+/** "Last heard" and "Active" move with the clock, which nothing on the live stream says. */
+const REREAD_MS = 60_000;
 
-/** Under a list that shows only its newest sessions: how many there are, and more of them. */
-function ShowMore({ shown, total, busy, onMore }: { shown: number; total: number; busy: boolean; onMore: () => void }) {
-  if (total <= shown) return null;
+const FILTERS = ["q", "person", "goal", "app", "state"] as const;
+const STATES: Record<AgentState, string> = { active: "Active", quiet: "Quiet", on_hold: "On hold", stopped: "Stopped", ended: "No longer shared" };
+
+function Choice({ label, any, value, options, onChange }: { label: string; any: string; value: string; options: { id: string; name: string }[]; onChange: (v: string | null) => void }) {
+  const id = useId();
   return (
-    <div className="mt-3 flex flex-wrap items-center gap-3">
-      <p className="text-[14px] text-(--text-2)" data-list-cut>
-        Showing the newest {num(shown)} of {count(total, "session", undefined, num)}.
-      </p>
-      <Btn kind="secondary" disabled={busy} onClick={onMore}>
-        Show more
-      </Btn>
+    <div className="flex min-w-0 flex-col gap-1">
+      <label htmlFor={id} className="text-[13px] font-medium text-(--text-2)">
+        {label}
+      </label>
+      <SelectInput id={id} value={value} onChange={(e) => onChange(e.target.value || null)}>
+        <option value="">{any}</option>
+        {options.map((o) => (
+          <option key={o.id} value={o.id}>
+            {o.name}
+          </option>
+        ))}
+      </SelectInput>
     </div>
   );
 }
 
-export default function Sessions({ me, ws }: { me: Me; ws: string }) {
+/** The words typed go to the address a moment after the last key, so the list is not read for every letter. */
+function Search({ value, onChange }: { value: string; onChange: (v: string | null) => void }) {
+  const id = useId();
+  const [text, setText] = useState(value);
+  const [from, setFrom] = useState(value);
+  if (from !== value) {
+    setFrom(value);
+    if (text.trim() !== value) setText(value);
+  }
+  useEffect(() => {
+    if (text.trim() === value) return;
+    const t = setTimeout(() => onChange(text.trim() || null), 250);
+    return () => clearTimeout(t);
+  }, [text, value, onChange]);
+  return (
+    <div className="flex min-w-0 flex-col gap-1 max-sm:col-span-2">
+      <label htmlFor={id} className="text-[13px] font-medium text-(--text-2)">
+        Search
+      </label>
+      <TextInput id={id} type="search" data-agents-search value={text} maxLength={200} placeholder="Person, app, goal or folder" onChange={(e) => setText(e.target.value)} />
+    </div>
+  );
+}
+
+export default function Agents({ me, ws }: { me: Me; ws: string }) {
+  const [params, setAddress] = useAddress();
   const [limit, setLimit] = useState(PAGE);
-  const d = useApi<SessionLists>(`/api/v2/workspaces/${ws}/sessions?limit=${limit}`);
-  // The lists stay on the page while a longer one is read.
-  const [last, setLast] = useState<{ ws: string; lists: SessionLists } | null>(null);
-  if (d.data && d.data !== last?.lists) setLast({ ws, lists: d.data });
-  const lists = d.data ?? (last?.ws === ws ? last.lists : null);
-  const more = () => setLimit((n) => n + PAGE);
-  // Live (LIM-2503): read again when this person's view of it moves (a stop, a resume, a decision in another window).
-  useLiveReload(ws, ["sessions", "presence"], d.reload);
-  const holds = useApi<{ holds: { goal: { id: string; title: string }; held_by: { id: string; name: string }; reason: string | null; held_at: string }[] }>(`/api/v2/workspaces/${ws}/holds`);
-  useLiveReload(ws, ["sessions", "goals", "presence"], holds.reload);
+  const [olderLimit, setOlderLimit] = useState(PAGE);
+  const older = params.get("older") === "1";
+  const chosen = Object.fromEntries(FILTERS.map((k) => [k, params.get(k) ?? ""])) as Record<(typeof FILTERS)[number], string>;
+  const filtered = FILTERS.some((k) => chosen[k]);
+  const query = new URLSearchParams({ ...Object.fromEntries(FILTERS.filter((k) => chosen[k]).map((k) => [k, chosen[k]])), limit: String(limit), older: String(older ? olderLimit : 0) });
+  const d = useApi<Data>(`/api/v2/workspaces/${ws}/agents?${query}`);
+  // The list stays on the page while another one is read.
+  const [last, setLast] = useState<{ ws: string; list: Data } | null>(null);
+  if (d.data && d.data !== last?.list) setLast({ ws, list: d.data });
+  const list = d.data ?? (last?.ws === ws ? last.list : null);
+  const { reload } = d;
+  useLiveReload(ws, ["sessions", "goals", "holds", "presence"], reload);
+  useEffect(() => {
+    const t = setInterval(() => document.visibilityState === "visible" && reload(), REREAD_MS);
+    return () => clearInterval(t);
+  }, [reload]);
+  const holds = useApi<Holds>(`/api/v2/workspaces/${ws}/holds`);
+  useLiveReload(ws, ["sessions", "goals", "holds", "presence"], holds.reload);
+
   const act = useAction();
-  const base = `/api/v2/workspaces/${ws}/sessions`;
+  /** The session the last action was about: what went wrong is said at its row. */
+  const [at, setAt] = useState<string | null>(null);
+  const path = `/api/v2/workspaces/${ws}/sessions`;
   const [alreadyDeleted, setAlreadyDeleted] = useState(false);
   const [refused, setRefused] = useState<Refused | null>(null);
   /** Every action starts afresh: the note about an already deleted history is about that delete only (W5), and a
    *  refusal shown at a row is about that press only. */
-  const post = (key: string, verb: string) =>
-    act.run(() => {
-      setAlreadyDeleted(false);
-      setRefused(null);
-      return api(`${base}/${key}/${verb}`, { body: {} });
-    }, d.reload);
-  /** Stop or Resume. Refused because the session's sharing ended since the page loaded (its person left, or its
-   *  machine signed out): the page reloads, so no ended row keeps offering them, and the refusal is shown and focused
-   *  at that session's row, kept in place in the owner's list though the session has left it (W2). */
-  const stopOrResume = (key: string, verb: "stop" | "resume", row: AnySessionView | null = null, index = 0) =>
-    act.run(async () => {
-      setAlreadyDeleted(false);
-      setRefused(null);
-      try {
-        await api(`${base}/${key}/${verb}`, { body: {} });
-      } catch (e) {
-        if (!(e instanceof ApiError && ENDED_CODES.has(e.code))) throw e;
-        setRefused({ key, text: e.message, row, index });
-      }
-    }, d.reload);
-  /** Names for one session: only its person, here, can turn them on (LIM-2529). */
-  const setNames = (key: string, enabled: boolean) =>
-    act.run(() => {
-      setAlreadyDeleted(false);
-      setRefused(null);
-      return api(`${base}/${key}/work-signals`, { method: "PUT", body: { enabled } });
-    }, d.reload);
-  /** The owner's list, with a refused session that has left it kept where it was, shown with its refusal. */
-  const everyone = (() => {
-    const list = lists?.all ?? null;
-    if (!list || !refused?.row || list.some((s) => s.session_key === refused.key)) return list;
-    const at = Math.min(refused.index, list.length);
-    return [...list.slice(0, at), refused.row, ...list.slice(at)];
-  })();
-  /** Delete a session's shared history. 410 history_deleted means it is already gone (deleted in another tab or window,
-   *  or from the machine): the deletion is done, so the row goes and the page says so instead of an error (Z3). */
-  const del = (key: string) =>
-    act.run(async () => {
-      setAlreadyDeleted(false);
-      try {
-        await api(`${base}/${key}`, { method: "DELETE" });
-      } catch (e) {
-        if (!(e instanceof ApiError && e.code === "history_deleted")) throw e;
-        setAlreadyDeleted(true);
-      }
-    }, d.reload);
+  const fresh = (key: string) => {
+    setAt(key);
+    setAlreadyDeleted(false);
+    setRefused(null);
+  };
+  /** Stop or Resume. Refused because the session's sharing ended since the page loaded (its person left, or its machine
+   *  signed out): the list is read again, so no ended row keeps offering them, and the refusal is shown and focused at
+   *  that session's row, kept in place though the session has left the list (W2). Without `row` the press came from a
+   *  sign-in or the card above the list, and the keyboard goes on at the agent's row. */
+  const send = (verb: "stop" | "resume", key: string, name: string, reason: string, row?: Agent, wished = false) =>
+    act.run(
+      async () => {
+        fresh(key);
+        try {
+          return await api<Sent>(`${path}/${key}/${verb}`, { body: reason ? { reason } : {} });
+        } catch (e) {
+          if (!(e instanceof ApiError && ENDED_CODES.has(e.code)) || !row) throw e;
+          setRefused({ row, text: e.message, index: Math.max(0, list?.agents.findIndex((x) => x.session_key === key) ?? 0) });
+          return null;
+        }
+      },
+      reload,
+      {
+        said: (sent) => {
+          if (!sent) return "";
+          if (verb === "resume") return `Resume sent to ${name}.`;
+          if (!sent.already) return `Stop sent to ${name}${wished ? ", as you asked before you signed in again" : ""}. Align blocks its tools at its next step.`;
+          const by = sent.already.by;
+          return `${!by ? "Someone" : by.id === me.id ? "You" : by.name} had already stopped ${name}.${reason ? " Your reason was not added." : ""}`;
+        },
+        keep: () => keepWish(me, verb, ws, { key, name, reason }),
+        next: row ? undefined : `[data-session-row="${key}"]`,
+      },
+    );
+  // A stop asked for before a new sign-in is finished by itself; a resume is offered again, never pressed for the person.
+  const [back, setBack] = useState<{ verb: "stop" | "resume"; key: string; name: string; reason: string } | null>(null);
+  const wished = (verb: "stop" | "resume") => (typed: Record<string, unknown>, signedIn: boolean) => {
+    const { key, name, reason } = typed as { key?: string; name?: string; reason?: string };
+    if (!key || !name) return;
+    if (verb === "stop" && signedIn) void send("stop", key, name, reason ?? "", undefined, true);
+    else setBack({ verb, key, name, reason: reason ?? "" });
+  };
+  useWish(me, "stop", ws, wished("stop"));
+  useWish(me, "resume", ws, wished("resume"));
+  const offer = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (back) offer.current?.focus();
+  }, [back]);
 
-  return (
-    <Shell me={me} ws={ws} tab="Sessions">
-      <h1 className={`${PAGE_H1} mb-2`}>Shared sessions</h1>
-      <p className="mb-5 max-w-prose text-[15px] text-(--text-2)">Sessions you shared from your machine with align share. <Link href={`/app/w/${ws}/sessions/excerpts`} className="text-(--accent-text) underline">Shared excerpts</Link></p>
-      {holds.data?.holds.map((h) => (
-        <HoldBanner key={h.goal.id} hold={h} goalTitle={h.goal.title} me={me.id} />
-      ))}
+  const actions: RowActions = {
+    busy: act.busy,
+    stop: (a, reason) => send("stop", a.session_key, agentName(a), reason, a),
+    resume: (a) => send("resume", a.session_key, agentName(a), "", a),
+    // Names for one session: only its person, here, can turn them on (LIM-2529).
+    names: (a, enabled) =>
+      act.run(() => (fresh(a.session_key), api(`${path}/${a.session_key}/work-signals`, { method: "PUT", body: { enabled } })), reload, {
+        said: `File names are ${enabled ? "now" : "no longer"} shared: ${agentName(a)}.`,
+      }),
+    stopSharing: (a) =>
+      act.run(() => (fresh(a.session_key), api(`${path}/${a.session_key}/stop-sharing`, { body: {} })), reload, {
+        said: `Sharing stopped: ${agentName(a)}. What was already shared stays until you delete it.`,
+      }),
+    // 410 history_deleted: it is already gone (deleted in another tab or window, or from the machine), so the deletion is
+    // done, the row goes and the page says so instead of an error (Z3).
+    remove: (a) =>
+      act.run(
+        async () => {
+          fresh(a.session_key);
+          try {
+            await api(`${path}/${a.session_key}`, { method: "DELETE" });
+            return true;
+          } catch (e) {
+            if (!(e instanceof ApiError && e.code === "history_deleted")) throw e;
+            setAlreadyDeleted(true);
+            return false;
+          }
+        },
+        reload,
+        { said: (deleted) => (deleted ? `Shared history deleted: ${agentName(a)}.` : "") },
+      ),
+  };
+  const trouble = (act.reauth || act.error) && (
+    <>
       {act.reauth && (
-        <SignInAgain me={me} next={`/app/w/${ws}/sessions`}>
+        <SignInAgain me={me} next={window.location.pathname + window.location.search}>
           {act.reauth}
         </SignInAgain>
       )}
-      {d.loading && !lists && <Loading />}
-      <Err>{d.error ?? act.error}</Err>
+      <Err>{act.error}</Err>
+    </>
+  );
+  const atRow = [...(list?.agents ?? []), ...(list?.older ?? [])].some((a) => a.session_key === at);
+  const row = (a: Agent) => (
+    <AgentRow
+      key={a.session_key}
+      a={a}
+      ws={ws}
+      me={me.id}
+      act={actions}
+      refusal={refused?.row.session_key === a.session_key ? refused.text : null}
+      trouble={at === a.session_key && trouble}
+      namesAvailable={!!list?.names_available}
+    />
+  );
+  /** The list, with a refused session that has left it kept where it was, shown with its refusal. */
+  const shown = (() => {
+    const rows = list?.agents ?? [];
+    if (!refused || [...rows, ...(list?.older ?? [])].some((a) => a.session_key === refused.row.session_key)) return rows;
+    return rows.toSpliced(refused.index, 0, refused.row);
+  })();
+  const none = !!list && list.all_total === 0 && shown.length === 0;
+  const clear = () => {
+    keepPlace("[data-agents-search]");
+    setAddress(Object.fromEntries(FILTERS.map((k) => [k, null])));
+  };
+  const allGoals = params.get("goals") === "all";
+  const goals = holds.data?.goals ?? [];
+
+  return (
+    <Shell me={me} ws={ws} tab="Agents">
+      <h1 className={`${PAGE_H1} mb-2`}>Agents</h1>
+      <p className="mb-5 max-w-prose text-[15px] text-(--text-2)">
+        The sessions your team shares with this workspace.{list && !list.everyone ? " You see your own here; a workspace owner sees everyone's." : ""} To see every agent on this computer, run{" "}
+        <code className="font-mono text-[14px] text-(--text-1)">align open</code>. Pieces of a session that people chose to share are under{" "}
+        <Link href={`/app/w/${ws}/sessions/excerpts`} className="text-(--accent-text) underline">
+          Shared text
+        </Link>
+        .
+      </p>
+      {back && (
+        <Card>
+          <p role="status" className="mb-3 text-[15px]">
+            {back.verb === "stop" ? "Not stopped yet. Press Stop agent to finish." : "Not resumed yet. Press Resume agent to finish."} It is about {back.name}.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Btn
+              ref={offer}
+              disabled={act.busy}
+              label={`${back.verb === "stop" ? "Stop" : "Resume"} agent: ${back.name}`}
+              onClick={() => void send(back.verb, back.key, back.name, back.reason).then((ok) => ok && setBack(null))}
+            >
+              {back.verb === "stop" ? "Stop agent" : "Resume agent"}
+            </Btn>
+            <Btn
+              kind="secondary"
+              onClick={() => {
+                keepPlace();
+                setBack(null);
+              }}
+            >
+              Leave it
+            </Btn>
+          </div>
+        </Card>
+      )}
+      {!atRow && trouble}
       {alreadyDeleted && <Note>That session&apos;s shared history was already deleted, in another tab or window or from its machine, so it is no longer listed.</Note>}
-      <div data-surface="sessions" className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
-      <Panel eyebrow="Your machine" title="Yours">
-        {lists?.mine.length === 0 && (
-          <Note>
-            You have not shared a session in this workspace. To share one, pair your machine with the align CLI (<Link href="/app/devices" className="text-(--accent-text) underline">Devices</Link>), then run ::align share in a Claude Code, Codex, Antigravity, Cursor, or Gemini CLI session.
-          </Note>
-        )}
-        <ul className="divide-y divide-(--line)">
-          {lists?.mine.map((s) => {
-            const h = resolveSessionHonesty(s);
-            return (
-            <li key={s.session_key} className="py-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[16px] font-medium text-(--text-1) [overflow-wrap:anywhere]">{s.title || s.repo_alias || `${formatCodingApp(s.harness)} session`}</span>
-                <Pill>{formatCodingApp(s.harness)}</Pill>
-                <Pill tone={s.state === "shared" ? "green" : s.state === "suspended" ? "amber" : s.ended_reason ? "red" : "neutral"}>
-                  {s.ended_reason === "device_signed_out" ? "ended: device signed out" : s.ended_reason === "member_removed" ? "ended: left the workspace" : s.state === "stopped" ? "not shared" : s.state}
-                </Pill>
-                <EnforcementBadges h={h} />
-                <StopStatusPills s={s.stop_status} stopped={s.agent_stopped} ended={!!s.ended_reason} />
-              </div>
-              <p className="mt-1 text-[14px] text-(--text-2)">
-                Started {when(s.started_at)}.{" "}
-                {/* A session no longer shared counts under nothing from then on: say so, never "Counting under: no goal". */}
-                {s.state === "stopped" ? (
-                  <>Sharing {s.ended_reason ? "ended" : "stopped"}{s.stopped_at ? ` ${when(s.stopped_at)}` : ""}, so nothing more counts</>
-                ) : (
-                  <>
-                    Counting under: {goalText(s.current_epoch?.goal)}
-                    {s.governing_goal ? `. Follows: ${goalText(s.governing_goal)}` : ""}
-                  </>
-                )}
-                .{" "}
-                {s.current_epoch && `${epochOriginLabel(s.current_epoch.origin)}. `}
-                {s.last_epoch && `Last binding: ${epochOriginLabel(s.last_epoch.origin)}. `}
-                {h.spendUnmeteredLocally
-                  ? s.usage.requests > 0
-                    ? `${count(s.usage.requests, "request", undefined, num)} observed; spend not metered locally.`
-                    : "Spend not metered locally."
-                  : `${count(s.usage.requests, "request", undefined, num)}, ${num(s.usage.input + s.usage.output)} input and output tokens.`}
-              </p>
-              {h.hostedToolCaveat && (
-                <p className="mt-1 text-[13px] text-(--text-3) [overflow-wrap:anywhere]" data-hosted-tool-note>
-                  {h.hostedToolCaveat}
-                </p>
-              )}
-              {!h.canHardStop && s.state !== "stopped" && (
-                <p className="mt-1 text-[13px] text-(--text-3)" data-enforcement-limit>
-                  This connection cannot block tools or enforce a local stop.
-                </p>
-              )}
-              {s.earlier_bindings.length > 0 && (
-                <details className="mt-2 text-[14px] text-(--text-2)">
-                  <summary className="min-h-[44px] cursor-pointer content-center font-medium text-(--text-1)">Earlier bindings</summary>
-                  <ul className="space-y-2 border-l border-(--line) pl-3 [overflow-wrap:anywhere]">
-                    {s.earlier_bindings.map((b, index) => (
-                      <li key={index}>
-                        <p className="text-(--text-1)">{b.goal ? goalText(b.goal) : "No goal"}</p>
-                        <p>{b.origin ? epochOriginLabel(b.origin) : "Origin unknown"}</p>
-                        <p>Started <time dateTime={b.starts_at}>{when(b.starts_at)}</time></p>
-                        <p>Ended <time dateTime={b.ends_at}>{when(b.ends_at)}</time></p>
-                      </li>
-                    ))}
-                  </ul>
-                </details>
-              )}
-              {s.state === "suspended" && <Note>The alignment this session counted under was revoked. Pick a goal for it on your machine to resume uploads.</Note>}
-              {s.team_budget_label && <p className="my-2 text-[14px] text-(--text-2)">{s.team_budget_label}</p>}
-              {s.ended_reason === "device_signed_out" && (
-                <Note>
-                  The machine that shared this session signed out of Align, so sharing ended and Stop or Resume can&apos;t reach it.
-                  {s.agent_stopped ? " It stays stopped on that machine until it is shared again and you resume it here." : ""} To share it again, run align login on that machine, then
-                  ::align share in the session. To keep it from being shared again, press Stop sharing for good.
-                </Note>
-              )}
-              {s.ended_reason === "member_removed" && (
-                <Note>
-                  {/* Its machine's name wraps anywhere and what can't wrap is clipped inside the note (C11-2). */}
-                  <span className="block overflow-hidden [overflow-wrap:anywhere]">
-                    Sharing ended when you left this workspace (or were removed from it), so Stop or Resume can&apos;t reach it.
-                    {s.agent_stopped ? " It stays stopped on your machine until it is shared again and you resume it here." : ""} {shareAgain(s)} To keep it from being shared again, press
-                    Stop sharing for good.
-                  </span>
-                </Note>
-              )}
-              {refused?.key === s.session_key && <RowRefusal text={refused.text} />}
-              <div className="mt-2 flex flex-wrap gap-2">
-                {s.state !== "stopped" &&
-                  (s.agent_stopped ? (
-                    <Btn kind="secondary" disabled={act.busy} onClick={() => void stopOrResume(s.session_key, "resume")}>
-                      Resume agent
-                    </Btn>
-                  ) : (
-                    <Btn kind="secondary" disabled={act.busy || !h.canHardStop} onClick={() => void stopOrResume(s.session_key, "stop")}>
-                      Stop agent
-                    </Btn>
-                  ))}
-                {s.work_signals && (
-                  <Btn kind="secondary" disabled={act.busy} onClick={() => void setNames(s.session_key, false)}>
-                    Stop sharing file names
-                  </Btn>
-                )}
-                {!s.work_signals && lists.names_available && s.state === "shared" && (
-                  <Btn
-                    kind="secondary"
-                    disabled={act.busy}
-                    onClick={() => {
-                      if (window.confirm("Share file names from this session? File paths inside the repository, branch names, commit subjects and task labels go to Align. People who can read the session's goal can see them. You can turn this off here at any time.")) {
-                        void setNames(s.session_key, true);
-                      }
-                    }}
-                  >
-                    Share file names
-                  </Btn>
-                )}
-                {s.state !== "stopped" && (
-                  <Btn
-                    kind="secondary"
-                    disabled={act.busy}
-                    onClick={() => {
-                      if (window.confirm("Stop sharing this session? Nothing more will be uploaded. What was already shared stays until you delete it.")) void post(s.session_key, "stop-sharing");
-                    }}
-                  >
-                    Stop sharing
-                  </Btn>
-                )}
-                {/* An ended session can still be stopped by its person, for good: it is then never shared again, from any
-                    of their machines (W8; workspaces "Stopping a session that had ended"). */}
-                {s.state === "stopped" && s.ended_reason && (
-                  <Btn
-                    kind="secondary"
-                    disabled={act.busy}
-                    onClick={() => {
-                      if (window.confirm("Stop sharing this session for good? It won't be shared again, even if its machine runs ::align share. What was already shared stays until you delete it.")) {
-                        void post(s.session_key, "stop-sharing");
-                      }
-                    }}
-                  >
-                    Stop sharing for good
-                  </Btn>
-                )}
-                <Btn
-                  kind="danger"
-                  disabled={act.busy}
-                  onClick={() => {
-                    if (window.confirm("Delete this session's shared history? Its usage is removed from every total, so goal and team totals will change. This can't be undone.")) {
-                      void del(s.session_key);
-                    }
-                  }}
-                >
-                  Delete shared history
-                </Btn>
-              </div>
-            </li>
-            );
-          })}
-        </ul>
-        {lists && <ShowMore shown={lists.mine.length} total={lists.mine_total} busy={d.loading} onMore={more} />}
-      </Panel>
-      {everyone && (
-        <Panel eyebrow="Workspace owners" title="Everyone's shared sessions (workspace owners)">
-          <Note>As an owner you can stop or resume any shared session&apos;s agent. Titles and usage stay with each person.</Note>
-          {everyone.length === 0 && <p className="text-[14px] text-(--text-2)">Nobody has shared a session in this workspace yet.</p>}
-          <ul className="divide-y divide-(--line)">
-            {everyone.map((s, i) => {
-              const h = resolveSessionHonesty(s);
-              return (
-              <li key={s.session_key} data-session-row={s.session_key} className="flex flex-wrap items-center gap-2 py-2 text-[15px]">
-                <span className="font-medium text-(--text-1)">{s.owner.name}</span>
-                <span className="text-(--text-2)">{s.repo_alias ? `${s.repo_alias} (${formatCodingApp(s.harness)})` : `a ${formatCodingApp(s.harness)} session`}</span>
-                {/* Titles stay private; the start time and the key's end tell one person's sessions apart (W3). */}
-                <span className="font-mono text-[12.5px] text-(--text-3)" data-session-detail>
-                  started {when(s.started_at)} · …{s.session_key.slice(-6)}
-                </span>
-                {s.origin_scope && (
-                  <span className="text-[14px] text-(--text-2)">
-                    {s.origin_scope === "last" && "Last binding: "}{epochOriginLabel(s.origin)}
-                  </span>
-                )}
-                <EnforcementBadges h={h} />
-                {refused?.key === s.session_key ? (
-                  // Its sharing ended: no Stop or Resume reaches it any more, so none is offered.
-                  <RowRefusal text={refused.text} />
-                ) : (
-                  <>
-                    <StopStatusPills s={s.stop_status} stopped={s.agent_stopped} />
-                    <span className="ml-auto">
-                      {s.agent_stopped ? (
-                        <Btn kind="secondary" disabled={act.busy} onClick={() => void stopOrResume(s.session_key, "resume", s, i)}>
-                          Resume agent
-                        </Btn>
-                      ) : (
-                        <Btn kind="secondary" disabled={act.busy || !h.canHardStop} onClick={() => void stopOrResume(s.session_key, "stop", s, i)}>
-                          Stop agent
-                        </Btn>
-                      )}
-                    </span>
-                  </>
-                )}
+
+      {/* When both fail, the list's own read says it, and its "Try again" reads both. */}
+      {holds.error && !d.error && <ReadErr read={holds}>Align could not read which goals are on hold. {sentence(holds.error)}</ReadErr>}
+      {holds.data?.holds.map((h) => (
+        <HoldBanner key={h.goal.id} goal={h.goal} hold={h} listed me={me} agents={h.agents} release={h.can_hold && <ReleaseControl ws={ws} goal={h.goal} me={me} brief onDone={holds.reload} />} />
+      ))}
+      {holds.data?.holds.some((h) => h.can_hold) && (
+        <p className="mb-5 text-[13px] text-(--text-3)" data-hold-hint>
+          {RELEASE_HINT}
+        </p>
+      )}
+      {goals.length > 0 && (
+        <Panel title="Hold every agent on a goal" className="mb-4" padded={false}>
+          <ul className="divide-y divide-(--line) overflow-hidden xl:grid xl:grid-cols-3 xl:divide-y-0">
+            {(allGoals ? goals : goals.slice(0, GOALS)).map(({ goal, agents }) => (
+              <li key={goal.id} data-hold-goal={goal.id} className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-3 xl:-ml-px xl:-mt-px xl:border-l xl:border-t xl:border-(--line)">
+                <div className="min-w-0 flex-1 basis-40">
+                  <Link href={`/app/w/${ws}/goals/${goal.id}`} className="text-[15px] font-medium text-(--text-1) underline-offset-4 hover:underline">
+                    {goal.title}
+                  </Link>
+                  <p className="text-[13px] text-(--text-2)">{agentsOnGoal(agents)}</p>
+                </div>
+                <HoldControl ws={ws} goal={goal} me={me} hold={{ agents }} onDone={holds.reload} />
               </li>
-              );
-            })}
+            ))}
           </ul>
-          {lists?.all && <ShowMore shown={lists.all.length} total={lists.all_total ?? 0} busy={d.loading} onMore={more} />}
+          {goals.length > GOALS && (
+            <div className="border-t border-(--line) px-4 py-2">
+              <Btn kind="secondary" expanded={allGoals} onClick={() => setAddress({ goals: allGoals ? null : "all" })}>
+                {allGoals ? "Show fewer goals" : `Show all ${goals.length} goals`}
+              </Btn>
+            </div>
+          )}
         </Panel>
       )}
-      </div>
+
+      {d.loading && !list && <Loading />}
+      <ReadErr read={{ ...d, reload: () => (reload(), holds.reload()) }} />
+      {none && <EmptyState title={list.everyone ? "No agent shares with this workspace yet" : "You have not shared an agent with this workspace"} body={list.can_share ? <HowToShare /> : "Viewers can look at a workspace, but they can't share agents with it."} />}
+      {list && !none && (
+        <Panel padded={false}>
+          <div className="grid grid-cols-2 gap-3 border-b border-(--line) px-4 py-3 sm:grid-cols-3 xl:grid-cols-[minmax(0,1.6fr)_repeat(4,minmax(0,1fr))]">
+            <Search value={chosen.q} onChange={(q) => setAddress({ q })} />
+            {list.everyone && <Choice label="Person" any="Everyone" value={chosen.person} options={list.choices.people} onChange={(person) => setAddress({ person })} />}
+            <Choice
+              label="Goal"
+              any="All goals"
+              value={chosen.goal}
+              options={[...list.choices.goals, ...(list.choices.no_goal ? [{ id: "none", name: "No goal" }] : [])]}
+              onChange={(goal) => setAddress({ goal })}
+            />
+            <Choice label="App" any="All apps" value={chosen.app} options={list.choices.apps} onChange={(app) => setAddress({ app })} />
+            <Choice label="State" any="Any state" value={chosen.state} options={Object.entries(STATES).map(([id, name]) => ({ id, name }))} onChange={(state) => setAddress({ state })} />
+          </div>
+          <div className="px-4">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-(--line) py-2">
+              <p role="status" className="text-[13px] text-(--text-2)" data-agents-count>
+                {filtered
+                  ? `${count(list.total + list.older_total, "agent matches", "agents match", num)} of ${num(list.all_total)}, the latest heard from first.`
+                  : `${count(list.total, "agent", undefined, num)} heard from in the last day, the latest first.`}{" "}
+                Active: heard from in the last 15 minutes. Quiet: not since then.
+              </p>
+              {filtered && (
+                <Btn kind="secondary" onClick={clear}>
+                  Clear search and filters
+                </Btn>
+              )}
+            </div>
+            {shown.length > 0 && (
+              <ul aria-label="Agents heard from in the last day" className="divide-y divide-(--line)" aria-busy={d.loading}>
+                {shown.map(row)}
+              </ul>
+            )}
+            {shown.length === 0 && <p className="py-4 text-[14px] text-(--text-2)">{filtered ? "No agent heard from in the last day matches." : "Align has not heard from an agent in the last day."}</p>}
+            <ShowMore shown={list.agents.length} total={list.total} onMore={() => setLimit((n) => Math.min(MOST, n + PAGE))} />
+            {list.older_total > 0 && (
+              <div className="border-t border-(--line) py-3" data-older-agents>
+                <Btn kind="secondary" expanded={older} onClick={() => setAddress({ older: older ? null : "1" })}>
+                  {older ? "Hide" : "Show"} {count(list.older_total, "agent", undefined, num)} not heard from in a day
+                </Btn>
+                {older && (
+                  <>
+                    <ul aria-label="Agents not heard from in a day" className="divide-y divide-(--line)" aria-busy={d.loading}>
+                      {list.older.map(row)}
+                    </ul>
+                    <ShowMore shown={list.older.length} total={list.older_total} onMore={() => setOlderLimit((n) => Math.min(MOST, n + PAGE))} />
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </Panel>
+      )}
+      {list && list.all_total > 0 && list.mine_total === 0 && (
+        <Note>
+          None of these is yours. <HowToShare />
+        </Note>
+      )}
     </Shell>
+  );
+}
+
+const HowToShare = (): ReactNode => (
+  <>
+    To share one, connect your computer with the align CLI (
+    <Link href="/app/devices" className="text-(--accent-text) underline">
+      Your computers
+    </Link>
+    ) and run align install on it, then run ::align share in a Claude Code, Codex, Antigravity, Cursor, or Gemini CLI session.
+  </>
+);
+
+/** Under a list that shows only its first agents: how many there are, and more of them. The keyboard goes on at the
+ *  first agent it adds. */
+function ShowMore({ shown, total, onMore }: { shown: number; total: number; onMore: () => void }) {
+  const box = useRef<HTMLDivElement>(null);
+  const asked = useRef<{ list: Element; had: number } | null>(null);
+  useEffect(() => {
+    const added = asked.current?.list.children[asked.current.had];
+    if (!(added instanceof HTMLElement)) return;
+    asked.current = null;
+    added.focus({ preventScroll: true });
+  }, [shown]);
+  if (!shown || total <= shown) return null;
+  return (
+    <div ref={box} className="flex flex-wrap items-center gap-3 border-t border-(--line) py-3">
+      <p className="text-[14px] text-(--text-2)" data-list-cut>
+        Showing {num(shown)} of {num(total)}.{shown >= MOST && ` Search or a filter finds the other ${plural(total - shown, "one", num(total - shown))}.`}
+      </p>
+      {shown < MOST && (
+        <Btn
+          kind="secondary"
+          onClick={() => {
+            const list = box.current?.previousElementSibling;
+            if (list) asked.current = { list, had: list.children.length };
+            onMore();
+          }}
+        >
+          Show more
+        </Btn>
+      )}
+    </div>
   );
 }

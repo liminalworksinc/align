@@ -1,8 +1,8 @@
 # Subprocessors
 
 > Draft for counsel review, prepared 2026-10-30. It lists the services hosted Align uses to process personal data, as
-> the code and configuration in this repository set them up. [LEGAL ENTITY] publishes it; questions go to
-> [PRIVACY CONTACT EMAIL].
+> the code and configuration in this repository set them up. Liminal Works, Inc. publishes it; questions go to
+> [ops@theliminalspace.io](mailto:ops@theliminalspace.io).
 
 A subprocessor is a company that processes personal data for Align when Align processes data for a customer. This page
 covers hosted Align only. Align in local mode (Mode L) runs on your own machine. The proposed decision choices apply to the local CLI in either mode (see "Local mode" below).
@@ -81,10 +81,10 @@ Google or GitHub, if the person configured them, and to read the client document
 Setting it up downloads npm packages, and its fonts from Google (`fonts.googleapis.com`, `fonts.gstatic.com`) when the
 pages are first built. The usage reports that Next.js, the framework, sends to its maker by default are turned off in
 every script Align ships after version 0.5.0; in 0.5.0 and earlier, set `NEXT_TELEMETRY_DISABLED=1` to turn them off. <!-- package.json; scripts/next.mjs; scripts/quickstart.mjs -->
-[LEGAL ENTITY] receives nothing from a local server. <!-- lib/v2/mail.ts; lib/v2/config.ts turnstile() is hosted only -->
+Liminal Works, Inc. receives nothing from a local server. <!-- lib/v2/mail.ts; lib/v2/config.ts turnstile() is hosted only -->
 
-For local BYOK supervision (`align on`), the CLI sends user-approved, locally redacted requests directly from the
-person's machine to the provider they configure: OpenAI (`api.openai.com`), Anthropic (`api.anthropic.com`), or a
+For local BYOK supervision (`align on`), the CLI sends requests the person approved, with known secret formats removed on
+this computer, directly to the provider they configure: OpenAI (`api.openai.com`), Anthropic (`api.anthropic.com`), or a
 user-configured OpenAI-compatible HTTPS or loopback endpoint (such as Ollama, vLLM, or LM Studio). Those providers are
 used under the person's own API key and agreement, not as Align subprocessors.
 
@@ -93,8 +93,8 @@ For watches and phone approvals (`align watch`, `align remote slack`), once the 
 machine connects to Slack with a Slack app the person creates: it calls `slack.com` over HTTPS and holds a Socket Mode
 connection to the host under `slack.com` that Slack names. The app's two tokens are kept in a private file on that
 machine and are sent only to Slack. A card for a held send shows its channel, a masked recipient, its subject line and
-which checks held it; an alert shows a short title and summary. Secrets and email addresses are removed from that
-text and home folder paths are masked. A card or alert never carries the body of a held send, text from a watched
+which checks held it; an alert shows a short title and summary. Known secret formats and email addresses are removed from
+that text and home folder paths are masked. A card or alert never carries the body of a held send, text from a watched
 file, or a CI log. Slack is used under the person's own workspace and agreement, not as an Align subprocessor. Watches
 on pull requests and CI runs read GitHub through the person's own `gh` login, and lease checks on cloud virtual
 machines read Google Cloud through the person's own `gcloud` login; Align stores no GitHub or Google Cloud credential
@@ -104,15 +104,15 @@ and changes nothing on either. The hosted server calls no new host for any of th
 Pull request receipts (`align update --post-pr`, `align audit --post-pr`) are posted only when the person runs the
 command and confirms the exact text with their approval key. The CLI then posts one comment on that pull request on
 `github.com`, and updates the same comment on the next post, through the person's own GitHub CLI (`gh`) login, from
-the person's machine. The text holds what Align recorded about the mission or repository, with secrets, email
+the person's machine. The text holds what Align recorded about the mission or repository, with known secret formats, email
 addresses and home folder paths removed or masked, and a term the person blocked stops it. The Slack remote likewise connects from the person's
 machine. Neither GitHub nor Slack is an Align subprocessor for this, and the hosted server calls no new host for either.
 <!-- packages/align-agent/src/supervision/engine/gh-comment.ts, update-cli.ts, audit-cli.ts, remote/slack.ts -->
 
 ## Changes to this list
 
-[LEGAL ENTITY] will update this page at least 30 days before a new subprocessor starts processing personal data, and
-will email customers who have signed the DPA, or who ask for notice at [PRIVACY CONTACT EMAIL]. A customer may object
+Liminal Works, Inc. will update this page at least 30 days before a new subprocessor starts processing personal data, and
+will email customers who have signed the DPA, or who ask for notice at [ops@theliminalspace.io](mailto:ops@theliminalspace.io). A customer may object
 within those 30 days, as the DPA describes. In an emergency (for example, to keep the service running when a
 provider fails), a replacement may start sooner; customers are then told as soon as possible, with the same right to
 object.

@@ -14,7 +14,7 @@ import { EvidencePill } from "./evidence";
 // (lib/v2/value.ts); the measured spans come from the request's own timestamps and receipts, apart from the estimates
 // people give. changes.tsx renders it only for an approved request. "viewed" is recorded once the card is at least half
 // on screen (or fills half the screen), once per page, workspace and person; the server keeps one per person anyway.
-// Once launched, "Connected AI apps" names the apps Align sent the new version to when they read the goals (main #56):
+// Once launched, "Apps" names the connected apps Align sent the new version to when they read the goals (main #56):
 // a delivery receipt of what Align sent, never what the app did with it.
 
 interface Report {
@@ -167,11 +167,11 @@ export function ValueCard({ ws, cr, me, titles }: { ws: string; cr: ChangeReques
         {d.launch !== "launched" ? (
           `Not launched yet: agents stay on v${d.goal.base_version} until launch.`
         ) : !dl || dl.sessions === 0 ? (
-          "No shared sessions work toward this goal yet."
+          "No shared agents work toward this goal yet."
         ) : (
           <ul className="flex flex-col gap-0.5">
             <li>
-              {dl.applied} of {dl.sessions} shared {dl.sessions === 1 ? "session has" : "sessions have"} it in context
+              {dl.applied} of {dl.sessions} shared {dl.sessions === 1 ? "agent has" : "agents have"} it in context
             </li>
             {dl.received - dl.applied > 0 && <li>{dl.received - dl.applied} received it but haven&apos;t used it yet</li>}
             {dl.sessions - dl.received > 0 && <li>{dl.sessions - dl.received} not reached yet</li>}
@@ -182,7 +182,7 @@ export function ValueCard({ ws, cr, me, titles }: { ws: string; cr: ChangeReques
       {/* main #56: the connected apps Align sent the launched version to (an MCP goal read served it), one evidence
           class: a delivery receipt when Align sent it to any app the reader can see, else not observed. */}
       {d.apps && d.goal.version !== null && (
-        <Row label="Connected AI apps" testId="apps">
+        <Row label="Apps" testId="apps">
           <div className="mb-1">
             <EvidencePill c={d.apps.items.length ? "delivery_receipt" : "not_observed"} />
           </div>

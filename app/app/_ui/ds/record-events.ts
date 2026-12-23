@@ -1,3 +1,5 @@
+import type { Part, RecordKind } from "@/lib/v2/record";
+import { iso } from "@/lib/v2/text-core.mts";
 import type { ChangeFields, ChangeRequest } from "../types";
 import { deliveryStatement, type Delivery } from "./evidence-facts.mts";
 
@@ -5,46 +7,35 @@ import { deliveryStatement, type Delivery } from "./evidence-facts.mts";
 // source, built only from what Align recorded and the reader may read:
 //  - a change request (GET …/goals/<goal>/change-requests/<id>, or the workspace list): its revisions, evidence,
 //    condition acknowledgement, decision and launch decision, each with the person the server names;
-//  - the workspace audit log (GET …/audit, workspace owners only): one row per recorded action, actor and object id.
-// The source of an event is said only as far as Align records it. The audit log keeps no channel, so a row is
-// "Person in Align" only for actions that have no other way in (see SOURCE_OF), "Align" when it names no actor, and
-// "Source not recorded" when a person, their device or a connected app could each have done it.
+//  - the workspace audit log (GET …/audit, workspace owners only): one row per recorded action, with the sentence the
+//    server writes for it (lib/v2/record.ts).
+// The source of an event is said only as far as Align records it. The audit log keeps no channel: a row is a person's
+// when it names one ("Recorded in Align") and Align's when it doesn't, never the browser's or an app's.
 
-export type Source = "person" | "app" | "device" | "align" | "unrecorded";
+export type Source = "person" | "app" | "device" | "align";
 
-export const SOURCE_WORDS: Record<Source, string> = {
-  person: "Person in Align",
-  app: "Connected app (MCP)",
-  device: "Device (align CLI)",
-  align: "Align",
-  unrecorded: "Source not recorded",
-};
-
-export type Kind = "proposal" | "counter" | "evidence" | "condition" | "decision" | "launch" | "goal" | "access" | "session" | "other";
-
-export const KIND_WORDS: Record<Kind, string> = {
+export const KIND_WORDS: Record<RecordKind, string> = {
   proposal: "Proposals",
-  counter: "Counters",
+  counter: "Suggested changes",
   evidence: "Evidence",
   condition: "Conditions",
   decision: "Decisions",
-  launch: "Launch",
+  launch: "Launches",
   goal: "Goals",
+  budget: "Budgets",
   access: "People and access",
-  session: "Sessions",
+  session: "Agents",
   other: "Other",
 };
 
 export interface RecordEvent {
   id: string;
   at: string;
-  kind: Kind;
+  kind: RecordKind;
   actor: { id: string; name: string } | null;
   source: Source;
-  /** What was acted on: a change request and its goal, or an audit object id. */
-  object: { label: string; href?: string; id?: string };
-  /** One line: "proposed a change", "approved revision 2". */
-  what: string;
+  /** The sentence after the person's name, with a link for each thing it names. */
+  what: string | Part[];
   /** For change-request events: the request, so a card can show what the plan was and what it became. */
   cr?: ChangeRequest;
   /** A counter: the fields before and after this revision. */
@@ -64,12 +55,17 @@ export interface RecordEvent {
   evidence?: "receipt" | "unobserved";
 }
 
-const crHref = (ws: string, cr: ChangeRequest) => `/app/w/${ws}/record?cr=${cr.id}`;
-
-/** Every event one change request recorded, oldest first. `audit`: the workspace audit rows when the reader may read
- *  them (owners), used only for times the request read doesn't carry (accepting a suggested change). */
-export function changeRequestEvents(ws: string, cr: ChangeRequest, audit: AuditRow[] = []): RecordEvent[] {
-  const obj = { label: `Change to ${cr.goal.title}`, href: crHref(ws, cr), id: cr.id };
+/** Every event one change request recorded, oldest first, in words for `me`. `audit`: the workspace audit rows when the
+ *  reader may read them (owners), used only for times the request read doesn't carry (accepting a suggested change). */
+export function changeRequestEvents(ws: string, cr: ChangeRequest, me: string, audit: AuditRow[] = []): RecordEvent[] {
+  const goal: Part = { text: cr.goal.title, href: `/app/w/${ws}/goals/${cr.goal.id}` };
+  const link = (text: string): Part => ({ text, href: `/app/w/${ws}/record?cr=${cr.id}` });
+  /** "Mei's proposal on <goal>", in a sentence that opens with `actor` (lib/v2/record.ts says the same of an audit row). */
+  const it = (actor: { id: string } | null): Part[] => [
+    link(`${cr.requester.id === me ? "your" : cr.requester.id === actor?.id ? "their" : `${iso(cr.requester.name)}'s`} proposal`),
+    " on ",
+    goal,
+  ];
   const out: RecordEvent[] = [];
   const revs = [...cr.revisions].sort((a, b) => a.revision - b.revision);
   // The plan as it was before the request: the diff's before side (the fields the request touches).
@@ -83,8 +79,7 @@ export function changeRequestEvents(ws: string, cr: ChangeRequest, audit: AuditR
         actor: r.author,
         // Change requests are created only from a signed-in browser (no MCP tool or device route creates one).
         source: "person",
-        object: obj,
-        what: `proposed a change to ${cr.goal.title} (version ${r.base_version})`,
+        what: ["proposed ", link("a change"), " to ", goal, `, then at version ${r.base_version}`],
         compare: { before: base, after: { ...base, ...r.changes }, beforeLabel: `Version ${r.base_version}`, afterLabel: "Proposed" },
         quote: cr.reason || undefined,
         tone: "neutral",
@@ -98,8 +93,7 @@ export function changeRequestEvents(ws: string, cr: ChangeRequest, audit: AuditR
         kind: "counter",
         actor: r.author,
         source: "person",
-        object: obj,
-        what: r.author.id === cr.requester.id ? `revised the request (revision ${r.revision})` : `countered with revision ${r.revision}`,
+        what: [r.author.id === cr.requester.id ? "updated " : "suggested a change to ", ...it(r.author), ` (revision ${r.revision})`],
         compare: { before: { ...base, ...prev.changes }, after: { ...base, ...r.changes }, beforeLabel: `Revision ${prev.revision}`, afterLabel: `Revision ${r.revision}` },
         quote: r.condition ? `Accept if: ${r.condition}` : (r.note ?? undefined),
         tone: "accent",
@@ -113,8 +107,7 @@ export function changeRequestEvents(ws: string, cr: ChangeRequest, audit: AuditR
         actor: e.added_by,
         // Evidence records its source: "agent" arrives only through the MCP tool align_add_change_request_evidence.
         source: e.source === "agent" ? "app" : "person",
-        object: obj,
-        what: `added evidence to revision ${e.revision}`,
+        what: ["added evidence to ", ...it(e.added_by), ` (revision ${e.revision})`],
         link: { url: e.url, label: e.label, reported: e.reported_as },
         tone: "neutral",
       });
@@ -126,8 +119,7 @@ export function changeRequestEvents(ws: string, cr: ChangeRequest, audit: AuditR
         kind: "condition",
         actor: r.acknowledged_by,
         source: "person",
-        object: obj,
-        what: `acknowledged the condition on revision ${r.revision}`,
+        what: ["confirmed the condition on ", ...it(r.acknowledged_by), ` (revision ${r.revision})`],
         quote: r.condition ?? undefined,
         tone: "neutral",
       });
@@ -146,32 +138,45 @@ export function changeRequestEvents(ws: string, cr: ChangeRequest, audit: AuditR
       kind: "counter",
       actor: cr.requester,
       source: "person",
-      object: obj,
-      what: `accepted the suggested change (revision ${last.revision})`,
+      what: ["accepted the suggested change to ", ...it(cr.requester), ` (revision ${last.revision})`],
       tone: "neutral",
     });
   }
   // Withdrawn and superseded record no decided_at; withdrawing or superseding closes the request, so its last update
   // (updated_at) is when that happened. Said as such on the card.
-  if (!cr.decided_at && (cr.state === "withdrawn" || cr.state === "superseded")) {
+  if (!cr.decided_at && (cr.state === "withdrawn" || (cr.state === "superseded" && !cr.out_of_date))) {
     out.push({
       id: `${cr.id}:closed`,
       at: cr.updated_at,
-      timeNote: `Time of the request's last change: ${cr.state === "withdrawn" ? "withdrawing" : "superseding"} closed it, so nothing changed after.`,
+      timeNote: `Time of the proposal's last change: ${cr.state === "withdrawn" ? "withdrawing it" : "going out of date"} closed it, so nothing changed after.`,
       kind: "decision",
       actor: cr.state === "withdrawn" ? cr.requester : null,
       source: cr.state === "withdrawn" ? "person" : "align",
-      object: obj,
-      what: cr.state === "withdrawn" ? "withdrew the request" : "closed the request: the goal changed another way first",
+      what: cr.state === "withdrawn" ? ["withdrew ", ...it(cr.requester)] : ["closed ", ...it(null), ": the goal changed another way first"],
       tone: "neutral",
     });
   }
-  if (cr.decided_at) {
+  // Approved, and then the goal changed another way before a launch: the approval above stands in the record, and this is
+  // who changed the goal and how.
+  if (cr.state === "superseded" && cr.out_of_date) {
+    const o = cr.out_of_date;
+    const did = { closed: `marked the goal ${o.status}`, proposal: `launched another proposal as version ${o.version}`, targets: `launched a target change as version ${o.version}`, edit: `saved version ${o.version} of the goal` }[o.how];
+    out.push({
+      id: `${cr.id}:out-of-date`,
+      at: o.at,
+      kind: "decision",
+      actor: o.by,
+      source: "person",
+      what: [`${did}, so `, ...it(o.by), " went out of date"],
+      tone: "neutral",
+    });
+  }
+  if (cr.decided_at && (cr.state !== "superseded" || cr.approved_by)) {
     const decided = {
-      approved: { actor: cr.approved_by, what: `approved revision ${cr.revision}${cr.version ? `: ${cr.goal.title} version ${cr.version}` : ""}`, tone: "approved" as const },
-      rejected: { actor: cr.rejected_by, what: "declined the request", tone: "declined" as const },
-      withdrawn: { actor: cr.requester, what: "withdrew the request", tone: "neutral" as const },
-      superseded: { actor: null, what: "closed the request: the goal changed another way first", tone: "neutral" as const },
+      approved: { actor: cr.approved_by, did: "approved ", tone: "approved" as const },
+      rejected: { actor: cr.rejected_by, did: "declined ", tone: "declined" as const },
+      withdrawn: { actor: cr.requester, did: "withdrew ", tone: "neutral" as const },
+      superseded: { actor: cr.approved_by, did: "approved ", tone: "approved" as const },
     }[cr.state as "approved" | "rejected" | "withdrawn" | "superseded"];
     if (decided) {
       out.push({
@@ -180,8 +185,7 @@ export function changeRequestEvents(ws: string, cr: ChangeRequest, audit: AuditR
         kind: "decision",
         actor: decided.actor,
         source: decided.actor ? "person" : "align",
-        object: obj,
-        what: decided.what,
+        what: [decided.did, ...it(decided.actor), ...(decided.did === "approved " ? [` (revision ${cr.revision})`] : [])],
         cr,
         quote: cr.state === "rejected" ? (cr.rejection_reason ?? undefined) : (cr.decision_note ?? undefined),
         tone: decided.tone,
@@ -195,8 +199,10 @@ export function changeRequestEvents(ws: string, cr: ChangeRequest, audit: AuditR
       kind: "launch",
       actor: cr.launch_decided_by,
       source: cr.launch_decided_by ? "person" : "align",
-      object: obj,
-      what: cr.launch === "launched" ? `launched version ${cr.version ?? ""}`.trim() : "decided not to launch yet",
+      what:
+        cr.launch === "launched"
+          ? ["launched ", ...it(cr.launch_decided_by), cr.version ? ` as version ${cr.version}` : "", cr.condition?.open_at_launch ? ", with the condition still open" : ""]
+          : ["decided not to launch ", ...it(cr.launch_decided_by), " yet"],
       tone: cr.launch === "launched" ? "launched" : "retry",
     });
   }
@@ -209,7 +215,7 @@ export function changeRequestEvents(ws: string, cr: ChangeRequest, audit: AuditR
  * right after the launch (its `at` only orders it) and says it is as of now. A Receipt when a session sent one or an app
  * was sent the version; Not observed when neither; null `d` (the read failed) is said as such.
  */
-export function deliveryEvent(ws: string, cr: ChangeRequest, d: Delivery | null): RecordEvent {
+export function deliveryEvent(cr: ChangeRequest, d: Delivery | null): RecordEvent {
   const s = d?.delivery;
   const got = !!d && ((s?.received ?? 0) > 0 || (d.apps?.items.length ?? 0) > 0);
   // Not observed only when the reader sees every app (an owner): a non-owner's empty list is only their own apps.
@@ -220,7 +226,6 @@ export function deliveryEvent(ws: string, cr: ChangeRequest, d: Delivery | null)
     kind: "launch",
     actor: null,
     source: "align",
-    object: { label: `Change to ${cr.goal.title}`, href: crHref(ws, cr), id: cr.id },
     // The timeline names Align as the actor, so the statement's own "Align …" starts lower case after it.
     what: deliveryStatement(cr.version!, d).replace(/^Align /, ""),
     asOfNow: true,
@@ -233,127 +238,22 @@ export interface AuditRow {
   actor: { id: string; name: string } | null;
   action: string;
   object_id: string | null;
+  kind: RecordKind;
+  /** What follows the person's name, with a link for each thing it names (lib/v2/record.ts). */
+  say: Part[];
 }
-
-/** Actions with only one way in, by the routes that record them; anything not listed is "Source not recorded". */
-const SOURCE_OF: Record<string, Source> = {
-  "session.shared_again": "device",
-  "device.paired": "person",
-  "device.workspace_added": "person",
-  "oauth.app_approved": "person",
-  "oauth.app_revoked": "person",
-  "session.agent_stopped": "person",
-  "session.agent_resumed": "person",
-};
-// Families recorded only from a signed-in browser (no MCP tool or device route writes them).
-const PERSON_FAMILIES = ["goal.", "alignment.", "reallocation.", "invite.", "member.", "team.", "workspace.", "ask.", "request.", "passkey.", "account."];
-
-function auditSource(r: AuditRow): Source {
-  if (!r.actor) return "align";
-  if (SOURCE_OF[r.action]) return SOURCE_OF[r.action];
-  // A change request's evidence may come from the person or their connected app; the audit row doesn't say which.
-  if (r.action === "change_request.evidence_added" || r.action === "change_request.evidence_removed") return "unrecorded";
-  if (r.action.startsWith("change_request.")) return "person";
-  if (PERSON_FAMILIES.some((p) => r.action.startsWith(p))) return "person";
-  return "unrecorded";
-}
-
-function auditKind(action: string): Kind {
-  if (action === "change_request.created" || action === "alignment.requested" || action === "reallocation.requested") return "proposal";
-  if (action.endsWith(".countered") || action.endsWith(".rebased")) return "counter";
-  if (action.includes("evidence")) return "evidence";
-  if (action.endsWith("condition_acknowledged")) return "condition";
-  if (action.endsWith(".launched") || action.endsWith(".not_yet")) return "launch";
-  if (/\.(approved|approved_without_evidence|rejected|withdrawn|superseded|counter_accepted|revoked|approval)$/.test(action)) return "decision";
-  if (action.startsWith("goal.")) return "goal";
-  if (/^(invite|member|team|device|oauth|passkey|account|workspace)\./.test(action)) return "access";
-  if (action.startsWith("session.")) return "session";
-  return "other";
-}
-
-/** "goal.created" → "created a goal"; "change_request.approved_without_evidence" → "approved a change request
- *  without evidence". The object (its title when the reader can read it, else its id) follows on the card. */
-const SAID: Record<string, string> = {
-  "team.member_set": "set a team member",
-  "team.member_removed": "removed a team member",
-  "member.role_changed": "changed a member's role",
-  "member.account_deleted": "deleted their account",
-  "member.sessions_deleted": "deleted a member's sessions",
-  "goal.parent_reviewed": "reviewed a goal it contributes to",
-  "workspace.steering_on": "turned steering on",
-  "workspace.steering_off": "turned steering off",
-  "session.agent_stopped": "stopped a session's agent",
-  "session.agent_resumed": "resumed a session's agent",
-  "session.sharing_stopped": "stopped sharing a session",
-  "session.shared_again": "shared a session again",
-  "session.history_deleted": "deleted a session's history",
-  "change_request.approved_without_evidence": "approved a change request without evidence",
-  "change_request.condition_acknowledged": "acknowledged a condition",
-  "change_request.counter_accepted": "accepted a counter",
-  "change_request.evidence_added": "added evidence to a change request",
-  "change_request.evidence_removed": "removed evidence from a change request",
-  "change_request.not_yet": "decided not to launch a change yet",
-  "reallocation.not_yet": "decided not to launch a target change yet",
-  "reallocation.approval": "gave one approval on a target change",
-  "reallocation.counter_accepted": "accepted a counter on a target change",
-  "alignment.goal_closed": "closed an alignment when its goal closed",
-  "request.not_declined": "took back a decline",
-  "oauth.app_approved": "approved a connected app",
-  "oauth.app_revoked": "disconnected a connected app",
-  "device.workspace_added": "added a device to this workspace",
-  "data_sharing.work_signals_off": "turned off work signals",
-  "data_sharing.work_signals_on": "turned on work signals",
-  "data_sharing.results_deleted": "deleted shared findings",
-  "data_sharing.results_expired": "removed expired findings",
-  "account.signed_out_everywhere": "signed out everywhere",
-};
-
-function auditWhat(action: string): string {
-  if (SAID[action]) return SAID[action];
-  const [family, verb = action] = action.split(/\.(.+)/);
-  const noun = (FAMILY[family] ?? family).toLowerCase();
-  const article = /^[aeiou]/.test(noun) ? "an" : "a";
-  const words = verb.replace(/_/g, " ");
-  const m = /^(approved|countered|rejected|withdrawn|superseded|launched|revoked|created|accepted|declined|cancelled|expired|renamed|restored|held|released|versioned|requested|paired|imported|added|deleted|removed|left|sent) ?(.*)$/.exec(words);
-  if (!m) return `${words} (${noun})`;
-  return `${m[1]} ${article} ${noun}${m[2] ? ` ${m[2]}` : ""}`;
-}
-
-const FAMILY: Record<string, string> = {
-  data_sharing: "Data sharing",
-  session_excerpt: "Session excerpt",
-  change_request: "Change request",
-  alignment: "Alignment",
-  reallocation: "Target change",
-  goal: "Goal",
-  invite: "Invite",
-  member: "Member",
-  team: "Team",
-  device: "Device",
-  oauth: "Connected app",
-  session: "Session",
-  workspace: "Workspace",
-  ask: "Ask",
-  request: "Request",
-  passkey: "Passkey",
-  account: "Account",
-};
 
 /** Audit rows as events. Rows about a change request already shown from its own record (`shown`) are left out. */
 export function auditEvents(rows: AuditRow[], shown: Set<string>): RecordEvent[] {
   return rows
     .filter((r) => !(r.action.startsWith("change_request.") && r.object_id && shown.has(r.object_id)))
-    .map((r, i) => {
-      const family = r.action.split(".")[0];
-      return {
-        id: `audit:${i}:${r.at}`,
-        at: r.at,
-        kind: auditKind(r.action),
-        actor: r.actor,
-        source: auditSource(r),
-        object: { label: FAMILY[family] ?? family, id: r.object_id ?? undefined },
-        what: auditWhat(r.action),
-        tone: "neutral" as const,
-      };
-    });
+    .map((r, i) => ({
+      id: `audit:${i}:${r.at}`,
+      at: r.at,
+      kind: r.kind,
+      actor: r.actor,
+      source: r.actor ? "person" : "align",
+      what: r.say,
+      tone: "neutral",
+    }));
 }

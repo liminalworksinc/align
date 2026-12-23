@@ -1,10 +1,11 @@
 "use client";
 import type { ExpectationView } from "@/lib/v2/expectations";
-import { EMPTY_EXPECTATION, ExpectationFields, ExpectationRecord, expectationBody, expectationError, expectationValidationMessage } from "../expectations";
+import { EMPTY_EXPECTATION, ExpectationFields, ExpectationRecord, expectationBody, expectationProblem, expectationValidationMessage, type ExpectationProblem } from "../expectations";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ApiError, api, sentence } from "../kit";
 import { RequestPrecedents } from "../precedents";
+import { crStatus, outOfDateLine, proposeAgainHref } from "../b/model";
 import { CounterInput } from "../propose-change";
 import type { ChangeFields, ChangeRequest, Goal } from "../types";
 import { hiddenGoals, withHidden } from "@/lib/v2/change-words.mts";
@@ -15,7 +16,8 @@ import { EvidenceLabel } from "./evidence-label";
 import { deliveryStatement, hasEvidence } from "./evidence-facts.mts";
 import { EvidenceSummary, useDelivery } from "./evidence-summary";
 import { FORESIGHT_CHOICES, ForesightPanel, type ForesightChoice } from "./foresight";
-import { StatusPill, type StatusKind } from "./status-pill";
+import { LaunchReach } from "./launch-reach";
+import { StatusPill } from "./status-pill";
 import { when } from "@/lib/v2/when.mts";
 
 // Canonical review UI for one change request, shared across the review drawer, decision record, decision page,
@@ -44,25 +46,18 @@ const crPath = (ws: string, cr: ChangeRequest) => `/api/v2/workspaces/${ws}/goal
 const who = (p: Person | null | undefined, me: string) => (!p ? "someone" : p.id === me ? "you" : p.name);
 const people = (ps: Person[], me: string) => (ps.length ? ps.map((p) => who(p, me)).join(" or ") : "nobody yet");
 
-function statusOf(cr: ChangeRequest): { kind: StatusKind; label?: string } {
-  if (cr.state === "approved") return cr.launch === "launched" ? { kind: "launched", label: `Launched v${cr.version}` } : { kind: "approved", label: "Approved, not yet launched" };
-  if (cr.state === "pending") return { kind: "pending" };
-  if (cr.state === "countered") return { kind: "countered" };
-  if (cr.state === "rejected") return { kind: "declined" };
-  return { kind: "draft", label: cr.state === "withdrawn" ? "Withdrawn" : "Superseded" };
-}
-
 // ---------------------------------------------------------------------------------------------------------------------
 
 /**
- * "My request came back" (LIM-2472 round 2): for the person who asked, when someone else's move has sent it back to them,
+ * "My proposal came back" (LIM-2472 round 2): for the person who asked, when someone else's move has sent it back to them,
  * the decider's words first, then what they can do, in what Align records. Shown only to the requester:
  *  - a suggested change (countered): accept it, or withdraw. Align records no "keep mine", so the page says the way to
  *    keep their own version is to withdraw and propose it again;
  *  - accepted on a condition not yet confirmed: the condition, then "Confirm the condition is met";
  *  - the goal moved on (pending, behind): update it to the goal's version;
- *  - declined: the reason; a declined request is closed (it can't be withdrawn or revised), so a revised change is a new
- *    proposal on the goal.
+ *  - declined: the reason; a declined request is closed (it can't be withdrawn or revised), so "Propose again" opens the
+ *    goal's change form filled in from it;
+ *  - out of date (superseded): who changed the goal first and how, and "Propose again".
  * The actions themselves are ReviewActions' (the server's `can` flags), right under the request.
  */
 function Returned({ ws, cr, me }: { ws: string; cr: ChangeRequest; me: string }) {
@@ -70,40 +65,46 @@ function Returned({ ws, cr, me }: { ws: string; cr: ChangeRequest; me: string })
   const rev = cr.revisions.find((r) => r.revision === cr.revision);
   const author = rev?.author && rev.author.id !== me ? rev.author : null;
   const cond = cr.condition && !cr.condition.acknowledged_by && (cr.state === "pending" || cr.state === "approved") ? cr.condition : null;
-  let kind: "counter" | "condition" | "behind" | "declined" | null = null;
+  let kind: "counter" | "condition" | "behind" | "declined" | "out_of_date" | null = null;
   if (cr.state === "countered") kind = "counter";
   else if (cond) kind = "condition";
   else if (cr.state === "pending" && cr.behind) kind = "behind";
   else if (cr.state === "rejected") kind = "declined";
+  else if (cr.state === "superseded") kind = "out_of_date";
   if (!kind) return null;
   const decider = kind === "declined" ? cr.rejected_by : author;
   const words = kind === "declined" ? cr.rejection_reason : kind === "condition" ? cond!.text : kind === "counter" ? rev?.note : null;
   const head =
     kind === "counter"
-      ? `${decider?.name ?? "An approver"} suggested a change to your request`
+      ? `${decider?.name ?? "An approver"} suggested a change to your proposal`
       : kind === "condition"
         ? `${decider?.name ?? "An approver"} accepts it if you confirm a condition`
         : kind === "behind"
           ? `The goal moved on to version ${cr.goal.version}`
-          : `${decider?.name ?? "An approver"} declined your request`;
+          : kind === "out_of_date"
+            ? cr.approved_by
+              ? "Your proposal was approved, then went out of date"
+              : "Your proposal went out of date"
+            : `${decider?.name ?? "An approver"} declined your proposal`;
+  const closed = kind === "out_of_date" && cr.out_of_date?.how === "closed";
   const next =
     kind === "counter"
-      ? "You can accept their change, or withdraw your request. Align doesn't record keeping your own version: to keep it, withdraw this and propose it again."
+      ? "You can accept their change, or withdraw your proposal. Align doesn't record keeping your own version: to keep it, withdraw this and propose it again."
       : kind === "condition"
-        ? "Confirm the condition is met when it is. It isn't a gate on approval or launch, and Align doesn't check it."
+        ? "Confirm the condition is met when it is. Whoever launches it is asked about it too. Align records who confirmed it and when; it doesn't check it."
         : kind === "behind"
           ? `You asked against version ${cr.base_version}. Update it to version ${cr.goal.version} so it can be decided, or withdraw it.`
-          : "A declined request is closed. To try again, propose a revised change on the goal.";
+          : kind === "out_of_date"
+            ? `${outOfDateLine(cr, me)} It never reached agents.${closed ? "" : " If it still applies, propose it again on the goal as it is now."}`
+            : "A declined proposal is closed. Propose again opens the same change as a new one, which you can edit before you send it.";
   return (
-    <section data-returned={kind} aria-label="Your request came back" className="flex flex-col gap-2 rounded-(--radius-m) border border-(--line-strong) bg-(--bg-inset) px-3 py-3">
+    <section data-returned={kind} aria-label="Your proposal came back" className="flex flex-col gap-2 rounded-(--radius-m) border border-(--line-strong) bg-(--bg-inset) px-3 py-3">
       <h3 className="text-[15px] font-semibold text-(--text-1)">{head}</h3>
-      {words && <blockquote className="border-l-2 border-(--line-strong) pl-3 text-[15px] text-(--text-1) [overflow-wrap:anywhere]">{kind === "condition" ? `Accept if: ${words}` : words}</blockquote>}
+      {words && <blockquote dir="auto" className="border-s-2 border-(--line-strong) ps-3 text-[15px] text-(--text-1) [overflow-wrap:anywhere]">{kind === "condition" ? `Accept if: ${words}` : words}</blockquote>}
       <p className="text-[14px] text-(--text-2)">{next}</p>
-      {/* At integration with r2-shell (align session, round 2): open its Propose drawer pre-filled from this declined
-          request (goal, the change, the reason) instead of the goal page, as Mini S1 did for "Propose again". */}
-      {kind === "declined" && (
-        <Link href={`/app/w/${ws}/goals/${cr.goal.id}#change-requests`} className={`${DECISION_LINK} self-start`}>
-          Open the goal to propose again
+      {(kind === "declined" || (kind === "out_of_date" && !closed)) && (
+        <Link href={proposeAgainHref(ws, cr)} className={`${DECISION_LINK} self-start`} data-propose-again={cr.id}>
+          Propose again
         </Link>
       )}
     </section>
@@ -155,7 +156,7 @@ export function ReviewBody({
       setRemoving(null);
     }
   };
-  const s = statusOf(cr);
+  const s = crStatus(cr);
   const current = cr.revisions.find((r) => r.revision === cr.revision) ?? cr.revisions[cr.revisions.length - 1];
   const evidence = cr.revisions.flatMap((r) => r.evidence);
   const waits = changeWaits(cr);
@@ -163,7 +164,7 @@ export function ReviewBody({
   const n = cr.base_version;
   // Read once: the state line's delivery statement and the evidence summary both use it.
   // On the goal page (embedded), non-approvers do not fetch /value (LIM-2472 defect 4).
-  const delivery = useDelivery(ws, embedded && cr.approved_by?.id !== me ? undefined : cr);
+  const delivery = useDelivery(ws, embedded && cr.approved_by?.id !== me ? undefined : cr, !embedded);
   // The columns are named by the request's state: what it asks while undecided, what was decided once it is.
   const undecided = cr.state === "pending" || cr.state === "countered";
   const currentLabel = undecided ? `Current (v${n})` : `Version ${n}`;
@@ -179,40 +180,47 @@ export function ReviewBody({
           : cr.state === "withdrawn"
             ? "Withdrawn"
             : cr.state === "superseded"
-              ? "Superseded"
+              ? cr.approved_by
+                ? "Approved, never launched"
+                : "Out of date"
               : "Proposed";
   const conditionText = cr.condition?.text ?? current?.condition ?? null;
-  const conditionClosed = cr.state === "rejected" ? "declined" : cr.state === "withdrawn" ? "withdrawn" : cr.state === "superseded" ? "superseded" : undefined;
+  const conditionClosed = cr.state === "rejected" ? "was declined" : cr.state === "withdrawn" ? "was withdrawn" : cr.state === "superseded" ? "went out of date" : undefined;
   return (
     <div className="flex min-w-0 flex-col gap-4" {...(embedded ? {} : { "data-cr": cr.id, "data-cr-view": "review" })}>
       <Returned ws={ws} cr={cr} me={me} />
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <StatusPill kind={s.kind} label={s.label} size="s" />
         <p className="text-[14px] text-(--text-2)">
-          <span className="font-medium text-(--text-1)">{who(cr.requester, me) === "you" ? "You" : cr.requester.name}</span> asked to change{" "}
-          <span className="font-medium text-(--text-1)">{cr.goal.title}</span> (version {n}) · {at(cr.created_at)}
+          <bdi className="font-medium text-(--text-1)">{who(cr.requester, me) === "you" ? "You" : cr.requester.name}</bdi> asked to change{" "}
+          <bdi className="font-medium text-(--text-1)">{cr.goal.title}</bdi> (version {n}) · {at(cr.created_at)}
           {cr.revision > 1 && ` · revision ${cr.revision}`}
         </p>
       </div>
       <DecisionLinks ws={ws} goalId={cr.goal.id} crId={cr.id} here="review" className="-mt-2" />
 
       {!blank(cr.reason) && (
-        <blockquote className="border-l-2 border-(--line-strong) pl-3 text-[15px] text-(--text-1) [overflow-wrap:anywhere]">
+        <blockquote dir="auto" className="border-s-2 border-(--line-strong) ps-3 text-[15px] text-(--text-1) [overflow-wrap:anywhere]">
           {cr.reason}
         </blockquote>
       )}
       {cr.state === "countered" && current && current.author.id !== cr.requester.id && current.note && cr.requester.id !== me && (
         <p className="text-[14px] text-(--text-2) [overflow-wrap:anywhere]">
-          {current.author.id === me ? `Your note on revision ${current.revision}, as written` : `${current.author.name}'s note on revision ${current.revision}, as written`}: “{current.note}”
+          {current.author.id === me ? `Your note on revision ${current.revision}, as written` : `${current.author.name}'s note on revision ${current.revision}, as written`}: “<bdi>{current.note}</bdi>”
         </p>
       )}
       {conditionText && (
         <p className="text-[14px] text-(--text-1)" data-condition={cr.condition?.acknowledged_by ? "acknowledged" : "open"}>
-          <span className="font-medium">Accept if:</span> {conditionText}
+          <span className="font-medium">Accept if:</span> <bdi>{conditionText}</bdi>
           {cr.condition?.acknowledged_by ? (
-            <span className="text-(--text-2)"> · Acknowledged by {who(cr.condition.acknowledged_by, me)}, {at(cr.condition.acknowledged_at)}</span>
+            <span className="text-(--text-2)">
+              {" "}
+              · {cr.condition.open_at_launch ? "Launched with this condition still open, then confirmed" : "Confirmed"} by {who(cr.condition.acknowledged_by, me)}, {at(cr.condition.acknowledged_at)}
+            </span>
+          ) : cr.condition?.open_at_launch ? (
+            <span className="text-(--text-2)"> · Launched with this condition still open</span>
           ) : conditionClosed ? (
-            <span className="text-(--text-2)"> · Never confirmed: the request was {conditionClosed}</span>
+            <span className="text-(--text-2)"> · Never confirmed: the proposal {conditionClosed}</span>
           ) : (
             <span className="text-(--text-2)"> · Not confirmed yet</span>
           )}
@@ -285,7 +293,7 @@ export function ReviewBody({
 
       {current?.snapshot && (
         <p className="text-[13px] text-(--text-2)">
-          When revision {current.snapshot.revision} was written, Align recorded {current.snapshot.bound_sessions === 1 ? "1 session" : `${current.snapshot.bound_sessions} sessions`} bound to this goal.
+          When revision {current.snapshot.revision} was written, {current.snapshot.bound_sessions === 1 ? "1 shared agent" : `${current.snapshot.bound_sessions || "no"} shared agents`} counted toward this goal.
         </p>
       )}
 
@@ -308,7 +316,7 @@ export function ReviewBody({
         {!waits && !launch && cr.state === "approved" && cr.launch === "launched" && (
           <>
             {cr.approved_by ? `Approved by ${who(cr.approved_by, me)}. ` : ""}
-            Launched by {who(cr.launch_decided_by, me)}, {at(cr.launch_decided_at)}: version {cr.version} is now the launched version.
+            Launched by {who(cr.launch_decided_by, me)}, {at(cr.launch_decided_at)}: {cr.version === cr.goal.version ? `version ${cr.version} is now the launched version.` : `it became version ${cr.version}. The goal is at version ${cr.goal.version} now.`}
             {delivery.value !== undefined ? ` ${deliveryStatement(cr.version!, delivery.value)}` : ""}
           </>
         )}
@@ -325,7 +333,7 @@ export function ReviewBody({
           Display only: the server sends it to every reader of the request. */}
       {cr.state === "rejected" && cr.rejection_reason && cr.requester.id !== me && (cr.rejected_by?.id === me || cr.approvers.some((a) => a.id === me)) && (
         <p data-decline-reason className="text-[14px] text-(--text-1) [overflow-wrap:anywhere]">
-          Reason: “{cr.rejection_reason}”
+          Reason: “<bdi>{cr.rejection_reason}</bdi>”
         </p>
       )}
     </div>
@@ -352,6 +360,10 @@ function usePhone() {
 const NOTE_ONLY: Choice[] = ["approve", "approve_and_launch"];
 
 const NO_TEXT: Choice[] = ["launch", "not_yet", "accept_counter", "acknowledge", "rebase", "withdraw"];
+
+/** The choices whose confirmation shows the open condition, to confirm it there. A launch needs an answer either way. */
+const LAUNCHES: Choice[] = ["approve_and_launch", "launch"];
+const ASKS_CONDITION: Choice[] = [...LAUNCHES, "approve"];
 
 const EVIDENCE_KINDS = { pr: "Pull request", ci_run: "CI run", incident: "Incident", dashboard: "Dashboard", doc: "Doc", other: "Link" } as const;
 
@@ -504,9 +516,11 @@ const ACTION: Record<Choice, string> = {
 
 /** The body for a choice that needs no words from the person; null for one that does (Accept if, counter, decline). */
 /** What the preview of a choice sends: the decision's body without its note (a note changes nothing it would do, and
- *  typing one shouldn't ask again), and a decline's reason, which the decision requires. */
+ *  typing one shouldn't ask again), and a decline's reason, which the decision requires. A launch with an open condition
+ *  is previewed as one: nobody has ticked anything yet, and what it does to agents is the same. */
 function foresightBody(cr: ChangeRequest, choice: Choice, reason: string): Record<string, unknown> {
-  return choice === "reject" ? { revision: cr.revision, reason: reason.trim() } : { revision: cr.revision };
+  if (choice === "reject") return { revision: cr.revision, reason: reason.trim() };
+  return { revision: cr.revision, ...(LAUNCHES.includes(choice) ? { condition_open: true } : {}) };
 }
 
 export function defaultBody(cr: ChangeRequest, choice: Choice): Record<string, unknown> | null {
@@ -543,19 +557,19 @@ function doneWords(cr: ChangeRequest, choice: Choice): string {
     case "not_yet":
       return "you decided not yet";
     case "accept_if":
-      return `you accepted it if ${cr.requester.name} acknowledges your condition`;
+      return `you accepted it if ${cr.requester.name} confirms your condition`;
     case "counter":
       return `you suggested a change to ${cr.requester.name}`;
     case "reject":
-      return "you declined this request";
+      return "you declined this proposal";
     case "accept_counter":
       return "you accepted the suggested change. It waits for approval again";
     case "acknowledge":
-      return "you acknowledged the condition";
+      return "you confirmed the condition is met";
     case "rebase":
-      return `you updated your request to version ${cr.goal.version}. It waits for approval again`;
+      return `you updated your proposal to version ${cr.goal.version}. It waits for approval again`;
     case "withdraw":
-      return "you withdrew your request";
+      return "you withdrew your proposal";
   }
 }
 
@@ -662,15 +676,15 @@ export function ReviewActions({
   const SAYS: Record<Choice, string> = {
     approve_and_launch: `Approves revision ${cr.revision}, then launches it: version ${next} becomes the goal's launched version.`,
     approve: `Records the approval. Approval is not launch: version ${next} becomes the launched version only when someone launches it.`,
-    launch: `Version ${next} becomes the goal's launched version. Connected apps and bound sessions can get it the next time they read the goal.`,
+    launch: `Version ${next} becomes the goal's launched version. Agents on this goal can get it at their next prompt or tool call, connected apps the next time they read the goal.`,
     not_yet: `Records that it isn't launched yet. The goal stays at version ${n}.`,
-    accept_if: `Keeps this change and adds a condition ${cr.requester.name} acknowledges.`,
+    accept_if: `Keeps this change and adds a condition ${cr.requester.name} confirms. Whoever launches it is asked about it too.`,
     counter: `Sends different values back to ${cr.requester.name}, who accepts them before it can be approved.`,
     reject: `The goal stays at version ${n}. ${cr.requester.name} sees your reason.`,
-    accept_counter: "Your request goes back for approval with the suggested change.",
+    accept_counter: "Your proposal goes back for approval with the suggested change.",
     acknowledge: "Your statement, recorded with your name and the time. Align doesn't check it.",
-    rebase: `Moves your request onto version ${n} of the goal. It waits for approval again.`,
-    withdraw: "Closes your request. The goal doesn't change.",
+    rebase: `Moves your proposal onto version ${n} of the goal. It waits for approval again.`,
+    withdraw: "Closes your proposal. The goal doesn't change.",
   };
 
   /** The phone confirmation's one line: what the action does, nothing more. */
@@ -695,16 +709,34 @@ export function ReviewActions({
     if (c === null) {
       setStep("input");
       setExpectation(EMPTY_EXPECTATION);
+      setMet(false);
+      setStillOpen(false);
     }
     onChoice?.(c);
   };
-  const [expectation, setExpectation] = useState(EMPTY_EXPECTATION);
+  const [drafted, setExpectation] = useState(EMPTY_EXPECTATION);
+  const expectation = cr.launch_measures.length ? drafted : EMPTY_EXPECTATION; // no fields without a measure, so nothing to complete
+  // The condition this was accepted on, while nobody has confirmed it: the confirmation asks for one of these two.
+  const openCondition = cr.condition && !cr.condition.acknowledged_by ? cr.condition : null;
+  const [met, setMet] = useState(false);
+  const [stillOpen, setStillOpen] = useState(false);
+  /** The version this person just launched here, for what happens next (LaunchReach). A launch that closes the goal has
+   *  no agent to follow: the goal's sessions stop counting toward it. */
+  const [launched, setLaunched] = useState<number | null>(null);
+  const closesGoal = !!cr.changes.status && cr.changes.status !== "active";
   const [note, setNote] = useState("");
   const [condition, setCondition] = useState("");
   const [reason, setReason] = useState("");
   const [counter, setCounter] = useState<ChangeFields>(() => structuredClone(cr.changes));
   const [counterHidden, setCounterHidden] = useState(0);
-  const [err, setErr] = useState<string | null>(null);
+  /** Why nothing was sent; with a `field`, it is about that part of the expectation, which says it itself. */
+  const [err, setErr] = useState<{ text: string } | ExpectationProblem | null>(null);
+  const problem = err && "field" in err ? err : null;
+  /** What the person changes next answers that reason. */
+  const answered = <T,>(set: (v: T) => void) => (v: T) => {
+    setErr(null);
+    set(v);
+  };
   const [notice, setNotice] = useOneNotice(cr.id, "actions");
   const [sending, setSending] = useState(false);
   const inputBoxRef = useRef<HTMLDivElement | null>(null);
@@ -717,9 +749,12 @@ export function ReviewActions({
       inputBoxRef.current?.querySelector<HTMLElement>("textarea, input, button")?.focus();
     }
   }, [choice, shown, fullCounter]);
+  const conditionRef = useRef<HTMLFieldSetElement | null>(null);
   useEffect(() => {
-    if (err) errRef.current?.focus();
-  }, [err]);
+    // The expectation's fields take the focus themselves. The confirm step's other refusal is about the condition, so its
+    // first box takes it and says why.
+    if (err && !problem) (shown === "confirm" ? conditionRef.current?.querySelector("input") : errRef.current)?.focus();
+  }, [err, problem, shown]);
   useEffect(() => {
     if (notice) noticeRef.current?.focus();
   }, [notice]);
@@ -728,31 +763,33 @@ export function ReviewActions({
     setChoice(c);
     setErr(null);
     setNotice(null);
+    setLaunched(null);
     // Launch, Not yet, Accept the change, Acknowledge, Update and Withdraw need no text: straight to the confirmation.
     setStep(NO_TEXT.includes(c) || (oneRow && NOTE_ONLY.includes(c)) ? "confirm" : "input");
   };
 
-  function invalid(): string | null {
-    if (choice === "launch" || choice === "approve_and_launch") return expectationError(expectation);
+  function invalid(): typeof err {
+    if (choice === "launch" || choice === "approve_and_launch") return expectationProblem(expectation);
     if (choice === "accept_if") {
-      if (blank(condition)) return `Write the condition ${cr.requester.name} acknowledges.`;
-      if (blank(note)) return `Write a note to ${cr.requester.name}: why you accept only on this condition.`;
+      if (blank(condition)) return { text: `Write the condition ${cr.requester.name} confirms.` };
+      if (blank(note)) return { text: `Write a note to ${cr.requester.name}: why you accept only on this condition.` };
     }
     if (choice === "counter") {
-      if (!fullCounter && JSON.stringify(counter) === JSON.stringify(cr.changes)) return "Change at least one value, or choose Approve instead.";
-      if (blank(note)) return `Write a note to ${cr.requester.name}: what you changed and why.`;
+      if (!fullCounter && JSON.stringify(counter) === JSON.stringify(cr.changes)) return { text: "Change at least one value, or choose Approve instead." };
+      if (blank(note)) return { text: `Write a note to ${cr.requester.name}: what you changed and why.` };
     }
-    if (choice === "reject" && blank(reason)) return `Write why you're declining. ${cr.requester.name} sees it.`;
+    if (choice === "reject" && blank(reason)) return { text: `Write why you're declining. ${cr.requester.name} sees it.` };
     return null;
   }
 
   function request(): Record<string, unknown> | null {
+    const stands = openCondition ? (met ? { condition_met: true } : choice && LAUNCHES.includes(choice) && stillOpen ? { condition_open: true } : {}) : {};
     switch (choice) {
       case "approve":
       case "approve_and_launch":
-        return { revision: cr.revision, note: note.trim() || null, ...(choice === "approve_and_launch" ? expectationBody(expectation) : {}) };
+        return { revision: cr.revision, note: note.trim() || null, ...stands, ...(choice === "approve_and_launch" ? expectationBody(expectation) : {}) };
       case "launch":
-        return { revision: cr.revision, ...expectationBody(expectation) };
+        return { revision: cr.revision, ...stands, ...expectationBody(expectation) };
       case "accept_if":
         return { revision: cr.revision, changes: cr.changes, note: note.trim(), condition: condition.trim() };
       case "counter":
@@ -770,13 +807,14 @@ export function ReviewActions({
   const send = async () => {
     const body = request();
     if (!body || sending || !choice) return;
-    const error = invalid();
+    const error = invalid() ?? (openCondition && LAUNCHES.includes(choice) && !met && !stillOpen ? { text: "Tick the condition if it is met, or tick that you launch with it still open." } : null);
     setErr(error);
     if (error) return;
     setSending(true);
     try {
       const r = await sendChoice(ws, cr, choice, body);
       setNotice({ kind: r.kind, text: r.text });
+      if (r.kind === "done" && LAUNCHES.includes(choice) && !closesGoal) setLaunched(next);
       if (r.reread) {
         setChoice(null);
         onDone();
@@ -795,9 +833,12 @@ export function ReviewActions({
       : launch
         ? `Not yours: ${people(cr.dependency_not_visible ? launch.launchers.filter((p) => p.id !== me) : launch.launchers, me)} can launch it.`
         : null;
+    // Somebody else decided while this person was at a step of theirs: said where the step stood.
+    const meanwhile = cr.launch === "launched" ? `${cr.launch_decided_by?.id === me ? "You" : (cr.launch_decided_by?.name ?? "Someone")} launched it meanwhile, as version ${cr.version}.` : cr.state_note;
     return (
-      <div className="flex flex-col gap-2">
-        {notice && <NoticeLine n={notice} r={noticeRef} />}
+      <div className={`flex min-w-0 flex-col gap-2 ${launched !== null ? "w-full" : ""}`}>
+        {notice ? <NoticeLine n={notice} r={noticeRef} /> : choice && !sending && <NoticeLine n={{ kind: "refused", text: `Not recorded. ${meanwhile} Nothing was sent.` }} r={takeLostFocus} />}
+        {notice?.kind === "done" && launched !== null && <LaunchReach ws={ws} goalId={cr.goal.id} version={launched} />}
         {notice?.kind === "done" && after}
         {line && (
           <p data-not-yours className="text-[14px] text-(--text-2)">
@@ -811,9 +852,10 @@ export function ReviewActions({
 
   const [dominant, ...rest] = choices;
   return (
-    <div className={`flex min-w-0 flex-col gap-3 ${compact ? "max-sm:w-full" : ""}`} data-review-actions={cr.id}>
+    <div className={`flex min-w-0 flex-col gap-3 ${launched !== null ? "w-full" : compact ? "max-sm:w-full" : ""}`} data-review-actions={cr.id}>
       {notice && <NoticeLine n={notice} r={noticeRef} />}
-        {notice?.kind === "done" && after}
+      {notice?.kind === "done" && launched !== null && <LaunchReach ws={ws} goalId={cr.goal.id} version={launched} />}
+      {notice?.kind === "done" && after}
       {shown !== "confirm" && (
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" data-decision={TITLE[dominant]} aria-pressed={choice === dominant} className={`${dominant === "withdraw" || choice ? SECONDARY : PRIMARY} ${compact ? "max-sm:w-full" : ""}`} onClick={() => pick(dominant)}>
@@ -885,10 +927,10 @@ export function ReviewActions({
                   <textarea className={FIELD} rows={2} maxLength={2000} value={note} onChange={(e) => setNote(e.target.value)} />
                 </Labelled>
               )}
-              {choice === "approve_and_launch" && <ExpectationFields measures={cr.launch_measures} value={expectation} onChange={setExpectation} />}
+              {choice === "approve_and_launch" && <ExpectationFields measures={cr.launch_measures} value={expectation} onChange={answered(setExpectation)} problem={problem} />}
               {choice === "accept_if" && (
                 <>
-                  <Labelled label={`Accept if (${cr.requester.name} acknowledges this)`}>
+                  <Labelled label={`Accept if (${cr.requester.name} confirms this)`}>
                     <textarea className={FIELD} rows={2} maxLength={2000} value={condition} onChange={(e) => setCondition(e.target.value)} />
                   </Labelled>
                   <Labelled label={`Note to ${cr.requester.name}`}>
@@ -902,9 +944,9 @@ export function ReviewActions({
                   <textarea className={FIELD} rows={2} maxLength={2000} value={reason} onChange={(e) => setReason(e.target.value)} />
                 </Labelled>
               )}
-              {err && (
+              {err && !problem && (
                 <p ref={errRef} tabIndex={-1} role="alert" className="text-[14px] text-(--st-declined) outline-none">
-                  {err}
+                  {err.text}
                 </p>
               )}
               <div className="flex flex-wrap gap-2">
@@ -948,7 +990,7 @@ export function ReviewActions({
           )}
           {(choice === "launch" || (oneRow && choice === "approve_and_launch")) && (
             <div className="max-h-[32dvh] overflow-y-auto">
-              <ExpectationFields measures={cr.launch_measures} value={expectation} onChange={setExpectation} />
+              <ExpectationFields measures={cr.launch_measures} value={expectation} onChange={answered(setExpectation)} problem={problem} />
             </div>
           )}
           {!oneRow && choice === "approve_and_launch" && expectationBody(expectation).expectation && (
@@ -958,7 +1000,6 @@ export function ReviewActions({
               {!blank(expectation.evidence) && <p>Counts as evidence: {expectation.evidence}</p>}
             </div>
           )}
-          {err && <p role="alert" className="text-[14px] text-(--st-declined)">{err}</p>}
           {choice === "reject" && <p className="text-[14px] text-(--text-1)">Your reason: {reason.trim()}</p>}
           {(choice === "accept_if" || (choice === "counter" && condition.trim())) && <p className="text-[14px] text-(--text-1)">Accept if: {condition.trim()}</p>}
           {choice === "counter" && counter.depends_on && counterHidden > 0 && (
@@ -977,14 +1018,37 @@ export function ReviewActions({
             </dl>
           )}
           {FORESIGHT_CHOICES.includes(choice) && <ForesightPanel ws={ws} path={crPath(ws, cr)} choice={choice as ForesightChoice} body={foresightBody(cr, choice, reason)} />}
-          {!oneRow && <p className="text-[13px] text-(--text-3)">Align reads the request again before sending. If it changed meanwhile, nothing is sent.</p>}
-          <div className={`flex gap-2 ${oneRow ? "flex-nowrap [&>button]:min-w-0 [&>button:first-child]:flex-1" : "flex-wrap"}`}>
-            <button type="button" className={PRIMARY} disabled={sending} onClick={() => void send()}>
-              Confirm: {TITLE[choice]}
-            </button>
-            <button type="button" className={SECONDARY} disabled={sending} onClick={() => (NO_TEXT.includes(choice) || oneRow ? setChoice(null) : setStep("input"))}>
-              {oneRow ? "Cancel" : "Back"}
-            </button>
+          {openCondition && ASKS_CONDITION.includes(choice) && (
+            <fieldset ref={conditionRef} data-open-condition aria-describedby={err && !problem ? `refused-${cr.id}` : undefined} className="flex min-w-0 flex-col gap-0.5 rounded-(--radius-s) border border-(--line) bg-(--bg-inset) px-3 py-2.5">
+              <legend className="sr-only">The condition it was accepted on</legend>
+              <p className="text-[13px] font-medium text-(--text-2)">Accepted if this is met. Nobody has confirmed it yet:</p>
+              <Tick checked={met} onChange={answered(setMet)}>
+                {openCondition.text}
+              </Tick>
+              {LAUNCHES.includes(choice) && !met && (
+                <Tick checked={stillOpen} onChange={answered(setStillOpen)}>
+                  Launch with this condition still open
+                </Tick>
+              )}
+              <p className="text-[12.5px] text-(--text-3)">What you tick is recorded with your name and the time. Align doesn&apos;t check it.</p>
+            </fieldset>
+          )}
+          {!oneRow && <p className="text-[13px] text-(--text-3)">Align reads the proposal again before sending. If it changed meanwhile, nothing is sent.</p>}
+          {/* On a phone the step scrolls and its two buttons stay in view under it, with the reason when one is refused. */}
+          <div className="flex flex-col gap-2 max-sm:sticky max-sm:-bottom-3 max-sm:-mx-3 max-sm:-mb-3 max-sm:rounded-b-(--radius-m) max-sm:border-t max-sm:border-(--line) max-sm:bg-(--bg-raised) max-sm:p-3">
+            {err && !problem && (
+              <p id={`refused-${cr.id}`} role="alert" className="text-[14px] text-(--st-declined)">
+                {err.text}
+              </p>
+            )}
+            <div className={`flex gap-2 ${oneRow ? "flex-nowrap [&>button]:min-w-0 [&>button:first-child]:flex-1 [&>button:first-child]:whitespace-normal" : "flex-wrap"}`}>
+              <button type="button" className={PRIMARY} disabled={sending} onClick={() => void send()}>
+                Confirm: {TITLE[choice]}
+              </button>
+              <button type="button" className={SECONDARY} disabled={sending} onClick={() => (NO_TEXT.includes(choice) || oneRow ? setChoice(null) : setStep("input"))}>
+                {oneRow ? "Cancel" : "Back"}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -992,12 +1056,28 @@ export function ReviewActions({
   );
 }
 
-function NoticeLine({ n, r }: { n: Notice; r: React.RefObject<HTMLParagraphElement | null> }) {
+/** Takes the focus when what had it is gone. */
+const takeLostFocus = (el: HTMLElement | null) => {
+  if (document.activeElement === document.body) el?.focus();
+};
+
+function NoticeLine({ n, r }: { n: Notice; r: React.Ref<HTMLParagraphElement> }) {
   const tone = n.kind === "done" ? "border-(--line-strong) bg-(--bg-inset) text-(--text-1)" : n.kind === "retry" ? "border-(--st-retry) bg-(--st-retry-soft) text-(--text-1)" : "border-(--st-declined) bg-(--st-declined-soft) text-(--text-1)";
   return (
     <p ref={r} tabIndex={-1} role={n.kind === "done" ? "status" : "alert"} data-notice={n.kind} className={`rounded-(--radius-s) border px-3 py-2 text-[14px] [overflow-wrap:anywhere] outline-none ${tone}`}>
       {n.text}
     </p>
+  );
+}
+
+function Tick({ checked, onChange, children }: { checked: boolean; onChange: (v: boolean) => void; children: ReactNode }) {
+  return (
+    <label className="flex min-h-[32px] items-start gap-2.5 py-1 text-[14px] text-(--text-1) max-sm:min-h-[44px]">
+      <input type="checkbox" className="mt-[3px] size-4 shrink-0 accent-(--accent-text)" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      <span dir="auto" className="min-w-0 [overflow-wrap:anywhere]">
+        {children}
+      </span>
+    </label>
   );
 }
 
@@ -1031,7 +1111,7 @@ function CounterFields({ value, onChange, note, setNote, requester }: { value: C
           </Labelled>
         </div>
       ))}
-      {value.title === undefined && !measures && <p className="text-[14px] text-(--text-2)">This request changes limits, status or dependencies: suggest a change to those from the goal page.</p>}
+      {value.title === undefined && !measures && <p className="text-[14px] text-(--text-2)">This proposal changes limits, status or dependencies: suggest a change to those from the goal page.</p>}
       <Labelled label={`Note to ${requester}`}>
         <textarea className={FIELD} rows={2} maxLength={2000} value={note} onChange={(e) => setNote(e.target.value)} />
       </Labelled>

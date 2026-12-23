@@ -4,6 +4,7 @@ import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { NextAfterDecision, type NextItem } from "../../_ui/ds";
+import { BudgetLines } from "../../_ui/home/budget-lines";
 import GoalLines from "../../_ui/home/goal-lines";
 import { restoreReviewFocus, reviewRowKey } from "../../_ui/home/decision-brief.mts";
 import { NeedsList } from "../../_ui/home/needs-list";
@@ -15,7 +16,7 @@ import { Loading, Shell, useApi } from "../../_ui/kit";
 import { NotInWorkspace } from "../../_ui/missing";
 import { PROPOSED_EVENT } from "../../_ui/propose";
 import type { CreationOptions, Me } from "../../_ui/server";
-import type { ChangeRequest, Goal } from "../../_ui/types";
+import type { ChangeRequest, Goal, MySession } from "../../_ui/types";
 import FirstRun from "./first-run";
 import type { HomeBudgets } from "./spend/budgets";
 import { ReviewDrawer, useReview } from "./review-drawer";
@@ -30,7 +31,9 @@ type HomeSession = SessionCapabilityInput & { session_key: string };
 // returns to the same picture.
 //
 // Reads: GET …/home (goals, apps), GET …/change-requests, GET …/goals (the goal lines' feed). NeedsList, Since, FirstRun and
-// the goal lines' shared value cache (_ui/home/value-cache.ts) make their own further reads.
+// the goal lines' shared value cache (_ui/home/value-cache.ts) make their own further reads. "Since you last looked" asks
+// for everything to be read again once a minute while Home stays open (specs/align/interface.md, Workspace Home), the
+// Needs-you list too, so its count never trails what Since shows (PR 68 audit Low 2).
 
 interface HomeGoal {
   id: string;
@@ -79,6 +82,7 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
   const [review, setReview] = useReview();
   // Stable: the Drawer re-takes focus whenever onClose changes, which would pull it off a notice that just took it.
   const closeReview = useCallback(() => setReview(null), [setReview]);
+  const openReview = useCallback((goal: string, id: string) => setReview({ goal, id }), [setReview]);
   // NeedsList holds its own reads: a new token reads them again after a decision in the drawer.
   const [reloadToken, setReloadToken] = useState(0);
   const [count, setCount] = useState<{ n: number | null; partial: boolean }>({ n: null, partial: false });
@@ -89,16 +93,19 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
   // Read only for the empty state, the one place Home needs the role.
   const list = useRead<{ workspaces: { id: string; role: "owner" | "member" | "viewer" }[] }>(h?.goals?.length === 0 ? "/api/v2/workspaces" : null);
   const role = list.data?.workspaces.find((w) => w.id === ws)?.role ?? null;
-  const sessions = useRead<{ mine: HomeSession[]; all: HomeSession[] | null }>(h && h.goals !== null ? `/api/v2/workspaces/${ws}/sessions` : null);
+  const sessions = useRead<{ mine: (HomeSession & MySession)[]; all: HomeSession[] | null }>(h && h.goals !== null ? `/api/v2/workspaces/${ws}/sessions` : null);
   const unmeteredNote = sessions.data ? unmeteredSessionsNote(mergeSessionLists(sessions.data.mine, sessions.data.all)) : null;
   // Stable (the reloads are): FirstRun's polling restarts whenever onSeen changes.
   const { reload: reloadHome } = d;
   const { reload: reloadChanges } = c;
+  // The sessions say which version of its goal each one has, so a launch changes them too.
+  const { reload: reloadSessions } = sessions;
   const reloadAll = useCallback(() => {
     reloadHome();
     reloadChanges();
+    reloadSessions();
     setReloadToken((t) => t + 1);
-  }, [reloadHome, reloadChanges]);
+  }, [reloadHome, reloadChanges, reloadSessions]);
   // Live (LIM-2503): when the workspace's stream says one of this person's views moved, the Home reads them again, so a
   // decision made in another window shows here within about a second. Without the stream the page keeps the reads below.
   const live = useLive(ws);
@@ -112,10 +119,7 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
     reloadFeed();
   }, [reloadAll, reloadFeed]);
   useLiveReload(ws, ["home", "changes", "goals", "alignments", "asks"], reloadLive);
-  useLiveReload(ws, ["sessions"], sessions.reload);
-  // "Since you last looked" reads again once a minute while Home stays open (specs/align/interface.md, Workspace Home),
-  // and the Needs-you list with it, so its count never trails what Since shows (PR 68 audit Low 2).
-  const refreshSince = reloadAll;
+  useLiveReload(ws, ["sessions"], reloadSessions);
   useEffect(() => {
     window.addEventListener("focus", reloadAll);
     return () => window.removeEventListener("focus", reloadAll);
@@ -177,7 +181,7 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
         </header>
 
         {/* Only on what was read: an unread Home says nothing about goals or apps, so it can't choose a first-run card. */}
-        {h?.goals && h.apps && <FirstRun ws={ws} onSeen={reloadAll} onSettled={onFirstRunSettled} me={me.id} hasGoals={h.goals.length > 0} creation={creation} />}
+        {h?.goals && h.apps && <FirstRun ws={ws} onSeen={reloadAll} onSettled={onFirstRunSettled} me={me.id} hasGoals={h.goals.length > 0} creation={creation} feed={feed} sessions={sessions} changes={c.data ? allCrs : null} />}
 
         <div className={quietList ? "hidden" : "contents"}>
           <NeedsList key={JSON.stringify([ws, me.id])} ws={ws} me={me.id} selected={selected} onCount={onCount} reloadToken={reloadToken} liveToken={liveToken} onItems={setItems} decided={decided} onOutcomeReported={reloadAll} />
@@ -187,17 +191,22 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
             the height of the list: a click aimed at it could land on a row that had just taken its place. The first-run
             card above both has reads of its own, so the link waits for it as well. */}
         {h?.goal_list_review_due && count.n !== null && (!h.apps || firstRunSettled) && (
-          <Link href={`/app/w/${ws}/goals?review=1#goal-list-review`} className="inline-flex min-h-[44px] w-fit items-center text-[15px] font-medium text-(--accent-text) underline underline-offset-2">
-            Review the goal list
-          </Link>
+          <div data-home-goal-review className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 rounded-(--radius-m) border border-(--line) bg-(--bg-panel) px-4 py-1.5">
+            <p className="min-w-0 py-1 text-[14px] text-(--text-2)">Are these still the right goals? Once a month, Align lists goals no agent worked on, measures with no new value and results that were due.</p>
+            <Link href={`/app/w/${ws}/goals?review=1#goal-list-review`} className="inline-flex min-h-[44px] w-fit items-center text-[14px] font-medium text-(--accent-text) underline underline-offset-2">
+              Review the goal list
+            </Link>
+          </div>
         )}
+
+        {h && count.n !== null && <BudgetLines ws={ws} crossings={h.budget_crossings} token={reloadToken} />}
 
         {!h ? (
           <Loading />
         ) : noGoals ? null : (
           <>
-            <Since budgetCrossings={h.budget_crossings} ws={ws} me={me.id} changes={c.data ? allCrs : null} goals={h.goals} apps={h.apps?.items ?? null} onReview={(goal, id) => setReview({ goal, id })} onRefresh={refreshSince} />
-            <GoalLines ws={ws} goals={h.goals} changes={c.data ? allCrs : null} feed={feed.data?.goals ?? null} presence={live.presence} canCreate={role === "owner" || role === "member"} onReview={(goal, id) => setReview({ goal, id })} />
+            <Since budgetCrossings={h.budget_crossings} ws={ws} me={me.id} apps={h.apps?.items ?? null} onReview={openReview} onRefresh={reloadAll} reloadToken={reloadToken} />
+            <GoalLines ws={ws} goals={h.goals} changes={c.data ? allCrs : null} feed={feed.data?.goals ?? null} presence={live.presence} canCreate={role === "owner" || role === "member"} onReview={openReview} />
           </>
         )}
         {h && h.goals !== null && unmeteredNote && (

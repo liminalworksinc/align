@@ -6,6 +6,7 @@ import { goalCore, goalObj, bindableFor, goalRow, type GoalCore, type GoalRow } 
 import { canReadGoal, type PolicyPrincipal } from "./policy";
 import type { DevicePrincipal } from "./devices";
 import { displayName } from "./display-name";
+import { isSample } from "./sample-data";
 import { principalIn } from "./workspaces";
 import { answerWire, type AnswerJson } from "./questions";
 import { hasQuestions } from "./questions-store";
@@ -40,21 +41,25 @@ interface DirectiveRow {
 }
 
 /** What a request, hold, release or answer directive carries besides its kind: the goal it is about (no snapshot) and
- *  the request reference, the hold's who, why and when, or the goal owner's answer to an agent's question. */
+ *  the request reference, the hold's who, why and when, or the goal owner's answer to an agent's question. A stop or a
+ *  resume keeps its who, why and when the same way, for Align's own pages: no device gets them (serialize). */
 export interface DirectiveExtra {
-  goalId: string;
+  goalId?: string;
   request?: RequestJson;
   hold?: HoldJson;
   answer?: AnswerJson;
 }
 
 /** Write one directive and its targets. No targets, no directive. */
-export function writeDirective(ws: string, kind: DirectiveKind, sessionKeys: string[], goal: GoalCore | null, binding: Binding | null, extra?: DirectiveExtra): string | null {
+export function writeDirective(ws: string, kind: DirectiveKind, sessionKeys: string[], goal: GoalCore | null, binding: Binding | null, extra?: DirectiveExtra, at = nowIso()): string | null {
   const keys = [...new Set(sessionKeys)];
   if (!keys.length) return null;
   const id = newId("dir");
   run(
-    "INSERT INTO v2_directives (id, ws_id, kind, goal_id, goal_json, binding_json, request_json, hold_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    // Numbered by the clock, or one above the last number if that is higher: after a restore from an older copy a new
+    // message still gets a higher number than any a computer had, and a computer passes over the others.
+    "INSERT INTO v2_directives (seq, id, ws_id, kind, goal_id, goal_json, binding_json, request_json, hold_json, created_at) VALUES (max(?, 1 + coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'v2_directives'), 0)), ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    Date.now(),
     id,
     ws,
     kind,
@@ -63,7 +68,7 @@ export function writeDirective(ws: string, kind: DirectiveKind, sessionKeys: str
     binding ? JSON.stringify(binding) : null,
     extra?.request ? JSON.stringify(extra.request) : null,
     extra?.hold ? JSON.stringify(extra.hold) : null,
-    nowIso(),
+    at,
   );
   // The column exists from migration 43 on, and only a question's answer, which needs that migration, fills it.
   if (extra?.answer) run("UPDATE v2_directives SET answer_json = ? WHERE id = ?", JSON.stringify(extra.answer), id);
@@ -74,10 +79,8 @@ export function writeDirective(ws: string, kind: DirectiveKind, sessionKeys: str
   return id;
 }
 
-/** Sessions a goal change reaches: still shared (or suspended), and either bound to the goal by their current
- *  epoch or governed by it. */
-export function goalTargets(ws: string, goalId: string): string[] {
-  return all<{ session_key: string }>(
+const onGoal = (ws: string, goalId: string) =>
+  all<{ session_key: string }>(
     `SELECT s.session_key FROM v2_sessions s
      LEFT JOIN v2_epochs e ON e.ws_id = s.ws_id AND e.session_key = s.session_key AND e.ends_at IS NULL
      WHERE s.ws_id = ? AND s.state <> 'stopped' AND (e.goal_id = ? OR s.governing_goal_id = ?)
@@ -86,7 +89,12 @@ export function goalTargets(ws: string, goalId: string): string[] {
     goalId,
     goalId,
   ).map((r) => r.session_key);
-}
+
+/** Sessions a goal change reaches: still shared (or suspended), and either bound to the goal by their current
+ *  epoch or governed by it. A sample has no agent behind it, so nothing is ever sent to one. */
+export const goalTargets = (ws: string, goalId: string) => onGoal(ws, goalId).filter((k) => !isSample(k));
+/** The sample workspace's agents on a goal. */
+export const goalSamples = (ws: string, goalId: string) => onGoal(ws, goalId).filter(isSample);
 
 export function goalVersionDirective(ws: string, g: GoalRow): string | null {
   return writeDirective(ws, "goal_version", goalTargets(ws, g.id), goalCore(g), null);
@@ -155,12 +163,22 @@ export type Directive = ReturnType<typeof serialize>;
 /** Directives after `cursor` for this device's own sessions in its granted workspaces, oldest first. */
 export function directivesFor(dev: DevicePrincipal, cursor: number, limit = 100): Directive[] {
   const ws = [...dev.grants];
-  if (!ws.length) return [];
+  // Read before every prompt of every session, and nearly always nothing is new.
+  const later = get<{ n: number }>("SELECT COUNT(*) AS n FROM (SELECT 1 FROM v2_directives WHERE seq > ? LIMIT ?)", cursor, limit + 1)!.n;
+  if (!ws.length || !later) return [];
+  // The order of the tables is written out. SQLite has no statistics here, and by itself reads every delivery of the
+  // workspace once for each session of the computer: 2 s with 400 sessions and 70,000 deliveries, in which the server
+  // answers nobody. It starts from the few messages since the last read, or, for a computer that is far behind, from its
+  // own sessions.
+  const from =
+    later <= limit
+      ? `v2_directives d NOT INDEXED CROSS JOIN v2_directive_targets t ON t.directive_id = d.id
+         CROSS JOIN v2_sessions s ON s.ws_id = t.ws_id AND s.session_key = t.session_key`
+      : `v2_sessions s CROSS JOIN v2_directive_targets t INDEXED BY v2_directive_targets_key ON t.ws_id = s.ws_id AND t.session_key = s.session_key
+         CROSS JOIN v2_directives d ON d.id = t.directive_id`;
   const rows = all<DirectiveRow & { keys: string }>(
     `SELECT d.seq, d.id, d.ws_id, d.kind, d.goal_id, d.goal_json, d.binding_json, d.request_json, d.hold_json, ${hasQuestions() ? "d.answer_json, " : ""}d.created_at, group_concat(t.session_key, ' ') AS keys
-     FROM v2_directives d
-     JOIN v2_directive_targets t ON t.directive_id = d.id
-     JOIN v2_sessions s ON s.ws_id = t.ws_id AND s.session_key = t.session_key
+     FROM ${from}
      WHERE s.device_id = ? AND s.user_id = ? AND d.seq > ? AND d.ws_id IN (${ws.map(() => "?").join(",")})
      GROUP BY d.seq ORDER BY d.seq LIMIT ?`,
     dev.deviceId,
@@ -253,15 +271,37 @@ export async function recordReceipt(dev: DevicePrincipal, directiveId: string, s
   });
 }
 
-/** For the sessions page: the latest stop/resume directive for a session and how far it got. */
-export function stopStatus(ws: string, sessionKey: string) {
-  const d = get<{ id: string; kind: DirectiveKind; created_at: string }>(
-    `SELECT d.id, d.kind, d.created_at FROM v2_directives d JOIN v2_directive_targets t ON t.directive_id = d.id
-     WHERE t.ws_id = ? AND t.session_key = ? AND d.kind IN ('stop','resume') ORDER BY d.seq DESC LIMIT 1`,
+/** A session's latest stop or resume: who asked for it and why (null when Align did not record it, before 2026-12), and
+ *  how far it got. */
+export interface StopStatus {
+  directive_id: string;
+  kind: DirectiveKind;
+  created_at: string;
+  by: string | null;
+  reason: string | null;
+  receipts: { state: ReceiptState; at: string }[];
+}
+
+/** Per session (of `keys`, a JSON list), its latest stop or resume and its receipts. */
+export function stopStatuses(ws: string, keys: string): Map<string, StopStatus> {
+  const out = new Map<string, StopStatus>();
+  const rows = all<{ session_key: string; id: string; kind: DirectiveKind; created_at: string; hold_json: string | null; state: ReceiptState | null; at: string | null }>(
+    `SELECT l.session_key, l.id, l.kind, l.created_at, l.hold_json, r.state, r.at FROM (
+       SELECT t.session_key, d.id, d.kind, d.created_at, d.hold_json, ROW_NUMBER() OVER (PARTITION BY t.session_key ORDER BY d.seq DESC) AS n
+       FROM v2_directive_targets t JOIN v2_directives d ON d.id = t.directive_id
+       WHERE t.ws_id = ? AND t.session_key IN (SELECT value FROM json_each(?)) AND d.kind IN ('stop','resume')
+     ) l LEFT JOIN v2_receipts r ON r.directive_id = l.id AND r.session_key = l.session_key
+     WHERE l.n = 1 ORDER BY l.session_key, r.at, r.state`,
     ws,
-    sessionKey,
+    keys,
   );
-  if (!d) return null;
-  const receipts = all<{ state: ReceiptState; at: string }>("SELECT state, at FROM v2_receipts WHERE directive_id = ? AND session_key = ? ORDER BY at", d.id, sessionKey);
-  return { directive_id: d.id, kind: d.kind, created_at: d.created_at, receipts };
+  for (const r of rows) {
+    let s = out.get(r.session_key);
+    if (!s) {
+      const who = r.hold_json ? (JSON.parse(r.hold_json) as HoldJson) : null;
+      out.set(r.session_key, (s = { directive_id: r.id, kind: r.kind, created_at: r.created_at, by: who?.by ?? null, reason: who?.reason ?? null, receipts: [] }));
+    }
+    if (r.state !== null) s.receipts.push({ state: r.state, at: r.at! });
+  }
+  return out;
 }

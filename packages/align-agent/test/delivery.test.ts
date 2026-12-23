@@ -67,11 +67,12 @@ async function service(reply: object | null, asked: () => void = () => undefined
   return paths;
 }
 
-/** `slow`: the wait for the service never ends by itself, so the hook's own deadline ends it. */
-function hook(cli: string, event: string, input: object, slow = false): Promise<any> {
+/** `wait`: the wait for the service never ends by itself, so its answer ends it ("answer", however busy this process
+ *  is), or the hook's own deadline does ("deadline"). */
+function hook(cli: string, event: string, input: object, wait?: "answer" | "deadline"): Promise<any> {
   const noTimeout = "data:text/javascript,AbortSignal.timeout=()=>new AbortController().signal;";
   return new Promise((resolve) => {
-    const p = spawn(process.execPath, [...(slow ? ["--import", noTimeout] : []), HOOK, cli, event], { env: t.env, stdio: ["pipe", "pipe", "ignore"] });
+    const p = spawn(process.execPath, [...(wait ? ["--import", noTimeout] : []), HOOK, cli, event], { env: { ...t.env, ...(wait === "answer" ? { ALIGN_HOOK_DEADLINE_MS: "10000" } : {}) }, stdio: ["pipe", "pipe", "ignore"] });
     let out = "";
     p.stdout.setEncoding("utf8").on("data", (c) => (out += c));
     p.on("close", () => resolve(out ? JSON.parse(out) : {}));
@@ -113,26 +114,27 @@ describe("a tool call whose output is replaced", () => {
   const stopLatch = () => writeJsonAtomic(layout.latch(t.home, lid), { v: 1, stopped: true });
   const rule = () => writeJsonAtomic(blockRecordFile(local), { schema: 1, sessions: [sid], workstreams: [], repos: [] });
 
-  const paths: Record<string, { arrange: () => Promise<unknown> | void; reason: RegExp; lift: () => void; slow?: boolean }> = {
+  const paths: Record<string, { arrange: () => Promise<unknown> | void; reason: RegExp; lift: () => void; wait?: "answer" | "deadline" }> = {
     "a local pause": { arrange: () => pause(sid), reason: /paused locally/, lift: () => resume(sid) },
-    "a pause that arrives while the hook waits": { arrange: () => service({ stdout: "" }, () => pause(sid)), reason: /paused locally/, lift: () => resume(sid) },
-    "a guardrail": { arrange: () => service({ stdout: JSON.stringify(deny), exit_code: 2, guardrails_checked: true }), reason: /a guardrail/, lift: () => undefined },
+    "a pause that arrives while the hook waits": { arrange: () => service({ stdout: "" }, () => pause(sid)), reason: /paused locally/, lift: () => resume(sid), wait: "answer" },
+    "a guardrail": { arrange: () => service({ stdout: JSON.stringify(deny), exit_code: 2, guardrails_checked: true }), reason: /a guardrail/, lift: () => undefined, wait: "answer" },
     "a block rule left unchecked": { arrange: () => (rule(), service({ nothing: true })), reason: /could not check it/, lift: () => fs.rmSync(blockRecordFile(local)) },
     "a block rule with the service off": { arrange: rule, reason: /could not check it/, lift: () => fs.rmSync(blockRecordFile(local)) },
-    "a stop that arrives while the hook waits": { arrange: () => service({ stdout: "" }, stopLatch), reason: /was stopped/, lift: () => fs.rmSync(layout.latch(t.home, lid)) },
+    "a stop that arrives while the hook waits": { arrange: () => service({ stdout: "" }, stopLatch), reason: /was stopped/, lift: () => fs.rmSync(layout.latch(t.home, lid)), wait: "answer" },
     "a steering interrupt": {
       arrange: () => service({ stdout: "", offer: { token: "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f", mode: "mid_turn_interrupt", text: "Stop and run the tests." } }),
       reason: /Stop and run the tests/,
       lift: () => undefined,
+      wait: "answer",
     },
-    "the deadline, with a stop that just arrived": { arrange: () => service(null, stopLatch), reason: /was stopped/, lift: () => fs.rmSync(layout.latch(t.home, lid)), slow: true },
+    "the deadline, with a stop that just arrived": { arrange: () => service(null, stopLatch), reason: /was stopped/, lift: () => fs.rmSync(layout.latch(t.home, lid)), wait: "deadline" },
   };
 
-  for (const [name, { arrange, reason, lift, slow }] of Object.entries(paths)) {
+  for (const [name, { arrange, reason, lift, wait }] of Object.entries(paths)) {
     test(name, async () => {
       await session("claude-code", "claude", ["SessionStart", { session_id: sid, source: "startup" }], sid, newVersion);
       await arrange();
-      const refused = await hook("claude", "PreToolUse", call, slow);
+      const refused = await hook("claude", "PreToolUse", call, wait);
       assert.match(refused.hookSpecificOutput?.permissionDecisionReason ?? "", reason);
       assert.deepEqual(applied(), [], "nothing was told, so nothing is applied");
       assert.equal(injected(lid).goal_version, 3);

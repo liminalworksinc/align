@@ -1,8 +1,8 @@
 # Security overview
 
 > Prepared 2026-10-30 from the code and configuration in this repository, for review before it is published. It says
-> what Align does today and, at the end, what it does not do yet. [LEGAL ENTITY] publishes it. Report a security
-> problem to [SECURITY CONTACT EMAIL].
+> what Align does today and, at the end, what it does not do yet. Liminal Works, Inc. publishes it. Report a security
+> problem to [ops@theliminalspace.io](mailto:ops@theliminalspace.io).
 
 Align keeps goals, who may change them, and the coding agents working toward them in step. Session transcripts
 stay on the machine where the session ran. The excerpts and model checks described below require separate choices.
@@ -11,7 +11,7 @@ stay on the machine where the session ran. The excerpts and model checks describ
 
 - One server on one Fly.io machine, behind Fly's HTTPS edge, with one SQLite database on a Fly volume that Fly
   encrypts at rest.
-- The server stores session text only when someone confirms a selected excerpt, and (when Teammate Inbox `ALIGN_V3_RELAY=1` is enabled) holds user-initiated redacted review or change payloads (`v3_handoffs`, up to 256 KiB) transiently in SQLite for up to 72 hours while `deliverable` before clearing them on claim, denial, withdrawal, or expiry (plus up to 7 days in Fly volume snapshots when hosted). The summary of a request is visible to the other person and the Align server before it is accepted, and stays with the request's record for up to 30 days after its deadline.
+- The server stores session text only when someone confirms a selected excerpt, and (when teammate requests are on, `ALIGN_V3_RELAY=1`) holds user-initiated redacted review or change payloads (`v3_handoffs`, up to 256 KiB) transiently in SQLite for up to 72 hours while `deliverable` before clearing them on claim, denial, withdrawal, or expiry (plus up to 7 days in Fly volume snapshots when hosted). The summary of a request is visible to the other person and the Align server before it is accepted, and stays with the request's record for up to 30 days after its deadline.
 - People sign in as themselves: an emailed one-time code, Google, GitHub, or a passkey. There are no passwords.
 - Sessions last 7 days from last use and never more than 30 days from sign-in. Sensitive actions need a sign-in from
   the last 15 minutes. "Sign out everywhere" ends every session at once.
@@ -40,10 +40,10 @@ stay on the machine where the session ran. The excerpts and model checks describ
 | Stored | Not stored |
 | --- | --- |
 | Account: email, name, profile picture address from Google or GitHub, linked sign-in methods, passkeys (public keys) | Passwords (there are none) |
-| Workspace: members and roles, teams, invites, goals and their versions, alignments, change requests and decisions, directives, agent questions to goal owners when turned on (ids, counts, times and the answer) | Full transcripts and automated copies of prompt text, tool output, replies, or unshared code and files (exceptions: confirmed deliberate excerpts and, when `ALIGN_V3_RELAY=1`, user-initiated Teammate Inbox redacted handoff payloads up to 256 KiB held transiently up to 72 hours while `deliverable`) |
-| Teammate Inbox (`ALIGN_V3_RELAY=1`): `v3_handoffs` (redacted review/change payload up to 256 KiB while `deliverable` up to 72h; metadata 30d past deadline), `v3_handoff_invites` (metadata only, zero code bytes at rest; 7d after expiry), `v3_approval_keys` (device public keys and assurance levels), `v3_person_rules` (standing rules; 30d after revocation once unreferenced), used approval records (7d), and approval-key requests (1d past expiry) | Source bytes before double consent (handoff invites store zero code bytes at rest; payloads are nulled on claim, denial, withdrawal, or expiry and flushed from WAL) |
+| Workspace: members and roles, teams, invites, goals and their versions, alignments, change requests and decisions, directives, agent questions to goal owners when turned on (ids, counts, times and the answer) | Full transcripts and automated copies of prompt text, tool output, replies, or unshared code and files (exceptions: confirmed deliberate excerpts and, when `ALIGN_V3_RELAY=1`, the redacted text of teammate requests that a user sends, up to 256 KiB, held for up to 72 hours while `deliverable`) |
+| Teammate requests (`ALIGN_V3_RELAY=1`): `v3_handoffs` (redacted review/change payload up to 256 KiB while `deliverable` up to 72h; metadata 30d past deadline), `v3_handoff_invites` (address, kind, summary of up to 200 characters that anyone who has the link can read, size and hash; 7d after expiry), `v3_approval_keys` (device public keys and assurance levels), `v3_person_rules` (standing rules; 30d after revocation once unreferenced), used approval records (7d), and approval-key requests (1d past expiry) | Files before double consent (a link holds only its summary until it is accepted; payloads are nulled on claim, denial, withdrawal, or expiry and flushed from WAL) |
 | Shared sessions: harness, a hashed repository key, an optional repository alias, times, state, goal binding, token usage and estimated cost; for each commit, once the person accepts a notice about it, its identifier (which can show who wrote the commit to anyone with access to the code), a keyed fingerprint of the change (git patch id), the goal version the agent had in context, the model and the time | A session title: the `align` agent sends none, and the server drops one if sent <!-- lib/v2/sessions.ts --> |
-| File hashes for edits and claims. Hosted Align stores hashes only. On a local server that has switched them on, work signals add repo-relative paths, branch names, commit subjects and task or claim labels for people who can read the goal. Claims expire at one hour and other activity at 24 hours. | Anything from a session the person did not choose to share |
+| Hashes of the repository and of files the agent changed or claimed, and when. These are plain hashes, because computers in a workspace must get the same value to match files. Someone who can read them and guesses a repository and a file name can check the guess. When the agent made a commit is sent only once the person accepts the notice about commits. The `align` agent 0.5.0 and earlier also send that time without the person's acceptance, and hashes of files the person changed in a shared session's folder. Hosted Align stores hashes only. On a local server that has switched them on, work signals add repo-relative paths, branch names, commit subjects and task or claim labels for people who can read the goal. Claims expire at one hour and other activity at 24 hours. | Anything from a session the person did not choose to share |
 | Change request evidence: typed links (pull request, CI run, incident, dashboard, document or other) labelled self-reported or agent-reported, and a goal snapshot Align computes itself | Evidence ratings or independent fact checks |
 | Product events: an event name, the workspace, a keyed hash of the person, the time and a few allowlisted properties | Emails, names, titles, URLs or tokens in those events |
 | Audit log: who did what to which object, and when | The content of goals or requests in the audit log |
@@ -103,9 +103,13 @@ Hosted workspaces cannot receive full transcripts. Workspace owners can block mo
   A session lasts 7 days, extended while it is used, and never more than 30 days after the sign-in that made it
   (`ALIGN_SESSION_MAX_DAYS`, 1 to 365). **Sign out everywhere** ends all of a person's sessions and can also unpair
   their devices and disconnect their AI apps. <!-- lib/v2/auth.ts; lib/v2/account.ts signOutEverywhere -->
-- **Recent sign-in for sensitive actions.** A sign-in from the last 15 minutes is needed to approve a device or an AI
-  app, change a role, remove a member, invite an owner, delete or restore a workspace, add a passkey, link an
-  account, sign out everywhere, and delete the account. <!-- lib/v2/config.ts RECENT_SIGN_IN_MS; requireRecentSignIn callers -->
+- **Recent sign-in for sensitive actions.** A sign-in from the last 15 minutes is needed to hold a goal's agents or
+  release them, approve a device or an AI app, give a device another workspace, register an approval key, allow a
+  teammate's request in the browser, once or always, accept a teammate's handoff, turn on sharing, change what a
+  workspace may share, create a CI reading credential, change a role, remove a member, invite an owner, let members
+  invite people from outside, delete or restore a workspace, add or delete a passkey, link an account, sign out
+  everywhere, and delete the account.
+  <!-- lib/v2/config.ts RECENT_SIGN_IN_MS; requireRecentSignIn callers -->
 
 Email codes alone are a single factor (NIST AAL1). People who want a phishing-resistant sign-in can add a passkey.
 
@@ -140,7 +144,24 @@ Email codes alone are a single factor (NIST AAL1). People who want a phishing-re
 - `proxy.ts` sets `Strict-Transport-Security: max-age=31536000` (when hosted), `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, and `X-Content-Type-Options: nosniff`; sensitive consent and relay pages (`/oauth/authorize`, `/app/approval-key`, `/app/relay`, `/app/h/*`) also set `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. <!-- proxy.ts; next.config.ts -->
 - Text written by people comes back to AI apps marked as untrusted, so an agent can tell data from instructions.
   <!-- lib/mcp/register.ts -->
-- Align sends agents only facts and an enforced stop: no free-text instructions, and nothing wakes an idle agent.
+- **People's words do reach agents.** A shared session gets text that people wrote: its goal's title, measures and limits
+  (and those of the goals it contributes to or depends on), the asks its team accepted, the reason of a hold (up to 200
+  characters) and the note on a request (up to 280 characters, also when the request answers an agent's question). The
+  hooks remove control characters and cut the length, put limits, asks, reasons and notes in quotation marks, and add
+  fixed sentences that say who wrote them; the ones around a limit, an ask or a note say that it is not an instruction.
+  That lowers the risk that such text steers an agent and does not remove it, so give the right to change goals, hold
+  them and send requests only to people you would let instruct your agents.
+  <!-- packages/align-agent/src/shared/envelope.ts; lib/v2/requests.ts; lib/v2/questions.ts -->
+- **The Align server wakes no agent.** A new version, a request, a hold or a stop reaches a session at its next prompt or
+  tool call. A person's own computer is different: when they start the background service with `--wake` (off by default),
+  it can send a message into an idle session, which starts a turn there. The message is one that they or another agent
+  wrote (`align supervise steer`, `align supervise wake`), a task handed from one agent of a mission to another, or the
+  log of a failed check (`align watch add --auto-heal`). `align mission failover` hands a stopped mission's task to
+  another coding app and does the same when a person types it, with or without `--wake`. With `--wake` and
+  `align mission enable --allow-spawn` (off by default too), the service may also start new Claude Code or Codex sessions,
+  with nobody at them, for tasks no open session can take. Align passes them no permission option, so the person's own
+  settings for that app decide what they may do.
+  <!-- packages/align-agent/src/supervision/engine/wake.ts; packages/align-agent/src/supervision/engine/dispatch.ts pushHold, spawnOpen; packages/align-agent/src/supervision/mission-cli.ts cliFailoverDispatch -->
 - When Align fetches an AI app's client document, it refuses private network addresses, limits size and time, and
   caches the result. <!-- lib/oauth/clients.ts -->
 
@@ -182,7 +203,7 @@ Email codes alone are a single factor (NIST AAL1). People who want a phishing-re
 The full schedule is [RETENTION.md](../RETENTION.md). In short: shared session rows are rolled up without the person
 after 13 months; the audit log is kept 1 year; removed members are shown as "Former member" after 30 days; a deleted
 workspace can be restored for 30 days and is then purged, and is gone from every snapshot within 38 days; an account
-deleted in the app is deleted at once. When Teammate Inbox (`ALIGN_V3_RELAY=1`) is enabled, `v3_handoffs` deliverable
+deleted in the app is deleted at once. When teammate requests (`ALIGN_V3_RELAY=1`) are on, `v3_handoffs` deliverable
 payloads (up to 256 KiB) stay at most 72 hours and are nulled on claim, denial, withdrawal, or expiry (leaving Fly
 volume snapshots within 7 days); closed/expired handoff metadata and revoked `v3_person_rules` are deleted after 30
 days, expired `v3_handoff_invites` and used approval records after 7 days, and closed/expired approval-key requests
@@ -192,21 +213,28 @@ decision, pending ones 13 months after they were made. Product events are kept 1
 ## Local mode
 
 Align also runs on a person's own machine (Mode L). The database stays in `data/v2/align.sqlite` there and nothing is
-sent to [LEGAL ENTITY]. The local server answers only to loopback host names, so another website can't reach it under
+sent to Liminal Works, Inc. The local server answers only to loopback host names, so another website can't reach it under
 its own name. It prints sign-in codes instead of emailing them. It reaches the internet only for Google or GitHub
 sign-in, if configured, and to read the client document of an AI app the person connects. <!-- proxy.ts; lib/v2/mail.ts -->
 
 Local supervision (`align on`) uses bring-your-own-key (BYOK) model providers configured directly on the person's own
 machine: OpenAI (`api.openai.com`), Anthropic (`api.anthropic.com`), or a user-configured OpenAI-compatible HTTPS or
 verified loopback local endpoint (such as Ollama, vLLM, or LM Studio). Those requests leave the device directly over
-direct TLS (or loopback HTTP for local models) after local secret redaction, approval confirmation, and exact-byte
-receipt recording. Neither the hosted nor local Align server makes any model requests.
+direct TLS (or loopback HTTP for local models) after known secret formats are removed on this computer, approval
+confirmation, and exact-byte receipt recording. A secret in a form the filter does not know is sent, so check the exact
+text with `align sent --show <sha256>`. For a change the model chooses which files it reads. Files with one of the names
+Align knows for credentials (such as `.env` or `credentials.json`) are left out; a file with another name is not, whatever
+it holds. Neither the hosted nor local Align server makes any model requests. <!-- packages/align-agent/src/supervision/v3/redact.ts; packages/align-agent/src/supervision/v3/snapshot/git.ts -->
 
 Local Mission Control (the background service `align supervise up`, with `align top` and `align open`) also runs only
 on the person's machine and makes no model call. The part that acts on its own (checking watches, asking the person's
 `gcloud` about cloud machines, showing notices, the Slack remote, the mission tools for agents) is off until the person
-runs `align mission enable` and confirms it with their approval key; the service checks that signed answer itself, so an
-agent cannot turn it on, and `align mission disable` stops it. <!-- packages/align-agent/src/supervision/daemon.ts; packages/align-agent/src/supervision/mission-mode.ts --> Its state stays in the supervision home: a folder only the person can
+runs `align mission enable` and confirms it with their approval key; `align mission disable` stops it. The service
+checks that signed answer itself, so writing to the switch file does not turn it on, and the command is refused in a
+shell that carries a coding agent's marker. A program that runs as the person and hides that an agent started it can
+still get past this with an approval key of its own, most easily while the person has set up none. The service shows a
+notice for each new or replaced key, and on a Mac it accepts a key kept in a file only when it was started with
+`ALIGN_ALLOW_SOFTWARE_KEY=1`. <!-- packages/align-agent/src/supervision/daemon.ts; packages/align-agent/src/supervision/mission-mode.ts; packages/align-agent/src/supervision/engine/confirm.ts; packages/align-agent/src/supervision/engine/lock-watch.ts --> Its state stays in the supervision home: a folder only the person can
 open (mode 0700, files 0600) on macOS and Linux, and on Windows a folder inside the person's profile or local
 application data folder whose access list is narrowed to the person, then read back for the folder and every file in
 it, and refused if it names any account other than the person, SYSTEM or Administrators. <!-- packages/align-agent/src/supervision/paths.ts; packages/align-agent/src/supervision/platform/perms.ts -->
@@ -217,13 +245,14 @@ with a one-time code that lasts 60 seconds, is handed over in a launch file insi
 any command line, and is traded for a session token held only in the service's memory. Every request must pass strict
 Host and Origin checks, and the page has a strict content security policy and cannot be framed. <!-- packages/align-agent/src/supervision/ui/server.ts; packages/align-agent/src/supervision/ui/web-popover.ts -->
 Agents can only tighten what their sessions may do. Loosening a lock, approving a held send or granting a pass needs the
-person's confirmation (Touch ID on a Mac, an approval key in the terminal on Linux, or for a held send or a pass only,
-the optional Slack remote below), and the background service checks that signed answer itself; Windows has no such
+person's confirmation (Touch ID on a Mac, an approval key in the terminal on Linux, or for a held command or a pass
+only, the optional Slack remote below), and the background service checks that signed answer itself; Windows has no such
 confirmation yet, so loosening is refused there, and the Slack remote cannot be set up there either. <!-- packages/align-agent/src/supervision/ui/routes.ts; packages/align-agent/src/supervision/ui/confirm.ts; packages/align-agent/src/supervision/engine/confirm.ts -->
 The Slack remote is off until the person runs `align remote slack setup`, which is confirmed with the approval key and
 names the workspace, the channel and the Slack users allowed to answer. After that, a press by one of those users on a
-card the service posted can approve one held send or grant a Mission Pass; it can loosen nothing else (the other
-buttons deny, pause, hold, or move a stopped mission to another coding app). Each card carries a
+card the service posted can grant a Mission Pass, or approve one held command when the card shows all of it. It can
+loosen nothing else: a card for a message or a push leaves parts out, so it can be denied there and is approved on the
+computer. The other buttons deny, pause, hold, or move a stopped mission to another coding app. Each card carries a
 single-use code that lasts 5 minutes; the press is turned into a proof signed with a key that lives only in the running
 service's memory, so it stops counting when the service restarts, and it is recorded as the person's decision made
 from Slack. The Slack settings file in the supervision home holds the two Slack tokens, and any program that runs as
@@ -232,8 +261,8 @@ card a listed user sees, so a press on one button can be taken as another of tha
 detect an edited card. <!-- packages/align-agent/src/supervision/remote/decisions.ts; packages/align-agent/src/supervision/remote/tokens.ts; packages/align-agent/src/supervision/remote/config.ts; packages/align-agent/README.md -->
 Outbound connectors are off until the person turns them on, run from the person's machine under the person's own
 accounts (their GitHub CLI login, their Slack app), and carry scrubbed summaries only: a Slack card shows a masked
-recipient and a subject with secrets and email addresses removed, never the body of a send. Nothing from Mission
-Control is sent to [LEGAL ENTITY]. <!-- packages/align-agent/src/supervision/remote/slack.ts; packages/align-agent/src/supervision/remote/remote-text.ts; packages/align-agent/src/supervision/engine/gh-comment.ts -->
+recipient and a subject with known secret formats and email addresses removed, never the body of a send. Nothing from Mission
+Control is sent to Liminal Works, Inc. <!-- packages/align-agent/src/supervision/remote/slack.ts; packages/align-agent/src/supervision/remote/remote-text.ts; packages/align-agent/src/supervision/engine/gh-comment.ts -->
 
 ## How the code is made
 
@@ -247,7 +276,7 @@ Control is sent to [LEGAL ENTITY]. <!-- packages/align-agent/src/supervision/rem
 
 ## Reporting a vulnerability
 
-Email [SECURITY CONTACT EMAIL]. See `SECURITY.md` in the repository for what to include and what to expect.
+Email [ops@theliminalspace.io](mailto:ops@theliminalspace.io). See `SECURITY.md` in the repository for what to include and what to expect.
 
 ## Not yet
 

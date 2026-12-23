@@ -6,7 +6,7 @@ import { take } from "./limits";
 import { cleanProse, isBlankText } from "./text-core.mts";
 import { goalObj, goalRow } from "./goals";
 import { canReadGoal, type PolicyPrincipal } from "./policy";
-import { memberName, need } from "./workspaces";
+import { memberName, need, openTeam, teamState } from "./workspaces";
 import type { Body } from "./validate";
 
 // Asks (PORT-003): what one team was asked to do by someone else ("Faculty asked Product for SSO by June"), recorded
@@ -143,17 +143,20 @@ interface AskInput {
 }
 
 /** The team an ask names: `team_id`, or (an import, which people write by hand) `team`, a team's name in this
- *  workspace, matched without regard to case (400 when no team or more than one has it). */
+ *  workspace, matched without regard to case (400 when no team or more than one has it). An archived team counts only
+ *  when no other team has the name, and is then refused as archived. */
 function askTeam(pp: PolicyPrincipal, b: Body, prefix: string): string {
   if ((b.team_id === undefined || b.team_id === null) && typeof b.team === "string") {
     const name = text(b.team, `${prefix}team`, 200)!;
-    const ids = all<{ id: string }>("SELECT id FROM v2_pods WHERE ws_id = ? AND lower(name) = lower(?)", pp.wsId, name);
-    if (ids.length !== 1) throw badRequest(`${prefix}team: ${ids.length ? "more than one team" : "no team"} here is called "${name}"`);
-    return ids[0].id;
+    const named = all<{ id: string }>("SELECT id FROM v2_pods WHERE ws_id = ? AND lower(name) = lower(?)", pp.wsId, name).map((t) => t.id);
+    const open = named.filter((id) => teamState(pp.wsId, id) === "open");
+    if (open.length > 1 || !named.length) throw badRequest(`${prefix}team: ${open.length ? "more than one team" : "no team"} here is called "${name}"`);
+    if (!open.length) openTeam(pp.wsId, named[0]);
+    return open[0];
   }
   if (b.team_id === undefined || b.team_id === null || b.team_id === "") throw badRequest(`${prefix}team_id (or ${prefix}team, a team's name) is required`);
   const teamId = text(b.team_id, `${prefix}team_id`, 64)!;
-  if (!get("SELECT 1 AS x FROM v2_pods WHERE ws_id = ? AND id = ?", pp.wsId, teamId)) throw notFound();
+  openTeam(pp.wsId, teamId);
   return teamId;
 }
 

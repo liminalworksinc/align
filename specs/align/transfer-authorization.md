@@ -111,20 +111,31 @@ An owner or anyone else SHALL NOT consent for them, whatever the ceiling allows.
 
 ## Requirements
 
-### Requirement: Secrets are removed on the machine before any vendor send (P0)
+### Requirement: Known secret formats are removed on the machine before any vendor send (P0)
 
 Before computing the digest for a `model_check` or `suggestion` to any recipient other than Align, the CLI SHALL redact
-secrets from the payload on the machine. That covers known token formats, private keys, `.env`-style assignments and
-high-entropy strings, replaced by `[redacted]`. The digest, the request and the preview SHALL all be the redacted text. The
-outbox and the receipt SHALL state "secrets removed on this machine first" and the number of redactions. A payload that
-is mostly redactions (more than half its characters) SHALL NOT be sent. Redaction SHALL have its own test corpus, and a
-missed pattern is a release blocker.
+known secret formats from the payload on the machine. That covers token formats, private keys, a value written beside a
+name that says secret, and high-entropy strings, replaced by `[redacted]`. There is one filter for every request
+Align sends to a model: a check, a goal suggestion with its prompt, branch, repository alias and goal titles, a review and
+a change all pass `redactForEgress`. The digest, the request and the preview SHALL all be the redacted text. The outbox and the
+receipt SHALL state "Known secret formats are removed on this computer first" and the number of redactions. No filter
+finds every secret, so no text SHALL promise that all of them are removed. A payload that is mostly redactions (more than
+half its characters) SHALL NOT be sent. Redaction SHALL have its own test corpus, and a missed pattern is a release
+blocker.
 
 #### Scenario: A key in the prompt is removed before the digest
 
 - **WHEN** a session's first prompt contains an API key and an email address, and its author allowed a model check
 - **THEN** the CLI replaces both with `[redacted]` before computing the digest, the request carries the redacted text, and
-  the outbox and receipt say "Secrets removed on this machine first" with the count
+  the outbox and receipt say "Known secret formats are removed on this computer first" with the count
+
+#### Scenario: A goal suggestion and a limit check pass the same filter
+
+- **WHEN** a person allowed goal suggestions or limit checks, and the prompt, the branch, the repository alias, a goal's
+  title, the reply or the wording of a limit holds a password beside its name (tests `redact` "a goal suggestion filters
+  the prompt, the repository alias, the branch and the goal titles" and "a limit check filters the reply and the wording
+  of the limits")
+- **THEN** the request to the model holds `[redacted]` in its place
 
 #### Scenario: A mostly redacted payload is refused
 
@@ -244,10 +255,19 @@ Align can tell that a person is typing, as the terminal command requires a perso
 SHALL change nothing and name the terminal command. Sharing without work signals, existing shares and folder rules, and
 turning work signals off SHALL work as before.
 
+When this machine allows file names for a shared session and the server refused their grant at the last try, `align sync`,
+`align status` and `align data-sharing` SHALL say for how many sessions, and name the page where the person turns them
+on, or that this server does not take file names. A person who turned them off on this machine is told nothing.
+
 #### Scenario: An agent tries to enable excerpts
 
 - **WHEN** Claude Code runs `align data-sharing excerpts on` through Bash
 - **THEN** the CLI exits non-zero without a request, and a direct `PUT /api/v2/devices/self/data-sharing {tier:4, enabled:true}` with the device token returns `403 consent_requires_person`
+
+#### Scenario: File names allowed on the computer and not on the web
+
+- **WHEN** a session is shared with `--signals`, its person has not pressed **Share file names**, and the agent edits a file
+- **THEN** the edit goes up without its name, and the three commands say so and name the Agents page, until the person presses it (`packages/align-agent/test/e2e.test.ts` "file names allowed on this computer and not taken by the server")
 
 #### Scenario: Work signals from chat in a session a program started
 
@@ -566,7 +586,17 @@ account offers from the shipped list, fetch the container image, and write the s
 off. When the computer is signed in to an Align server it SHALL also turn requests between people on, unless
 `--no-requests` is given. `align v3 off` SHALL remove the switch first, end every rule, stop containers, end each
 person's rule on the server, and keep the record of what was sent. It keeps the provider key and approval key unless
-`--forget-keys` is given. With v3 off the tool catalog is unchanged and nothing is written.
+`--forget-keys` is given. With v3 off the tool catalog is unchanged and nothing is written. A coding app that still
+calls one of the tools is told that Align is off and that the person can turn it on.
+
+`align v3 off` SHALL also end the approvals that are open, whether or not there was a rule to end, and the person's
+rules that were given in a browser, in every workspace this computer is signed in to. It SHALL say that Align is off
+before it asks the server anything, and that permissions ended on the server only when the server confirmed it.
+Otherwise it says which may still stand and the page to end them on. The computer SHALL remember the workspaces the
+server has not confirmed. The next `align off`, `align permissions`, `align permissions remove` and `align on`, and
+the background service while it runs, SHALL ask the server again, and each command names what is still open. Until the
+server has confirmed all of it, `align on` SHALL leave requests between people off, so that no old permission comes
+back into force. `align off` SHALL also say how many requests that were still open the server declined or withdrew.
 
 Turning v3 on takes a person at the Mac. The first time, the window is the one that creates the approval key. Later,
 when the key exists and v3 is off, `align v3 on` shows a window that the key signs. The provider key is stored and the
@@ -584,18 +614,53 @@ steps and 10 minutes per change. A model with no price row is costed at the high
 - **WHEN** a person runs `align v3 on` in a new Align home and then asks their coding app for a review
 - **THEN** the review needs no further setting and shows exactly one window
 
+#### Scenario: Align is turned off while an approval is open
+
+- **WHEN** a person with no saved permission turns Align off and then answers an approval that was already open
+  (`test/supervision/v3-cli.test.ts`, "after `align off` nothing is sent, also under an approval that was open with no
+  saved permission to end")
+- **THEN** the answer is refused and nothing is sent, also when Align was turned on again in between
+
+#### Scenario: A permission was given in the browser
+
+- **WHEN** a person who pressed "Always allow" on a page runs `align permissions`, `align permissions remove` or
+  `align off` (`test/supervision/v3-cli.test.ts`, "permissions given in the browser are listed as such, and `remove`,
+  `remove --all` and `off` end them on the server")
+- **THEN** the list says that it was given in the browser, and each of the others ends it on the server
+
+#### Scenario: The server does not confirm that a permission ended
+
+- **WHEN** the server cannot be reached or still lists a rule after `align off` (`test/supervision/v3-cli.test.ts`, "a
+  permission is said to have ended on the Align server only when the server confirmed it")
+- **THEN** the command does not say that it ended there, and names what may still stand and where to end it
+
+#### Scenario: The server is away while Align is turned off
+
+- **WHEN** `align off` gets no answer from the server, and `align permissions`, `align permissions remove`, `align off`
+  or `align on` is run later (`test/supervision/v3-cli.test.ts`, "what `align off` could not end on the Align server is
+  remembered, named and ended once the server answers"), or only the service runs
+  (`test/supervision/v3-daemon-tick.test.ts`, "the service finishes an `align off` that the Align server did not
+  confirm, while Align stays off")
+- **THEN** what is still open is named until the server answers, is ended then, and no coding app can send under it in
+  between, also after `align on`
+
 ### Requirement: A rule is one signed decision, checked on every use
 
 The window SHALL show the text the decision signs: the repository, what the executor may do, the provider host and
-path, account label, model and retention, that secrets are removed first, which coding apps results return to, today's
-limit, and the size of the first request. The rule binds the owner's approval key, the repository identity, the
+path, account label, model and retention, which coding apps results return to, today's limit, and the size of the first
+request. About secrets it says "Known secret formats are removed on this computer. Check the exact text for others." When
+the rule allows changes it also says that the model chooses which files it reads, in up to how many requests, and that
+named paths limit edits only. The rule binds the owner's approval key, the repository identity, the
 destination, a fingerprint of the provider key, the allowed actions, the change scope and the policy revision. The
 daemon SHALL verify the signature and bindings on every ask. A change of provider, account label, retention or model,
 or a replaced provider key, suspends the rule until the window is shown again. The fingerprint is checked once more
 against the key in the request at the moment it is written. `align v3 revoke`, `align v3 off` and a new approval key end rules at once. No rule widens by itself, and no
 tool argument, model output or received request can create one.
 
-Each window is a challenge with a nonce, a 120 second expiry and the hash of the statement. Its id is derived, not
+Each window is a challenge with a nonce, a 120 second expiry and the hash of the statement. The nonce is SHA-256 over
+a random salt and the exact content that comes with the statement, so a decision also names the content that was
+issued, in the fields that every released server and helper already accepts. The signed fields SHALL stay as they
+are: a server refuses a decision with a field it does not know. The id is derived, not
 random: SHA-256 over the nonce, over what the decision is for, and over the one request it answers when there is one.
 What a decision is for is a rule's kind, subject and binding, or a limit and its amount, or the pause it lifts. The
 helper signs canonical JSON of the decision, which carries that id. A signed decision moved to another repository,
@@ -605,6 +670,15 @@ replayed, edited, moved or wrong-key decision and SHALL consume the challenge in
 rule. The kinds of decision are `enroll`, `repo_rule`, `person_rule`, `raise_limit`, `scope`, `resume` and `relax`
 (Mission Control's commands that loosen a lock). An enrollment is signed only by the key it creates, and the helper
 never lets a key already in use sign one.
+
+An approval that sends something to a person (a message, a request, a link, or the release of one of the person's own
+paused requests) SHALL show the exact text and files that will leave, with secrets removed, beside the kind, the size
+and the summary. An approval of a model request shows its exact content the same way. In a terminal, content of up to
+40 lines is printed with the question, and longer content is printed when the person types `v`. The kind, the size, the
+file names and the summary of a request to a person SHALL be printed with the question at any length. Each row of the
+content SHALL start with a mark, a row that Align breaks to fit the terminal included, so that no text in a file reads
+as a line of the approval. The window on a Mac shows the content under "View exact content". Both leave out what a
+terminal would obey and say how many characters nobody would see.
 
 The window SHALL come up within 500 ms of the request and in front. A request builds its snapshot and chooses its
 files before the first window, because the window states the size of the first request and "Allow once" binds the
@@ -619,13 +693,14 @@ needs an approval there SHALL wait for `align approve <id>` in the person's own 
 once with that command so the coding app can tell the person. The service leaves the challenge in a file (0600) in a
 folder of its own (0700). The command SHALL show it only when it is the unexpired, unused challenge this store issued,
 under the current policy revision and with the statement whose hash the store recorded. It shows the same statement as
-the approval in a terminal, and asks for the same confirmation code and the passphrase. A software key signs
-the SHA-256 of the exact content it was given as well, and an answer that names other content than the service issued
-SHALL be refused. The signed answer is accepted only through the checks above, so the folder carries messages and gives
+the approval in a terminal, and asks for the same confirmation code and the passphrase. A program of the same user can
+write the file, so the terminal makes the nonce again from the salt and the content it is about to show, and SHALL
+refuse when it is another one. An answer whose nonce the service did not issue SHALL be refused. The signed answer is accepted only through the checks above, so the folder carries messages and gives
 no authority. The 120 second expiry does not
 change. A cancel, the end of that time, or an answer that does not verify approves nothing, and both files are removed.
 Only an approval a tool call waits for is handed over. Creating an approval key, and work in the background, never are.
-A Touch ID key is asked for only in its window on the Mac.
+A Touch ID key is asked for only in its window on the Mac. An approval that needs a terminal where there is none is
+refused with that reason, and says to run the command in a terminal.
 
 A shell that carries the mark of Claude Code, Codex, Cursor, Gemini, OpenCode or Antigravity SHALL NOT answer an
 approval or be asked for the passphrase, and the hook rules refuse `align approve` to an agent. A program can remove a
@@ -640,6 +715,54 @@ software key in a file under a passphrase. The text for the Touch ID key is unch
 - **WHEN** a review on a Linux machine needs an approval and the person runs `align approve <id>` in their own terminal
 - **THEN** they see the statement the service asked about, sign it there with their passphrase, and the waiting review
   goes on
+
+#### Scenario: A server that was deployed before this release
+
+- **WHEN** two people sign in with the real CLI, turn Align on with a software key in a terminal, and send a message, a
+  review and a link to someone new, and answer a received request (`scripts/test-agent-live.mjs`, the checks named
+  "approvals: ...", against a real server; `test/supervision/v3-tty-helper.test.ts`, "ttySoftwareHelper prompts on TTY
+  with 6-char code, views sanitized detail, encrypts key, and signs v2 Ed25519 decisions", for the list of fields)
+- **THEN** the server takes each signature, and every decision holds exactly the fields that released servers accept
+
+#### Scenario: The content changes on its way to the terminal
+
+- **WHEN** a program rewrites the content of a waiting approval (`test/supervision/v3-tty-helper.test.ts`,
+  "ttySoftwareHelper neither shows nor signs content that the challenge was not issued with";
+  `test/supervision/v3-approval-handoff.test.ts`, "exact content that was changed or removed in the waiting file is not
+  shown, and an answer to it approves nothing")
+- **THEN** it is neither shown nor signed, and nothing is sent
+
+#### Scenario: A file imitates the approval
+
+- **WHEN** a file in a request holds lines such as "Choices:" and "Confirmation code:", escape codes and invisible
+  characters, or a request is too long to print with the question (`test/supervision/v3-tty-helper.test.ts`, "no line
+  of a request passes for a line of the approval, and the approval counts the characters it does not show" and
+  "ttySoftwareHelper prints short content with the question, and long content when it is asked for")
+- **THEN** each of its rows starts with a mark, the approval counts the characters it does not show, and the size and
+  the file names are on the screen before anything is typed
+
+#### Scenario: A message is approved
+
+- **WHEN** a coding app asks to send a message to a person (`test/supervision/v3-relay-fixes.test.ts`, "a window about
+  one request names that request, and shows a sender the exact text that leaves"; `test/supervision/v3-links.test.ts`,
+  "the approval of a link shows its exact text and files, and what the server and anyone with the link can read at
+  once")
+- **THEN** the approval shows the words themselves, with secrets removed, before anything is signed. For a link it says
+  which of them the server gets at once and anyone who has the link can read
+
+#### Scenario: The server refuses an approval
+
+- **WHEN** a person runs `align approve <id>` and the server does not take the approval
+  (`test/supervision/v3-cli.test.ts`, "`align approve` prints why the server refused an approval and ends with an error")
+- **THEN** the command prints the server's reason and exits 1
+
+#### Scenario: A request ends while its approval is open
+
+- **WHEN** the sender takes a request back, another terminal answers it, or Align is turned off, and the person then
+  answers the approval that was still open (`test/supervision/v3-cli.test.ts`, "an answer to a request that ended while
+  the approval was open says how it ended, and does not send the person back to it")
+- **THEN** the command says how the request ended and exits 1. `align approve` is named as the next step only for a
+  request that may still wait
 
 #### Scenario: A waiting approval is answered by something else
 
@@ -691,10 +814,27 @@ mostly secrets is left out and listed. The ask fails with `nothing_to_send` only
 
 A snapshot SHALL be built with a temporary git index so the person's index, working tree and `HEAD` are untouched. It
 honors `.gitignore` and never includes binaries, files over 256 KB, symlinks that leave the repository, submodules, or
-deny-listed paths: `.env*` and `*.env`, key files, the credential files of common tools (`.npmrc`, `.netrc`, `.pypirc`,
-`.git-credentials`, `.pgpass`, `.htpasswd`, `.dockercfg`, `.docker/config.json`, `.my.cnf`, `.vault-token`, `kubeconfig`),
-`secrets` and `credentials` files, service account and cloud key JSON, `wg0.conf`, Terraform state and variables, and
-everything in `.aws`, `.ssh`, `.gnupg` and `.kube`.
+deny-listed paths:
+
+- `.env*`, `*.env`, `.dev.vars` and `env.production`, key files, Terraform state and variables, `wg0.conf`, `*.ovpn`, and
+  everything in `.aws`, `.ssh`, `.gnupg`, `.kube`, `.oci`, `.snowflake`, `.password-store` and the like;
+- the credential files of common tools: `.npmrc`, `.netrc`, `.pypirc`, `pip.conf`, `.git-credentials`, `gh/hosts.yml`,
+  `.pgpass`, `.htpasswd`, `.dockercfg`, `.docker/config.json`, `.my.cnf`, `.vault-token`, `.terraformrc`, `.s3cfg`, `.boto`,
+  `rclone.conf`, `kubeconfig`, `.vscode/sftp.json`, FileZilla's site lists, and three names that others use too, so they
+  count only in place: `settings.xml` at the top or in `.m2`, `auth.json` at the top or in a folder that starts with a
+  dot, and `NuGet.Config` in `.nuget`;
+- files named for what they hold: `secrets`, `credentials` and `passwords` files, also with one environment or one app in
+  the name (`secrets.prod.yaml`, `db-secret.yaml`), `api_key.txt`, `token.json`, `*.key.txt`, `deploy_key`, vault password
+  files, recovery codes, service account, OAuth client and cloud key JSON, and the data files of a folder called
+  `secrets`;
+- the settings files of frameworks that carry passwords: `config/database.yml`, `wp-config.php`, `config.inc.php`,
+  `key.properties`, `local.settings.json` and `appsettings.Production.json`;
+- shell and database client histories, such as `.bash_history` and `.psql_history`;
+- a copy of any of them, such as `.npmrc.bak` or `credentials.json~`.
+
+`isDenyListed` in `packages/align-agent/src/supervision/v3/snapshot/git.ts` holds the whole list. `.env.example`,
+`.env.sample`, `secrets.example.yaml`, a translation such as `locales/en/passwords.json` and the source code of a package
+called `secrets` are not on it.
 
 A deny-listed file SHALL be kept back wherever its text could travel. It is not sent as a file, also when a request
 names it. The diff against the last commit never shows it: not as a change, and not as a deletion or a rename when the
@@ -702,7 +842,14 @@ person deleted it, renamed it, or replaced its folder with a file, because the l
 request about named paths works on the same tree as any other, and no file that tree leaves out is shown as deleted. A
 deny-listed file is never read into Align's cache: not the file in the folder and not the version that is staged. The
 rule goes by the name. A file that held credentials and now has an ordinary name is sent like any other file, with
-secret-shaped values removed.
+known secret formats removed.
+
+A path that a review or a change names and that is not sent SHALL NOT be passed over in silence. The result of a review
+lists it with the reason (`deny_list`, `binary`, `ignored_by_git`, `outside_repository`, `not_found` and the like), and the
+window counts it among the files left out unless it does not exist. When nothing that a review names can be sent, the
+refusal gives each path with its reason in words. A change goes on without the file: the model is told which named paths
+are not in its copy and why, and the result says the same. A path that does not exist is not reported for a change,
+because it can be the file to add.
 
 A repeat request on unchanged files costs no rebuild. Which files of a tree are sent depends on the tree and the rules
 alone, so that answer is kept beside the repository's cached objects, under a digest of the tree's full listing and
@@ -716,15 +863,57 @@ Every outbound body SHALL be redacted before it is canonicalized, hashed and gra
 request to another person, and results returned to a coding app. Redaction covers provider tokens, private keys, JWTs,
 secret-named assignments, URLs with credentials, connection strings, email addresses and long high-entropy strings. It
 also covers passwords given to a command (`curl -u`, `mysql -p` and the like), `.pgpass` lines, password hashes, a
-64-digit hex key passed to a call that says it is a secret, and a secret split over adjacent string literals. Git
-hashes, digests and lockfile integrity values stay. The
+64-digit hex key passed to a call that says it is a secret, and a secret split over adjacent string literals. A password a
+person chose has no shape of its own, so it is found by the name beside it: as an argument (`define('DB_PASSWORD', '...')`,
+`os.getenv("DB_PASSWORD", "...")`), as a fallback (`process.env.DB_PASSWORD ?? "..."`), in a name and value pair of JSON,
+YAML or Terraform, in a setter, in SQL, in a Kubernetes Secret, after a label such as `**Password:**`, in a comment and in
+a sentence. It is also found by its place: under its heading or beside its name in a Markdown table, in a CSV file, an
+`INSERT` or a `COPY`, and as the argument of a call or the word of a command or a line of settings that takes a password
+there (`mysqli_connect(host, user, "...")`, `jwt.sign(payload, "...")`, `zip -P ...`). Git
+hashes, digests and lockfile integrity values stay, and so does code that names a password and holds none:
+`password = getPassword()`, `password: string`, `PASSWORD_MIN_LENGTH = 12`, a placeholder. The
 planted-secret corpus is a release blocker: at least 200 secrets across every class with zero leaks, and under 2% of
-characters removed from clean code.
+characters removed from clean code. Every rule runs in time linear in the text: 512 KB of the worst input for any one of
+them takes under 1.5 seconds of processor time.
 
 #### Scenario: A planted secret
 
 - **WHEN** a tracked file, the prompt and the model's answer each hold a planted secret
 - **THEN** none of them appears in the request, in the result, or in anything recorded
+
+#### Scenario: A password a person chose
+
+- **WHEN** a file holds a short password as the default of an environment variable, in a comment, or in a Kubernetes
+  Secret (tests `v3-redact` "a password that stands beside its name is redacted ...", "a password that a comment or a
+  sentence gives away is redacted ..." and "every value in a Kubernetes Secret is redacted ...")
+- **THEN** the value is `[redacted]`, and the name and the code around it stay
+
+#### Scenario: A password under a heading, or in the place where a call takes one
+
+- **WHEN** a README has a table with a column Password, a seed file inserts a user with one, or a script passes one to
+  `mysqli_connect` (tests `v3-redact` "a password whose name heads its column or opens its row is redacted ..." and "a
+  password that a call or a line of settings takes by its place is redacted")
+- **THEN** the value is `[redacted]`, and the headings, the other columns and the other arguments stay
+
+#### Scenario: Code that names a password stays readable
+
+- **WHEN** a file calls `getPassword()`, declares `password: string`, sets `PASSWORD_MIN_LENGTH = 12` or holds a
+  placeholder (test `v3-redact` "code that names a password without holding one still reaches the model")
+- **THEN** the model reads it unchanged
+
+#### Scenario: A named path that git ignores
+
+- **WHEN** a review names `src/app.ts` and a `.env` that git ignores (test `v3-ask` "every path that was named and not
+  sent ...")
+- **THEN** the window counts one file left out, the result lists `.env` as `ignored_by_git`, and its text is in no request
+
+#### Scenario: A named path is on the deny list
+
+- **WHEN** a review names only `config/database.yml`, or a change names it beside `src/app.ts` (tests `v3-ask` "when nothing
+  that was named can be sent, the refusal names each path with the reason, and nothing leaves" and `v3-change` "a path
+  that was named and not shared is named to the model and in the result, with the reason")
+- **THEN** the review is refused with that path and the reason, no window is shown and nothing leaves, and the change's
+  result names the path and the reason
 
 #### Scenario: A second ask on unchanged files
 
@@ -774,6 +963,10 @@ rule that is still valid; otherwise it is discarded and recorded as disclosed an
 
 ### Requirement: A change runs sealed, and its only product is a checked patch
 
+During a change the model asks for the files it wants to read, one step at a time, up to the limit of model steps. It can
+read every file of the snapshot. `paths` limits which files the change may edit, not which ones the model may read, and
+the window, the tool's description and the README SHALL say so.
+
 The executor container SHALL run from an image pinned by digest with no network, a read-only root, all capabilities
 dropped, no new privileges, a non-root user, and process, memory and CPU limits. It reaches the model only through the
 daemon, over length-prefixed frames whose only request is a model step. Pause, `align v3 off`, expiry and daemon
@@ -794,7 +987,16 @@ staged work, of a worktree whose folder is only missing for a while.
   daemon builds `align/<slug>` with git plumbing under the person's git identity, with a commit message that names no
   tool or vendor. The working tree, index and `HEAD` are untouched and the result says why.
 - **Every apply can be undone** for 7 days with `align_undo` or `align v3 undo`, when the files still match what Align
-  wrote. Otherwise it says which files it could not restore.
+  wrote. Otherwise it says which files it could not restore. Each undo takes the newest apply of that repository that
+  is still in place, so the next one goes back one more. Files that were changed by hand stay as they are and do not
+  keep an earlier apply from being undone.
+
+A branch and its commit are named after the request, or after the sender's summary for a request from a person. Git
+cannot hold `align/...` branches beside a branch named `align`, or `Align` on a disk that ignores case. In a repository
+that has one, every change SHALL be refused before anything is sent, with the command that renames it: a change that is
+meant for the working files may have to end on a branch too. When the daily limit stops a change midway, what
+was changed so far SHALL be kept as a branch, and the result says that the limit was reached, how many model requests
+were made and what they cost. When no file was changed yet, it says that nothing was kept.
 
 #### Scenario: Another worktree is on a disk that is not mounted
 
@@ -805,6 +1007,27 @@ staged work, of a worktree whose folder is only missing for a while.
 
 - **WHEN** the executor's patch touches a file the person edited after the ask began
 - **THEN** the change lands as a branch, the working tree is untouched, and the result says so
+
+#### Scenario: Two applies are undone one after the other
+
+- **WHEN** Align applied two changes in a repository and the person runs `align undo` twice
+  (`test/supervision/v3-land.test.ts`, "undo goes back one apply of this repository at a time, newest first, and entries
+  expire after seven days")
+- **THEN** the first undo reverses the newer change and the second one the older
+
+#### Scenario: The daily limit is reached in the middle of a change
+
+- **WHEN** a later step of a change is refused by today's limit (`test/supervision/v3-change.test.ts`, "work that reaches
+  today's spending limit midway is kept as a branch, and the result says why it stopped")
+- **THEN** the files changed so far are on a branch, the working tree is untouched, and the result names the limit and
+  the cost
+
+#### Scenario: The repository has a branch named align
+
+- **WHEN** a change is asked for, as a branch or for the working files, in a repository with a branch named `align`, or
+  `Align` on a disk that ignores case (`test/supervision/v3-change.test.ts`, "a branch named align is reported before
+  anything is sent, because no branch could hold the work")
+- **THEN** nothing is sent, and the refusal names the branch and the command that renames it
 
 ### Requirement: Results return as untrusted text, quietly, and every transfer is recorded
 
@@ -818,8 +1041,10 @@ for 30 days. `align v3 receipt` and `align_receipt` answer "what was sent" with 
 
 #### Scenario: A person asks what was sent
 
-- **WHEN** a person runs `align v3 receipt --show <sha256>` after a review
-- **THEN** the exact redacted bytes of that transfer are printed
+- **WHEN** a person runs `align v3 receipt --show <sha256>` after a review (`test/supervision/v3-cli.test.ts`, "`align
+  receipt --show` and `align sent --show` write the exact bytes, so a saved copy has the SHA-256 of the receipt")
+- **THEN** the exact redacted bytes of that transfer are printed and nothing else, so a saved copy has the SHA-256 that
+  the record names
 
 ### Requirement: The hook redirects and stays out of the way
 
@@ -830,8 +1055,8 @@ The hook applies three fixed rules to a coding app's tool calls. Everything else
 2. A command or file access that names the directory holding the approval key, the provider key, the rules, the switch
    and the pause is refused. This holds while v3 is off too, once that directory exists.
 3. The `align v3` commands that widen what Align may do (`on`, `resume`, `limit`, `approve`, `drafts ... on`), the one
-   that prints what was sent (`receipt --show`) and the one that prints what other people wrote (`requests --json`) are
-   left to the person, in their own terminal.
+   that prints what was sent (`receipt --show`) and the ones that print what other people wrote (`requests --json`,
+   `requests <id>`) are left to the person, in their own terminal.
 
 Every hook client decides the rules itself from the tool call, before it asks the daemon anything, so they hold in
 every hook mode and while the daemon is not running. The daemon applies the same check for a client that reads a
@@ -859,6 +1084,10 @@ A person rule names the person, the workspace, the direction and the kinds of re
 native window, and it is registered with the server together with the signed decision. Either side can end it at any
 time with `align v3 revoke --person`, which takes effect on the machine at once.
 
+A rule given in a browser exists only on the server. `align permissions` SHALL read it there and list it as given in
+the browser. When the server does not answer, or the computer is signed out, the list says that those are missing and
+which page shows them. `align permissions remove` ends the rules of both kinds.
+
 #### Scenario: The author has not approved
 
 - **WHEN** a person drafts a request to someone they have no rule for and closes the approval window
@@ -867,7 +1096,7 @@ time with `align v3 revoke --person`, which takes effect on the machine at once.
 ### Requirement: The server holds metadata until both sides agree, then delivers once
 
 A proposal carries the workspace, the recipient, the kind, a summary, the SHA-256, the byte count, an expiry and a
-correlation id, and no text. The summary is the one the sender gave, with secrets removed. Without one, or when it is
+correlation id, and no text. The summary is the one the sender gave, with known secret formats removed. Without one, or when it is
 the whole text, Align writes a neutral one from the kind and the size, and the result asks the agent to give one next
 time. The sender's window and the result show the summary the other person sees before they accept. The server issues a delivery grant only when the recipient's rule or one-time acceptance
 matches. Agents and bearer tokens cannot accept in a browser's place, and a browser cannot use a device route.
@@ -902,6 +1131,33 @@ that is not the request's.
 
 A reply is a request going the other way with `reply_to` lineage.
 
+The person can read a request without a coding app: `align inbox <id>` prints its text, received or sent, from this
+computer, in the person's own terminal and nowhere else. What a terminal would obey is left out of the print, which
+says how many characters nobody would see. A request that still waits for an answer says that its text is not here yet,
+and shows its summary. The plain list shows each summary only when a person is at the terminal. Requests come to the
+computer only while the background service runs and Align is not paused. When that is not so, `align inbox` SHALL say it
+first, with the command that changes it, and SHALL NOT say that nobody sent a request.
+
+`align withdraw <id>` and `align decline <id>` end a request that has not arrived. For one that arrived they SHALL say
+that it cannot be taken back or declined any more, and exit 1. When the server says that a request is already over, the
+command reads from the server how it ended and says that.
+
+**A link** (`align ask`, `/app/h/<token>`) is a request to one email address, in the workspace or not. Its summary is
+on the server from the start, for a message that is the whole text, and anyone who has the link can read it. The
+approval, the command's answer and the page SHALL say so, and the approval SHALL show the summary. The files stay on
+the sender's computer until the link is accepted; from then on the rules above hold, and the server keeps the full
+text until a computer of the recipient collects it, 72 hours at most. The sender SHALL be able to list their unanswered
+links and take one back, with `align withdraw <id>` or on the inbox page. The command says that the link no longer
+works only when the server confirmed it. The sender SHALL hear how a link ended: a decline leaves a request that is
+already denied and holds neither text nor summary, so the next poll of the sender's computer reports it, and a link that ran out or was
+ended in a browser is reported as that.
+
+The page of a link SHALL say what kind of request it is, who sent it, and where its text is now. After an accept it
+says what is left to do on the person's computer: install Align and sign in, turn requests on, or give a computer this
+workspace, and start the service that collects requests. A command that the release the page installs does not have is
+marked with the version it came after. The inbox page says the same for as long as it is so. Only the invited person learns from the page whether
+they are a member already: a member accepts, anyone else accepts and joins.
+
 #### Scenario: After both rules exist
 
 - **WHEN** a person sends a second request to someone who already accepted them
@@ -918,6 +1174,50 @@ A reply is a request going the other way with `reply_to` lineage.
 - **THEN** the computer uploads nothing more, the request is delivered, and the record of that try changes from
   `unknown` to `sent`
 
+#### Scenario: A received request is read in the terminal
+
+- **WHEN** a person runs `align inbox <id>` for a request that arrived (`test/supervision/v3-relay-tools.test.ts`,
+  "`align inbox <id>` prints a request's text to the person at the terminal, and to nobody else")
+- **THEN** its text is printed, and the same command run by an agent or without a terminal is refused
+
+#### Scenario: A request that arrived is taken back or declined
+
+- **WHEN** the sender runs `align withdraw <id>`, or the recipient `align decline <id>`, for a request that already
+  arrived, or the sender took a request back before it is declined (`test/supervision/v3-relay-fixes.test.ts`, "a
+  request that arrived is neither taken back nor declined, and an answer that came too late says how it ended")
+- **THEN** the command says that it already arrived and exits 1, and in the last case it says that they withdrew it
+
+#### Scenario: A link is taken back
+
+- **WHEN** the sender runs `align withdraw <id>` for a link nobody has answered (`test/supervision/v3-links.test.ts`,
+  "`align withdraw` takes back a link nobody has answered, also while Align is paused";
+  `scripts/test-v3-handoff-invites.mjs`, "the sender lists and takes back their own links, from a computer and from a
+  browser")
+- **THEN** the command says that the link no longer works, and opening or accepting it is answered as not found. When
+  the server did not confirm it, the command does not say so and exits 1
+
+#### Scenario: A link is declined
+
+- **WHEN** the invited person declines a link (`test/supervision/v3-links.test.ts`, "a link the invited person declines
+  says so to the person who made it"; `scripts/test-v3-live-relay-schema.mjs`, "the person who made a link can take it
+  back, and hears when it was declined")
+- **THEN** the sender's `align inbox` says that it was declined, the server holds no word of it, and the person did not
+  join the workspace
+
+#### Scenario: Someone without a computer accepts a link
+
+- **WHEN** a person with no paired computer accepts a link (`scripts/test-v3-handoff-invites.mjs`, "the pages say what
+  happened, what the server holds, and what is left to do (Chrome)")
+- **THEN** the page shows how to install Align, sign in, turn requests on and start the service, and says that the
+  server keeps the text until their computer collects it or until the deadline
+
+#### Scenario: The service is not running on the recipient's computer
+
+- **WHEN** a request waits on the server and a person runs `align inbox`, `align inbox <id>` or `align approve <id>`
+  while the service is stopped or Align is paused (`test/supervision/v3-relay-tools.test.ts`, "`align inbox` says that
+  nothing new is fetched while the service is stopped or Align is paused")
+- **THEN** the command says that nothing new is fetched and names `align supervise up` or `align resume`
+
 #### Scenario: An upload arrives after the computer stopped waiting
 
 - **WHEN** a first try arrives late and a second try is refused because the server already holds the bytes
@@ -926,12 +1226,29 @@ A reply is a request going the other way with `reply_to` lineage.
 ### Requirement: A request may draft a branch, by the recipient's choice
 
 `align v3 drafts <person> on` shows one more window and lets change requests from that person start a change as a
-branch. A draft runs only in a repository whose folder is shared with the request's workspace by a sharing rule, and
-only when that repository's standing rule already covers a change with the current destination. Among those it takes
-the one the recipient asked about most recently. It never opens a window and never touches the working tree. The
-request text is passed as untrusted text. Drafts run one at a time: at most 4 wait, and one sender's requests reach
-the draft step at most 12 times in 24 hours. Past either limit the request is still delivered and its note says why
-no draft was made. Default off.
+branch. That signed rule on the recipient's computer is needed. A box ticked in a browser drafts nothing by itself:
+the pages say so, a request that arrives under it names the command on its note, and `align drafts <person> on` asks
+for the signature, also for a member without a saved permission. The requests that waited for it are drafted next.
+
+A draft runs only in a repository whose folder is shared with the request's workspace by a sharing rule, and
+only when that repository's standing rule already covers a change with the current destination. When the recipient
+shares more than one repository with that workspace, Align SHALL NOT guess: the recipient names one with
+`--repo <folder>`, which is kept on that computer and widens nothing.
+
+A draft starts from the last commit. Work that is not committed is not read, not sent and not in the branch, and the
+note says when there was some. It never opens a window and never touches the working tree. The
+request text is passed as untrusted text. Drafts run one at a time, in the order the requests arrived. A request SHALL
+keep its place in line until the result of its draft is on it, however many wait and also when the service stops. A
+draft that the service was stopped in the middle of is started once more, and put aside after that. What failed because
+the service was stopping SHALL NOT be given as the reason. A draft that failed, or that `align pause` or `align off`
+cut off, is put aside: a resume restarts nothing. One sender's requests reach the draft step at most 12 times in 24
+hours, and the rest are put aside. When no draft is made the request is still delivered, and its note gives the true
+reason, and the command that helps when there is one: `align drafts <person> on` puts what was put aside in the last 71
+hours in line again, or writes on it why no draft can be made yet. Default off.
+
+A command that Align prints for a person to run, there or anywhere else in requests between people, SHALL name a
+workspace by its id and a person by their address. A name that someone chose is quoted, so a shell runs nothing in it.
+The note is read by coding apps as Align's own words, so no name of a person or a workspace is in it.
 
 #### Scenario: A change request from a person whose drafts are on
 
@@ -944,10 +1261,67 @@ no draft was made. Default off.
 - **WHEN** a change request arrives and no repository with a standing rule is shared with its workspace
 - **THEN** no draft is made, and the request's note says why
 
+#### Scenario: Drafts were allowed only in the browser
+
+- **WHEN** a change request arrives from a person whose drafts were allowed on a page and not on this computer
+  (`test/supervision/v3-relay-tools.test.ts`, "drafts allowed only in the browser wait for the approval on this
+  computer, and the request says which command asks for it")
+- **THEN** nothing is drafted, the note names `align drafts <person> on`, and after that approval the request is drafted
+
+#### Scenario: Many requests wait for a draft
+
+- **WHEN** six change requests wait and drafts are approved, and the service is stopped twice in the middle of the first
+  draft (`test/supervision/v3-relay-tools.test.ts`, "every request in line gets its draft, one at a time, also when the
+  service stops in the middle of one, and only so many a day")
+- **THEN** the other five are drafted one after another, and the first says that Align stopped while it was being made
+  and which command tries again
+
+#### Scenario: Ctrl-C in the middle of a draft
+
+- **WHEN** Ctrl-C ends the service together with a git process of the draft (`test/supervision/v3-relay-tools.test.ts`,
+  "a draft that Ctrl-C cut off keeps its place in line, and one that failed says why and how to have it made")
+- **THEN** the request still says that it waits for its draft, and the draft is made when the service runs again
+
+#### Scenario: A draft fails
+
+- **WHEN** a person runs `align pause` while the draft is being made, or git has no name and email for the branch (the
+  same test)
+- **THEN** the note gives that reason and names `align drafts <person> on`, and the draft is made after that command once
+  the reason is gone
+
+#### Scenario: Drafts are approved and no repository is shared yet
+
+- **WHEN** a person runs `align drafts <person> on` and shares no repository with that workspace (the same test)
+- **THEN** the requests that waited for that approval say that no repository is shared, with the command that shares
+  one, and no longer ask for the approval
+
+#### Scenario: Two repositories are shared with that workspace
+
+- **WHEN** a change request arrives and the recipient shares two repositories with its workspace
+  (`test/supervision/v3-relay-tools.test.ts`, "with two shared repositories no draft is guessed: the request says so, and
+  the one that was picked gets it")
+- **THEN** no draft is made and the note names both, and after `align drafts <person> on --repo <folder>` it is made there
+
+#### Scenario: A workspace is named to run a command
+
+- **WHEN** no draft can be made for a request from a workspace whose name holds `$(...)`, quotes and a second command
+  (`test/supervision/v3-relay-tools.test.ts`, "a name that someone else chose runs nothing in a command Align prints,
+  and does not speak as Align to a coding app")
+- **THEN** pasting the printed command into sh, bash or zsh runs `align share` for that workspace and nothing else, and
+  the note that a coding app reads does not hold the name
+
+#### Scenario: The recipient has uncommitted work
+
+- **WHEN** a draft is made in a repository with uncommitted work (`test/supervision/v3-change.test.ts`, "work asked for
+  from the last commit neither sends nor saves what is not committed")
+- **THEN** none of that work is sent to the model or in the branch, and the note says that it is not in it
+
 ### Requirement: One switch stops everything, and startup respects the cap
 
 `align v3 pause` blocks new asks and sends at once, stops containers, and holds that person's requests on the server at
-their original deadlines. Resume permits new work and restarts nothing.
+their original deadlines. Resume permits new work and restarts nothing. Whether Align is on and not paused SHALL be
+asked right before every send: a request to the model, a result going back to a coding app, a request to a person, its
+upload, a claim and a link.
 
 The server applies migrations up to `ALIGN_SCHEMA_MAX` (36 through 38; default 38 in local mode when `HOSTED` is not `1`,
 default 36 in hosted mode when `HOSTED=1`), refuses to start on a higher schema without changing it, and answers the relay
@@ -972,8 +1346,8 @@ A review of the build on December 6 settled these cases. Each SHALL hold.
 
 Relay, on the computer:
 - A window about one request (send, accept, release) shows, outside the signed statement, which request it covers: its
-  kind, its size in bytes and its id. A window for sending also shows the summary the other person will see. A window for
-  an incoming request does not show the sender's summary, and says that closing it leaves the request waiting and how
+  kind, its size in bytes and its id. A window for sending also shows the exact text and files, and the summary the other
+  person will see. A window for an incoming request does not show the sender's summary, and says that closing it leaves the request waiting and how
   to decline.
 - A proposal whose answers were all lost is reported as possibly sent. If the server turns out to hold it open, the
   sender's computer withdraws it, because the person was told it was not sent.
@@ -1094,10 +1468,13 @@ Known limits:
   record of which key is enrolled, and so replace the key with one it holds. The hook rules stop a coding agent from
   doing that through its tools, as far as the text of a command shows it. For requests between people the server checks
   a decision against the key its owner confirmed in a browser, so a replaced key is refused there.
-- The deny list goes by a file's name. A file that held credentials and now has an ordinary name is sent like any
-  other file, with secret-shaped values removed.
+- The deny list goes by a file's name. A file that holds credentials under an ordinary name is sent like any other file,
+  with known secret formats removed. Some names say nothing by themselves and stay readable on purpose, such as
+  `gradle.properties`, `web.config`, `application-prod.yml`, `.bashrc`, a database dump and `google-services.json`.
 - Redaction goes by the shape of a value and the words around it. A secret in a form it does not know, or a password
-  with no word near it that says so, is sent.
+  with no word near it that says so, is sent. Examples: a row of a table or a CSV file without its headings, an `INSERT`
+  without its list of columns, a diff that shows only the `value:` line of a secret, a password of small letters and a
+  number in a sentence, and a password that is one plain word in a table or a sentence.
 - A program running as the same user can end a waiting terminal approval, by writing a cancel or deleting its file. That
   approves nothing.
 - `align decline <id>` can be run by an agent. It ends a request and gives no authority.

@@ -3,7 +3,7 @@ import { Disclosure, LaneMap, NeedAction, type LaneCard, type LaneCardState, typ
 import { when } from "../kit";
 import type { ChangeRequest } from "../types";
 import type { Act } from "./act";
-import { nameList, proposedVersion } from "./model";
+import { nameList, outOfDateLine, proposedVersion, PUT_OFF } from "./model";
 
 // Role-lane decision map built on canonical ds/lane-map.tsx. Lanes are columns: the person asking, the approvers,
 // and the people who can launch. Cards are the states lib/v2/changes.ts has; the request's own is "Now", the way it
@@ -53,20 +53,20 @@ function cardsFor(cr: ChangeRequest, me: string): Record<Node, { title: string; 
     asked: { title: "Asked", meaning: `${req} asked to change v${cr.base_version} into v${v}.` },
     update: {
       title: "Needs an update",
-      meaning: cr.behind ? `The goal moved on to v${cr.goal.version}; the request must be updated before anyone can approve it.` : "If the goal gets a newer version first, the request must be updated before anyone can approve it.",
+      meaning: cr.behind ? `The goal moved on to v${cr.goal.version}. The proposal must be updated before anyone can approve it.` : "If the goal gets a newer version first, the proposal must be updated before anyone can approve it.",
     },
     suggested: { title: "Change suggested", meaning: "An approver suggested a different change; the person asking accepts it or withdraws." },
     withdrawn: { title: "Withdrawn", meaning: "The person asking withdrew it. The goal doesn't change." },
     deciding: { title: "Waiting for a decision", meaning: "An approver approves it, suggests a change, or declines it." },
     declined: { title: "Declined", meaning: "Declined with a reason. The goal doesn't change." },
     approved: {
-      title: "Approved, not yet launched",
+      title: cr.launch === "not_yet" ? PUT_OFF : "Approved, not yet launched",
       meaning:
         cr.launch === "not_yet" && cr.launch_decided_by
-          ? `${cr.launch_decided_by.id === me ? "You" : cr.launch_decided_by.name} chose Not yet ${when(cr.launch_decided_at)}. Align keeps serving v${cr.base_version}; v${v} can still be launched.`
-          : `Approval is recorded. Align keeps serving v${cr.base_version} until someone launches v${v}.`,
+          ? `${cr.launch_decided_by.id === me ? "You" : cr.launch_decided_by.name} put it off ${when(cr.launch_decided_at)}. Agents keep v${cr.base_version}; v${v} can still be launched.`
+          : `Approval is recorded. Agents keep v${cr.base_version} until someone launches v${v}.`,
     },
-    launched: { title: cr.launch === "launched" ? `Launched as v${cr.version}` : "Launched", meaning: "Align launched it as the goal's new version and serves it to any connected app that reads the goal." },
+    launched: { title: cr.launch === "launched" ? `Launched as v${cr.version}` : "Launched", meaning: "It is the goal's version now. Align sends it to the agents on this goal and to any connected app that reads it." },
   };
 }
 
@@ -91,7 +91,8 @@ function edgesFor(cr: ChangeRequest): Edge[] {
 
 function passed(cur: Node | null, cr: ChangeRequest): Set<Node> {
   const s = new Set<Node>(["asked"]);
-  if (cur === "approved" || cur === "launched" || cur === "declined" || cur === "suggested") s.add("deciding");
+  if (cur === "approved" || cur === "launched" || cur === "declined" || cur === "suggested" || cr.approved_by) s.add("deciding");
+  if (cr.launch === "superseded") s.add("approved");
   if (cur === "launched" && cr.launch_decided_at && cr.decided_at && cr.launch_decided_at !== cr.decided_at) s.add("approved");
   s.delete(cur as Node);
   return s;
@@ -157,9 +158,9 @@ export function WhoDecidesMap({ cr, me, onAct, picked = null }: { cr: ChangeRequ
 
   return (
     <div data-who-decides data-lane-map>
-      {!cur && <p className="mb-2 text-[13px] text-(--text-2)">This request was superseded: the goal got a newer version first, so nobody can act on it.</p>}
+      {!cur && <p className="mb-2 text-[13px] text-(--text-2)">This proposal is out of date. {outOfDateLine(cr, me)} Nobody can act on it now.</p>}
       <LaneMap
-        caption={`Who decides on ${cr.requester.name}'s request to change ${cr.goal.title}: asked by ${cr.requester.name}; approvers ${nameList(cr.approvers, me)}; can launch ${nameList(cr.launchers, me)}.${cur ? ` It is now: ${words[cur].title}.` : ""}`}
+        caption={`Who decides on ${cr.requester.name}'s proposal to change ${cr.goal.title}: asked by ${cr.requester.name}; approvers ${nameList(cr.approvers, me)}; can launch ${nameList(cr.launchers, me)}.${cur ? ` It is now: ${words[cur].title}.` : ""}`}
         lanes={lanes}
         cards={laneCards}
         links={links}

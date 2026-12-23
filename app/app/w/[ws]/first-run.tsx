@@ -1,27 +1,31 @@
 "use client";
 import Link from "next/link";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, Btn, go, when, type WsSummary } from "../../_ui/kit";
 import type { CreationOptions } from "../../_ui/server";
 import { useTurnstile } from "../../_ui/turnstile";
+import type { ChangeRequest, Goal, MySession } from "../../_ui/types";
+import { CopyLine } from "../../_ui/copy-line";
+import { ShareStep, useComputers } from "./share-step";
 import { READ_TOOLS } from "@/lib/mcp/read-tools";
 import { claudeCodeLine } from "@/lib/paste-lines";
-import { SAMPLE_NAME } from "@/lib/v2/sample-data";
+import { formatCodingApp } from "@/lib/v2/coding-app.mts";
+import { onItsWay } from "@/lib/v2/plan-words.mts";
+import { count } from "@/lib/v2/plural.mts";
+import { SAMPLE_NAME, SAMPLE_REASON, SAMPLE_UPDATE_NOTE } from "@/lib/v2/sample-data";
 
-// The Home's first-run card (main #47, on v2): shown while Align has seen no AI app this person can see in this
-// workspace make a request (a workspace owner sees everyone's apps, anyone else their own, as on the Apps tab). Two
-// paths: explore the Northstar sample, which is fictional, and connect one agent (Claude Code), with what it can read
+// The Home's first-run card (main #47, on v2): shown until this person has connected an agent. In a workspace with goals
+// it leads with the one step that brings a goal into a coding session: the filled-in command that shares a project
+// folder (share-step.tsx). Connecting an AI app over MCP is the second way, with what it can read
 // (lib/mcp/read-tools.ts, checked against the server's tools/list), what it can't do, and its status as Align sees it.
-// The sample is never created from here: it is offered on /app only to someone with no workspace who needs no creation
-// code, so this card links to a sample the person already has (or says they are in it) and otherwise shows only the
-// connect path. While shown it checks the Apps endpoint every few seconds (only
-// while the tab is visible); once an app has made any request it yields to the Home's "Connected AI apps" section.
 //
 // LIM-2472 (ruling 9b5b870f; founder rulings 9fae06af and eaa5cf92): first run is part of the Home, not a separate
-// screen, and it ends by rule, never by a dismiss: it stays until this person has connected an agent (an app they
-// connected has made a request), whether or not goals exist. A waiting decision is never hidden behind setup: once the
-// person can read a goal the Home puts this panel ABOVE its list, compact (two lines and the two actions). Viewers get
-// no connect path (they can't connect one), and no panel at all once a goal exists. On the theme tokens throughout.
+// screen, and it ends by rule, never by a dismiss: it stays until this person has shared a session here (Home then names
+// it in the card's place) or an app they connected has made a request, whether or not goals exist. A waiting decision is
+// never hidden behind setup: the Home puts this panel ABOVE its list. Viewers get no connect path (they can't connect
+// one), and no panel at all once a goal exists. On the theme tokens throughout.
+//
+// While shown it reads the apps, the computers and the sessions every few seconds (only while the tab is visible).
 
 const POLL_MS = 5000;
 
@@ -38,68 +42,120 @@ export interface FirstRunApp {
 /** An app Align has seen make a request (a connection; a goal read is one too). */
 export const seenApp = (a: { last_used_at: string | null; last_read_at: string | null }) => !!(a.last_used_at || a.last_read_at);
 
-function Path({ title, tag, children, testId }: { title: string; tag: string; children: ReactNode; testId: string }) {
+/** A change that waits for this person's decision, or for them to launch it. */
+const decides = (c: ChangeRequest) => c.can.approve_and_launch || c.can.launch;
+
+/** In place of the card once this person has shared a session here: the newest that is shared now, by name, and which
+ *  version of its goal its agent has. In the sample (`next`), what to try next stands under it. */
+function SharedNow({ ws, sessions, next }: { ws: string; sessions: MySession[]; next: { me: string; goals: Goal[]; changes: ChangeRequest[] } | null }) {
+  const s = sessions[0];
+  const app = formatCodingApp(s.harness);
+  const goal = s.current_epoch?.goal ?? null;
+  const opened = s.current_epoch?.goal_version_at_start ?? null;
+  const has = s.plan?.version ?? null;
+  const more = sessions.length - 1;
   return (
-    <div className="flex min-w-0 flex-col gap-2 rounded-(--radius-m) border border-(--line) bg-(--bg-raised) p-4" data-first-run-path={testId}>
-      <div className="flex flex-wrap items-center gap-2">
-        <h3 className="text-[17px] font-semibold text-(--text-1)">{title}</h3>
-        <span className="inline-flex items-center rounded-full border border-(--line-strong) px-2 py-0.5 font-mono text-[12px] tracking-[0.04em] text-(--text-2)">{tag}</span>
-      </div>
-      {children}
+    <div className="flex min-w-0 flex-col gap-2 text-[14px] text-(--text-2) [overflow-wrap:anywhere]" data-first-run-session={s.session_key}>
+      <p>
+        Shared now:{" "}
+        <Link href={`/app/w/${ws}/sessions`} className="font-medium text-(--text-1) underline underline-offset-2">
+          {s.repo_alias ? `${s.repo_alias} (${app})` : `${app} session`}
+        </Link>
+        {s.device && <> on {s.device.name}</>}
+        {goal && !goal.private && <>, toward &ldquo;{goal.title}&rdquo;</>}.
+        {s.plan && goal?.version !== undefined && (
+          <>
+            {" "}
+            {has === null ? "No version of the goal recorded for it yet." : `Its agent has version ${has}${s.plan.reach === "in_context" ? ", the newest" : ""}.`} {onItsWay(s.plan.reach, goal.version)}
+          </>
+        )}
+        {more > 0 && ` ${count(more, "more session is", "more sessions are")} shared.`}
+      </p>
+      {next && goal?.id && goal.title && goal.version !== undefined && opened !== null && has !== null && (
+        <SampleNext
+          ws={ws}
+          goal={{ id: goal.id, title: goal.title, version: goal.version }}
+          opened={opened}
+          has={has}
+          changes={next.changes.filter((c) => c.goal.id === goal.id)}
+          editable={next.goals.some((g) => g.id === goal.id && g.owner.id === next.me)}
+        />
+      )}
     </div>
   );
 }
 
-function CopyLine({ line }: { line: string }) {
-  const [copied, setCopied] = useState(false);
+/** The sample's one lesson, from a running session: its goal changes, and the session gets the new version. `opened`: the
+ *  version the session started with; `has`: the one its agent has. `changes`: the requests to change the goal. A session
+ *  that started with the newest version, with no change waiting for this person, is offered an edit of the goal. */
+function SampleNext({ ws, goal, opened, has, changes, editable }: { ws: string; goal: { id: string; title: string; version: number }; opened: number; has: number; changes: ChangeRequest[]; editable: boolean }) {
+  const now = goal.version;
+  const change = changes.find((c) => (now > has ? c.launch === "launched" && c.version === now : decides(c)));
+  const step = now > has ? "launched" : has > opened ? "reached" : change ? "waiting" : "newest";
+  if (step === "newest" && !editable) return null;
+  // Of the change the sample came with, what the session gets is known word for word.
+  const known = change?.reason === SAMPLE_REASON && change.revision === 1;
+  const link = "font-medium text-(--text-1) underline underline-offset-2";
   return (
-    <div className="flex min-w-0 flex-col gap-2">
-      <div>
-        <Btn
-          kind="secondary"
-          onClick={() => {
-            void navigator.clipboard?.writeText(line).catch(() => undefined);
-            setCopied(true);
-          }}
-        >
-          {copied ? "Copied" : "Copy"}
-        </Btn>
-      </div>
-      <code className="block max-h-36 overflow-auto whitespace-pre [overflow-wrap:normal] rounded-[8px] bg-(--bg-inset) px-3 py-2 font-mono text-[14px] text-(--text-1)" data-first-run-line>
-        {line}
-      </code>
+    <div className="rounded-(--radius-m) border border-(--line-strong) px-4 py-3" data-sample-next={step}>
+      <p className="font-semibold text-(--text-1)">{step === "reached" ? "The running session has the new plan" : step === "launched" ? "Now ask the session" : "Now change the plan while the session runs"}</p>
+      {step === "reached" ? (
+        <p>
+          The goal changed while the session ran, and its agent has the new version now. Nobody copied it over. Do the same with a goal of your own:{" "}
+          <Link href="/app" className={link}>
+            create your workspace
+          </Link>
+          .
+        </p>
+      ) : (
+        <p>
+          {step === "launched" && `The goal is at version ${now} now. `}
+          {step === "waiting" && (change?.state === "approved" ? `Below, press Launch v${now + 1} on “${goal.title}”, then Confirm. ` : `Below, press Review on “${goal.title}”, then Approve and launch, Review this decision and Confirm. `)}
+          {step === "newest" && (
+            <>
+              This session opened with version {has}, the newest. Open{" "}
+              <Link href={`/app/w/${ws}/goals/${goal.id}#new-version`} className={link}>
+                {goal.title}
+              </Link>
+              , change a measure and press Save version {now + 1}.{" "}
+            </>
+          )}
+          {step === "launched" ? "Type" : "Then type"} anything in the session, for example “What changed in my goal?” Align adds {known ? "this" : "what changed"} to your message, and the agent can answer from it{known ? ":" : "."}
+        </p>
+      )}
+      {known && step !== "reached" && <code className="mt-2 block rounded-[8px] bg-(--bg-inset) px-3 py-2 font-mono text-[13px] text-(--text-1)">{SAMPLE_UPDATE_NOTE}</code>}
     </div>
   );
 }
 
-/** `always`: the Connect drawer (LIM-2472 concept A) shows the connect paths even after an app has connected, and
- *  never hands off to the Home. */
-/** `me`: the person; first run lasts until an app THEY connected has made a request (an owner sees everyone's apps,
- *  and someone else's agent doesn't end this person's setup). `hasGoals`: the person can read a goal, so this panel
- *  sits above Home's list and stays compact (two lines and the two actions); a viewer, who can't connect an agent,
- *  then gets no panel at all. */
+/** `me`: the person; first run lasts until THEY shared a session or an app they connected has made a request (an owner
+ *  sees everyone's apps, and someone else's agent doesn't end this person's setup). `hasGoals`: the person can read a
+ *  goal, so this panel sits above Home's list with the command. `feed`, `sessions` and `changes`: Home's own reads of the
+ *  goals, of the sessions shared here and of the requests to change a goal (null until read). */
 export default function FirstRun({
   ws,
   onSeen,
   onSettled,
-  always = false,
   me,
   hasGoals = false,
   creation,
+  feed,
+  sessions,
+  changes,
 }: {
   ws: string;
   onSeen: () => void;
   /** Called once this card has its first reads (or they failed), so what is below it no longer moves. */
   onSettled?: () => void;
-  always?: boolean;
-  me?: string;
+  me: string;
   hasGoals?: boolean;
   /** The server's rules for creating a workspace, so an empty workspace offers to create the sample only when it can. */
   creation?: CreationOptions;
+  feed: { data: { goals: Goal[] } | null; loading: boolean };
+  sessions: { data: { mine: MySession[] } | null; status: number; reload: () => void };
+  changes: ChangeRequest[] | null;
 }) {
-  // `?connect=1` (the Goals tab's "Connect one agent" after a first goal) opens the connect steps. Home mounts this card
-  // only after its reads land in the browser, so reading the address here never differs from a server render.
-  const [open, setOpen] = useState(() => typeof window !== "undefined" && new URLSearchParams(window.location.search).get("connect") === "1");
+  const [open, setOpen] = useState(false);
   // Creating the sample from an empty workspace: the same route and gate as /app's "Create the Northstar sample". The
   // bot check (hosted) is shown only once the person asks for the sample.
   const [makeSample, setMakeSample] = useState<{ asked: boolean; busy: boolean; error: string | null }>({ asked: false, busy: false, error: null });
@@ -107,6 +163,11 @@ export default function FirstRun({
   const [apps, setApps] = useState<{ url: string; apps: FirstRunApp[]; at: number } | null>(null);
   const [failed, setFailed] = useState(false);
   const [list, setList] = useState<WsSummary[] | null>(null);
+  const mine = sessions.data?.mine ?? null;
+  // Someone who has shared a session here, stopped ones included, is past the setup: nothing below is read for them.
+  const past = hasGoals && !!mine?.length;
+  const { computers, settled: computersRead } = useComputers(ws, hasGoals && !past);
+  const { reload: reloadSessions } = sessions;
 
   useEffect(() => {
     let live = true;
@@ -123,6 +184,7 @@ export default function FirstRun({
   const sawUnseen = useRef(false);
   // The status: read now, then every few seconds while the card is shown and the tab visible.
   useEffect(() => {
+    if (past) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const check = async () => {
@@ -132,11 +194,12 @@ export default function FirstRun({
           if (!live) return;
           setApps({ ...d, at: Date.now() });
           setFailed(false);
-          if (!always && d.apps.some((a) => seenApp(a) && (!me || a.user?.id === me))) {
+          if (d.apps.some((a) => seenApp(a) && a.user?.id === me)) {
             // They just connected: the Home reads again. Already connected on load: nothing changed, just stop checking.
             if (sawUnseen.current) onSeen();
             return;
           }
+          if (hasGoals && sawUnseen.current) reloadSessions();
           sawUnseen.current = true;
         } catch {
           if (!live) return;
@@ -150,15 +213,16 @@ export default function FirstRun({
       live = false;
       clearTimeout(timer);
     };
-  }, [ws, onSeen, always, me]);
+  }, [ws, onSeen, me, past, hasGoals, reloadSessions]);
 
-  const settled = list !== null && (apps !== null || failed);
+  // Everything the card needs, or a read that failed: it then appears whole.
+  const settled = list !== null && (past || ((apps !== null || failed) && (!hasGoals || ((mine !== null || sessions.status !== 0) && !feed.loading && computersRead))));
   useEffect(() => {
     if (settled) onSettled?.();
   }, [settled, onSettled]);
 
-  if (!list) return null;
-  const connected = !!apps?.apps.some((a) => seenApp(a) && (!me || a.user?.id === me));
+  if (!list || !settled) return null;
+  const connected = !!apps?.apps.some((a) => seenApp(a) && a.user?.id === me);
   const self = list.find((w) => w.id === ws);
   const viewer = self?.role === "viewer";
   // An empty workspace is its own state (below), shown whether or not this person has connected an agent: the first
@@ -170,12 +234,20 @@ export default function FirstRun({
   // The sample label describes the workspace, so it survives connecting an app and read-only access.
   const sampleNotice = inSample ? (
     <p data-sample-fictional className="text-[14px] text-(--text-2)">
-      Northstar is fictional. Its company, teams, goals and change request are made up so you can try each step.
+      Northstar is fictional. Its company, teams, goals, proposal, agents and spend are made up so you can try each step.
     </p>
   ) : null;
-  if (!always && hasGoals && (connected || viewer)) return sampleNotice;
+  if (hasGoals && (viewer || connected || mine === null || mine.length > 0)) {
+    const shared = mine?.filter((s) => s.state === "shared") ?? [];
+    return (
+      <>
+        {sampleNotice}
+        {shared.length > 0 && <SharedNow ws={ws} sessions={shared} next={inSample && feed.data && changes ? { me, goals: feed.data.goals, changes } : null} />}
+      </>
+    );
+  }
 
-  const approvedOnly = apps?.apps.filter((a) => !seenApp(a) && (!me || a.user?.id === me)) ?? [];
+  const approvedOnly = apps?.apps.filter((a) => !seenApp(a) && a.user?.id === me) ?? [];
   const line = apps ? claudeCodeLine(apps.url) : null;
 
   const status = failed
@@ -194,10 +266,15 @@ export default function FirstRun({
         <p className="text-(--text-2)">Viewers can&apos;t connect AI apps to this workspace. Ask a workspace owner to make you a member.</p>
       ) : (
         <>
-          <p className="text-(--text-2)">Paste this into a terminal (sh, bash or zsh), then choose this workspace and Allow on the Align page that opens:</p>
+          <p className="text-(--text-2)">An app connected this way reads the goals when it asks. It gets no update by itself, and Align can&apos;t stop it.</p>
           {apps && line === null && <p className="text-(--text-2)">This server&apos;s address can&apos;t be turned into a command. Copy the URL from the Apps tab instead.</p>}
-          {line && <CopyLine line={line} />}
+          {line && (
+            <CopyLine line={line}>
+              <p className="min-w-0 flex-1 basis-56 text-(--text-2)">Paste this into a terminal (sh, bash or zsh), then choose this workspace and Allow on the Align page that opens:</p>
+            </CopyLine>
+          )}
           <p className="text-[14px] text-(--text-2)">It adds Align to Claude Code for your user account (every folder) and starts the sign-in. It writes no hooks and no settings in your folder.</p>
+          {line && <p className="text-[14px] text-(--text-2)">If the terminal says “command not found: claude”, Claude Code&apos;s terminal command is not installed on this computer. Install it, then paste the line again.</p>}
         </>
       )}
       <div>
@@ -235,7 +312,7 @@ export default function FirstRun({
   // A workspace with no goals (LIM-2472 round 2): what this person can do first. An owner or member: "Set the first goal"
   // is the one filled action, then the two paths (the sample, one agent) outlined, the connect steps folded behind
   // their action. A viewer, who can do neither, gets one line.
-  if (!always && !hasGoals) {
+  if (!hasGoals) {
     if (viewer)
       return (
         <p className="rounded-(--radius-m) border border-dashed border-(--line-strong) px-4 py-3 text-[14px] text-(--text-2)" data-first-run="viewer-empty">
@@ -293,7 +370,7 @@ export default function FirstRun({
             </button>
           )}
           <Link href={`/app/inbox?workspace_id=${ws}`} prefetch={false} className={pathBtn}>
-            Open Teammate inbox
+            Open teammate requests
           </Link>
         </div>
         {makeSample.asked && !sampleHere && (
@@ -317,97 +394,41 @@ export default function FirstRun({
     );
   }
 
-  // Above a list that has something in it: two lines and the two actions; the connect steps open in place.
-  if (!always)
-    return (
-      <section aria-label="Get started" className="min-w-0 rounded-(--radius-m) border border-dashed border-(--line-strong) px-4 py-3 text-[14px] text-(--text-1)" data-first-run="compact">
-        {sampleNotice}
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-          <div className="min-w-0 flex-1 basis-64">
-            <p className="font-semibold">Connect your agent</p>
-            <p className="text-(--text-2)">Your agent reads the goals you can read, as you. It can&apos;t approve or change a goal.</p>
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            {sample && !inSample && (
-              <Link
-                href={`/app/w/${sample.id}`}
-                className="inline-flex min-h-[40px] items-center text-[14px] text-(--text-2) hover:text-(--text-1) hover:underline max-sm:min-h-[44px]"
-                data-sample-link
-              >
-                Explore the sample
-              </Link>
-            )}
-            <Btn kind="secondary" onClick={() => setOpen((o) => !o)}>
-              {open ? "Hide the steps" : "Connect an agent"}
-            </Btn>
-          </div>
+  return (
+    <section aria-label="Get started" className="min-w-0 rounded-(--radius-m) border border-dashed border-(--line-strong) px-4 py-3 text-[14px] text-(--text-1)" data-first-run="compact">
+      {sampleNotice && <div className="mb-2">{sampleNotice}</div>}
+      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+        <div className="min-w-0 flex-1 basis-64">
+          <p className="font-semibold">Connect your agent</p>
+          <p className="text-(--text-2)">Share a project folder toward a goal. New Claude Code and Codex sessions there open with it, and get the new version when it changes.</p>
         </div>
+        {sample && !inSample && (
+          <Link
+            href={`/app/w/${sample.id}`}
+            className="inline-flex min-h-[40px] items-center text-[14px] text-(--text-2) hover:text-(--text-1) hover:underline max-sm:min-h-[44px]"
+            data-sample-link
+          >
+            Explore the sample
+          </Link>
+        )}
+      </div>
+      <div className="mt-2">
+        {apps && feed.data && computers ? (
+          <ShareStep ws={ws} workspaces={list} goals={feed.data.goals} url={apps.url} computers={computers} deciding={inSample ? changes?.filter(decides).map((c) => c.goal.id) : undefined} />
+        ) : (
+          <p className="text-(--st-retry)">Couldn&apos;t read what the command needs just now. Reload to try again.</p>
+        )}
+      </div>
+      <div className="mt-3 border-t border-(--line) pt-3">
+        <Btn kind="secondary" onClick={() => setOpen((o) => !o)} expanded={open}>
+          {open ? "Hide the steps" : "Connect another AI app"}
+        </Btn>
         {open && (
-          <div className="mt-3 flex min-w-0 flex-col gap-2 border-t border-(--line) pt-3 text-[15px]" data-first-run-path="connect">
+          <div className="mt-3 flex min-w-0 flex-col gap-2 text-[15px]" data-first-run-path="connect">
             {connect}
           </div>
         )}
-      </section>
-    );
-
-  return (
-    <section
-      aria-label="Get started"
-      className="min-w-0 rounded-(--radius-l) border border-(--line-strong) bg-(--bg-panel) p-5 text-[15px] text-(--text-1)"
-      data-first-run={sample ? "two" : "connect"}
-    >
-      <div className="mb-3 flex flex-wrap items-start gap-2">
-        <div className="min-w-0 flex-1 basis-60">
-          <h2 className="text-[20px] font-semibold">{sample ? (viewer ? "Look around first" : "Two ways to start") : viewer ? "Nothing here yet" : "Connect one agent"}</h2>
-          <p className="text-(--text-2)">
-            {sample && viewer
-              ? "Look around a made-up company while this workspace has no goals."
-              : sample
-                ? inSample
-                  ? "Look around this made-up company, or connect one AI agent to it."
-                  : "Look around a made-up company first, or connect one AI agent to this workspace."
-                : viewer
-                  ? "A workspace owner or member adds the goals."
-                  : "Connect Claude Code to this workspace. It can read the goals; it can't change them."}
-          </p>
-        </div>
       </div>
-      {sample ? (
-        <div className="grid min-w-0 gap-3 lg:grid-cols-2">
-          <Path title="Explore a sample" tag="Fictional" testId="sample">
-            {inSample ? (
-              <>
-                <p className="text-(--text-2)">
-                  You are in the Northstar sample. Its company, teams, goals and change request are fictional: Align made them up so you can try each step. Its change request is waiting on you.
-                </p>
-                <Link href={`/app/w/${ws}/requests`} className="w-fit text-[15px] font-medium text-(--text-1) underline underline-offset-2">
-                  Open the sample&apos;s change request
-                </Link>
-              </>
-            ) : (
-              <>
-                <p className="text-(--text-2)">Northstar is a made-up company in its own workspace, with two teams, their goals and one change request to try. Nothing in it is real.</p>
-                <Link href={`/app/w/${sample.id}`} aria-label="Open the Northstar sample (fictional)" className="w-fit text-[15px] font-medium text-(--text-1) underline underline-offset-2" data-sample-link>
-                  Open the Northstar sample
-                </Link>
-              </>
-            )}
-          </Path>
-          {!viewer && (
-            <Path title="Connect one agent" tag="Claude Code" testId="connect">
-              {connect}
-            </Path>
-          )}
-        </div>
-      ) : viewer ? (
-        <p className="text-(--text-2)" data-first-run-path="viewer">
-          Viewers can&apos;t connect AI apps here. This Home shows the goals once a workspace owner or member adds them.
-        </p>
-      ) : (
-        <div className="flex min-w-0 flex-col gap-2" data-first-run-path="connect">
-          {connect}
-        </div>
-      )}
     </section>
   );
 }

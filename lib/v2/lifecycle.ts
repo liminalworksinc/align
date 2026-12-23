@@ -2,6 +2,7 @@ import { revokeGrantsFor } from "../oauth/grants";
 import { turnOffDeviceChoices } from "./data-sharing";
 import { all, run, sql } from "./db";
 import { dropPendingGrant } from "./devices";
+import { markStorageCleanup } from "./excerpt-retention.mts";
 import { nowIso } from "./ids";
 import { closeOwnerQuestions } from "./questions-store";
 import { endSessions } from "./sessions";
@@ -51,6 +52,9 @@ export function turnOffNames(wsId: string, userId: string) {
  *  Spend already rolled up stays. Returns how many sessions were deleted. */
 export function deleteMemberSessions(wsId: string, userId: string): number {
   const n = run("DELETE FROM v2_sessions WHERE ws_id = ? AND user_id = ?", wsId, userId);
-  if (n) deleteOrphanDirectives();
+  if (n) {
+    deleteOrphanDirectives();
+    markStorageCleanup(sql);
+  }
   return n;
 }

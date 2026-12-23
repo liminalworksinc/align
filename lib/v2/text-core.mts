@@ -39,6 +39,24 @@ export function dropInvisible(v: string): string {
  *  spaces, the ends trimmed. */
 export const cleanProse = (v: string): string => dropInvisible(v).replace(FILLER, " ").trim();
 
+const RIGHT_TO_LEFT = /[\p{Script=Arabic}\p{Script=Hebrew}\p{Script=Syriac}\p{Script=Thaana}\p{Script=Nko}]/u;
+/** `v` set apart from the sentence it stands in when it holds right-to-left letters, so the numbers and words after it
+ *  keep their order: "Priya's Codex in …" reads the same whatever the name. For sentences built as one string; markup
+ *  uses <bdi>, and a whole block of someone's text `dir="auto"`. */
+export const iso = (v: string): string => (RIGHT_TO_LEFT.test(v) ? `\u2068${v}\u2069` : v);
+/** Someone's text inside such a sentence: on one line, cut to `max` characters with an ellipsis. */
+export function inline(v: string, max = 80): string {
+  const chars = [...v.replace(/\s+/g, " ").trim()];
+  return iso(chars.length > max ? `${chars.slice(0, max - 1).join("").trimEnd()}…` : chars.join(""));
+}
+/** The goals a sentence is about, as its pieces: "A", "A and B", "A, B and 2 more". `hidden`: how many the reader can't
+ *  see, counted last. */
+export function goalList<T>(seen: T[], hidden: number, max = 3): (T | string)[] {
+  const all: (T | string)[] = hidden ? [...seen, hidden === 1 ? "a goal you can't see" : `${hidden} goals you can't see`] : seen;
+  const shown = all.length > max ? [...all.slice(0, max - 1), `${seen.length + hidden - max + 1} more`] : all;
+  return shown.flatMap((p, i) => (i === 0 ? [p] : [i === shown.length - 1 ? " and " : ", ", p]));
+}
+
 /** Combining marks and spaces: text of only these (a variation selector such as U+FE0F, the combining grapheme joiner
  *  U+034F, an accent with no letter under it) renders as nothing (E2E-AGENT cycle 12, section 6). */
 const MARKS_AND_SPACES = /[\p{M}\s]+/gu;

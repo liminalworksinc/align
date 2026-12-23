@@ -26,7 +26,7 @@ Vocabulary:
 | First-time event | An event recorded at most once per workspace (`first_…`, `workspace_created`, `code_redeemed`, `second_member_joined`, `loi_sent`, `loi_signed`) |
 | Once-per-person event | An event recorded at most once per person in a workspace (`member_first_session_captured`, `value_card_viewed`, `value_reported`, `follow_up_clicked`); a row whose actor was cleared no longer counts |
 | Value card | The "What this decision gave you" card on an approved change request (the `interface` part); its value reports are stored in `v2_value_reports`, never in an event |
-| Sample workspace | A workspace marked as a sample (`v2_workspaces.is_sample`), or one whose `workspace_created` event has `kind` `sample` (which still names it after a purge, until events are deleted at 13 months); it is left out of every workspace count in the report |
+| Sample workspace | A workspace marked as a sample (`v2_workspaces.is_sample`), or one whose `workspace_created` event has `kind` `sample` (which still names it after a purge, until events are deleted at 13 months); it is left out of every workspace count in the report, and of goal binding: it comes with two agents and usage that no machine reported |
 | Week | Monday 00:00 UTC to the next Monday 00:00 UTC |
 | Active workspace | A workspace that, in a given week, had a session shared to it, a binding epoch opened or usage uploaded (`v2_sessions.created_at`, `v2_epochs.created_at`, `v2_usage.received_at`), or an action by a person in its audit log (a `v2_audit` row of the workspace with an actor); operator actions, which have no actor, don't count |
 | Creation cohort | The non-sample workspaces whose `workspace_created` falls in one week |
@@ -201,7 +201,7 @@ content:
 - time to first value: the nearest-rank median and 75th percentile, over those workspaces, of the time from `workspace_created`, and from `code_redeemed`, to `first_session_bound`;
 - weekly active workspaces for the last 8 weeks (the current week marked as so far), with week-on-week growth;
 - week-1 and week-4 retention of each creation cohort in the period (the last 12 weeks without `--since`): the share active in the week after, and the fourth week after, their creation week, shown only once that week has ended;
-- the share of sessions shared in the period that were ever bound to a goal, and of requests and estimated spend (live usage and spend roll-ups) on goals;
+- the share of sessions shared in the period that were ever bound to a goal, and of requests and estimated spend (live usage and spend roll-ups) on goals, sample workspaces left out;
 - LOIs sent and signed, with the workspace and dates;
 - decision value (JSON key `value`, text table "Decision value"), over non-sample workspaces in the period: the workspaces with at least one approved change request, `value_card_viewed` (person-workspace pairs and workspaces; from the web app these are approvers only, since it shows the card only to the person who approved the request), `value_reported` by estimate, `follow_up_clicked`, access requests with `via` `value_card` by interest, and the workspaces with `first_ask` and `first_limit`;
 
@@ -214,7 +214,7 @@ and SHALL exit 2 for a `--since` that is not a date.
 
 #### Scenario: Goal binding from the existing tables
 
-- **WHEN** of three shared sessions two are bound to a goal, and two of three usage requests (and their estimated cost) are in a goal-bound epoch
+- **WHEN** of three shared sessions two are bound to a goal, two of three usage requests (and their estimated cost) are in a goal-bound epoch, and there is a sample workspace too
 - **THEN** the report shows 2 of 3 sessions, 2 of 3 requests and two thirds of the estimated spend on goals
 
 #### Scenario: Decision value counts

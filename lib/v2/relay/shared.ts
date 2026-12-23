@@ -9,7 +9,7 @@ import {
   type ApprovalAssurance, type ApprovalKeyAlg, type RelayAction, type RelayDirection,
 } from "../v3-approval.mts";
 import { isV3LiveRelayOn, LIVE_RELAY_SCHEMA } from "../v3-relay-policy.mts";
-import { markRelayPayloadCleanup } from "../v3-relay-retention.mts";
+import { markStorageCleanup } from "../excerpt-retention.mts";
 import { scheduleOptionalSessionExpiry } from "../retention";
 
 export const MAX_PAYLOAD_BYTES = 256 * 1024;
@@ -109,6 +109,19 @@ export const approvalKey = (deviceId: string, user: string) =>
   get<Key>(`SELECT k.* FROM v3_approval_keys k JOIN v2_devices d ON d.id = k.device_id
     WHERE k.device_id = ? AND k.user_id = ? AND d.user_id = k.user_id AND d.revoked_at IS NULL`, deviceId, user);
 
+/** What is missing before a computer of this person can take a request in a workspace: nothing, `align on` on one that
+ *  is paired for it, the workspace on one of their computers, or a paired computer. */
+export type TakingComputer = "ready" | "turn_on" | "add_workspace" | "none";
+export function takingComputer(ws: string, user: string): TakingComputer {
+  const computers = all<{ granted: number; keyed: number }>(
+    `SELECT EXISTS(SELECT 1 FROM v2_device_grants g WHERE g.device_id = d.id AND g.ws_id = ?) AS granted,
+            EXISTS(SELECT 1 FROM v3_approval_keys k WHERE k.device_id = d.id AND k.user_id = d.user_id) AS keyed
+     FROM v2_devices d WHERE d.user_id = ? AND d.revoked_at IS NULL`, ws, user);
+  if (computers.some((c) => c.granted && c.keyed)) return "ready";
+  if (computers.some((c) => c.granted)) return "turn_on";
+  return computers.length ? "add_workspace" : "none";
+}
+
 // ---- accounts & sequencing ----
 
 export function account(ws: string, user: string): Account {
@@ -139,7 +152,7 @@ export function close(id: string, state: "denied" | "withdrawn", actor: string |
   run("UPDATE v3_delivery_grants SET voided_at = ? WHERE handoff_id = ? AND voided_at IS NULL", now, id);
   const changed = run(`UPDATE v3_handoffs SET state = ?, payload = NULL, decided_at = ?, decided_by = ?, seq = ?
     WHERE id = ? AND state IN (${OPEN})`, state, now, actor, nextSeq(), id);
-  if (changed > 0 && hadPayload) markRelayPayloadCleanup(sql);
+  if (changed > 0 && hadPayload) markStorageCleanup(sql);
   return changed;
 }
 
@@ -225,7 +238,7 @@ export const itemOf = (purpose: "send" | "accept" | "release", id: string, r: { 
 
 // ---- invites by email address ----
 
-const hasInvites = () => !!get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'v3_handoff_invites'");
+export const hasInvites = () => !!get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'v3_handoff_invites'");
 
 /** False only for a request that came from an invite with no approval on record. */
 export function inviteApprovalStands(h: Handoff): boolean {

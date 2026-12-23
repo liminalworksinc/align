@@ -6,6 +6,8 @@ import { Panel, StatusPill, ThemeSettingCompact } from "../_ui/ds";
 import { Shell, type WsSummary } from "../_ui/kit";
 import { PAGE_H1 } from "../_ui/page-title";
 import type { Me } from "../_ui/server";
+import type { TakingComputer } from "@/lib/v2/relay/shared";
+import { alignOn, Cmd, ConnectComputer, draftsOn, LATER } from "./connect-computer";
 
 type Action = "message" | "review" | "change";
 type ApprovalAssurance = "touch-id" | "passkey" | "software-key";
@@ -24,6 +26,8 @@ type Row = {
   bytes: number;
   expires_at: number;
 };
+/** A link this person made with `align ask` that nobody has answered yet. */
+type OpenLink = { id: string; email: string; action: Action; summary: string; expires_at: number };
 type Rule = {
   id: string;
   person_id: string;
@@ -43,8 +47,10 @@ type Inbox = {
   workspace: { id: string; name: string };
   account: { opted_in: boolean; held: boolean };
   requests: Row[];
+  links: OpenLink[];
   rules: Rule[];
   people: { id: string; label: string }[];
+  computer: TakingComputer;
   computers: Computer[];
 };
 type Failure = { message: string; signIn?: "required" | "again" };
@@ -104,10 +110,10 @@ function released(answer: unknown): string {
 }
 
 function failure(status: number, code: unknown, writing: boolean): Failure {
-  if (status === 401) return { message: "Sign in to open your teammate inbox.", signIn: "required" };
+  if (status === 401) return { message: "Sign in to see your teammate requests.", signIn: "required" };
   if (status === 403 && code === "reauth_required") return { message: "Sign in again first. Your change was not saved.", signIn: "again" };
   if (status === 403 && (code === "read_only" || code === "viewer_read_only")) {
-    return { message: "Viewers have read-only access and cannot use Teammate Inbox. Ask a workspace owner to change your role to Member." };
+    return { message: "Viewers have read-only access and cannot use teammate requests. Ask a workspace owner to change your role to Member." };
   }
   if (status === 503) return { message: "Requests between people are not available on this server yet." };
   if (writing) return { message: "Align couldn't apply that. The list below shows the current state." };
@@ -281,7 +287,7 @@ export default function RelayInbox({
               {data.workspace.name}
             </p>
           )}
-          <h1 className={PAGE_H1}>Teammate inbox</h1>
+          <h1 className={PAGE_H1}>Teammate requests</h1>
           <p className="max-w-prose text-[15px] text-(--text-2)">
             Messages, code reviews, and edit requests with teammates.
           </p>
@@ -299,7 +305,7 @@ export default function RelayInbox({
                 setFormDirty(false);
                 setRuleDirection("receive");
                 setRuleDraft(false);
-                setSelectedWs(e.target.value);
+                setSelectedWs(workspaces.find((w) => w.id === e.target.value)?.id);
               }}
             >
               {workspaces.map((w) => (
@@ -313,7 +319,7 @@ export default function RelayInbox({
       </header>
 
       <p className="rounded-(--radius-m) border border-(--line) bg-(--bg-inset) px-4 py-3 text-[14px] text-(--text-2)">
-        Requests move directly from one teammate&apos;s computer to another&apos;s. Align holds only who, what kind, and a short summary until both people agree, and deletes the payload as soon as it is delivered (or after 72 hours at most).
+        A request&apos;s text stays on the sender&apos;s computer until both people agree. Then the Align server keeps it until the other computer collects it, 72 hours at most, and deletes it. Before that the server has only who, what kind, the size, a hash of the text and a short summary. Anyone who has a link can read its summary.
       </p>
 
       {notice && (
@@ -341,10 +347,10 @@ export default function RelayInbox({
       )}
 
       {isViewer && workspace && (
-        <Panel eyebrow="Read-only access" title="Teammate inbox is not available for viewers">
+        <Panel eyebrow="Read-only access" title="Teammate requests are not available for viewers">
           <div className="space-y-3">
             <p className="text-[15px] text-(--text-2)">
-              You are a viewer in <strong className="text-(--text-1)">{activeWsSummary.name}</strong>. Viewers have read-only workspace access and cannot send, receive, or approve teammate inbox requests. Ask a workspace owner to change your role to Member if you need access.
+              You are a viewer in <strong className="text-(--text-1)">{activeWsSummary.name}</strong>. Viewers have read-only workspace access and cannot send, receive, or approve teammate requests. Ask a workspace owner to change your role to Member if you need access.
             </p>
             <div>
               <Link href={`/app/w/${encodeURIComponent(activeWsSummary.id)}`} className={BTN_SECONDARY}>
@@ -429,6 +435,7 @@ export default function RelayInbox({
                   </button>
                 )}
               </div>
+              {data.account.opted_in && <ConnectComputer state={data.computer} />}
               {data.computers.length === 0 ? (
                 <p className="text-[13px] text-(--text-3)">
                   No computer has an approval key verified yet, so approvals and rules are managed on this page.
@@ -464,10 +471,34 @@ export default function RelayInbox({
               </button>
             }
           >
-            {data.requests.length === 0 ? (
+            {data.requests.length + data.links.length === 0 ? (
               <p className="text-[14px] text-(--text-2)">Nothing is waiting right now.</p>
             ) : (
               <div className="space-y-3">
+                {data.links.map((link) => (
+                  <article key={link.id} className="space-y-3 rounded-(--radius-m) border border-(--line) bg-(--bg-raised) p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-[15px] font-semibold text-(--text-1)">{KIND_LABEL[link.action]}, sent as a link</h3>
+                      <StatusPill kind="pending" label="Not answered yet" size="s" />
+                    </div>
+                    <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-[14px]">
+                      <dt className="text-(--text-3)">For</dt>
+                      <dd className="min-w-0 break-all text-(--text-1)">{link.email}</dd>
+                      <dt className="text-(--text-3)">Summary</dt>
+                      <dd className="min-w-0 break-words text-(--text-1)">{link.summary || "(none)"}</dd>
+                      <dt className="text-(--text-3)">Expires</dt>
+                      <dd className="text-(--text-2)">{new Date(link.expires_at).toLocaleString()}</dd>
+                    </dl>
+                    <button
+                      type="button"
+                      className={BTN_SECONDARY}
+                      disabled={busy}
+                      onClick={() => void write("handoff-invites", "DELETE", { id: link.id }, "Withdrawn. The link no longer works.")}
+                    >
+                      Withdraw
+                    </button>
+                  </article>
+                ))}
                 {data.requests.map((row) => {
                   const status = rowStatus(row);
                   const canAnswer = row.role === "recipient" && row.state === "pending_consent" && !row.held;
@@ -617,8 +648,13 @@ export default function RelayInbox({
                           {rule.direction === "send"
                             ? `You can send requests to ${name(rule.person_id)}.`
                             : `${name(rule.person_id)} can send requests to you.`}
-                          {rule.draft_branch ? " Edit requests can save on a new branch." : ""}
+                          {rule.draft_branch ? " Their edit requests can be drafted on a new branch." : ""}
                         </p>
+                        {rule.draft_branch && rule.source !== "device" && (
+                          <p className="text-[13px] text-(--text-2)">
+                            No draft is made until you approve that on your computer too. Run <Cmd>{draftsOn(name(rule.person_id), data.computer)}</Cmd> there{LATER}.
+                          </p>
+                        )}
                         <div className="flex flex-wrap items-center gap-2 pt-0.5">
                           <p className="text-[12px] text-(--text-3)">{ruleSourceLabel(rule)}</p>
                           {rule.source === "device" && (
@@ -697,8 +733,13 @@ export default function RelayInbox({
                         }}
                         className="size-4 shrink-0 accent-(--accent)"
                       />
-                      <span>Save their edit requests on a new branch (never touches your current files)</span>
+                      <span>Let my computer draft their edit requests on a new branch, without touching my working files</span>
                     </label>
+                  )}
+                  {ruleDirection === "receive" && ruleDraft && (
+                    <p className="text-[13px] text-(--text-2)">
+                      This page alone starts no draft. You also approve it on your computer: run <Cmd>{`${alignOn(data.computer)} drafts <their email> on`}</Cmd> there{LATER}.
+                    </p>
                   )}
                   <div>
                     <button type="submit" className={BTN_PRIMARY} disabled={busy}>
@@ -716,7 +757,7 @@ export default function RelayInbox({
 
   if (me) {
     return (
-      <Shell me={me} ws={workspace} tab="Teammate inbox">
+      <Shell me={me} ws={workspace} tab="Teammate requests">
         {content}
       </Shell>
     );

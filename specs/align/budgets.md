@@ -25,6 +25,7 @@ observable contract; the implementation's `docs/v2/WIRE.md` mirrors it.
 | `GET /teams/{team}/budget?month=YYYY-MM` | Budget and burn; current UTC month by default |
 | `PUT /teams/{team}/budget?month=YYYY-MM` | Browser only; `{amount_usd, allowance_usd?, allowance_ceiling_usd?}` |
 | `DELETE /teams/{team}/budget?month=YYYY-MM` | Browser only; remove the base budget |
+| either with `&if_undecided=1` | Only as the month's first decision; with `DELETE`, choose no budget for the month |
 | `POST /teams/{team}/budget-requests` | `{amount_usd, reason, goal_id?, session_keys?}`; 201 with the request |
 | `GET /teams/{team}/budget-requests?month=YYYY-MM&limit=50&cursor=<id>` | Team request groups and continuation |
 | `GET /budget-requests?month=YYYY-MM&limit=50&cursor=<id>` | Workspace request groups and continuation |
@@ -39,10 +40,12 @@ observable contract; the implementation's `docs/v2/WIRE.md` mirrors it.
 Budget responses have exactly `{team, team_member_count, month, from, to, as_of, note, budget,
 effective_budget_usd_micros, estimated_spend_usd_micros, remaining_usd_micros, forecast_usd_micros,
 runs_out_at, unpriced_requests, known_unpriced_requests, priced_spend_usd_micros, spend_bound,
-remaining_bound, forecast_bound, pricing_note, budget_stamp, reached_thresholds, allowance_granted_usd_micros,
-allowance_remaining_usd_micros, no_goal, history, can}`. `budget` is null or
+remaining_bound, forecast_bound, pricing_note, budget_stamp, reached_thresholds, crossings, previous_budget,
+allowance_granted_usd_micros, allowance_remaining_usd_micros, no_goal, history, can}`. `budget` is null or
 `{amount_usd_micros, allowance_usd_micros, allowance_ceiling_usd_micros, updated_by, updated_at}`.
-`history` entries have `{id, action, amount_usd_micros, allowance_usd_micros,
+`crossings` has `{threshold, observed_at}` for each threshold reached now, with the time it was recorded; a threshold
+reached but not recorded yet is absent. `previous_budget` is null or `{month, amount_usd_micros}`: the budget of the
+month before, only while the month read has none. `history` entries have `{id, action, amount_usd_micros, allowance_usd_micros,
 allowance_ceiling_usd_micros, actor, at}`. `can` is `{manage, request}`.
 `no_goal` has `{priced_spend_usd_micros, estimated_spend_usd_micros, spend_bound,
 unpriced_requests, known_unpriced_requests, share_percent, attribution_unknown, few_contributors}`.
@@ -58,7 +61,9 @@ A decision has `{round, decision, actor, amount_usd_micros, expires_at, note, at
 `{approve, decline, withdraw, second_look}`. `authority_label` is null, "This request was recorded under
 the team's allowance." or "This request was granted by an approver.". The filing note is the plain source
 sentence specified below; the stored device reference is not returned. Home has `budget_requests` as null
-or `{waiting_on_me, mine, next_cursor}`.
+or `{waiting_on_me, mine, next_cursor}`, `budget_crossings` as null or a list of
+`{team, month, threshold, observed_at, as_of}`, and `missing_budgets` as null or a list of
+`{team, month, previous: {month, amount_usd_micros, allowance_usd_micros}}`.
 
 | Refusal | Wire status and code |
 | --- | --- |
@@ -70,6 +75,7 @@ or `{waiting_on_me, mine, next_cursor}`.
 | Self-decision or otherwise ineligible decider | 403 `not_an_approver` |
 | Device attempting a browser-only write | 403 `bearer_not_allowed` |
 | Past-month budget write | 409 `month_closed` |
+| `if_undecided=1` for a month that already has a decision | 409 `budget_decided` |
 | No current budget for request creation | 409 `budget_missing` |
 | Five requests already waiting for that requester, team and month | 409 `too_many_waiting_requests` |
 | Older revision | 409 `stale_revision` |
@@ -84,7 +90,7 @@ or `{waiting_on_me, mine, next_cursor}`.
 
 A team SHALL have at most one budget for each UTC calendar month. Browser and granted-device reads SHALL default to the current month. Only team members, including viewers, and workspace owners may read a budget; other people or a team outside the workspace receive not found. Invalid months SHALL be refused. Team leads and workspace owners, excluding viewers, SHALL set, change or remove a budget only through a browser sign-in. Past-month writes SHALL be refused without changing history.
 
-Amounts SHALL be finite whole-cent US dollar amounts from zero to 1,000,000. An omitted or empty allowance means none. A monthly allowance ceiling defaults to the per-request allowance when omitted, requires an allowance, and accepts the same amount range. Zero grants no positive request. Every set, change and removal SHALL atomically preserve immutable history and an audit entry naming the amount, allowance, ceiling, person and time. Removing an absent budget SHALL change nothing. A team without a budget SHALL leave work unchanged.
+Amounts SHALL be finite whole-cent US dollar amounts from zero to 1,000,000. An omitted or empty allowance means none. A monthly allowance ceiling defaults to the per-request allowance when omitted, requires an allowance, and accepts the same amount range. Zero grants no positive request. Every set, change and removal SHALL atomically preserve immutable history and an audit entry naming the amount, allowance, ceiling, person and time. Removing an absent budget SHALL change nothing, except as the month's first decision (see "A new month without a budget"). A team without a budget SHALL leave work unchanged.
 
 The budget including grants SHALL be the base plus grants currently in force, or absent without a base. For a closed month it SHALL include every granted request in force at some time during that month, including grants that have since expired. Remaining and reached thresholds SHALL use that historical amount. Allowance used SHALL include all grants recorded under the allowance that month, including expired ones; allowance left SHALL be the nonnegative ceiling less those grants. Changing, removing or restoring the budget SHALL never reset that total.
 
@@ -108,6 +114,29 @@ The budget including grants SHALL be the base plus grants currently in force, or
 - **WHEN** a lead tries to change or remove a budget for a past UTC month
 - **THEN** the server returns 409 a closed-month refusal and preserves its amounts, history and audit
 
+### Requirement: A new month without a budget
+
+Each month SHALL have its own budget, and no budget SHALL carry over by itself. During the first seven days of a UTC month, Home SHALL show everyone who can set a team's budget (its leads and the workspace owners, never a viewer) one Needs row for each team that had a budget last month and has no recorded decision about this month: "Platform has no budget for January. December's was $10." The row SHALL count in Home's heading, rank after budget requests, link to that team and month on Spend, and offer two answers: set the same amount, or no budget for the month. Nothing SHALL be set or refused without a person's click. Each button's name SHALL be the words it shows and then the team, since several rows show the same words.
+
+Either answer SHALL be recorded in the budget history and the audit as that person's own decision and SHALL end the question for everyone. Only the amount SHALL be set; when last month had an allowance, the row SHALL say that it is not copied. An answer SHALL apply only while the month has no decision. Otherwise it SHALL be refused, naming who decided, and change nothing, so a row left open on another screen never undoes a colleague's decision. Budgets can still be set, changed and removed on Spend afterwards, as in any month. The history SHALL say that the person chose no budget, not that they removed one.
+
+While a month has no budget and the month before had one, Spend and `align budget` SHALL say the same sentence to every reader of the budget, all month, instead of only that there is none.
+
+#### Scenario: The first days of a month
+
+- **WHEN** a team had a 10 dollar budget in December and January begins without one (`scripts/test-budgets.mjs`, "a new month without a budget is asked about for seven days, and only of who can set it")
+- **THEN** its leads and the workspace owners see "Platform has no budget for January. December's was $10." under what needs them until January 7 ends in UTC, nobody else does, and Spend and `align budget` (`test/budget-timing.test.ts`, "the real budget command says what the month before had when this month has no budget") say the same sentence for as long as January has no budget
+
+#### Scenario: Two answers
+
+- **WHEN** a lead sets December's amount from the row, or an owner chooses no budget for January (`scripts/test-budgets.mjs`, "setting the month's first budget and choosing none are both one person's recorded decision, and end the question for everyone" and "choosing no budget for the month is recorded and can still be changed"; in the browser `scripts/test-v2.mjs`, "budget screens: a new month's row sets last month's amount or records no budget, once" and "budget screens: the buttons of several new-month rows have names that tell the teams apart")
+- **THEN** the history and the audit name that person, the row is gone for every lead and owner, and a second answer from a row that was still open is refused with the name of who decided and changes nothing
+
+#### Scenario: No budget last month
+
+- **WHEN** last month's budget was removed before that month ended (`scripts/test-budgets.mjs`, "nobody is asked about a month before which there was no budget")
+- **THEN** no row appears and the screens say only that there is no team budget for this month
+
 ### Requirement: Estimated team burn and privacy
 
 Budget reads SHALL report the team, member count, month and window, read time, estimate disclaimer, base and effective budget, spend, remaining, forecast, projected crossing, pricing bounds, known priced subtotal, unpriced counts, allowance used and left, no-goal subtotal and share, history, and the actions the reader may take. History SHALL list changes oldest first with their actor and time. Team and person references SHALL include a name and a stable reference. Reads SHALL create no decisions or audit entries.
@@ -124,7 +153,7 @@ Forecast SHALL be priced spend divided by elapsed time since month start, multip
 
 Align SHALL offer no per-person spend view. Team totals can reveal one person's spend when the team has fewer than three members. Teams of one or two SHALL still be able to have a budget. The team budget panel SHALL show that risk in one plain sentence when the team has fewer than three members. Budget reads SHALL expose no session list or unreadable goal reference or name. History may name who changed a budget, never their spend. Only team members and workspace owners SHALL read home-team spend in no goal through budget reads. Hidden goals SHALL stay unnamed.
 
-Budget reads SHALL return only a yes or no saying whether the no-goal figure may come from fewer than three people: yes when one or two distinct people have recorded no-goal usage attributed to the team's captured home team in the month's read window, and yes when fewer than three are known and retained usage, which keeps no identities, is part of the figure. No count or name SHALL be returned. When it is yes, the panel SHALL show beside the no-goal figure: "Spend in no goal may come from fewer than three people this month, so it can reveal one person's spend." The CSV SHALL carry neither. This sentence SHALL apply regardless of team size, without withholding figures or imposing a minimum size.
+Budget reads SHALL return only a yes or no saying whether the no-goal figure may come from fewer than three people: yes when one or two distinct people have recorded no-goal usage attributed to the team's captured home team in the month's read window, and yes when fewer than three are known and retained usage, which keeps no identities, is part of the figure. No count or name SHALL be returned. When it is yes, the panel SHALL show beside the no-goal figure: "Spend with no goal may come from fewer than three people this month, so it can reveal one person's spend." The CSV SHALL carry neither. This sentence SHALL apply regardless of team size, without withholding figures or imposing a minimum size.
 
 #### Scenario: No-goal contributors in a larger team
 
@@ -173,7 +202,7 @@ Budget reads SHALL return only a yes or no saying whether the no-goal figure may
 
 ### Requirement: Monthly CSV and spend table visibility parity
 
-For the same reader and UTC month, the monthly team CSV SHALL contain exactly the on-screen team spend report's data rows, named teams and numeric amounts, including request, token and unpriced counts. This SHALL apply to workspace owners, team leads, team members, members of other teams, members of no team and viewers. A readable goal SHALL contribute only to its team's named row, or `Goals without a team` if it has no team. All unreadable goals, including private goals and other teams' restricted goals, SHALL contribute to one unnamed `Private goals` row without team, goal, session or person references. All spend in no goal SHALL remain together in `Not bound to a goal`, without home-team subtotals even for owners or team members. `Total` SHALL equal the other data rows for every numeric column. Empty goal categories SHALL create no row. Retention SHALL preserve this parity. The separate team budget, burn, history and home-team no-goal reads SHALL remain restricted to that team's members and workspace owners; other readers SHALL receive 404.
+For the same reader and UTC month, the monthly team CSV SHALL contain exactly the on-screen team spend report's data rows, named teams and numeric amounts, including request, token and unpriced counts. This SHALL apply to workspace owners, team leads, team members, members of other teams, members of no team and viewers. A readable goal SHALL contribute only to its team's named row, or `Goals without a team` if it has no team. All unreadable goals, including private goals and other teams' restricted goals, SHALL contribute to one unnamed `Goals you can't see` row without team, goal, session or person references. All spend in no goal SHALL remain together in `Work with no goal`, without home-team subtotals even for owners or team members. `Total` SHALL equal the other data rows for every numeric column. Empty goal categories SHALL create no row. Retention SHALL preserve this parity. The separate team budget, burn, history and home-team no-goal reads SHALL remain restricted to that team's members and workspace owners; other readers SHALL receive 404.
 
 #### Scenario: CSV matches the table for every reader role
 
@@ -260,7 +289,7 @@ Browser and granted-device reads SHALL list team or workspace requests, defaulti
 
 A request SHALL be readable by its requester, current team members and workspace owners; others SHALL receive not found. Each record SHALL include its team, month, revision, state and plain status, requester, filing source, requested amount and reason, readable goal or hidden-goal flag, original attached-session count, approved amount, authority and expiry, second-look state, immutable decisions, eligible approvers, available actions, unavailable-action explanations and creation and update times. Attached sessions SHALL be identified only to their owner; others SHALL see a count. An unreadable linked goal SHALL remain unnamed and unidentified, including in Home. Allowance and approver authority SHALL have distinct full sentences. Decisions SHALL retain their round, actor, decision, amount, expiry, note and time.
 
-Home SHALL put requests waiting on the reader and their own current and previous UTC month requests in its existing single Needs list and filters. The heading SHALL count the same rows. Home SHALL return only relevant records, at most 100 with continuation when needed; unrelated history SHALL not crowd them out. Failed reads SHALL be unknown. Requesters SHALL see every state. The Requests tab SHALL have a clearly labelled Budget requests section, a current-month default filter and pagination. Lists and Home SHALL remain bounded as history and membership grow.
+Home SHALL put requests waiting on the reader and their own current and previous UTC month requests in its existing single Needs list and filters. The heading SHALL count the same rows. Home SHALL return only relevant records, at most 100 with continuation when needed; unrelated history SHALL not crowd them out. Failed reads SHALL be unknown. Requesters SHALL see every state. The Proposals tab SHALL have a clearly labelled Budget requests section, a current-month default filter and pagination. Lists and Home SHALL remain bounded as history and membership grow.
 
 #### Scenario: An owner deciding for a private goal
 
@@ -274,13 +303,13 @@ Home SHALL put requests waiting on the reader and their own current and previous
 
 ### Requirement: Screens fit the existing app
 
-Spend SHALL offer team and UTC month controls, budget and burn, authorized budget changes, an honest "No team budget for this month" state and a request form for team members. The team choices SHALL list only readable budgets, ordered by name, matching terminal choices. The form SHALL encourage a readable goal and offer the requester's own shared sessions. Request cards SHALL distinguish waiting, granted with authority, declined, withdrawn and expired; show both decisions; and offer only authorized actions. Approval SHALL collect amount and expiry, decline a required reason. Withdrawal and second look SHALL carry the displayed revision. Home and Requests SHALL link to the same record on Spend with its team and month selected.
+Spend SHALL offer team and UTC month controls, budget and burn, an honest "No team budget for this month" state (with last month's amount instead, see "A new month without a budget"), and behind a button each the authorized budget changes, a request form for team members, the choice of the team that pays for a person's own work with no goal, and the month's CSV (`interface` "Spend page"). The team choices SHALL list only readable budgets, ordered by name, matching terminal choices. The form SHALL encourage a readable goal and offer the requester's own shared sessions. Request cards SHALL distinguish waiting, granted with authority, declined, withdrawn and expired; show both decisions; and offer only authorized actions. Approval SHALL collect amount and expiry, decline a required reason. Withdrawal and second look SHALL carry the displayed revision. Home and Requests SHALL link to the same record on Spend with its team and month selected.
 
 The record SHALL name the requested team and state plainly who granted or declined, whether a grant used the allowance, its expiry, or that the request waits, was withdrawn or expired. Status text SHALL not reuse refusal sentences or say "so nothing changes" above an available second look. The filing source SHALL appear in records, lists and Home rows.
 
-The attribution rule SHALL appear once on Spend with no shared workspace footer: goal-bound spend follows the goal's team and spend in no goal follows the home team captured when its spending period opened. Only the reader's own sessions SHALL have budget labels, only when the team has a budget this month. Other people's sessions, including those read by owners, SHALL have no label. Hidden goals SHALL stay unnamed.
+The attribution rule SHALL appear once on Spend with no shared workspace footer: the goal's team pays for work that counts toward a goal, and work with no goal is paid by the home team captured when its spending period opened. On the page a home team is "Team that pays for work with no goal". Only the reader's own sessions SHALL have budget labels, only when the team has a budget this month. Other people's sessions, including those read by owners, SHALL have no label. Hidden goals SHALL stay unnamed.
 
-Forms SHALL have named labels, required-field semantics, direct English, visible errors, no emoji, internal field names or raw server messages, and fit 390 CSS pixels without overflow. Incomplete amounts SHALL show bounds or unknown and the known unpriced count. No mock, seed or demo data SHALL populate this feature. Blank budget amounts SHALL be refused before sending and never become zero; zero SHALL be accepted only when explicitly typed. Successful requests SHALL clear their form. Every write form SHALL prevent duplicate submissions while pending. Saving a budget or home team or removing a budget SHALL show a specific confirmation surviving reads and reloads while the saved state remains current. Without a budget both amount and remaining SHALL say so. CSV and budget month controls SHALL be independent and preserve each other's selection.
+Forms SHALL have named labels, required-field semantics, direct English, visible errors, no emoji, internal field names or raw server messages, and fit 390 CSS pixels without overflow. Incomplete amounts SHALL show bounds or unknown and the known unpriced count. No mock, seed or demo data SHALL populate this feature. Blank budget amounts SHALL be refused before sending and never become zero; zero SHALL be accepted only when explicitly typed. Successful requests SHALL clear their form. Every write form SHALL prevent duplicate submissions while pending. Saving a budget or home team or removing a budget SHALL close its form and show a specific confirmation surviving reads and reloads while the saved state remains current. Without a budget both amount and remaining SHALL say so. CSV and budget month controls SHALL be independent and preserve each other's selection.
 
 #### Scenario: A phone and an empty team
 
@@ -289,16 +318,20 @@ Forms SHALL have named labels, required-field semantics, direct English, visible
 
 #### Scenario: Required amount, successful request and confirmation
 
-- **WHEN** a person submits a blank budget amount, saves an explicit zero, then files a valid request twice before its first response
+- **WHEN** a person submits a blank budget amount, saves an explicit zero, then files a valid request twice before its first response (`scripts/test-v2.mjs` "budget screens: ...", `scripts/test-agents-pages.mjs`, part "budgets")
 - **THEN** the blank amount is refused beside its field without a request, zero can be saved explicitly with a confirmation retained on reload, and only one request is filed with its form cleared on success
 
 ### Requirement: Terminal commands and threshold notes
 
 The budget command SHALL report this UTC month's team budget and burn, with estimate bounds and unknown counts, for the folder goal's team, an explicit team, or the sole current team. Folder rules SHALL supply workspace and goal defaults; normal workspace selection SHALL still apply. An ambiguous team SHALL never be guessed: eligible teams SHALL be listed by name and the person asked to choose. Successful reads SHALL list those choices and refresh this device's cached figure for that team and its matching snapshots. The request command SHALL file under the same rules, defaulting to the folder goal and accepting optional goal, team and own-session references. Terminal commands SHALL never decide requests. Errors SHALL be mapped to plain sentences, never printed from server messages verbatim. No raw identifier, stored state, raw timestamp or bare numeric month SHALL appear in these messages. Dates SHALL use a readable month and UTC read time. The word "read" SHALL describe the time a figure was computed throughout the feature.
 
-A shared session SHALL receive one informational note at each of 80 and 100 percent of its effective team budget per UTC month. A leap past both SHALL permit both at once. Delivery markers SHALL survive hooks, sync and restarts and SHALL not reset on budget or team changes. A priced known lower bound SHALL cross a threshold; an unpriced request alone, unknown amount, absent budget, private session or unreadable team SHALL not. A crossing observed while fresh SHALL remain due however long the pause within that month and team. A confirmed new spending period in the same team SHALL retain it; an unconfirmed mismatch SHALL not deliver it. Temporary failures and rejected figures SHALL preserve observations and pending crossings. Once a newer accepted read shows a removed budget or changed effective amount, no note SHALL come from a figure read before that change.
+A note SHALL be told only while it is true, that is while the latest figures reach its threshold, at 80 and at 100 percent of the effective team budget for the UTC month. A shared session's model context SHALL hear each threshold once per session. The person SHALL hear it once per computer, team, month and threshold, from whichever session comes first, because in the next session they already know. A tool with no place for a line of the person's own SHALL never use that line up, and neither SHALL a session no person reads: one run by `claude -p` or the Agent SDK, or one working in the background. Codex gives its hooks nothing to tell such a session by, so a `codex exec` run counts as a session a person reads. With both thresholds due, one line SHALL be told, for the higher, and the lower SHALL count as told.
 
-Each model-context line SHALL start with the Align marker, name the team and threshold, label list-price estimates, state when the figure was read, say work continues, grant no authority and say the person can ask for more in Align. It SHALL contain no command or instruction. The separate person-only message SHALL address the person directly and may name Spend and the terminal request command. A claimed person-only message SHALL be returned even without other context or notices. No note SHALL repeat an unpriced count or imply acknowledgement, approval, a hold or a stop.
+Delivery markers SHALL survive hooks, sync and restarts, and each SHALL stand for one recorded crossing. A raised budget is the usual answer to a note. So when it has put the spend back under a threshold, and work recorded since reaches that threshold again, of the raised amount or of a lower one set later, that is a new crossing and SHALL be told once more; a marker that held for the whole month would leave the new amount without any note. A budget only lowered, or moved up and down with no work in between, SHALL repeat nothing. A server that gives no crossing times keeps one marker per month and threshold, as before.
+
+A priced known lower bound SHALL cross a threshold; an unpriced request alone, unknown amount, absent budget, private session or unreadable team SHALL not. A crossing observed while fresh SHALL remain due however long the pause within that month and team, while the latest figures still reach it. A confirmed new spending period in the same team SHALL retain it; an unconfirmed mismatch SHALL not deliver it. Temporary failures and rejected figures SHALL preserve observations and pending crossings. Once a newer accepted read shows a removed budget or changed effective amount, no note SHALL come from a figure read before that change.
+
+Each model-context line SHALL start with the Align marker, name the team, the spend, the budget including grants and the percentage used ("used $8.00 of $10.00 (80%)", with "at least" before a lower bound), label list-price estimates, state when the figure was read, say work continues, grant no authority and say the person can ask for more in Align. It SHALL contain no command or instruction. The separate person-only message SHALL address the person directly and may name Spend and the terminal request command. A claimed person-only message SHALL be returned even without other context or notices. No note SHALL repeat an unpriced count or imply acknowledgement, approval, a hold or a stop.
 
 The session budget read SHALL answer only the person who owns the session and its sharing device; any other reader SHALL get 404. Hooks SHALL answer only from local snapshots and delivery files, with no network, credential read, network-client import, directory scan, sync wait or lock wait. Snapshots SHALL live outside goal feeds and match the workspace, session and spending period. The existing 150 millisecond p95 whole-hook latency limit SHALL apply both after delivery and with a set budget below 80 percent, when every turn reads its snapshot. Both cases SHALL use the same busy-machine allowance as the existing limit: the limit grows by the factor a bare Node start slowed by against 60 milliseconds at p95, a run with a bare start over 160 milliseconds is skipped and never passed, and nothing else changes the limit. Server text in any hook note SHALL have control and invisible Unicode characters removed, including tags, zero-width and bidirectional characters, and Align markers neutralized.
 
@@ -344,7 +377,42 @@ use the same clock validation, field allowlist and current spending-period check
 #### Scenario: A long pause after a crossing
 
 - **WHEN** a sync pass observes 80 percent and the person next prompts two days later in the same UTC month with the session still counting toward that team
-- **THEN** that turn receives the note once, stating when the estimate was read, even if a later spend read falls below 80 percent while the effective budget stays the same; a different month or changed session attribution receives no note from that observation
+- **THEN** that turn receives the note once, with the latest amounts and when they were read; a later read below 80 percent takes the pending note away, and a different month or changed session attribution receives no note from that observation
+
+#### Scenario: A raised budget is used up again
+
+- **WHEN** sessions were told 80 and 100 percent of 10 dollars, the budget is raised to 20, and work then reaches 16 and 20 dollars (`scripts/test-budgets.mjs`, "a raised budget takes a notice away, and only work that reaches the threshold again tells it again" and "work that counts toward no goal tells a threshold again too"; `test/budget-timing.test.ts`, "the times the server recorded reach the session: the same one is told once, a new one after a raise is told again"; `test/budgets.test.ts`, "a threshold is told again only when the server records it anew, and once a month when the server gives no time")
+- **THEN** nothing is told at 50 percent, each threshold is told once more when the work reaches it, and lowering the budget, or moving it up and down with no work in between, repeats nothing
+
+#### Scenario: A budget is cut after a raise and more work
+
+- **WHEN** 100 percent of 10 dollars was told, the budget is raised to 30, work goes on to 23 dollars, and the budget is then cut to 25 and to 20 (`scripts/test-budgets.mjs`, "a cut after a raise and more work tells what that work reached, once")
+- **THEN** 80 percent is told at the first cut and 100 at the second, since the 10 dollars told before would have reached neither, and moving the budget further with no more work repeats nothing
+
+#### Scenario: Several sessions on one computer
+
+- **WHEN** a person runs several shared sessions of one team, in one tool or several, after a threshold is reached (`test/budgets.test.ts`, "a person hears one line per computer and threshold however many sessions run, and each session's model its own" and "a tool that shows its person no line never uses up the computer's one, and neither does a line that was not shown")
+- **THEN** the person sees one line for that threshold, in the session that comes first, and each session's model hears it once
+
+#### Scenario: The first session is one no person reads
+
+- **WHEN** a `claude -p` run, an Agent SDK session or a background session is the first to hear of a threshold, and the person then prompts in a session of their own (`test/budgets.test.ts`, "a session no person reads leaves the computer's one line to a session a person reads")
+- **THEN** the first session's model hears it, and the person sees their line in their own session
+
+#### Scenario: A session ends before it shows the person's line
+
+- **WHEN** a session took the person's line and ended before showing it, while another session's prompt gave its model the threshold (`test/budgets.test.ts`, "a line taken by a session that ends before showing it is shown in another, whose model may have heard it already")
+- **THEN** the person sees the line at the other session's next prompt or tool call more than two seconds later, once
+
+#### Scenario: Both thresholds at once
+
+- **WHEN** a session starts while its team is already at 100 percent (`test/budgets.test.ts`, "both thresholds due make one line, for the higher, and the lower one is then told too")
+- **THEN** it hears one line that says 100 percent, and never the one for 80
+
+#### Scenario: A note says how much
+
+- **WHEN** a team has used 8 of 10 dollars (`test/budgets.test.ts`, "a note names the amounts, the percentage and what it can't count")
+- **THEN** the note says "used $8.00 of $10.00 (80%)", and "at least $8.10" when some usage has no price
 
 #### Scenario: A changed amount reaches beyond the rotating batch
 
@@ -402,23 +470,43 @@ A supported harness SHALL show a short person-visible warning at the next main-s
 an undelivered crossing. It SHALL use a verified user-visible field that does not enter model context. Claude Code
 synchronous PreToolUse supports systemMessage. Codex tool-call user-only messages are not verified and SHALL retain
 next-prompt delivery only. Subagent calls SHALL receive no budget message. The next prompt SHALL still receive the
-existing context line. Each threshold SHALL have at most one person-visible message and one context line per session
-and UTC month across delivery points and restarts. A prompt delivering context before a tool warning SHALL consume
-that threshold's message opportunity too. No budget information SHALL enter model context during a turn. Hooks
-SHALL never wait for a lock. A locally opened spending period SHALL receive no mid-turn budget message until its current epoch matches the snapshot.
+existing context line. Each crossing SHALL have at most one person-visible message per computer and one context line
+per session across delivery points and restarts. Of several sessions asking at the same moment, one SHALL take the
+person's message; if it never shows it, another may after two seconds, also one whose model has heard the threshold. A
+prompt SHALL deliver both when both are due, and no tool warning follows it. No budget information SHALL enter model
+context during a turn. Hooks SHALL never wait for a lock. A locally opened spending period SHALL receive no mid-turn
+budget message until its current epoch matches the snapshot.
 
 Spend SHALL state each currently reached threshold with the figure's computation time for authorized budget readers. A selected past month SHALL be named rather than called this month.
-Home SHALL show the team's first observed crossing of each threshold this UTC month to current team leads and
-workspace owners under Since you last looked's baseline, first-visit, reload, ordering and bounded display rules.
-Budget burn SHALL be computed read-only without a write transaction. Only a reached current-month threshold with no
-crossing row SHALL open a domain write transaction. Inside it, reads SHALL recheck authorization on a live principal
+Home SHALL show current team leads and workspace owners one plain line for each team at or over 80 percent of its
+budget this UTC month: "Platform used $8.00 of $10.00 (80%) of its team budget for December 2026, estimated at list
+price.", when that was read, and a link to the budget on Spend. The line SHALL show on every visit, also the first on a
+device and in a workspace with no goals, and SHALL stand below Needs without entering it or its count. Home's own read
+SHALL name the teams without adding up spend. The amounts SHALL come from at most five budget reads, repeated when a
+team's recorded crossings change and otherwise at most every five minutes; further teams SHALL be one link to Spend. A
+line whose amounts could not be read SHALL say so, one whose amounts are back under 80 percent SHALL go, and with no
+line left nothing SHALL take its place. Since you last looked SHALL list the same crossings as history, under its
+baseline, first-visit, reload, ordering and bounded display rules.
+
+A crossing SHALL be shown only while it is true. It has the time it was observed, which is when people and sessions
+are told, and the time of the first figure that showed it since the budget last changed. A raised budget or a grant
+that puts the spend back under the threshold SHALL hide it at once, before any other read. When nothing else changed
+since, the end of that grant SHALL show it again at once, unless the budget is zero without it, which leaves no amount
+to reach. A threshold still reached after a change SHALL keep its observed time, and so SHALL one reached again when
+the spend recorded before the change that hid it is enough: the budget came back down, or a grant ran out. When
+reaching it takes work recorded since that change, it SHALL get a new time, whether the work or a lower budget comes
+last. Spend that falls because shared history was deleted SHALL remove the crossing at the next read. Repeated reads
+SHALL change nothing.
+
+Budget burn SHALL be computed read-only without a write transaction. Only figures that change what is recorded about
+the current month SHALL open a domain write transaction. Inside it, reads SHALL recheck authorization on a live principal
 and recompute budget, grants and spend from current data before recording with a unique workspace, team, month and
-threshold key and insert-or-ignore. Returned figures and change stamps SHALL reflect that recomputation and recording.
+threshold key. Returned figures and change stamps SHALL reflect that recomputation and recording.
 An absent or zero budget or unknown spend SHALL create no crossing; past months SHALL create none. If the write
 transaction cannot start before the existing busy retry bound, the read SHALL still return its computed figures
-without recording, allowing a later read to record the crossing. The record SHALL retain its first observation and computation times across later budget changes, removal and repeated
-reads, but Home SHALL show no crossing row while the budget is absent, with no goal, person or session references. Crossings SHALL NOT enter Needs or change its count. An absent
-budget SHALL cause no new observation, message, row or burn computation. Existing refreshes SHALL suffice without
+without recording, allowing a later read to record the crossing. Home SHALL show no crossing while the budget is absent,
+and never a goal, person or session reference. Crossings SHALL NOT enter Needs or change its count. An absent
+budget SHALL cause no new observation, message, crossing or burn computation. Existing refreshes SHALL suffice without
 new polling.
 
 #### Scenario: Concurrent reads record one crossing
@@ -426,6 +514,11 @@ new polling.
 - **WHEN** two budget reads observe the same new threshold concurrently (`scripts/test-budgets.mjs`, "concurrent budget reads record one crossing inside a retried transaction")
 - **THEN** current authorization, budget, grants and spend are rechecked inside the write transaction, one first
   observation is stored with no decision or audit row, and both reads return figures consistent with the recording
+
+#### Scenario: A read that started earlier ends later
+
+- **WHEN** a budget read that started before newer work or a newer budget records after them (`scripts/test-budgets.mjs`, "a read that started before newer work or a newer budget neither removes a notice nor hides one")
+- **THEN** it leaves a crossing of the newer work alone, and a crossing it records is shown under the newer budget
 
 #### Scenario: A budget read contends with another writer
 
@@ -456,8 +549,18 @@ new polling.
 
 #### Scenario: A lead returns after a crossing
 
-- **WHEN** a lead or workspace owner returns to Home after the team's first observed crossing this month (`scripts/test-v2.mjs`, "budget screens: Since shows crossings and Needs contains no crossing row")
+- **WHEN** a lead or workspace owner returns to Home after a crossing (`scripts/test-v2.mjs`, "budget screens: Since shows crossings and Needs contains no crossing row")
 - **THEN** Since you last looked shows it under existing visit rules and Spend states current crossings with computation time, without changing Needs or exposing it to other teams
+
+#### Scenario: A first visit while a team is over its budget
+
+- **WHEN** a lead opens Home for the first time in a browser while their team is at or over 80 percent, and the budget is then raised (`scripts/test-v2.mjs`, "budget screens: a first visit to Home shows the amounts of a team at or over 80 percent, to its leads and owners only" and "budget screens: a raised budget takes the line and the notice off an open Home"; with nothing left to show, "budget screens: a team back under 80 percent leaves no empty box on Home")
+- **THEN** Home shows the team's line with both amounts under what needs them, a member who does not lead the team sees none, the line leaves the open page when the budget is raised, and with no line left nothing stands in its place
+
+#### Scenario: A grant or a deleted session changes what is true
+
+- **WHEN** a grant puts the spend under the threshold and later runs out, a smaller grant leaves it over 80 percent, or a session's shared history is deleted (`scripts/test-budgets.mjs`, "a grant that leaves the team over a threshold keeps that notice on Home, before any budget read", "a grant takes a notice away and its expiry brings the same one back; work in between tells it again", "a small raise after a grant ran out repeats no notice that stayed true", "work uploaded late counts from when it was recorded, and deleted history takes its notice with it" and "a notice that stopped being true goes at the next read, also when a grant ran out before it")
+- **THEN** Home hides or keeps the crossing at once, before any budget read, and a grant's expiry brings the same one back without telling it again, work that reaches the threshold in between is a new crossing, and deleted history takes its crossing away
 
 ## Open questions
 
@@ -478,7 +581,9 @@ new polling.
 - `lib/v2/home.ts`
 - `app/app/w/[ws]/spend/budgets.tsx`
 - `app/app/w/[ws]/spend/view.tsx`
+- `lib/v2/budget-words.mts`
 - `app/app/_ui/home/needs.ts`
+- `app/app/_ui/home/budget-lines.tsx`
 - `app/app/_ui/home/since.tsx`
 - `packages/align-agent/src/budgets.ts`
 - `packages/align-agent/src/shared/budget-notes.ts`

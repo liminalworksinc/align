@@ -50,6 +50,7 @@ export function GoalListReviewCard({ ws, openOnArrival }: { ws: string; openOnAr
             Review the goal list
           </button>
         </h2>
+        <p className="text-[14px] text-(--text-2)">Once a month, are these still the right goals? Align lists the ones with no agent work or no new value, and you keep, change, hold or drop them.</p>
         <div id="goal-list-review-content" hidden={!open} className="min-w-0 space-y-3 text-[15px] text-(--text-2) [overflow-wrap:anywhere]">
           {open && read.loading && !data && <Loading />}
           {open && read.error && <Err>The goal-list review is unknown. Try reloading the page.</Err>}
@@ -80,26 +81,26 @@ export function GoalListReviewCard({ ws, openOnArrival }: { ws: string; openOnAr
                         )}
                         {item.measures.map((measure) => (
                           <p key={measure.id}>
-                            {measure.kind === "missing" ? `Reading unknown for “${measure.text}”. Is there a reading to add?` :
-                              measure.kind === "no_number" ? `Numeric reading unknown for “${measure.text}”. Would a number help track this measure?` :
-                              measure.kind === "stale" ? `The reading for “${measure.text}” from ${when(measure.last_at)} is stale. Is there an update?` :
-                              measure.kind === "no_recent_reading" ? `No reading for “${measure.text}” since ${when(measure.last_at)}. Is there an update?` :
-                              `Recorded readings for “${measure.text}” show the same value over the last three weeks. Is the measure still useful?`}
-                            {measure.kind !== "missing" && ` The latest reading was ${readingSource[measure.source]}.`}
+                            {measure.kind === "missing" ? `No value yet for “${measure.text}”. Is there one to add?` :
+                              measure.kind === "no_number" ? `Align can't compare the latest value of “${measure.text}”: it is not a plain number. Would one help track it?` :
+                              measure.kind === "stale" ? `The latest value of “${measure.text}” is from ${when(measure.last_at)}, older than its owner wants. Is there a newer one?` :
+                              measure.kind === "no_recent_reading" ? `No new value for “${measure.text}” since ${when(measure.last_at)}. Is there one?` :
+                              `“${measure.text}” has had the same value for three weeks. Is it still a useful measure?`}
+                            {measure.kind !== "missing" && ` The latest value was ${readingSource[measure.source]}.`}
                           </p>
                         ))}
                         {item.outcomes.map((outcome) => (
                           <div key={outcome.change_request_id}>
                             <p>{outcome.outcome === "not_met" ? `The expectation for “${outcome.measure_text}” was self-reported as not met. Should the goal change?` :
                               `The outcome for “${outcome.measure_text}” is unknown. The expectation was due ${calendarDate(outcome.due_on)} and has no answer.`}</p>
-                            <ReviewLink href={`${root}/decisions/${item.goal.id}/${outcome.change_request_id}`}>Open decision record</ReviewLink>
+                            <ReviewLink href={`${root}/decisions/${item.goal.id}/${outcome.change_request_id}`}>Open the proposal</ReviewLink>
                           </div>
                         ))}
                         <div className="flex flex-wrap gap-x-4">
                           <ReviewLink href={`${goal}#${item.can_edit ? "new-version" : "change-requests"}`}>
                             {item.can_edit ? "Save a new version" : "Propose a change"}
                           </ReviewLink>
-                          {item.can_hold && <ReviewLink href={`${goal}#agents-on-goal`}>Hold agents</ReviewLink>}
+                          {item.can_hold && <ReviewLink href={`${goal}#hold`}>Hold agents</ReviewLink>}
                           {item.can_edit && <ReviewLink href={`${goal}#drop-goal`}>Drop this goal</ReviewLink>}
                           {item.measures.length > 0 && <ReviewLink href={`${goal}#goal-measures`}>Open measures</ReviewLink>}
                         </div>

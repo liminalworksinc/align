@@ -1,11 +1,11 @@
 # Privacy policy
 
 > **Draft for counsel review.** Prepared 2026-10-30 from the code and configuration of Align. It is not legal advice
-> and is not yet in force. The bracketed placeholders are filled in when it is published.
+> and is not yet in force.
 
 This policy explains what personal data Align collects, why, how long it is kept, who else handles it, and the
-choices and rights you have. "Align", "we" and "us" mean [LEGAL ENTITY]. Write to us at
-[PRIVACY CONTACT EMAIL].
+choices and rights you have. "Align", "we" and "us" mean Liminal Works, Inc. Write to us at
+[ops@theliminalspace.io](mailto:ops@theliminalspace.io).
 
 <!-- Counsel: decide whether an EU (GDPR Art. 27) or UK representative is needed, and add it here. -->
 
@@ -28,15 +28,15 @@ choices and rights you have. "Align", "we" and "us" mean [LEGAL ENTITY]. Write t
 | Passkeys | Each passkey's public key, its name, when it was added and when it was last used, and whether you dismissed the "add a passkey" prompt | You <!-- lib/v2/account.ts --> |
 | Sign-in sessions | A session token in a cookie and, on our servers, your IP address and browser's user agent | Your browser <!-- docs/RETENTION.md --> |
 | Email sign-in codes | A hash of each code, for 5 minutes | Us <!-- lib/v2/auth.ts --> |
-| Devices | The name you give a computer that runs the `align` agent, its public key, when it was last seen, and hashes of its tokens | You <!-- lib/v2/devices.ts --> |
+| Devices | The name of a computer that runs the `align` agent (the one you give with `align login --name`; without it, your user name and the computer's name), its public key, when it was last seen, and hashes of its tokens | You, or the computer <!-- lib/v2/devices.ts; packages/align-agent/src/commands/auth.ts cmdLogin --> |
 | Connected AI apps | For each app you connect: its name and return address as it gives them, the workspace, when you connected it and last used it, a hash of its refresh token, and the scopes you granted | You and the app <!-- lib/oauth/grants.ts --> |
 | Workspace data (we are processor) | Workspace name, members and their roles, teams, invites (the invitee's email), goals and their versions, alignments, change requests with their notes and decisions, evidence links on change requests, labelled self-reported or agent-reported, and goal snapshots Align computes, directives, agent questions to goal owners when both switches are on (ids, counts, times and the answer; no session text or file names), and the audit log | People in the workspace <!-- lib/v2/db.ts --> |
-| Shared sessions (we are processor) | For each agent session a person chooses to share: which agent it was (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, or OpenCode), a hashed repository key, an optional repository alias, times, state, the goal it works toward, and token usage with estimated cost | The `align` agent on the person's computer <!-- docs/RETENTION.md --> |
+| Shared sessions (we are processor) | For each agent session a person chooses to share: which agent it was (Claude Code, Codex, Antigravity, Cursor or Gemini CLI), a hashed repository key, an optional repository alias, times, state, the goal it works toward, and token usage with estimated cost | The `align` agent on the person's computer <!-- docs/RETENTION.md --> |
 | Records of agent work (we are processor) | For shared sessions, once you accept the notice that describes this: commit IDs, a fingerprint of each change (git patch id), the goal version the agent had in context, the model and times. A commit ID can show who wrote the commit to anyone with access to the code. Never code or commands. | The `align` agent on the person's computer <!-- lib/v2/stamps.ts --> |
-| Work signals (we are processor) | File hashes for edits and claims. Hosted Align stores hashes only. On a local server that has switched this on, a person can also allow, for one session and in the browser, repo-relative file paths, branch names, commit subjects and task or claim labels. People who can read the goal can see those names. Claims expire at one hour and other activity at 24 hours. | The `align` agent <!-- lib/v2/activity.ts --> |
+| Work signals (we are processor) | Hashes of the repository and of each file the agent changed or claimed, and when. A file counts when one of the agent's tools changed it, or when it changed while one of the agent's turns was running. That the agent made a commit, and when, is sent only once you accept the notice about commits. Both hold for every version of the `align` agent after 0.5.0: version 0.5.0 and earlier also send a hash of a file you changed yourself in a shared session's folder, and when a commit was made even if you declined the notice. These are plain hashes, because computers in a workspace must get the same value to match files. Someone who can read them and guesses a repository and a file name can check the guess. Hosted Align stores hashes only. On a local server that has switched this on, a person can also allow, for one session and in the browser, repo-relative file paths, branch names, commit subjects and task or claim labels. People who can read the goal can see those names. Claims expire at one hour and other activity at 24 hours. | The `align` agent <!-- lib/v2/activity.ts --> |
 | Derived findings (proposed, local mode only) | The finding, binding and limit identifiers, goal version, evidence label, keyed digest and turn start time. They reach the local server only if its operator switched this on and the person turned it on in the browser. Only the sharing device can read them, and they expire after 30 days. | The Align agent |
 | Deliberate excerpts (proposed, local mode only) | Off unless the server's operator switched this on and you turned it on in the browser. The passage, readers, purpose and expiry you confirm. You and the named readers can open it until expiry or revocation, up to seven days. | You, on the machine that shared the session |
-| Teammate Inbox handoffs (`v3_handoffs`, `v3_handoff_invites`, `v3_approval_keys`, `v3_person_rules`; we are processor when `ALIGN_V3_RELAY=1`) | User-initiated redacted review or change payloads up to 256 KiB held transiently in SQLite only after double consent while `deliverable` (up to 72 hours, cleared on claim/deny/withdraw/expiry; up to 7 days in Fly volume snapshots when hosted); zero-bytes-at-rest metadata of shareable links for a person (`/app/h/<token>`); per-device approval public keys and assurance levels; and standing sender/recipient person rules | You and your workspace teammates, via the `align` CLI and `/app/inbox` |
+| Teammate requests (`v3_handoffs`, `v3_handoff_invites`, `v3_approval_keys`, `v3_person_rules`; we are processor when `ALIGN_V3_RELAY=1`) | User-initiated redacted review or change payloads up to 256 KiB held transiently in SQLite only after double consent while `deliverable` (up to 72 hours, cleared on claim/deny/withdraw/expiry; up to 7 days in Fly volume snapshots when hosted); for shareable links for a person (`/app/h/<token>`), the address, kind, summary (up to 200 characters; for a message, the whole text), size and hash until the link is accepted, and from then on the payload as above; per-device approval public keys and assurance levels; and standing sender/recipient person rules | You and your workspace teammates, via the `align` CLI and `/app/inbox`; the summary of a link, anyone who has the link |
 | Access requests | Email, name, company, team size, what you want to use Align for, and your interest (try or evaluate) | You, on the request-access form <!-- app/app/request-access/view.tsx --> |
 | Creation codes | A keyed hash of each code, the email it is for, its dates, and the workspace it created | Us <!-- lib/v2/db.ts v2_creation_codes --> |
 | Abuse prevention | Rate-limit counters keyed by a keyed hash of an email address or network address; when the bot check is on, what Cloudflare Turnstile collects in your browser and your IP address | Your browser <!-- lib/v2/limits.ts; lib/v2/captcha.ts --> |
@@ -44,11 +44,16 @@ choices and rights you have. "Align", "we" and "us" mean [LEGAL ENTITY]. Write t
 | Messages we send | Sign-in codes and creation codes, sent to your email address | Us |
 
 **What stays on your machine by default:** prompts, replies, tool output, code and file contents. Align receives
-the text you explicitly share as an excerpt, and when Teammate Inbox (`ALIGN_V3_RELAY=1`) is enabled, transient
+the text you explicitly share as an excerpt, and when teammate requests (`ALIGN_V3_RELAY=1`) are on, transient
 redacted review or change payloads (up to 256 KiB) that both sender and recipient explicitly approve for delivery.
+"Redacted" means that known secret formats were removed on the sender's computer. A secret in another form can remain.
 Align's server receives no full transcript and stores no session title. **Cookies:** only the ones needed to
 sign in: your session cookie and short-lived cookies set during a Google, GitHub or passkey sign-in. We use no
-analytics, advertising or tracking cookies and no third-party analytics.
+analytics, advertising or tracking cookies and no third-party analytics. **Browser storage:** your browser also keeps,
+and does not send us, when you last opened a workspace's home page and which declined requests you have opened there
+(both under the workspace's id and your account's id), your light or dark theme and, until the tab closes, the limits
+you picked for a new goal version and which budget or team choice you just saved.
+<!-- app/app/_ui/home/since.tsx, needs-list.tsx; app/app/_ui/ds/theme.tsx; app/app/_ui/limits.tsx; app/app/w/[ws]/spend/budgets.tsx -->
 
 ## Why we use it, and our legal bases
 
@@ -80,7 +85,7 @@ any AI model provider.
   directly to the recipient shown in the preview.
 - **AI apps you connect**, which read one workspace as you, with your permissions. You choose them, and their makers
   handle what they read under their own terms.
-- **Authorities**, when the law requires it, and a successor if [LEGAL ENTITY] is merged or sold, under this policy.
+- **Authorities**, when the law requires it, and a successor if Liminal Works, Inc. is merged or sold, under this policy.
 
 ## How long we keep it
 
@@ -92,7 +97,7 @@ Our full retention schedule is published at [RETENTION.md](../RETENTION.md) and 
 - Claims expire at one hour and other activity at 24 hours.
 - Derived findings on a local server expire 30 days after the turn started.
 - Shared excerpts expire at the chosen time, up to seven days.
-- Teammate Inbox (`ALIGN_V3_RELAY=1`): `v3_handoffs` deliverable payloads (up to 256 KiB) stay at most 72 hours and are cleared immediately upon claim, denial, withdrawal, or expiry (expiring from hosted Fly volume snapshots within 7 days); closed/expired handoff metadata and revoked `v3_person_rules` stay 30 days past deadline/revocation; expired `v3_handoff_invites` and used approval records stay 7 days; closed/expired approval-key requests stay 1 day; active `v3_approval_keys` stay until revoked or account deletion. The summary of a request is visible to the other person and the Align server before it is accepted, and stays with the request's record for up to 30 days after its deadline.
+- Teammate requests (`ALIGN_V3_RELAY=1`): `v3_handoffs` deliverable payloads (up to 256 KiB) stay at most 72 hours and are cleared immediately upon claim, denial, withdrawal, or expiry (expiring from hosted Fly volume snapshots within 7 days); closed/expired handoff metadata and revoked `v3_person_rules` stay 30 days past deadline/revocation; expired `v3_handoff_invites` and used approval records stay 7 days, a link its sender takes back is deleted at once, and a declined link leaves a handoff record without its text or its summary; closed/expired approval-key requests stay 1 day; active `v3_approval_keys` stay until revoked or account deletion. The summary of a request is visible to the other person and the Align server before it is accepted, and stays with the request's record for up to 30 days after its deadline.
 - Workspace audit log: 1 year.
 - People who leave a workspace: shown as "Former member" there after 30 days.
 - A deleted workspace: restorable for 30 days, then deleted, and gone from our backups within 38 days.
@@ -112,7 +117,7 @@ protection authority.
   sessions, passkeys and sign-in methods are deleted at once, and your name is replaced with "Former member" in every
   workspace you belonged to. Your access requests are deleted with it. If you are the only owner of a workspace that
   has other members, make someone else an owner or delete the workspace first. <!-- lib/v2/account.ts deleteAccount -->
-- **Everything else:** email [PRIVACY CONTACT EMAIL]. We answer within one month.
+- **Everything else:** email [ops@theliminalspace.io](mailto:ops@theliminalspace.io). We answer within one month.
 - **Workspace data:** ask the organization that owns the workspace; we will help them answer.
 
 If you live in California, you have similar rights to know, delete and correct, and we do not sell or share your
@@ -131,7 +136,7 @@ How we protect data is described in our [security overview](security-overview.md
 ## Children
 
 Align is a tool for work. It is not meant for anyone under 16, and we do not knowingly collect their data. If you
-think a child has given us personal data, write to [PRIVACY CONTACT EMAIL] and we will delete it.
+think a child has given us personal data, write to [ops@theliminalspace.io](mailto:ops@theliminalspace.io) and we will delete it.
 
 ## Changes to this policy
 
@@ -140,4 +145,4 @@ holders by email before it takes effect.
 
 ## Contact
 
-[LEGAL ENTITY]. Privacy questions and requests: [PRIVACY CONTACT EMAIL].
+Liminal Works, Inc. Privacy questions and requests: [ops@theliminalspace.io](mailto:ops@theliminalspace.io).

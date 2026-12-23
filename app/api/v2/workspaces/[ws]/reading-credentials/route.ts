@@ -12,7 +12,7 @@ export const POST = route<{ ws: string }>(async (req, params) => {
   const principal = await webWrite(req);
   const pp = enter(principal, idParam(params.ws, ID_RE));
   need(pp, "workspace.manage");
-  requireRecentSignIn(principal, "create a CI reading credential");
+  requireRecentSignIn(principal, "create a key for builds");
   const credential = await issueReadingCredential(pp, await readJson(req, 4096));
   return Response.json(credential, { status: 201, headers: { "cache-control": "private, no-store" } });
 });

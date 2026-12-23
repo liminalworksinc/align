@@ -718,6 +718,30 @@ try {
     again.stdout,
   );
 
+  // ======== shared from a terminal while its agent works: the server says the agent has the goal once a prompt gave it, not
+  // when the sharing starts ========
+  const P3 = `c3c3c3c3-${randomUUID().slice(9)}`;
+  const K3 = sessionKey(W, "claude-code", P3);
+  const termRepo = path.join(tmpRoot, "work", "terminal");
+  mkdirSync(termRepo, { recursive: true });
+  writeLines(path.join(claudeDir, "projects", "-work-terminal", `${P3}.jsonl`), [userLine(P3, "t0", new Date(Date.now() - 60_000).toISOString(), termRepo), assistantLine(P3, "req_terminal", new Date(Date.now() - 50_000).toISOString(), termRepo)]);
+  sync();
+  const termShare = cli(["share", "c3c3c3c3", "--workspace", W, "--goal", G.id, "--from", "now", "--yes"]);
+  sync();
+  const planOfK3 = async () => (await ws(M, "GET", "/sessions")).json?.mine?.find((s) => s.session_key === K3)?.plan;
+  const termUntold = await planOfK3();
+  const termPrompt = hook("UserPromptSubmit", { session_id: P3, prompt_id: "t1", prompt: "go on", cwd: termRepo });
+  sync();
+  const termTold = await planOfK3();
+  const versionNow = (await ws(O, "GET", `/goals/${G.id}`)).json?.goal?.version;
+  check(
+    "version: a session shared from a terminal is said to have no version of its goal while its agent was told nothing (it is on the computer), and the goal's version once its next prompt gave it",
+    termShare.code === 0 && versionNow === 2 && JSON.stringify(termUntold) === JSON.stringify({ version: null, reach: "received" }) && (termPrompt.context ?? "").includes(`counts toward goal "${GOAL_TITLE}" (v2, active)`) && JSON.stringify(termTold) === JSON.stringify({ version: 2, reach: "in_context" }),
+    `${termShare.code} ${termShare.stderr} v${versionNow} ${JSON.stringify(termUntold)} ${termPrompt.stdout.slice(0, 200)} ${JSON.stringify(termTold)}`,
+  );
+  cli(["stop-sharing", "c3c3c3c3"]);
+  sync();
+
   // ======== requests and goal holds (REQ-001/002): the server's request, hold and release directives through the CLI
   // and the hooks. GQ is Milo's goal on team Platform: its approval set is Milo (its owner) and Lena (the team's lead);
   // Olga is a workspace owner outside it. GT is another Platform goal a session of Milo's may switch to. ========

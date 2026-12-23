@@ -178,6 +178,7 @@ export function v2Problems(env: NodeJS.ProcessEnv = process.env): string[] {
   if (env.ALIGN_LOCAL_OWNER_EMAIL) p.push("ALIGN_LOCAL_OWNER_EMAIL is not allowed when hosted (Mode L only)");
   const ipHeader = (env.ALIGN_TRUSTED_IP_HEADER ?? "").trim().toLowerCase();
   if (ipHeader && !HEADER_NAME_RE.test(ipHeader)) p.push("ALIGN_TRUSTED_IP_HEADER must be a valid HTTP header name");
+  if (env.ALIGN_REQUIRE_DATA && !["0", "1"].includes(env.ALIGN_REQUIRE_DATA)) p.push("ALIGN_REQUIRE_DATA must be 1, or not set");
   p.push(...gateProblems(env));
   return p;
 }

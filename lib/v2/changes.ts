@@ -4,7 +4,7 @@ import { V2Error, badRequest, conflict, forbidden, notFound } from "./errors";
 import { event, noteFirstPrecedentShown } from "./events";
 import { newId, nowIso } from "./ids";
 import { effectiveSet, launchSet } from "./approval";
-import { contentOf, dependencyCycle, goalObj, goalRow, goalsDependingOn, nextContent, publicMeasures, sameContent, unreadableGoals, versionContentOf, visibleGoal, writeGoalVersion, type GoalContent, type GoalRow } from "./goals";
+import { contentOf, dependencyCycle, goalObj, goalRow, goalsDependingOn, nextContent, publicMeasures, sameContent, unreadableGoals, versionContentOf, versionOrigin, visibleGoal, writeGoalVersion, type GoalContent, type GoalRow } from "./goals";
 import { canReadGoal, type PolicyPrincipal } from "./policy";
 import { memberName, memberPrincipal, nameTo } from "./workspaces";
 import { assertRevisionReached, nonNegInt, optStr, revisionRead, str, type Body } from "./validate";
@@ -25,8 +25,9 @@ import { takeAll } from "./limits";
 //                  else here writes a directive. not_yet records that it waits (a later decision replaces it);
 //                  approve_and_launch does both in one transaction, audited as two decisions.
 //   reject         an approver, with a reason;  counter: an approver replaces the changes (new revision), optionally
-//                  with an "Accept if…" condition, which only the requester acknowledges (acknowledge, LAUNCH-002):
-//                  never a gate on approval or launch, never "verified".
+//                  with an "Accept if…" condition. The requester confirms it is met (acknowledge, LAUNCH-002), or
+//                  whoever approves or launches does with `condition_met: true`. A launch with it still open says so
+//                  (`condition_open: true`, else 409 condition_open), and the record keeps which. Never "verified".
 //   accept_counter / acknowledge / withdraw / rebase: the requester only
 // A goal that becomes achieved or dropped supersedes every open request on it, and any newer version supersedes the
 // approved requests still waiting for launch (writeGoalVersion does both).
@@ -105,7 +106,7 @@ interface RevisionRow {
   author_id: string;
   created_at: string;
   snapshot_json: string | null;
-  /** A counter's "Accept if…" condition, and the requester's acknowledgement of it. */
+  /** A counter's "Accept if…" condition, and who confirmed it is met. */
   condition: string | null;
   acknowledged_by: string | null;
   acknowledged_at: string | null;
@@ -164,23 +165,23 @@ function crStateRefusal(r: ChangeRequestRow, reader: string): string {
   switch (r.state) {
     case "pending":
       // Said without "reload": the app's card reloads itself on a refusal (c9 W6).
-      return counterRevision(revisionRows(r.id)) ? "The suggested change was already accepted, so this request is waiting for approval." : "This request is waiting for approval.";
+      return counterRevision(revisionRows(r.id)) ? "The suggested change was already accepted, so this proposal is waiting for approval." : "This proposal is waiting for approval.";
     case "countered": {
       const author = counterAuthor(r);
-      if (author === reader) return `You countered this request; it waits on ${nameTo(r.requester_id, reader)} to accept it.`;
-      return `This request was countered${author ? ` by ${memberName(author)}` : ""}; review the counter.`;
+      if (author === reader) return `You countered this proposal; it waits on ${nameTo(r.requester_id, reader)} to accept it.`;
+      return `This proposal was countered${author ? ` by ${memberName(author)}` : ""}; review the counter.`;
     }
     case "approved":
-      if (r.approved_by === reader) return "You already approved this request.";
-      return `This request was already approved${r.approved_by ? ` by ${memberName(r.approved_by)}` : ""}.`;
+      if (r.approved_by === reader) return "You already approved this proposal.";
+      return `This proposal was already approved${r.approved_by ? ` by ${memberName(r.approved_by)}` : ""}.`;
     case "rejected":
-      if (r.rejected_by === reader) return "You declined this request, so nothing changes.";
-      return `This request was declined${r.rejected_by ? ` by ${memberName(r.rejected_by)}` : ""}, so nothing changes.`;
+      if (r.rejected_by === reader) return "You declined this proposal, so nothing changes.";
+      return `This proposal was declined${r.rejected_by ? ` by ${memberName(r.rejected_by)}` : ""}, so nothing changes.`;
     case "withdrawn":
-      if (r.requester_id === reader) return "You withdrew this request, so nothing changes.";
-      return `This request was withdrawn by ${memberName(r.requester_id)}, so nothing changes.`;
+      if (r.requester_id === reader) return "You withdrew this proposal, so nothing changes.";
+      return `This proposal was withdrawn by ${memberName(r.requester_id)}, so nothing changes.`;
     case "superseded":
-      return "This request was superseded: its goal was closed or got a newer version first, so nothing changes.";
+      return "This proposal is out of date: its goal was closed or got a newer version first, so nothing changes.";
   }
 }
 
@@ -194,7 +195,7 @@ const counterAuthor = (r: ChangeRequestRow): string | null =>
 function crRevisionRefusal(r: ChangeRequestRow, reader: string, then: string): string {
   const author = counterAuthor(r);
   const what = author ? `${nameTo(author, reader)} countered it, and it is now at revision ${r.revision}` : `it is now at revision ${r.revision}`;
-  return `This request changed after you read it: ${what}. ${then}`;
+  return `This proposal changed after you read it: ${what}. ${then}`;
 }
 const DECIDE_AGAIN = "Read it again and decide again.";
 
@@ -211,13 +212,13 @@ const DEPENDENCY_READERS = {
  *  the request; an approved one can only be launched by someone who can see it, or proposed again. */
 const decisionRefusedFor = (requester: string, reader: string) =>
   requester === reader
-    ? "This request adds a dependency on a goal you can't see, so you can't approve what it asks. Withdraw it, or update it without that dependency."
-    : `This request adds a dependency on a goal you can't see, so you can't approve what it asks. Ask ${memberName(requester)} to withdraw it, or to rebase it without that dependency.`;
+    ? "This proposal adds a dependency on a goal you can't see, so you can't approve what it asks. Withdraw it, or update it without that dependency."
+    : `This proposal adds a dependency on a goal you can't see, so you can't approve what it asks. Ask ${memberName(requester)} to withdraw it, or to rebase it without that dependency.`;
 const launchRefusedFor = (requester: string, reader: string) =>
   `This change adds a dependency on a goal you can't see, so you can't launch what it publishes. Ask someone who decides on this goal and can see it to launch it, or ${requester === reader ? "propose" : `ask ${memberName(requester)} to propose`} the change again without that dependency.`;
 /** A rebase refused for a dependency someone else's counter added (the approval set changed since): whose it was. */
 const rebaseRefusedFor = (author: string) =>
-  `Someone who decides on this goal can't see a goal that ${memberName(author)}'s suggestion added as a dependency, so they couldn't see what they approve. Withdraw this request and propose the change again without it, or ask that goal's owner to share it with them first.`;
+  `Someone who decides on this goal can't see a goal that ${memberName(author)}'s suggestion added as a dependency, so they couldn't see what they approve. Withdraw this proposal and propose the change again without it, or ask that goal's owner to share it with them first.`;
 
 /** The refusal `pp` gets (409 dependency_not_visible) for deciding to publish `deps` on request `r`, or null: they can't
  *  read a goal `deps` adds to the request's base version. One predicate for the action and for the reader's `can` flags
@@ -234,8 +235,8 @@ function hiddenDependencyRefusal(pp: PolicyPrincipal, r: ChangeRequestRow, kind:
  *  loop. Names no goal; the same words for every reader, but the requester hears "you" (c9 W3). */
 const loopRefusalFor = (r: ChangeRequestRow, reader: string) =>
   r.state === "approved"
-    ? `A goal this change adds as a dependency has since come to depend on this goal, so launching it would make a loop. It can launch once that loop is gone; a newer version of this goal supersedes it, and ${nameTo(r.requester_id, reader)} can propose the change again without that dependency.`
-    : `A goal this request adds as a dependency has since come to depend on this goal, so approving it would make a loop. Someone who decides on this goal can suggest a change without that dependency or decline it, and ${nameTo(r.requester_id, reader)} can withdraw it.`;
+    ? `A goal this change adds as a dependency has since come to depend on this goal, so launching it would make a loop. It can launch once that loop is gone; a newer version of this goal puts it out of date, and ${nameTo(r.requester_id, reader)} can propose the change again without that dependency.`
+    : `A goal this proposal adds as a dependency has since come to depend on this goal, so approving it would make a loop. Someone who decides on this goal can suggest a change without that dependency or decline it, and ${nameTo(r.requester_id, reader)} can withdraw it.`;
 
 /** The refusal (409 cycle) for approving a pending request, or launching an approved one, whose dependencies would close
  *  a loop against the goals as they stand now, or null. One predicate for the action, the `can` flags (Accept if… in the
@@ -423,19 +424,19 @@ export async function createChangeRequest(pp: PolicyPrincipal, goalId: string, b
   const g = visibleGoal(pp, goalId);
   if (pp.wsRole === "viewer") throw forbidden("read_only", "Viewers can look but not change anything.");
   if (g.owner_id === pp.userId) throw forbidden("own_goal", "You own this goal. Save a new version instead.");
-  if (g.status !== "active") throw conflict("goal_not_active", "This goal is achieved or dropped, so it takes no change requests.");
+  if (g.status !== "active") throw conflict("goal_not_active", "This goal is achieved or dropped, so it takes no proposals.");
   const baseVersion = nonNegInt(b, "base_version");
   if (baseVersion !== g.version) throw conflict("stale_version", `This goal changed while you were editing. Reload to start from version ${g.version}.`);
   const reason = str(b, "reason", TEXT_MAX);
-  if (openRequestOf(pp.wsId, g.id, pp.userId)) throw conflict("already_open", "You already have an open change request on this goal.");
+  if (openRequestOf(pp.wsId, g.id, pp.userId)) throw conflict("already_open", "You already have an open proposal on this goal.");
   const changes = changesIn(pp, g.id, contentOf(g), b.changes);
   const at = nowIso();
   const id = await tx(() => {
     // Again inside the transaction: the goal may have moved, or another request been opened, since we read it.
     const now = goalRow(pp.wsId, g.id)!;
     if (now.version !== g.version) throw conflict("stale_version", `This goal changed while you were editing. Reload to start from version ${now.version}.`);
-    if (now.status !== "active") throw conflict("goal_not_active", "This goal is achieved or dropped, so it takes no change requests.");
-    if (openRequestOf(pp.wsId, g.id, pp.userId)) throw conflict("already_open", "You already have an open change request on this goal.");
+    if (now.status !== "active") throw conflict("goal_not_active", "This goal is achieved or dropped, so it takes no proposals.");
+    if (openRequestOf(pp.wsId, g.id, pp.userId)) throw conflict("already_open", "You already have an open proposal on this goal.");
     assertDependenciesVisible(pp.wsId, contentOf(now), changes, effectiveSet(now, pp.userId), "proposal");
     const created = insertChangeRequest(pp, now, changes, reason, at);
     // Here, not in insertChangeRequest: the sample workspace's seeded request is nobody's first.
@@ -463,7 +464,7 @@ export function changeRequestDecision(pp: PolicyPrincipal, goalId: string, id: s
   const at = nowIso();
   return () => {
     const r = crRow(pp.wsId, id)!; // read inside the transaction
-    assertRevisionReached("request", sent, r.revision);
+    assertRevisionReached("proposal", sent, r.revision);
     const g = goalRow(pp.wsId, r.goal_id)!;
     const isRequester = r.requester_id === me;
     const isApprover = effectiveSet(g, r.requester_id).includes(me);
@@ -494,6 +495,20 @@ export function changeRequestDecision(pp: PolicyPrincipal, goalId: string, id: s
       const refusal = dependencyLoop(r, g, me);
       if (refusal) throw conflict("cycle", refusal);
     };
+    const confirmCondition = (revision: number) => {
+      run("UPDATE v2_change_request_revisions SET acknowledged_by = ?, acknowledged_at = ? WHERE change_request_id = ? AND revision = ?", me, at, r.id, revision);
+      audit(pp.wsId, me, "change_request.condition_acknowledged", r.id, at);
+    };
+    /** The condition nobody confirmed yet, at a decision (LAUNCH-002): `condition_met` records that the person deciding
+     *  says it is met. A launch without it needs `condition_open`, which is recorded too. */
+    const settleCondition = (launching: boolean) => {
+      const c = counterRevision(revisionRows(r.id));
+      if (!c?.condition || c.acknowledged_by) return;
+      if (b.condition_met === true) return confirmCondition(c.revision);
+      if (!launching) return;
+      if (b.condition_open !== true) throw conflict("condition_open", `This was accepted on a condition nobody has confirmed: “${c.condition}”. Confirm it is met, or launch with it still open.`);
+      audit(pp.wsId, me, "change_request.launched_with_condition_open", r.id, at);
+    };
     /** Record the approval and keep the resulting content on the request, approved but unlaunched (no version, no
      *  directive). Returns that content. */
     const approve = (): GoalContent => {
@@ -502,12 +517,12 @@ export function changeRequestDecision(pp: PolicyPrincipal, goalId: string, id: s
       expectRevision(true);
       const note = optStr(b, "note", TEXT_MAX);
       if (g.version !== r.base_version) {
-        throw conflict("stale_version", `The goal changed after this request was made. ${isRequester ? "You need" : `${memberName(r.requester_id)} needs`} to update it before it can be approved.`);
+        throw conflict("stale_version", `The goal changed after this proposal was made. ${isRequester ? "You need" : `${memberName(r.requester_id)} needs`} to update it before it can be approved.`);
       }
       assertDecidable("approve");
       assertNoLoop();
       const next = applied(contentOf(g), changes);
-      if (sameContent(next, contentOf(g))) throw conflict("no_change", "This request no longer changes anything.");
+      if (sameContent(next, contentOf(g))) throw conflict("no_change", "This proposal no longer changes anything.");
       // Advisory evidence: approving a revision with no links is allowed, and recorded on the decision and in the audit.
       const without = evidenceCount(r.id, r.revision) === 0 ? 1 : 0;
       run(
@@ -528,7 +543,7 @@ export function changeRequestDecision(pp: PolicyPrincipal, goalId: string, id: s
     /** An approved request still waiting for launch, on a goal still at its base version (else 409). */
     const launchable = () => {
       if (r.state === "approved" && r.launch === "launched") throw conflict("wrong_state", `This change is already launched as version ${r.version}.`);
-      if (r.state === "superseded" && r.launch === "superseded") throw conflict("wrong_state", `This change was superseded before launch. ${isRequester ? "You" : memberName(r.requester_id)} can propose it again.`);
+      if (r.state === "superseded" && r.launch === "superseded") throw conflict("wrong_state", `This proposal went out of date before launch. ${isRequester ? "You" : memberName(r.requester_id)} can propose it again.`);
       if (r.state !== "approved") throw conflict("wrong_state", crStateRefusal(r, me));
       // A newer version supersedes it in the same transaction, so this is a guard, not a path.
       if (g.version !== r.base_version) throw conflict("stale_version", `The goal changed after this change was approved: it is now at version ${g.version}.`);
@@ -547,11 +562,13 @@ export function changeRequestDecision(pp: PolicyPrincipal, goalId: string, id: s
     switch (action) {
       case "approve": {
         approve();
+        settleCondition(false);
         break;
       }
       case "approve_and_launch": {
         const content = approve();
         launcherOnly(); // every approver may launch; checked all the same
+        settleCondition(true);
         launch(content, me);
         break;
       }
@@ -562,6 +579,7 @@ export function changeRequestDecision(pp: PolicyPrincipal, goalId: string, id: s
         const content = JSON.parse(r.approved_json!) as GoalContent;
         assertDecidable("launch");
         assertNoLoop();
+        settleCondition(true);
         launch(content, r.approved_by!);
         break;
       }
@@ -582,12 +600,11 @@ export function changeRequestDecision(pp: PolicyPrincipal, goalId: string, id: s
         requesterOnly();
         inState("pending", "approved");
         const c = counterRevision(revisionRows(r.id));
-        if (!c?.condition) throw conflict("no_condition", "This request has no condition to acknowledge.");
-        if (b.revision !== undefined && b.revision !== c.revision) throw conflict("stale_revision", `This request changed after you read it: its condition is now on revision ${c.revision}. Read the condition again before you confirm it.`);
-        if (c.acknowledged_by) throw conflict("already_acknowledged", "You already confirmed this condition.");
-        run("UPDATE v2_change_request_revisions SET acknowledged_by = ?, acknowledged_at = ? WHERE change_request_id = ? AND revision = ?", me, at, r.id, c.revision);
+        if (!c?.condition) throw conflict("no_condition", "This proposal has no condition to acknowledge.");
+        if (b.revision !== undefined && b.revision !== c.revision) throw conflict("stale_revision", `This proposal changed after you read it: its condition is now on revision ${c.revision}. Read the condition again before you confirm it.`);
+        if (c.acknowledged_by) throw conflict("already_acknowledged", `${c.acknowledged_by === me ? "You" : memberName(c.acknowledged_by)} already confirmed this condition.`);
+        confirmCondition(c.revision);
         run("UPDATE v2_change_requests SET updated_at = ? WHERE id = ?", at, r.id);
-        audit(pp.wsId, me, "change_request.condition_acknowledged", r.id, at);
         break;
       }
       case "reject": {
@@ -660,7 +677,7 @@ export function changeRequestDecision(pp: PolicyPrincipal, goalId: string, id: s
         inState("pending");
         expectRevision(false);
         const baseVersion = nonNegInt(b, "base_version");
-        if (baseVersion !== g.version) throw conflict("stale_version", `The goal changed after you read it: it is now at version ${g.version}. Update your request to that version.`);
+        if (baseVersion !== g.version) throw conflict("stale_version", `The goal changed after you read it: it is now at version ${g.version}. Update your proposal to that version.`);
         // The changes as sent, or the request's own, checked again against the goal as it is now. Its own changes add
         // nothing new, so a dependency that has since come to close a loop doesn't refuse the update (C6-2): the request
         // moves to this version and waits, as any request that would loop does, on its deciders to suggest a change
@@ -752,7 +769,7 @@ export async function removeEvidence(pp: PolicyPrincipal, goalId: string | undef
     // Frozen: a request no longer open says what happened in the words every refusal of it gives (c9 W1, as adding a link
     // does: C8-1); on an earlier revision, which one the request is at now.
     if (!mayRemoveEvidence(pp, r, e)) {
-      throw conflict("evidence_frozen", isOpen(r) ? `This link is on revision ${e.revision}, and the request has moved on to revision ${r.revision}, so the link is kept as it was.` : crStateRefusal(r, pp.userId));
+      throw conflict("evidence_frozen", isOpen(r) ? `This link is on revision ${e.revision}, and the proposal has moved on to revision ${r.revision}, so the link is kept as it was.` : crStateRefusal(r, pp.userId));
     }
     run("DELETE FROM v2_change_request_evidence WHERE id = ?", evidenceId);
     run("UPDATE v2_change_requests SET updated_at = ? WHERE id = ?", at, r.id);
@@ -794,9 +811,16 @@ function requestView(pp: PolicyPrincipal, r: ChangeRequestRow, privateDecisionNo
   const person = (id: string | null) => (id ? { id, name: memberName(id) } : null);
   const revRows = revisionRows(r.id);
   const counter = counterRevision(revRows);
-  /** The request's "Accept if…" condition (its latest counter's), and the requester's acknowledgement. */
+  /** The request's "Accept if…" condition (its latest counter's), who confirmed it is met, and whether it was launched
+   *  while nobody had. */
   const condition = counter?.condition
-    ? { revision: counter.revision, text: counter.condition, acknowledged_by: person(counter.acknowledged_by), acknowledged_at: counter.acknowledged_at }
+    ? {
+        revision: counter.revision,
+        text: counter.condition,
+        acknowledged_by: person(counter.acknowledged_by),
+        acknowledged_at: counter.acknowledged_at,
+        open_at_launch: r.launch === "launched" && (!counter.acknowledged_at || counter.acknowledged_at > r.launch_at!),
+      }
     : null;
   // A decider who can't read a dependency the request adds would be refused (409 dependency_not_visible): not offered
   // the decision, not waited on, and told why (C4-1). Computed only where the flag would otherwise be true.
@@ -825,7 +849,7 @@ function requestView(pp: PolicyPrincipal, r: ChangeRequestRow, privateDecisionNo
     base_version: v.base_version,
     changes: shown(JSON.parse(v.changes_json) as Changes),
     note: v.note,
-    /** A counter's "Accept if…" condition (never sent to agents), and who acknowledged it and when. */
+    /** A counter's "Accept if…" condition (never sent to agents), and who confirmed it is met and when. */
     condition: v.condition,
     acknowledged_by: person(v.acknowledged_by),
     acknowledged_at: v.acknowledged_at,
@@ -895,6 +919,8 @@ function requestView(pp: PolicyPrincipal, r: ChangeRequestRow, privateDecisionNo
      *  request that would close a loop waits on its deciders to suggest a change or decline it (C5-1), once its requester
      *  has updated it to the goal's version (C6-2). */
     waiting_on_me: can.approve || can.accept_counter || can.launch || (!!loop && r.state === "pending" && r.base_version === g.version && can.counter),
+    /** Out of date (state superseded): the version of the goal that came first, who made it and how. null otherwise. */
+    out_of_date: r.state === "superseded" ? outOfDate(r) : null,
     created_at: r.created_at,
     updated_at: r.updated_at,
     decided_at: r.decided_at,
@@ -902,6 +928,19 @@ function requestView(pp: PolicyPrincipal, r: ChangeRequestRow, privateDecisionNo
 }
 
 export type ChangeRequestView = ReturnType<typeof requestView>;
+
+/** What put a request out of date. An approved one waiting for launch goes out of date with the first version saved after
+ *  its approval; an open one, with the version that marked the goal achieved or dropped (lib/v2/goals.ts). */
+function outOfDate(r: ChangeRequestRow) {
+  const v = get<{ version: number; status: string; created_by: string; created_at: string }>(
+    `SELECT version, status, created_by, created_at FROM v2_goal_versions WHERE ws_id = ? AND goal_id = ? AND created_at >= ? AND (? = 1 OR status <> 'active') ORDER BY version LIMIT 1`,
+    r.ws_id,
+    r.goal_id,
+    r.decided_at ?? r.created_at,
+    r.approved_by ? 1 : 0,
+  );
+  return v ? versionOrigin(r.ws_id, r.goal_id, v) : null;
+}
 
 function readPrecedents(pp: PolicyPrincipal, goalId: string, elements: ChangeElement[], beforeId: string | null, eligible: boolean): Precedent[] {
   // Filter first so an unreadable dependency can neither introduce a match nor change its rank.
@@ -1011,7 +1050,7 @@ export function listChangeRequests(pp: PolicyPrincipal, opts: { state?: string |
   return rows.filter((r) => (!state || r.state === state) && canRead(r.goal_id)).map((r) => requestView(pp, r));
 }
 
-/** The workspace Requests tab: waiting on me (my approve, accept_counter or launch flag), mine, others. */
+/** The workspace's Proposals tab: waiting on me (my approve, accept_counter or launch flag), mine, others. */
 export function changeRequestGroups(pp: PolicyPrincipal, state?: string | null) {
   const views = listChangeRequests(pp, { state });
   return {

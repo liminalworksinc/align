@@ -36,7 +36,7 @@ export function spendCsv(pp: PolicyPrincipal, range: ReturnType<typeof spendMont
     [],
     ["month", "team", "requests", "estimated_list_cost_usd", "unpriced_requests", "input", "output", "cache_read", "cache_write_5m", "cache_write_1h", "cache_write_unsplit"],
     ...report.rows.map((r) => values(r.label, r)),
-    values("Not bound to a goal", report.unallocated),
+    values("Work with no goal", report.unallocated),
     values("Total", report.total),
   ];
   return rows.map((row) => row.map(cell).join(",")).join("\r\n") + "\r\n";

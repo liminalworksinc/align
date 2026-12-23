@@ -5,5 +5,5 @@ import { route, webAuth } from "@/lib/v2/http";
 // passkey" prompt is due. Adding one is Better Auth's ceremony at /api/v2/auth/passkey/* (a recent sign-in).
 export const GET = route(async (req) => {
   const p = await webAuth(req);
-  return { passkeys: listPasskeys(p.user.id), prompt: passkeyPromptDue(p.user.id) };
+  return { passkeys: listPasskeys(p.user.id), prompt: passkeyPromptDue(p.user.id, p.signedInAt) };
 });

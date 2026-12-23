@@ -5,11 +5,11 @@ import { useApi } from "../kit";
 import type { GoalPresence } from "../live";
 import { GoalPresenceLine } from "./presence";
 import type { ChangeRequest, Goal } from "../types";
-import { crStatus } from "./cr-status";
+import { crStatus } from "../b/model";
 import { useValue } from "./value-cache";
 
 // Home, third section (LIM-2472 ruling 9b5b870f): Goals, one line per goal: title, version and team, and one link to the
-// goal's work. Chips appear only where there is something to say: an approved change not launched yet, Held, the newest
+// goal's work. Chips appear only where there is something to say: an approved change not launched yet, On hold, the newest
 // launch's delivery, agent time above zero. Sessions live on Work. A line is about 44px tall on a desktop, so twelve
 // goals fit one screen; on a phone a quiet line is two rows at most.
 // When nothing needs the person this is the Home's body, and it stays this compact.
@@ -43,7 +43,7 @@ function Line({ ws, g, latest, launch, fed, onReview, presence }: { ws: string; 
   // summary makes no read of its own. `launch` undefined (that read failed) lets the summary read for itself.
   const v = useValue(ws, g.id, launch ? launch.id : null);
   const launched = launch === undefined ? undefined : launch ? { version: launch.version!, value: v.value } : null;
-  // A line earns a chip only when it has something to say: an approved change still waiting on launch, Held, the newest
+  // A line earns a chip only when it has something to say: an approved change still waiting on launch, On hold, the newest
   // launch's delivery, or agent time above zero. Zero agent time and "no approved change" show nothing.
   const waiting = latest && latest.state === "approved" && latest.launch !== "launched" ? latest : null;
   const st = waiting ? crStatus(waiting) : null;
@@ -60,7 +60,7 @@ function Line({ ws, g, latest, launch, fed, onReview, presence }: { ws: string; 
         <Link href={`/app/w/${ws}/goals/${g.id}`} className="line-clamp-2 min-w-0 text-[14px] font-medium text-(--text-1) hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus)" title={g.title} data-goal-title>
           {g.title}
         </Link>
-        <span className="shrink-0 font-mono text-[12px] text-(--text-3) max-[359px]:hidden">
+        <span className="max-w-[45%] shrink-0 truncate font-mono text-[12px] text-(--text-3) max-[359px]:hidden" title={g.team?.name}>
           v{g.version}
           <span className="max-sm:hidden"> · {g.level === "company" ? "Company" : (g.team?.name ?? "Team")}</span>
         </span>
@@ -82,7 +82,7 @@ function Line({ ws, g, latest, launch, fed, onReview, presence }: { ws: string; 
           ) : (
             pill
           ))}
-        {a?.held && <StatusPill kind="held" size="s" label="Held" />}
+        {a?.held && <StatusPill kind="held" size="s" />}
         {/* The shared summary: the newest launch's delivery from its own …/value read, then agent time as reported. */}
         {/* Held back while the shared delivery read is in flight: a null value means a FAILED read ("Delivery not read"),
             so passing it while loading would flash that on every load, and passing undefined would make the summary read
@@ -159,7 +159,7 @@ export default function GoalLines({
         </p>
       ) : (
         <>
-          {changes === null && <p className="text-[13px] text-(--text-2)">Align couldn&apos;t read change requests just now, so the plan state of each goal is unknown.</p>}
+          {changes === null && <p className="text-[13px] text-(--text-2)">Align couldn&apos;t read the proposals just now, so what is waiting on each goal is unknown.</p>}
           <ul className="divide-y divide-(--line) overflow-hidden rounded-(--radius-m) border border-(--line) bg-(--bg-panel)">
             {goals.map((g) => (
               <Line key={g.id} ws={ws} g={g} latest={latestApproved(changes, g.id)} launch={changes ? newestLaunch(changes, g.id) : undefined} fed={fedGoals?.find((x) => x.id === g.id)} onReview={onReview} presence={presence?.find((p) => p.goal_id === g.id)} />

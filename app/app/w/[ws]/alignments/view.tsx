@@ -1,11 +1,12 @@
 "use client";
 import { useLiveReload } from "../../../_ui/live";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { api, ApiError, Btn, Err, Field, Loading, Pill, sentence, Shell, TextArea, useAction, useApi, when } from "../../../_ui/kit";
+import { ConfirmBtn } from "../../../_ui/confirm";
 import { Panel, StatusPill, type StatusKind } from "../../../_ui/ds";
 import { NoticeBox, useNotice } from "../../../_ui/notice";
-import { ProposalsCard } from "../../../_ui/reallocations";
+import { TargetChange, targetChangeKey, TargetChangesCard, type TargetChanges } from "../../../_ui/reallocations";
 import type { Me } from "../../../_ui/server";
 import type { Alignment, WsDetail } from "../../../_ui/types";
 
@@ -70,9 +71,9 @@ function recordedLine(action: string, a: Alignment, after: Alignment | null): st
     case "accept_counter":
       return after?.state === "approved" ? "Recorded: you accepted the suggested change. Every approval it needs is in, so it takes effect now." : "Recorded: you accepted the suggested change. It waits for approval again.";
     case "reject":
-      return "Recorded: you declined this request. Nothing changes.";
+      return "Recorded: you declined this alignment. Nothing changes.";
     case "withdraw":
-      return "Recorded: you withdrew your request. Nothing changes.";
+      return "Recorded: you withdrew your alignment. Nothing changes.";
     case "revoke":
       return "Recorded: you revoked this alignment. It has no effect from now on; past usage does not move.";
     default:
@@ -88,7 +89,7 @@ function Counter({ a, busy, onSend }: { a: Alignment; busy: boolean; onSend: (bo
   // Approvers see the requester's sessions without their keys, so a counter names the ones to keep by ref.
   return (
     <div className="mt-3 rounded-(--radius-s) border border-(--edge) bg-(--bg-panel) p-3">
-      <p className="mb-2 text-[15px] text-(--text-2)">Suggest a change. It replaces the request and needs everyone&apos;s approval again.</p>
+      <p className="mb-2 text-[15px] text-(--text-2)">Suggest a change. It replaces what was asked and needs everyone&apos;s approval again.</p>
       <label className="mb-1 flex min-h-[44px] items-center gap-2 text-[15px] text-(--text-1)">
         <input type="radio" className="size-4 shrink-0 accent-(--accent-text)" checked={choice === "contribution"} onChange={() => setChoice("contribution")} /> Recognize contribution only
       </label>
@@ -216,15 +217,14 @@ function AlignmentCard({ ws, a, me, onDone }: { ws: string; a: Alignment; me: st
           </Btn>
         )}
         {a.can.revoke && (
-          <Btn
+          <ConfirmBtn
             kind="danger"
             disabled={act.busy}
-            onClick={() => {
-              if (window.confirm("Revoke this alignment? From now on it has no effect. Sessions that counted under the goal only because of it stop uploading until their owner picks a goal. Past usage does not move.")) void doIt("revoke");
-            }}
+            onConfirm={() => doIt("revoke")}
+            question="Revoke this alignment? From now on it has no effect. Sessions that counted toward the goal only because of it stop uploading until their owner picks a goal. Past usage does not move."
           >
             Revoke
-          </Btn>
+          </ConfirmBtn>
         )}
       </div>
       {countering && <Counter a={a} busy={act.busy} onSend={(body) => void doIt("counter", body)} />}
@@ -238,9 +238,14 @@ export default function Alignments({ me, ws }: { me: Me; ws: string }) {
   // Live (LIM-2503): read again when this person's view of it moves (a stop, a resume, a decision in another window).
   useLiveReload(ws, ["alignments"], d.reload);
   const detail = useApi<WsDetail>(`/api/v2/workspaces/${ws}`);
-  const section = (title: string, list: Alignment[] | undefined, empty: string) => (
+  // Target changes wait on people like alignments do, so "Waiting on you" holds both.
+  const targets = useApi<TargetChanges>(`/api/v2/workspaces/${ws}/reallocations`);
+  useLiveReload(ws, ["home", "goals"], targets.reload);
+  const targetsOnMe = targets.data?.waiting_on_me ?? [];
+  const section = (title: string, list: Alignment[] | undefined, empty: string, also: ReactNode = null) => (
     <Panel className="mb-4" title={title}>
-      {list?.length === 0 && <p className="text-[15px] text-(--text-2)">{empty}</p>}
+      {also}
+      {list?.length === 0 && !also && <p className="text-[15px] text-(--text-2)">{empty}</p>}
       {list?.map((a) => (
         <AlignmentCard key={`${a.id}:${a.revision}:${a.state}`} ws={ws} a={a} me={me.id} onDone={d.reload} />
       ))}
@@ -248,15 +253,29 @@ export default function Alignments({ me, ws }: { me: Me; ws: string }) {
   );
   return (
     <Shell me={me} ws={ws} tab="Alignments">
-      <h1 className={`${PAGE_H1} mb-5`}>Alignments</h1>
+      <h1 className={`${PAGE_H1} mb-2`}>Alignments</h1>
+      <p className="mb-5 max-w-prose text-[15px] text-(--text-2)">
+        An alignment connects someone&apos;s work to another goal, once that goal&apos;s owner or team agrees: it is noted as a contribution, or its agents follow that goal and their usage counts there.
+      </p>
       {d.loading && <Loading />}
       <Err>{d.error}</Err>
       {d.data && (
         <>
-          {section("Waiting on you", d.data.waiting_on_me, "Nothing is waiting on you.")}
-          {section("Your requests", d.data.mine, "You have not asked to align with anyone's goal. Open a goal to ask.")}
+          {section(
+            "Waiting on you",
+            d.data.waiting_on_me,
+            targets.data ? "Nothing is waiting on you." : targets.error ? "No alignment is waiting on you. Align couldn't read the target changes just now." : "Reading what waits on you…",
+            targetsOnMe.length > 0 ? (
+              <ul className="mb-3 divide-y divide-(--line)" data-targets-waiting={targetsOnMe.length}>
+                {targetsOnMe.map((r) => (
+                  <TargetChange key={targetChangeKey(r)} ws={ws} r={r} me={me} onDone={targets.reload} />
+                ))}
+              </ul>
+            ) : null,
+          )}
+          {section("You asked", d.data.mine, "You have not asked to align with anyone's goal. Open a goal to ask.")}
           {section("Others you are part of", d.data.others, "None.")}
-          <ProposalsCard ws={ws} me={me} detail={detail.data} />
+          <TargetChangesCard ws={ws} me={me} detail={detail.data} list={targets} />
         </>
       )}
     </Shell>

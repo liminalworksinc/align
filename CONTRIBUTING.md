@@ -1,13 +1,13 @@
 # Contributing to Align
 
-Thank you for your interest in contributing to Align (`liminalworksinc/align`). Align keeps coding agents on the approved plan through versioned team goals, multi-provider BYOK reviews, zero-Docker and sealed-container undoable sandbox edits confirmed via macOS Touch ID or Linux/SSH Ed25519 TTY, and a multiplayer teammate inbox.
+Thank you for your interest in contributing to Align (`liminalworksinc/align`). Align keeps coding agents on the approved plan through versioned team goals, multi-provider BYOK reviews, zero-Docker and sealed-container undoable sandbox edits confirmed via macOS Touch ID or Linux/SSH Ed25519 TTY, and requests between teammates.
 
 Before participating, please read our [Code of Conduct](CODE_OF_CONDUCT.md). If you believe you have found a security vulnerability, do not open a public issue or pull request; follow the private reporting instructions in [SECURITY.md](SECURITY.md).
 
 ## Ways to contribute
 
 - **Bug fixes**: Reproduce and fix issues across the Next.js web app (`app/`, `lib/`), the local `align` CLI and coding-app hooks (`packages/align-agent/`), the stdio MCP bridge (`packages/align-connect/`), or self-hosting setups.
-- **Features and improvements**: Help improve goals, proposals, teammate inbox workflows, sandboxed edits, budgets, or MCP support. For larger changes, open a feature request first so we can align on design and contract specs in `specs/align/`.
+- **Features and improvements**: Help improve goals, proposals, teammate requests, sandboxed edits, budgets, or MCP support. For larger changes, open a feature request first so we can align on design and contract specs in `specs/align/`.
 - **Documentation**: Clarify setup guides, operational runbooks, architecture docs, or troubleshooting notes.
 - **README translations**: Add a new language or keep existing translations in `docs/i18n/` synchronized with [README.md](README.md).
 - **Showcase workflows**: Share real-world setups, hook patterns, or team workflows via issues or documentation PRs.
@@ -36,12 +36,11 @@ For full architectural context and contributor rules, see [AGENTS.md](AGENTS.md)
 
 Always develop and run test suites from a dedicated git worktree (never directly against your main checkout), and never run tests on port `3100` (port `3100` is reserved for normal local dev servers).
 
+Create a worktree for your branch, then install the packages of the web app and of the local agent in it:
+
 ```sh
-# Create an isolated worktree for your branch
 git worktree add ../align-my-change -b feat/my-change main
 cd ../align-my-change
-
-# Install root and local-agent dependencies
 npm ci
 npm ci --prefix packages/align-agent
 ```
@@ -50,36 +49,21 @@ npm ci --prefix packages/align-agent
 
 Run the checks relevant to your change before opening a pull request:
 
-```sh
-# Lint
-npm run lint
-
-# Next.js route types and TypeScript check
-npx next typegen && npx tsc --noEmit
-
-# Production build
-npm run build
-
-# Markdown links and path hygiene (includes root docs and docs/i18n/)
-node scripts/check-docs.mjs
-
-# Every scripts/test-* file runs in both test-all.sh and CI: a new one must be added to both
-node scripts/check-gates.mjs
-
-# Full end-to-end test gate (default port 3600; also uses <port>+1, never port 3100)
-npm test
-# Or choose a specific port:
-bash scripts/test-all.sh 3620
-
-# macOS Touch ID helper and agent confirmation tests
-npm run --prefix packages/align-agent test:confirm-helper
-```
+| Command | What it checks |
+| --- | --- |
+| `npm run lint` | Lint |
+| `npx next typegen && npx tsc --noEmit` | Next.js route types, then TypeScript |
+| `npm run build` | The production build |
+| `node scripts/check-docs.mjs` | Links, paths and commands in the documents, `docs/i18n/` included |
+| `node scripts/check-gates.mjs` | Every `scripts/test-*` file runs in both `test-all.sh` and CI. A new one must be added to both |
+| `npm test` | All test scripts, from port 3600 up. `bash scripts/test-all.sh 3620` uses another port |
+| `npm run --prefix packages/align-agent test:confirm-helper` | The macOS Touch ID helper and the agent's confirmation tests |
 
 ## Project conventions and hard invariants
 
 Please follow these repository rules on every pull request:
 
-1. **Never mutate historical SQL migrations `1..44`**: Do not edit existing migration files `1..44` in `lib/v2/migrations/`. Always add a new numbered migration and increment `SCHEMA_VERSION` in `lib/v2/core.mts`.
+1. **Never mutate historical SQL migrations `1..45`**: Do not edit existing migration files `1..45` in `lib/v2/migrations/`. Always add a new numbered migration and increment `SCHEMA_VERSION` in `lib/v2/core.mts`.
 2. **Never commit secrets or local paths**: Keep `.env` files, keys, credentials, machine-local home directory paths, and local file-scheme URLs out of tracked files.
 3. **Keep trust and retention docs in sync with code**: The `/privacy` and `/trust` pages build directly from `docs/trust/` and [docs/RETENTION.md](docs/RETENTION.md). Automated tests (`scripts/test-v2.mjs`) verify that [docs/trust/subprocessors.md](docs/trust/subprocessors.md) lists every external host the server can call.
 4. **No em dashes or AI attribution**: Do not include `Co-Authored-By`, AI tool names, or em dashes in commit messages, documentation, or user-facing copy. Use standard ASCII punctuation (commas, colons, parentheses, or hyphens) instead.
@@ -107,7 +91,7 @@ Place translated README files in `docs/i18n/` using BCP 47 / ISO locale tags:
    - Do not invent features, packages, or license claims that are not in the English README.
    - Do not use em dashes anywhere in translated files.
 3. **Validate links and hygiene**:
-   - Run `node scripts/check-docs.mjs` and confirm it passes with zero errors. The commands in a translation's Quick Start must be exactly the ones in `README.md`; translate only the comments. The script recursively scans `docs/i18n/` for broken relative Markdown links and leaked local paths.
+   - Run `node scripts/check-docs.mjs` and confirm it passes with zero errors. The commands in a translation's Quick Start must be exactly the ones in `README.md`. The script recursively scans `docs/i18n/` for broken relative Markdown links and leaked local paths.
 
 ## Submitting a pull request
 

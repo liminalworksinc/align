@@ -1,7 +1,7 @@
 # Goal sessions wire contract (local agent ⇄ hosted server)
 
-Status: v2.4, schema 44 (sharing choices made before a person had to make them in the browser are cleared, and transfer grants; schema 43: agent questions to goal owners, LIM-2505, proposed, off by default; schema 42: product events keep their workspace and actor; schema 41: stamps; schema 40: only owners may send handoff invites to people outside the workspace unless an owner allows members; schema 39: multi-harness support across 6 coding harnesses, multi-algorithm approval keys, zero-bytes-at-rest `/app/h/<token>` handoff invites). Previous milestones: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2); v2.2, 2026-10-22 (goal tree fields; in-flight activity); v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves.
-Always on (no flag): `/` (public landing preview) and every `/app*` and `/api/v2/*` path are served in Mode L and when hosted (Teammate Inbox relay routes `/api/v2/v3/*` and `/app/h/<token>` require `ALIGN_V3_RELAY=1`, on by default in Mode L and opt-in when hosted).
+Status: v2.4, schema 45 (owners can archive a team; schema 44: sharing choices made before a person had to make them in the browser are cleared, and transfer grants; schema 43: agent questions to goal owners, LIM-2505, proposed, off by default; schema 42: product events keep their workspace and actor; schema 41: stamps; schema 40: only owners may send handoff invites to people outside the workspace unless an owner allows members; schema 39: multi-harness support across 6 coding harnesses, multi-algorithm approval keys, zero-bytes-at-rest `/app/h/<token>` handoff invites). Previous milestones: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2); v2.2, 2026-10-22 (goal tree fields; in-flight activity); v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves.
+Always on (no flag): `/` (public landing preview) and every `/app*` and `/api/v2/*` path are served in Mode L and when hosted (the routes for teammate requests, `/api/v2/v3/*` and `/app/h/<token>`, require `ALIGN_V3_RELAY=1`, on by default in Mode L and opt-in when hosted).
 
 ## Conventions
 - JSON only (`content-type: application/json`), UTF-8. Errors: `{ "error": "<code>", "message": "<human text>" }`.
@@ -31,8 +31,9 @@ The user signs in at `/app/device`, types the code, sees device name + request a
 → 200 (once) `{ "device_id": "dv_...", "access_token": "alnd_...", "expires_in": 3600, "refresh_token": "alnr_...", "user": { "id", "name", "email" } }`
 
 `POST /api/v2/device/refresh` (proof of possession; rotating; reuse of an old refresh token revokes the device, except
-one retry of the latest rotation within 30 s, signed with a later `ts` than the rotating request, while neither token
-of its new pair has been used, which replaces that pair)
+a retry of the latest rotation, however much later, signed with a later `ts` than the last accepted request, while
+neither token of the newest pair has been used: it replaces that pair, whose refresh token then revokes the device when
+presented)
 → req `{ "device_id", "refresh_token", "ts": "<ISO>", "sig": "<b64url Ed25519 signature>" }`
    signed message (UTF-8): `align-refresh\n<device_id>\n<sha256hex(refresh_token)>\n<ts>`; ts within ±5 min.
 → 200 `{ "access_token", "expires_in": 3600, "refresh_token" }` · 401 `{ "error": "invalid_grant", "reason"? }` (`reason`:
@@ -109,10 +110,14 @@ Key owned by another user/device → 404. `started_at` more than 5 min ahead of 
 `{ "error": "clock_skew", "message", "server_time" }` (as a refresh gets).
 
 `POST /api/v2/workspaces/:ws/sessions/:session_key/epochs` (Bearer): open a binding epoch
-→ req `{ "epoch_id": "ep_...", "goal_id": "g_..."|null, "starts_at": "<ISO>", "root_turn": string|null, "cause": "manual"|"directive:<dir_id>", "origin"?: Origin|null }`
+→ req `{ "epoch_id": "ep_...", "goal_id": "g_..."|null, "starts_at": "<ISO>", "root_turn": string|null, "cause": "manual"|"directive:<dir_id>", "origin"?: Origin|null, "in_context"?: number|null }`
 → 200 `Epoch = { "epoch_id", "goal_id", "goal_version_at_start", "starts_at", "ends_at", "origin" }`
    (closes the previous open epoch at `starts_at`). 403 `{ "error": "alignment_required" }` if the goal isn't bindable.
    Epochs never overlap; a first share may open an epoch with `starts_at` = the session's start (counts from start).
+   `in_context` is the version of the goal the agent has been given so far, null for none. `goal_version_at_start` is then
+   that version (for null, or one the goal does not have, the goal's current one), and unless it is the current one the
+   server sends the session a `goal_version` directive, so "has version <n>" waits for its `applied` receipt. An older
+   client leaves it out: the epoch gets the goal's current version.
 
 `Origin = "hand" | "folder_rule" | "anchor_hint" | "alignment" | "switch_request" | "past_import" | "suggested_agent" | "suggested_model" | "suggested_rule"`.
 The server records `alignment` for the session's `binding_changed` directive for the goal, and `switch_request` for a
@@ -122,6 +127,8 @@ and can receive usage. An unknown origin is 400. Every cause must be `manual` or
 Omitted origin and legacy rows have null origin. The three suggestion origins use a manual cause after the developer confirms. Candidate lists, model inputs, scores and feedback are outside this API.
 `GET /api/v2/workspaces/:ws/sessions` (cookie) includes origin in each `mine[].current_epoch`. When there is no current
 epoch, `mine[].last_epoch` gives `{origin}` from the most recent closed epoch if one exists, or null otherwise.
+`mine[].plan` is `{ version, reach }`: the goal version the session's agent has in context and how far the goal's version
+now got (as in the live stream's `plan`), or null without a goal the person can read.
 For workspace owners, `all[]` includes `origin` of the current or most recent closed epoch and `origin_scope` ("current",
 "last", or null when no epoch exists), without the binding's goal or directive. `mine_total` and `all_total` (null when `all`
 is) say how many sessions each list has in all. `?limit=<n>` (a whole number from 1, else 400) returns only the newest n
@@ -214,6 +221,8 @@ even when writes have the same time. Stored revisions and indexed expiry lookups
 changed team in the same pass. Unchanged cached passes add zero budget requests; five-minute reuse, 120 reads,
 100 sessions and two seconds remain the bounds. A 404 or an unknown additive field never stops a pass.
 The device moves its cursor to `next_cursor` after each page, also past directives it had already stored.
+A device never asks for a lower number again, so `seq` is the server's clock in milliseconds, or one above the last `seq`
+when that is higher: also after its database was restored from an older copy, a new directive is above every cursor.
 There is no push channel: the local agent has no daemon, and each hook-started sync pass fetches by cursor.
 `POST /api/v2/directives/:id/receipts` (Bearer) → req `{ "session_key", "state": "received"|"applied"|"enforced"|"accepted"|"declined", "at", "auto_accepted"?: bool }` → 200 `{ "fresh": bool }`, plus `"request_state": "sent"|"received"|"accepted"|"declined"|"expired"` on a `request` directive (idempotent, ≤2 KB).
 `accepted`/`declined` only on a `request` directive (else 400); `auto_accepted: true` only with `accepted` and never on a
@@ -223,7 +232,18 @@ developer's `accepted` after the agent's own is a receipt of its own (`fresh: tr
 A `release` reaches every session its hold reached, including one that has since left the goal (ack `received`, `applied`).
 Requests and holds are sent from the web (cookie): `GET`/`POST /api/v2/workspaces/:ws/goals/:goal/requests`
 (`{ type, note?, session_keys?, target_goal_id? }`), `DELETE .../requests/:id`, `GET`/`PUT`/`DELETE
-.../goals/:goal/hold` (`{ reason? }`, recent sign-in) and `GET /api/v2/workspaces/:ws/holds`; see `lib/v2/requests.ts`.
+.../goals/:goal/hold` (`{ reason? }`, recent sign-in) → `{ held: { held_by, reason, held_at } | null, can_hold, agents }` (a `PUT`
+adds `already`: the goal was on hold, and that hold stands, with its own reason), and
+`GET /api/v2/workspaces/:ws/holds` → `{ holds: [ { goal: { id, title }, held_by, reason, held_at, can_hold, agents } ], goals: [ {
+goal: { id, title }, agents } ] }` (`goals`: the other active goals the reader may hold that have an agent on them). `agents` is how
+far the hold got, from receipts, as counts: `{ total, has, next, quiet, cannot }` (`has`: an `enforced` receipt for this hold; `next`:
+not yet, and heard from in the last 15 minutes; `quiet`: not yet, and not heard from; `cannot`: its app gives Align no way to block a
+tool), `null` for a viewer; see `lib/v2/requests.ts`.
+In `GET .../requests`, `sessions` (only for a person who may send requests, else null) has each session's `version` and
+`reach` as in the live stream's `plan`, `heard`: whether Align heard from it in the last 15 minutes, `stopped`: whether its
+owner or a workspace owner stopped its agent, which then waits until someone resumes it, and `hold`: how far the goal's
+hold got to it (`has`, `next`, `quiet` or `cannot`), `null` while the goal is not on hold. `samples` (for the same
+person) are the sample workspace's agents on the goal, `{ session_key, repo_alias, harness }`: nothing is ever sent to one.
 
 ## Agent questions to goal owners (LIM-2505, proposed)
 Needs schema 43. Off unless a workspace owner turns it on (`PATCH /api/v2/workspaces/:ws { "agent_questions": bool }`,
@@ -260,7 +280,8 @@ machines match; `path_hash` = sha256(repo_id + "\0" + repo-relative path). Absol
 Kept 24 hours, or one hour for a claim. With version 2, a named item names the epoch in effect when it
 was recorded. The server checks it against the recorded time. Earlier requests resolve an epoch by recorded time.
 When the epoch cannot be established, only otherwise eligible metadata is accepted. The agent sends edits, claims and
-commits again without names after a refusal of work signals or of the grant.
+commits again without names after a refusal of work signals or of the grant. It sends a `commit` item only for a commit
+made after the person accepted the notice about commits.
 `GET /api/v2/workspaces/:ws/activity?after=<seq>` (Bearer) → `{ "cursor", "items": [ { "seq", "session_key", "harness",
 "user": { "id", "name" }, "mine", "goal_id", "repo_id", "kind", "path_hash", "path", "text", "at", "expires_at" } ] }`,
 oldest first, at most 500, only items on goals the caller can read (an unbound session's items only to its own user).
@@ -397,7 +418,7 @@ unchanged; same team and text on an open or accepted ask with another date → a
 "active_now", "by_harness": { "claude-code", "codex", "antigravity", "cursor", "gemini-cli", "opencode" }, "last_activity_at": string|null, "evidence_class":
 "agent_reported"|"not_observed", "detail": { "files":
 [repo-relative path] (top 4), "files_hidden", "file_count" (every file, named or not), "mine": [ { "session_key", "harness", "state", "last_activity_at" } ] } |
-null }`. Counts come from bindings (epochs bound to or governed by the goal overlapping the last 14 days), usage times
+null, "samples" }` (`samples`: the sample workspace's agents on the goal, which no other field counts, since no agent runs behind them). Counts come from bindings (epochs bound to or governed by the goal overlapping the last 14 days), usage times
 and work signals; never prompts, replies, task labels, commit subjects, tokens or cost. `detail` only for the goal's
 owner, its team and workspace owners. `evidence_class` (LIM-2455 §E2) is `agent_reported` when there is any session or
 activity in the window (the align CLI reported all of it) and `not_observed` otherwise.
@@ -411,7 +432,7 @@ Additive fields; older agents ignore them. Spec: `goals-and-proposals`, `workspa
   workspace, private goals included, sum to 100 or less, else `409 targets_over_100` (the message names only sums).
 - Goals feed: `{ version, goals, steering: "off"|"on" }`; each goal also carries `"allocation": { "target_share",
   "share_7d", "gap_7d", "held" } | null` (active goals only, over the trailing 7 days; `share_7d` a whole percent,
-  `gap_7d` the allocation report's gap to one decimal, so steering's 10 points match the Spend tab; `gap_7d` null without
+  `gap_7d` the allocation report's gap to one decimal, so steering's 10 points match the Spend page; `gap_7d` null without
   a target or without usage; `held` while the goal is on hold). `version` hashes goals and switch, so usage moves it
   only when a share moves a full point or a gap a tenth of one.
 - Agent time = fresh tokens: `input + output + cache_write_5m + cache_write_1h + cache_write_unsplit`, every model, priced
@@ -422,7 +443,8 @@ Additive fields; older agents ignore them. Spec: `goals-and-proposals`, `workspa
   "est_list_usd_micros", "unpriced_requests", "sessions" } ], "note" }, "weekly": [ { "week_start", "total_fresh_tokens",
   "rows": [ { "kind", "goal", "share", "target_share" } ] } ], "steering": { "steering", "total", "days": [ { "day", "n" } ] } }`.
   Default window: last 7 days; weeks 6 (1..26, Monday 00:00 UTC). Σ rows.fresh_tokens = total. No per-person view.
-- `PATCH /api/v2/workspaces/:ws { "name"?, "steering"?: "on"|"off" }` (cookie, workspace owner) → `{ id, name, steering }`.
+- `PATCH /api/v2/workspaces/:ws { "name"?, "steering"?: "on"|"off" }` (cookie, workspace owner) → `{ id, name, was, steering }`, `was`
+  the name this change replaced.
   `GET /api/v2/workspaces/:ws` includes `workspace.steering`.
 - `POST /api/v2/workspaces/:ws/steering` (Bearer) `{ "events": [ { "session_key", "goal_id", "suggested_goal_id",
   "share", "target", "at" } ] }`, at most 100 → `{ "accepted", "refused": [ { "index", "reason" } ], "server_time" }`.
@@ -439,7 +461,11 @@ Additive fields; older agents ignore them. Spec: `goals-and-proposals`, `workspa
   decision; counter `targets` and `note`; reject `reason`). Each goal needs one
   approval from its effective approval set; then someone in every goal's launch set who can read every goal launches it,
   which writes each goal's next version with its new target (decreases first), authored by its approver. A newer version
-  of any of its goals supersedes it. Readable by everyone who can read one of its goals.
+  of any of its goals supersedes it: its `out_of_date` is then `{ goal: { id, title }, by, at, version, how:
+  "edit"|"proposal"|"targets"|"closed", status }`, what came first, or `null` when the reader can't read that goal.
+  Readable by everyone who can read one of its goals.
+  `POST .../reallocations/:id/preview { "action", "revision" }` → what that decision would do, run and rolled back, as
+  `POST .../change-requests/:id/preview` does for a change request.
 
 ## Spend
 `GET /api/v2/workspaces/:ws/spend?by=goal|team|session&from&to` (`by=pod` is accepted as `by=team`) (cookie) → rows with token sums by basis and
@@ -486,8 +512,9 @@ Errors and credentials
   missing/unknown/expired/revoked token `401 invalid_token`. Web routes: any `Authorization` header is
   `403 bearer_not_allowed`; no session is `401 unauthorized`; a foreign `Origin` on a cookie write is `403 cross_site`.
 - `POST /device/token`: an unknown `device_code` is `400 invalid_grant`; a code that already returned 200 is
-  `400 expired_token` (single use). `slow_down` adds 5 s to the interval. `authorize` counts only well-formed requests
-  toward its 10/h limit.
+  `400 expired_token` (single use), except while nothing it returned has been used and the code has not expired: the
+  answer may have been lost, so the same device gets a new pair and the lost one stops working. `slow_down` adds 5 s
+  to the interval. `authorize` counts only well-formed requests toward its 10/h limit.
 - `GET /workspaces/:ws/goals` also accepts the cookie (the web app reads the same feed).
 
 Sessions and epochs
@@ -524,10 +551,13 @@ Directives
   are still accepted (in flight); opening an epoch on any bindable goal makes it `shared` again.
 - A directive's `goal` is the version ratified when it was written, plus `bindable` computed for the receiving user;
   `goal` is `null` if that user can no longer see the goal.
-- Stop/resume are issued with `POST /api/v2/workspaces/:ws/sessions/:session_key/stop` and `.../resume` (cookie; the
-  session's owner or a workspace owner) → `{ directive_id, agent_stopped }`; `409 sharing_stopped` for a stopped
+- Stop/resume are issued with `POST /api/v2/workspaces/:ws/sessions/:session_key/stop` (`{ reason? }`, ≤ 280) and
+  `.../resume` (cookie; the session's owner or a workspace owner) → `{ directive_id, agent_stopped }`. A stop of an agent
+  that is stopped already writes nothing and answers with that stop: its `directive_id`, and `already`, its `stop_status`. A session's
+  `stop_status` has who asked (`by: { id, name } | null`) and the `reason`; no device gets either. Resuming a stop
+  someone else made adds the audit row `session.stop_lifted` (object: the person whose stop it was). `409 sharing_stopped` for a stopped
   session, `409 device_signed_out` for one whose device was revoked and `409 member_removed` for one whose person
-  left the workspace (nothing could deliver it).
+  left the workspace (nothing could deliver it). The audit row of either has the directive's id as its `object_id`.
 
 Alignment (web)
 - Who may act: `approve` a required approver of the current revision, state `pending`, `revision` must equal the
@@ -578,33 +608,50 @@ deleted workspace, a sign-in from the last 15 minutes, `403 reauth_required`, `4
 `DELETE /api/v2/me { email }` (delete my account: a sign-in from the last 15 minutes, the account's email typed to
 confirm, `409 last_owner` while the only owner of a workspace with other members; → 204), `POST .../members/:user { role }` (owners),
 `DELETE .../members/:user[?delete_sessions=1]` (owners remove; anyone leaves with their own id; `409 last_owner`;
-`delete_sessions=1` also deletes the person's shared sessions there now), `GET .../audit` (owners,
-newest 200 `{ at, actor: {id, name}|null, action, object_id }`), `GET/POST .../invites` (`{ email, role, team_id?,
+`delete_sessions=1` also deletes the person's shared sessions there now), `GET .../audit?order=newest|oldest&cursor=&limit=1..200&actor=&kind=`
+(owners → `{ audit: [ { at, actor: {id, name}|null, action, object_id, kind, say } ], next, holds?: { actors, kinds } }`, `say`
+the row's sentence as a list of strings and `{ text, href }`; `actor`, a user's id or `align` for rows with none, and `kind`, one
+of `RECORD_KINDS`, narrow it, `400` for another kind; the first page's `holds` has everyone and every kind in the whole record), `GET .../since?at=<ISO time>` (what other people did after it that the reader may know of →
+`{ events: [ { id, at, actor, say, review: { goal, id }|null } ], more, everyones_agents }`, newest first, at most 100;
+see `lib/v2/record.ts`), `GET/POST .../invites` (`{ email, role, team_id?,
 team_role? }`; the list also has `created_by: {id, name}` and `usable`; an invite works only while its maker is an owner, else it
 is 404 like an unknown one), `DELETE .../invites/:id`, `GET /api/v2/invites/:token` (→ `{ workspace, role, team, team_role, email_matches,
 invited_email, devices: [ { id, name, last_seen_at } ] }`, the devices only for the invitee: their paired devices that
 are not revoked), `POST .../accept` (`{ device_ids? }`: those of the invitee's devices also get the workspace, audited
 `device.workspace_added`; needs a sign-in from the last 15 minutes when not empty, `403 reauth_required`; another
-person's, a revoked or an unknown device `404`; → `{ workspace_id, role, team_id, device_ids }`), `POST .../teams`,
-`POST .../teams/:team/members`, `DELETE .../teams/:team/members/:user` (the `/pods` paths are aliases), `POST .../goals`
+person's, a revoked or an unknown device `404`; → `{ workspace_id, role, team_id, device_ids }`), `POST .../teams
+{ name, lead? }` (owners → `201 { id, name }`; with `lead: true` the person who makes it is its first lead),
+`PATCH .../teams/:team { name?, archived? }` (owners → `{ id, name, was, archived }`, `was` the name before the change; an archived team is in the workspace read's
+`archived_teams`, and a new goal, member, invite or ask for it is `409 team_archived`; needs schema 45, else `503
+team_archive_unavailable`), `POST .../teams/:team/members`, `DELETE .../teams/:team/members/:user` (the `/pods` paths are aliases), `POST .../goals`
 (`{ title, level?, visibility?, team_id?, measures?, anchors?, depends_on?, limits? }`), `GET .../goals/:goal` (with
 `dependency_choices`: the goal ids a change request from the reader may add as a dependency, `null` when they can't propose;
 and `dependency_loops`: the readable goals left out because they already depend on this one),
 `POST .../goals/:goal/versions` (`{ version, title?, measures?, anchors?, status?, limits? }`, `409 stale_version` /
-`no_change`), `POST .../limits/suggest` (`{ notes (≤20,000), source: { title?, date }, prefer_goal_id? }`, owners and
+`no_change`), `POST .../goals/:goal/team { team_id }` (cookie, the goal's owner, once: gives a goal without a team to a team
+they may set goals for → the goal, same version; `403 not_goal_owner` / `not_in_team`, `404` for an unknown team, `409
+company_goal` / `has_team` / `team_archived`), `GET .../goals/:goal/versions?from=&to=` (two stored versions to compare → `{ before, after, hidden: { before,
+after } }`), `POST .../limits/suggest` (`{ notes (≤20,000), source: { title?, date }, prefer_goal_id? }`, owners and
 members, 20 a minute per person and 120 an hour per workspace → `{ suggestions: [ { goal: { id, title, version },
 can_edit, can_propose, limits: [ { type, text, quote, source, already: lim id|null } ] } ], dropped }`; stores nothing;
-see `lib/v2/limit-suggest.ts`), `GET .../sessions`, `GET .../alignments`, `GET .../alignments/:id`, `POST /api/v2/workspaces/sample`
-(a new "Northstar (sample)" workspace owned by the caller, counted like any workspace creation), change requests
+see `lib/v2/limit-suggest.ts`), `GET .../sessions`, `GET .../agents` (cookie; the same sessions, last heard from first, with `q`,
+`person`, `goal`, `app`, `state`, `limit` and `older`; see `lib/v2/agents.ts`), `GET .../menu` (cookie; the menu's numbers: `{ needs_you,
+returned: [change request id], partial, no_goals, teammate_requests | null }`, from Home's reads), `GET .../alignments`, `GET .../alignments/:id`, `POST /api/v2/workspaces/sample`
+(a new "Northstar (sample)" workspace owned by the caller, counted like any workspace creation; its two agents have keys
+that start with `sample_`: no device can share a session under one, `400`, nothing is sent to one, and stopping one is `409
+sample`), change requests
 (`GET`/`POST .../goals/:goal/change-requests` with `{ base_version, changes, reason }`, `changes` any of `title`,
 `measures`, `depends_on`, `status`, `limits`, `GET .../change-requests/:id`,
 `POST .../change-requests/:id/{approve|approve_and_launch|launch|not_yet|reject|counter|accept_counter|acknowledge|withdraw|rebase}`
 (approve records the decision and keeps the version unlaunched, `launch: "pending"`; `launch` publishes it as the goal's
 next version with its `goal_version` directives, from the approval set or a workspace owner, 403 `not_a_launcher`;
 `not_yet` publishes nothing; both take `{ revision }`, 409 `stale_revision` when it isn't current; a newer goal version or a closed goal first makes it `superseded` with `launch:
-"superseded"`; `counter` takes an optional `condition` (1 to 2000) that only the requester `acknowledge`s, 403
-`not_requester`, 409 `already_acknowledged`, never a gate), each request reading `launch`, `launch_decided_by`,
-`launch_decided_at`, `launchers`, `condition` and `can.{approve_and_launch, launch, not_yet, acknowledge}`, and the
+"superseded"`, and `out_of_date: { by, at, version, how: "edit"|"proposal"|"targets"|"closed", status }`; `counter` takes an
+optional `condition` (1 to 2000) that the requester `acknowledge`s, 403 `not_requester`, 409 `already_acknowledged`, or that
+`approve`, `approve_and_launch` and `launch` confirm with `condition_met: true`; a launch while nobody has confirmed it
+needs `condition_met: true` or `condition_open: true`, else 409 `condition_open`), each request reading `launch`,
+`launch_decided_by`, `launch_decided_at`, `launchers`, `condition` (with `open_at_launch`), `out_of_date` and
+`can.{approve_and_launch, launch, not_yet, acknowledge}`, and the
 workspace-wide `GET .../change-requests?state=` as `{ waiting_on_me, mine, others }`; see `lib/v2/changes.ts`), change request
 evidence (`POST .../change-requests/:id/evidence` `{ kind: "pr"|"ci_run"|"incident"|"dashboard"|"doc"|"other", url
 (https, ≤ 2048), label (≤ 120), revision? }` → 201 `{ evidence, change_request }`, cookie or device token, at most 10
@@ -623,20 +670,33 @@ the workspace Home (`GET .../home`, cookie only, members and viewers → `{ me, 
 waiting_on_others, declined (the reader's latest request per active goal when declined: { id, goal, reason, rejected_by,
 rejection_reason, decided_at }) } | null, asks: { waiting_on_me } | null, alignments: { waiting_on_me, waiting_on_others } | null, goals
 | null, apps: { everyone, items: [ { id, name, connected_by, approved_at, last_used_at, last_read_at, evidence_class:
-"delivery_receipt"|"agent_reported"|"not_observed" } ] } | null }` (an app is a delivery receipt only with a
-`last_read_at`; one that only connected is not observed); each queue item has `next` and `waiting_on`; a section
+"delivery_receipt"|"agent_reported"|"not_observed" } ] } | null, target_changes: { waiting_on_me, waiting_on_others,
+out_of_date (the reader's own that someone else's change put out of date: { id, goals, hidden_goals, out_of_date, updated_at }) } | null,
+agent_requests: { declined } | null, unsent: [ { app, connected_by, goal, version, current_version, launched_at } ] | null,
+teammate_requests: [ { id, from, action, summary, created_at } ] | null (a teammate's requests that wait for the reader's
+answer; none where the relay is off) }` (an app is a delivery receipt only with a `last_read_at`; one that only connected is not observed; `unsent` is the newest
+launched version of a goal that such an app was not sent); each queue item has `next` and `waiting_on`; a section
 the server couldn't read is `null`; see `lib/v2/home.ts`),
 the workspace's live stream (`GET .../stream`, cookie only, members and viewers, Server-Sent Events: `hello` on connect
 `{ presence, views, resync }`, then `change` `{ views, presence }` when one of the reader's own views moves after a write
-(`views` from `home`, `changes`, `goals`, `sessions`, `alignments`, `asks`, `questions`, `presence`; never content: the page reads them again),
+(`views` from `home`, `changes`, `goals`, `sessions`, `alignments`, `asks`, `questions`, `holds`, `record` (workspace owners only),
+`presence`; never content: the page reads them again),
 `gone` `{ status }` when the reader is signed out or no longer a member (the stream ends); every `hello` and `change` has
 an id, an opaque random token of this reader's stream (never a counter), and a reconnect with `Last-Event-ID` (or
-`?last_event_id=`) gets in `hello` the views that moved since, or `resync: true` when that id is unknown; a keep-alive
+`?last_event_id=`) gets in `hello` the views that moved since, or `resync: true` when that id is unknown; one that sends
+no id is told no views and reads everything once more, since its own reads came before the stream; a keep-alive
 comment every 15 s and a re-check every 30 s; `presence` is, for members and owners, per readable active goal
-`[ { goal_id, working, paused, mine: [ { id, state: "working"|"paused", directive: { kind, at, delivery:
-"sent"|"received"|"applied"|"enforced" } | null } ] } ]`: everyone's shared sessions bound to the goal by their current
-epoch and heard from in the last 15 minutes as counts, and only the reader's own in `mine` (`id` is a stand-in, never a
-session key); for a viewer always `[]`; a non-member `404`, an `Authorization` header `403 bearer_not_allowed`; `429
+`[ { goal_id, working, paused, on_hold, received, mine: [ { id, state: "working"|"paused", directive: { kind, at, delivery:
+"sent"|"received"|"applied"|"enforced" } | null, version, reach } ], plan: { version, have, older: [ { version,
+sessions } ] } } ]`: everyone's shared sessions bound to the goal by their current
+epoch and heard from in the last 15 minutes (shared, bound, usage, activity, or an `applied`, `accepted` or `declined`
+receipt; `received` and `enforced` are news of the computer, not of the agent) as counts, and only the reader's own in `mine` (`id` is a stand-in, never a
+session key). On a goal on hold (`on_hold`) a session counts as paused once its computer confirmed the hold. `plan` counts
+the same sessions by the goal version their agent has in context: `version` is the goal's version now, `have` how many
+have it, `older` the rest, newest version first (`null`: none recorded). `received` is how many of the rest have it on
+their computer. A session's
+`version` is the one it was bound at or a newer one with an `applied` receipt, and `reach` is how far the goal's version
+now got: `"in_context"`, `"received"` (on the computer) or `"sent"` (`lib/v2/plan-reach.ts`). For a viewer always `[]`; a non-member `404`, an `Authorization` header `403 bearer_not_allowed`; `429
 too_many_streams` for a person's fifth stream on one workspace, past the workspace's cap
 (`ALIGN_LIVE_STREAMS_PER_WORKSPACE`, default 50) or past the server's (`ALIGN_LIVE_STREAMS_TOTAL`, default 200, whose message says Align is busy); see
 `lib/v2/live.ts`),
@@ -764,8 +824,8 @@ The month defaults to the current UTC month. Only team members and workspace own
 burn, forecast, no-goal subtotal and history; other readers get 404. The response is `{team, team_member_count, month, from, to, as_of, note, budget, effective_budget_usd_micros,
 estimated_spend_usd_micros, remaining_usd_micros, forecast_usd_micros, runs_out_at, unpriced_requests,
 known_unpriced_requests, priced_spend_usd_micros, spend_bound, remaining_bound, forecast_bound, pricing_note,
-budget_stamp, reached_thresholds, allowance_granted_usd_micros, allowance_remaining_usd_micros, no_goal, history, can}`.
-`team` is `{id, name}`. `budget` is null or `{amount_usd_micros, allowance_usd_micros,
+budget_stamp, reached_thresholds, crossings, previous_budget, allowance_granted_usd_micros, allowance_remaining_usd_micros, no_goal, history, can}`.
+`previous_budget` is null or `{month, amount_usd_micros}`, the budget of the month before, only while the month read has none. `team` is `{id, name}`. `budget` is null or `{amount_usd_micros, allowance_usd_micros,
 allowance_ceiling_usd_micros, updated_by, updated_at}`. People are `{id, name}`. `can` is `{manage, request}`.
 History is ordered oldest first and has `{id, action, amount_usd_micros, allowance_usd_micros,
 allowance_ceiling_usd_micros, actor, at}`. `no_goal` has `{priced_spend_usd_micros, estimated_spend_usd_micros,
@@ -776,7 +836,9 @@ Unpriced work and earlier live no-goal usage without a home team give spend and 
 
 Browser-only `PUT {amount_usd, allowance_usd?, allowance_ceiling_usd?}` and `DELETE` require a team lead or
 workspace owner. Amounts are whole cents, 0 through 1,000,000 dollars. An omitted or null ceiling defaults to
-the allowance. Past-month writes are 409 `month_closed`. Schema version 24 adds budgets and home teams; version 25 adds the terminal device reference and recorded name.
+the allowance. Past-month writes are 409 `month_closed`. With `&if_undecided=1` either write applies only while the month
+has no recorded decision (409 `budget_decided` otherwise, naming who decided), and `DELETE` then records that person's
+choice of no budget; without it, removing an absent budget changes nothing. Schema version 24 adds budgets and home teams; version 25 adds the terminal device reference and recorded name.
 Periods opened before version 24 get no home team and their no-goal spend stays unallocated.
 
 `POST .../teams/{team}/budget-requests {amount_usd, reason, goal_id?, session_keys?}` accepts browsers and devices
@@ -812,7 +874,9 @@ to is 404. The default is the earliest joined current team; leaving the chosen t
 Home returns `budget_requests: {waiting_on_me, mine, next_cursor}` or null for an unread source. It selects
 current/previous-month own requests and this month's requests waiting on the reader before hydration, up to 100.
 The browser places those records in the single Needs list. Decisions, people, approvers, sessions, goals and
-teams are read in batches.
+teams are read in batches. Home also returns `missing_budgets`, null for an unread source or
+`[{team, month, previous: {month, amount_usd_micros, allowance_usd_micros}}]`: in the first seven days of a UTC month,
+the teams this person can set a budget for that had one last month and have no decision about this one.
 
 `GET .../sessions/{key}/budget` is readable only by the session's owner and, for a device, its sharing device.
 It returns `{epoch_id}` plus the budget-read fields for the open shared period, or null with no open shared
@@ -823,24 +887,31 @@ team has a budget this month. Other people's rows omit the field.
 `GET /api/v2/workspaces/{ws}/spend/export?month=YYYY-MM` is browser-only and requires exactly one valid month.
 It returns `align-spend-YYYY-MM.csv` with private, no-store headers. Columns are `month`, `team`, `requests`,
 `estimated_list_cost_usd`, `unpriced_requests`, `input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`,
-`cache_write_unsplit`. List-price amounts retain six decimals. Goal-bound team rows match the on-screen team report exactly for that reader. Hidden goals remain in its single unnamed `Private goals` row. Only team members and workspace owners receive team no-goal rows; other teams' no-goal amounts stay unallocated. The no-team
+`cache_write_unsplit`. List-price amounts retain six decimals. Goal-bound team rows match the on-screen team report exactly for that reader. Hidden goals remain in its single unnamed `Goals you can't see` row. Only team members and workspace owners receive team no-goal rows; other teams' no-goal amounts stay unallocated. The no-team
 row, unallocated remainder and total preserve all numeric sums. Cells are quoted and formula-like prefixes are
 neutralized. The export uses the same UTC month validator as budgets.
 
 Budget reads add `budget_stamp` and `reached_thresholds: [80 | 100]`. Thresholds use a positive effective budget and
-known priced totals, including lower bounds; absent budgets and unknown totals return an empty list. First observed
-crossings are stored once per workspace, team, UTC month and threshold with `observed_at` and the figure's `as_of`.
-They create no decision, audit or product event. Home returns at most 100 `budget_crossings` records as
-`{team: {id, name}, month, threshold, observed_at, as_of}`, only to current team leads and workspace owners, or null
-on a failed source. They appear in Since you last looked, outside Needs, and are hidden while the budget is absent.
-Home reads these records without computing new team burn. Spend states current thresholds and computation time.
+known priced totals, including lower bounds; absent budgets and unknown totals return an empty list. Crossings are
+stored once per workspace, team, UTC month and threshold with `observed_at`, when people and sessions are told, and
+`as_of`, the first figure that showed it since the budget last changed. Budget reads add
+`crossings: [{threshold, observed_at}]` for the thresholds reached now. A budget change alone keeps `observed_at`. A
+threshold that a raised budget or a grant put out of reach gets a new one when reaching it again takes work recorded
+since, and a crossing that is no longer true is not returned. They create no decision, audit or product event. Home
+returns at most 100 `budget_crossings` records as `{team: {id, name}, month, threshold, observed_at, as_of}`, only to
+current team leads and workspace owners, or null on a failed source. They appear in Since you last looked and as one
+plain line per team with its amounts, outside Needs, and are hidden while the budget is absent. Home reads these
+records without computing new team burn; the browser reads the amounts of at most five teams from the budget route.
+Spend states current thresholds and computation time.
 No polling is added. Migration 25 records the terminal filing source. Migration 26 adds crossing records and indexed change stamps, preserving existing budgets and attribution.
 
 A successful `align budget` read updates the team cache and matching locally confirmed session snapshots through the
 sync figure validation path. During a turn only synchronous Claude Code PreToolUse emits a budget `systemMessage`,
 with no budget `additionalContext`. Codex tool-call user-only messages are not verified and retain next-prompt notes.
-Message and context markers persist independently per session, UTC month and threshold; prompt-first delivery
-consumes both opportunities. Hooks skip subagents and never wait on the existing delivery lock.
+Context markers persist per session and message markers per computer and team, each for one recorded crossing of a UTC
+month's threshold; only the higher of two due thresholds is told, and a prompt delivers both when both are due. A
+session no person reads (`claude -p`, the Agent SDK, a background session) gets no message and leaves it to another.
+Hooks skip subagents and never wait on the existing delivery lock.
 
 Closed-month effective budgets include every granted request in force at some time in that month, even after expiry.
 Align offers no per-person spend view. Team totals can reveal one person's spend when a team has fewer than three members.
@@ -854,4 +925,4 @@ and are remembered for thirty seconds. Local budget files allowlist fields and i
 offset. Server figure times use it with a one-minute tolerance; local read times keep strict device-clock checks.
 Hooks read no credentials and import no network client. Model context has no command; the separate person message
 may name `align budget request`. Both use readable months and UTC read times. Sign-out removes caches and delivery
-markers; stop-sharing keeps delivery markers so re-sharing that month does not repeat a threshold.
+markers; stop-sharing keeps delivery markers so re-sharing that month does not repeat a note.

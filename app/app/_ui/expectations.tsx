@@ -23,12 +23,17 @@ export function expectationBody(draft: ExpectationDraft) {
   return Object.values(draft).some((v) => !isBlankText(v)) ? { expectation: draft } : {};
 }
 
-export function expectationError(draft: ExpectationDraft): string | null {
+/** What is wrong with a half-filled expectation, and the field it is about. */
+export interface ExpectationProblem {
+  text: string;
+  field: keyof ExpectationDraft;
+}
+export function expectationProblem(draft: ExpectationDraft): ExpectationProblem | null {
   if (!expectationBody(draft).expectation) return null;
-  if (!draft.measure_id) return "Choose a measure for your expectation.";
-  if (isBlankText(draft.expected)) return "Enter what you expect to change.";
+  if (!draft.measure_id) return { text: "Choose a measure for your expectation.", field: "measure_id" };
+  if (isBlankText(draft.expected)) return { text: "Enter what you expect to change.", field: "expected" };
   const { min, max } = dueBounds();
-  if (!draft.due_on || draft.due_on < min || draft.due_on > max) return "Choose a due date from today through 366 days from now.";
+  if (!draft.due_on || draft.due_on < min || draft.due_on > max) return { text: "Choose a due date from today through 366 days from now.", field: "due_on" };
   return null;
 }
 
@@ -45,27 +50,39 @@ function dueBounds() {
   };
 }
 
-export function ExpectationFields({ measures, value, onChange }: {
+/** `problem`: what kept the decision from being sent, when it is about one of these fields. That field then opens, says so
+ *  and takes the focus. */
+export function ExpectationFields({ measures, value, onChange, problem }: {
   measures: Goal["measures"];
   value: ExpectationDraft;
   onChange: (value: ExpectationDraft) => void;
+  problem?: ExpectationProblem | null;
 }) {
+  const box = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (!problem || !box.current) return;
+    box.current.open = true;
+    const field = box.current.querySelector<HTMLElement>("[aria-invalid]");
+    field?.focus({ preventScroll: true });
+    field?.closest("label")?.scrollIntoView({ block: "center" }); // with the words under it
+  }, [problem]);
   if (!measures.length) return null;
   const { min, max } = dueBounds();
+  const wrong = (field: keyof ExpectationDraft) => (problem?.field === field ? problem.text : null);
   return (
-    <details data-expectation-fields className="min-w-0 text-[14px] text-(--text-1)">
+    <details ref={box} data-expectation-fields className="min-w-0 text-[14px] text-(--text-1)">
       <summary className="min-h-[44px] cursor-pointer py-3 underline underline-offset-2">What do you expect this to change?</summary>
       <div className="min-w-0 rounded-(--radius-s) border border-(--line) p-3">
-        <Field label="Measure">
+        <Field label="Measure" error={wrong("measure_id")}>
           <Select value={value.measure_id} onChange={(e) => onChange({ ...value, measure_id: e.target.value })}>
             <option value="">Choose a measure</option>
             {measures.map((m) => <option key={m.id} value={m.id}>{m.text}</option>)}
           </Select>
         </Field>
-        <Field label="Expected value">
+        <Field label="Expected value" error={wrong("expected")}>
           <Input maxLength={200} value={value.expected} onChange={(e) => onChange({ ...value, expected: e.target.value })} />
         </Field>
-        <Field label="Due date" hint="Dates use UTC.">
+        <Field label="Due date" hint="Dates use UTC." error={wrong("due_on")}>
           <Input type="date" min={min} max={max} value={value.due_on} onChange={(e) => onChange({ ...value, due_on: e.target.value })} />
         </Field>
         <Field label="Counts as evidence (optional)">

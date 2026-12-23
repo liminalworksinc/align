@@ -124,7 +124,7 @@ receipt or earlier successful read conveys no access. No public or reusable down
 ## Receipt, undo and evidence
 
 A receipt records the author, capability, exact destination/audience and retention, commit time and outcome, and
-“secrets removed on this machine first” with the count. It is access-controlled and not a copy of the body or raw
+“Known secret formats are removed on this computer first” with the count. It is access-controlled and not a copy of the body or raw
 preview. Distinguish not sent, awaiting decision, refused, committed, access removed, and deletion pending or
 completed; a lost reply is not proof that nothing was written. Undo can turn off future consent/revoke a rule,
 void unused grants, cut off future Align reads, and request removal of the Align-held copy subject to retention

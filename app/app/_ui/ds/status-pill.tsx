@@ -9,7 +9,7 @@ const WORD: Record<StatusKind, string> = {
   approved: "Approved",
   launched: "Launched",
   declined: "Declined",
-  held: "Held",
+  held: "On hold",
 };
 
 // Orchid (--st-pending) is the in-between colour: pending, countered and held share it and differ by word and shape.

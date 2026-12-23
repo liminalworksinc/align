@@ -7,13 +7,14 @@ import { V2Error, badRequest, conflict } from "./errors";
 import { event } from "./events";
 import { newId, nowIso, secretToken, sha256hex } from "./ids";
 import { retryAfterMs, take, takeAll } from "./limits";
+import { isNew } from "./new-align";
 import { endSessions } from "./sessions";
 import { cleanupLiveRelayOnDeviceRevoke } from "./v3-live-relay";
 
 // Device pairing (RFC 8628 style, key-bound) and device credentials. docs/v2/WIRE.md "Device pairing".
 // Access tokens (alnd_) last 1 h; refresh tokens (alnr_) rotate on every use and last 30 days. Only SHA-256 hashes
 // are stored. Presenting a refresh token that was already rotated revokes the whole device, except a retry of the latest
-// rotation within REFRESH_GRACE_MS whose new pair is still unused (see `refresh`).
+// rotation whose new pair nobody has used (see `refresh`).
 
 export const ACCESS_TTL_S = 3600;
 export const REFRESH_TTL_S = 30 * 24 * 3600;
@@ -21,8 +22,6 @@ export const CODE_TTL_S = 600;
 export const POLL_INTERVAL_S = 5;
 const USER_CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXZ"; // no vowels (no words), no lookalikes
 const REFRESH_SKEW_MS = 5 * 60 * 1000;
-// Covers a refresh whose answer was lost: the agent's 15 s timeout and its one retry at once, with room for a slow link.
-const REFRESH_GRACE_MS = 30 * 1000;
 
 export interface UserRef {
   id: string;
@@ -121,6 +120,7 @@ interface RequestRow {
   state: "pending" | "approved" | "denied" | "consumed";
   user_id: string | null;
   ws_ids_json: string | null;
+  device_id: string | null;
   approved_name: string | null;
 }
 
@@ -132,9 +132,18 @@ function issueTokens(deviceId: string, nowMs: number) {
   const at = new Date(nowMs).toISOString();
   run("INSERT INTO v2_device_tokens (token_hash, device_id, kind, created_at, expires_at) VALUES (?, ?, 'access', ?, ?)", sha256hex(access), deviceId, at, new Date(nowMs + ACCESS_TTL_S * 1000).toISOString());
   run("INSERT INTO v2_device_tokens (token_hash, device_id, kind, created_at, expires_at) VALUES (?, ?, 'refresh', ?, ?)", sha256hex(refresh), deviceId, at, new Date(nowMs + REFRESH_TTL_S * 1000).toISOString());
-  // Expired tokens of this device are pruned (a rotated refresh token is kept until it expires, for reuse detection).
-  run("DELETE FROM v2_device_tokens WHERE device_id = ? AND expires_at < ?", deviceId, at);
+  // Expired tokens of this device are pruned (a rotated refresh token is kept until it expires, for reuse detection), by
+  // the server's own clock: `nowMs` can be ahead of it.
+  run("DELETE FROM v2_device_tokens WHERE device_id = ? AND expires_at < ?", deviceId, nowIso());
   return { access, refresh };
+}
+
+/** The device a spent code made, while nobody has used what it was answered with. That answer can be lost on its way (a
+ *  timeout, a dropped connection), so the waiting `align login` may ask again with the same code until it expires. */
+function unansweredDevice(r: RequestRow): string | null {
+  if (r.state !== "consumed" || !r.device_id) return null;
+  if (!get("SELECT 1 AS x FROM v2_devices WHERE id = ? AND revoked_at IS NULL", r.device_id)) return null;
+  return get("SELECT 1 AS x FROM v2_device_tokens WHERE device_id = ? AND (used_at IS NOT NULL OR rotated_ts IS NOT NULL)", r.device_id) ? null : r.device_id;
 }
 
 export async function token(deviceCode: string, replaces: string | null = null) {
@@ -145,7 +154,8 @@ export async function token(deviceCode: string, replaces: string | null = null) 
   const out = await tx((): { error: string } | { ok: Record<string, unknown> } => {
     const r = get<RequestRow>("SELECT * FROM v2_device_requests WHERE device_code_hash = ?", sha256hex(deviceCode));
     if (!r) return { error: "invalid_grant" };
-    if (r.state === "consumed") return { error: "expired_token" };
+    const unanswered = unansweredDevice(r);
+    if (r.state === "consumed" && !unanswered) return { error: "expired_token" };
     if (Date.parse(r.expires_at) <= nowMs) return { error: "expired_token" };
     if (r.last_poll_at && nowMs - Date.parse(r.last_poll_at) < r.interval_s * 1000) {
       run("UPDATE v2_device_requests SET last_poll_at = ?, interval_s = interval_s + 5 WHERE id = ?", at, r.id);
@@ -157,6 +167,17 @@ export async function token(deviceCode: string, replaces: string | null = null) 
     // approved: create the device once, then the request is spent.
     const user = r.user_id ? userById(r.user_id) : undefined;
     if (!user) return { error: "access_denied" };
+    const answer = (deviceId: string) => {
+      const t = issueTokens(deviceId, nowMs);
+      return { ok: { device_id: deviceId, access_token: t.access, expires_in: ACCESS_TTL_S, refresh_token: t.refresh, user: { id: user.id, name: user.name, email: user.email } } };
+    };
+    if (unanswered) {
+      // As in `refresh`: the refresh token that never arrived counts as rotated, so presenting it revokes the device.
+      run("DELETE FROM v2_device_tokens WHERE device_id = ? AND kind = 'access'", unanswered);
+      run("UPDATE v2_device_tokens SET rotated_at = ? WHERE device_id = ? AND rotated_at IS NULL", at, unanswered);
+      audit(null, null, "device.pairing_retried", unanswered, at);
+      return answer(unanswered);
+    }
     const deviceId = newId("dv");
     // The device it replaces on the same machine, kept when it is this person's live one (C11-5).
     const replaced = replaces && get("SELECT 1 AS x FROM v2_devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL", replaces, user.id) ? replaces : null;
@@ -181,8 +202,7 @@ export async function token(deviceCode: string, replaces: string | null = null) 
     audit(null, user.id, "device.paired", deviceId, at);
     // One event per workspace the device was granted, so the funnel counts workspaces with a paired device.
     for (const ws of granted) event("device_paired", { ws, user: user.id, props: { workspaces: granted.length }, at });
-    const t = issueTokens(deviceId, nowMs);
-    return { ok: { device_id: deviceId, access_token: t.access, expires_in: ACCESS_TTL_S, refresh_token: t.refresh, user: { id: user.id, name: user.name, email: user.email } } };
+    return answer(deviceId);
   });
   if ("error" in out) throw oauthError(out.error);
   return out.ok;
@@ -249,6 +269,8 @@ export async function refresh(input: { device_id: string; refresh_token: string;
     "SELECT id, public_key, revoked_at, revoked_reason FROM v2_devices WHERE id = ?",
     input.device_id,
   );
+  // A computer gives its sign-in up on a 401, for good. On an empty volume it keeps it and asks again later.
+  if (!device && isNew()) throw new V2Error(503, "unavailable", "Try again later");
   if (!device) throw invalid("unknown_device");
   const tsMs = Date.parse(input.ts);
   if (Number.isNaN(tsMs)) throw invalid();
@@ -275,12 +297,13 @@ export async function refresh(input: { device_id: string; refresh_token: string;
     );
     if (!t) return null;
     if (t.rotated_at) {
-      // A device whose answer was lost in transit retries with the token it still holds. That retry is let through once:
-      // only for this device's latest rotation, within REFRESH_GRACE_MS of it, signed anew with a `ts` later than the
-      // rotating request's (a replay of a captured request is not, so it still revokes), while the pair that rotation
-      // issued is unused (its refresh token not rotated, its access token never presented). That pair is deleted and a
-      // new one issued, so the device keeps exactly one live chain, and the retry is audited. Any other reuse revokes
-      // the whole device.
+      // A device whose answer was lost (a closed lid, a dropped connection) still holds this token and tries it again, a
+      // second or a day later. It is let through while the pair the latest rotation issued is unused (its refresh token
+      // not rotated, its access token never presented), so nobody has acted on it, and only signed anew with a `ts` later
+      // than the last accepted one's: a replay of a captured request is not. The unused pair is retired and a new one
+      // issued, so the device keeps exactly one live chain, and the retry is audited. The retired refresh token counts
+      // as rotated: its device never got it, so whoever presents it holds a copy, and that, like any other reuse,
+      // revokes the whole device.
       const rotatedMs = Date.parse(t.rotated_at);
       const next = all<{ token_hash: string; kind: string; rotated_at: string | null; used_at: string | null }>(
         "SELECT token_hash, kind, rotated_at, used_at FROM v2_device_tokens WHERE device_id = ? AND created_at = ?",
@@ -290,16 +313,22 @@ export async function refresh(input: { device_id: string; refresh_token: string;
       const nextRefresh = next.filter((r) => r.kind === "refresh");
       const signedLater = !!t.rotated_ts && tsMs > Date.parse(t.rotated_ts);
       const unused = nextRefresh.length === 1 && !nextRefresh[0].rotated_at && next.every((r) => !r.used_at);
-      // Strictly after the rotation, so the new pair's created_at never matches it and a second retry revokes.
-      const graced = nowMs > rotatedMs && nowMs - rotatedMs <= REFRESH_GRACE_MS && signedLater && unused;
-      if (!graced) {
+      if (!signedLater || !unused) {
         revokeInTx(input.device_id, "refresh_reuse", null);
         return null;
       }
-      for (const r of next) run("DELETE FROM v2_device_tokens WHERE token_hash = ?", r.token_hash);
-      audit(null, null, "device.refresh_retried", input.device_id, new Date(nowMs).toISOString());
-      run("UPDATE v2_devices SET last_seen_at = ? WHERE id = ?", new Date(nowMs).toISOString(), input.device_id);
-      const n = issueTokens(input.device_id, nowMs);
+      if (Date.parse(t.expires_at) <= nowMs) return null;
+      // Later than the pair it replaces, also when the server's clock was set back, so each pair keeps a time of its own.
+      const atMs = Math.max(nowMs, rotatedMs + 1);
+      const at = new Date(atMs).toISOString();
+      for (const r of next) {
+        if (r.kind === "access") run("DELETE FROM v2_device_tokens WHERE token_hash = ?", r.token_hash);
+        else run("UPDATE v2_device_tokens SET rotated_at = ?, rotated_ts = NULL WHERE token_hash = ?", at, r.token_hash);
+      }
+      run("UPDATE v2_device_tokens SET rotated_at = ?, rotated_ts = ? WHERE token_hash = ?", at, input.ts, sha256hex(input.refresh_token));
+      audit(null, null, "device.refresh_retried", input.device_id, at);
+      run("UPDATE v2_devices SET last_seen_at = ? WHERE id = ?", at, input.device_id);
+      const n = issueTokens(input.device_id, atMs);
       return { access_token: n.access, expires_in: ACCESS_TTL_S, refresh_token: n.refresh };
     }
     if (Date.parse(t.expires_at) <= nowMs) return null;

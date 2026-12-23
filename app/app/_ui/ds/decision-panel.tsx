@@ -2,11 +2,12 @@
 import Link from "next/link";
 import { diffWords } from "@/lib/v2/change-words.mts";
 import { changeWaits, launchWaits } from "@/lib/v2/home-core.mts";
+import { crStatus, outOfDateLine } from "../b/model";
 import type { ChangeRequest } from "../types";
 import { deliveryStatement, type Delivery } from "./evidence-facts.mts";
 import { DECISION_LINK, DecisionLinks } from "./decision-links";
 import { Panel } from "./panel";
-import { StatusPill, type StatusKind } from "./status-pill";
+import { StatusPill } from "./status-pill";
 import { when } from "@/lib/v2/when.mts";
 
 // "The decision this belongs to" (LIM-2472 round 2, founder ruling eaa5cf92: evidence serves a decision): the top of
@@ -19,14 +20,6 @@ const at = when;
 const who = (p: Person | null | undefined, me: string) => (!p ? "Someone" : p.id === me ? "You" : p.name);
 const whoLower = (p: Person | null | undefined, me: string) => (!p ? "someone" : p.id === me ? "you" : p.name);
 const people = (ps: Person[], me: string) => (ps.length ? ps.map((p) => whoLower(p, me)).join(" or ") : "nobody yet");
-
-function status(cr: ChangeRequest): { kind: StatusKind; label?: string } {
-  if (cr.state === "approved") return cr.launch === "launched" ? { kind: "launched", label: `Launched v${cr.version}` } : { kind: "approved", label: "Approved, not yet launched" };
-  if (cr.state === "pending") return { kind: "pending" };
-  if (cr.state === "countered") return { kind: "countered" };
-  if (cr.state === "rejected") return { kind: "declined" };
-  return { kind: "draft", label: cr.state === "withdrawn" ? "Withdrawn" : "Superseded" };
-}
 
 /** The change in one line: the first changed field's words, and how many more fields change. */
 function changeLine(cr: ChangeRequest): string {
@@ -54,20 +47,20 @@ export function decisionSentence(cr: ChangeRequest, me: string): string {
       : `${who(counterer, me)} suggested a change. Waits on ${whoLower(cr.requester, me)} to accept it or keep theirs.`;
   if (cr.state === "approved") {
     const approved = `${who(cr.approved_by, me)} approved revision ${cr.revision} on ${at(cr.decided_at)}.`;
-    if (cr.launch === "launched") return `Launched by ${whoLower(cr.launch_decided_by, me)} on ${at(cr.launch_decided_at)}: v${cr.version} is now the launched version.`;
+    if (cr.launch === "launched") return `Launched by ${whoLower(cr.launch_decided_by, me)} on ${at(cr.launch_decided_at)}: ${cr.version === cr.goal.version ? `v${cr.version} is now the launched version` : `it became v${cr.version}, and the goal is at v${cr.goal.version} now`}.`;
     if (cr.launch === "not_yet") return `${approved} ${who(cr.launch_decided_by, me)} decided not yet on ${at(cr.launch_decided_at)}.`;
     const l = launchWaits(cr);
     return `${approved} Approval is not launch: v${cr.version ?? cr.goal.version + 1} becomes the launched version only when ${people(l?.launchers ?? cr.launchers, me)} launch${l && l.launchers.length === 1 && l.launchers[0]!.id !== me ? "es" : ""} it.`;
   }
   if (cr.state === "rejected") return `${who(cr.rejected_by, me)} declined it on ${at(cr.decided_at ?? cr.updated_at)}.`;
   if (cr.state === "withdrawn") return `${who(cr.requester, me)} withdrew it on ${at(cr.updated_at)}.`;
-  return `A later version of the goal replaced it on ${at(cr.updated_at)}.`;
+  return `Out of date since ${at(cr.updated_at)}. ${outOfDateLine(cr, me)}`;
 }
 
 /** `delivery`: the launch's …/value read for a launched request (undefined while reading, null when it failed), for the
  *  one-sentence delivery statement under "now the launched version". */
 export function DecisionPanel({ ws, cr, me, latest = false, delivery }: { ws: string; cr: ChangeRequest; me: string; latest?: boolean; delivery?: Delivery | null }) {
-  const s = status(cr);
+  const s = crStatus(cr);
   return (
     <Panel eyebrow={latest ? (cr.state === "pending" || cr.state === "countered" || (cr.state === "approved" && cr.launch !== "launched") ? "Open decision on this goal" : "Latest decision on this goal") : "The decision this belongs to"} title={`${cr.requester.name}'s change, revision ${cr.revision}`}>
       <div data-decision-panel={cr.id} data-decision-state={cr.state} className="flex min-w-0 flex-col gap-2.5">
@@ -93,7 +86,7 @@ export function NoDecisionPanel({ ws, goalId, missing = false }: { ws: string; g
   return (
     <Panel eyebrow="The decision this belongs to" title={missing ? "No such request on this goal" : "No decision on this goal yet"}>
       <div data-decision-panel="none" className="flex flex-col gap-2 text-[14px] text-(--text-2)">
-        <p>{missing ? "Align has no change request with this address on this goal that you can read. Below is what Align knows about the goal itself." : "Nobody has asked to change this goal. Changes are proposed on the goal's page."}</p>
+        <p>{missing ? "Align has no proposal with this address on this goal that you can read. Below is what Align knows about the goal itself." : "Nobody has asked to change this goal. Changes are proposed on the goal's page."}</p>
         <Link href={`/app/w/${ws}/goals/${goalId}#change-requests`} className={`${DECISION_LINK} self-start`}>
           Open the goal
         </Link>

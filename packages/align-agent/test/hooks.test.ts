@@ -16,6 +16,7 @@ import type { Ask, GoalSnapshot, Limit } from "../src/shared/types.ts";
 import { ingestSpool } from "../src/sync.ts";
 import { failureDeny, latchedOnFailure } from "../src/hooks/handlers.ts";
 import { ctxFor, HOOK, makeEnv, PKG, runHook, SHARE_GOAL as GOAL, shareSession, touch, type TestEnv } from "./helpers.ts";
+import { NORTHSTAR_PROPOSED_MEASURE, NORTHSTAR_SECURITY_GOAL, SAMPLE_UPDATE_NOTE } from "../../../lib/v2/sample-data.ts";
 
 const BLOCK_NET = ["--import", path.join(PKG, "test", "fixtures", "block-net.mjs")];
 const envs: TestEnv[] = [];
@@ -500,6 +501,14 @@ describe("measure targets in a running session's updates", () => {
     assert.match(update(goal(m("m1", "Page load at p95", "500 ms"), m("m2", "Error rate", "1%"), m("m3", "Crash-free sessions", "99.9%"))), /Added measure: "Crash-free sessions" \(target: 99\.9%\)\./);
     assert.match(update(goal(m("m1", "Page load at p95", "500 ms"), m("m2", "Failed requests", "2%"))), /Changed measure: "Failed requests" \(target: 2%\) \(was "Error rate \(target: 1%\)"\)\./);
     assert.match(update(goal(m("m1", "Page load at p95", "500 ms"))), /Measure removed: "Error rate \(target: 1%\)"\./);
+  });
+
+  test("the sample's words: Home and the README show what a session gets when the sample's change is launched", () => {
+    const measures = (list: readonly { text: string; target: string | null }[]) => list.map((x, i) => m(`m${i}`, x.text, x.target));
+    const before: GoalSnapshot = { ...GOAL, title: NORTHSTAR_SECURITY_GOAL.title, version: NORTHSTAR_SECURITY_GOAL.version, measures: measures(NORTHSTAR_SECURITY_GOAL.measures) };
+    const after: GoalSnapshot = { ...before, version: before.version + 1, measures: measures([...NORTHSTAR_SECURITY_GOAL.measures, NORTHSTAR_PROPOSED_MEASURE]) };
+    assert.equal(renderDelta("updated", after, { title: before.title, limits: limitsSeen(before), measures: measuresSeen(before) }), SAMPLE_UPDATE_NOTE);
+    assert.ok(fs.readFileSync(path.join(PKG, "..", "..", "README.md"), "utf8").includes(SAMPLE_UPDATE_NOTE), "README.md's Quick Start shows the same words");
   });
 
   test("with a limit change both are told; what does not fit is counted, within the cap", () => {

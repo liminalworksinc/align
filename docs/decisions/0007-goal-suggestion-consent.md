@@ -45,9 +45,9 @@ The founder's words: "yes send that ordering".
 > **Limit checks.** When your workspace owner turns them on and picks a provider (Anthropic, OpenAI or Google), Align can
 > ask an independent model whether an agent's bounded final reply crosses the limits set on the goal. It runs under
 > Liminal's account; Liminal is the processor and the provider is a subprocessor. Your workspace may use its own key
-> instead. Secrets are removed on your machine first, each send names who receives it, and every send is on your weekly
-> receipt. Nothing of yours is sent unless you allow it, once or for your own sessions on a goal. None of it is used to
-> train or tune a model unless you opt in.
+> instead. Known secret formats are removed on your machine first, so check the exact text for others. Each send names who
+> receives it, and every send is on your weekly receipt. Nothing of yours is sent unless you allow it, once or for your
+> own sessions on a goal. None of it is used to train or tune a model unless you opt in.
 
 Tier 2, deliberate excerpts and central transcripts stay under ADR 0006 and ADR 0008.
 

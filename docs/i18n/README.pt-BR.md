@@ -124,11 +124,14 @@ align share --dir --workspace "Northstar (sample)" --goal "Pass the security rev
 
 Agora inicie uma nova sessão do Claude Code ou do Codex nessa pasta: ela começa com a meta, suas medidas e seus limites. No Codex, abra antes `/hooks` e confie nos hooks do Align. Para compartilhar só a sessão em que você está, digite `::align share` nela. `align unshare --dir` remove a regra da pasta.
 
+Para ver todos os agentes deste computador e o que eles precisam de você, execute `align open` (em versões posteriores à 0.5.0): ele abre o **Mission Control** no navegador e inicia o serviço em segundo plano do Align se ele não estiver em execução. Se ele o iniciou, pule o `align supervise up` no passo 5.
+
 **5. Opcional: ative revisões, edições em sandbox e pedidos de colegas.**
 
 ```sh
 align on --provider anthropic                # ou openai (padrão), ou openai-compatible com --base-url e --model
                                              # no Linux, adicione --allow-software-key
+align supervise install
 align supervise up                           # o serviço usado por essas revisões e pela inbox; deixe rodando
 ```
 
@@ -148,7 +151,7 @@ flowchart LR
 ```
 
 1. **As pessoas decidem.** Qualquer um pode propor uma mudança em uma meta. Só os aprovadores dela podem aceitar. **Aprovar não é lançar:** as sessões compartilhadas ficam na versão atual até que um aprovador lance a nova. O responsável por uma meta também pode salvar uma nova versão diretamente, sem proposta, e as sessões a recebem no próximo turno.
-2. **Os hooks locais entregam.** Os hooks leem apenas arquivos locais, nunca a rede, e têm um prazo de 300 ms. Uma sincronização curta em segundo plano busca as atualizações. Pausas e paradas bloqueiam chamadas de ferramenta até serem retiradas. Elas passam a valer depois que uma sincronização as traz para o computador, então uma chamada logo antes disso ainda é executada.
+2. **Os hooks locais entregam.** Os hooks leem apenas arquivos locais, nunca a rede, e têm um prazo de 300 ms. Uma sincronização curta em segundo plano busca as atualizações, e um prompt em uma sessão compartilhada espera no máximo 1,5 segundo pelo plano mais recente. Pausas e paradas bloqueiam chamadas de ferramenta até serem retiradas. Elas passam a valer depois que uma sincronização as traz para o computador, então uma chamada logo antes disso ainda é executada.
 3. **Você aprova o que sai do seu computador.** Revisões, edições em sandbox e pedidos a colegas precisam da sua confirmação com Touch ID no macOS ou com uma chave local no Linux e via SSH. Você pode salvar permissões para pessoas e repositórios em que confia.
 
 **Seus prompts e o tráfego com os modelos nunca passam pelo Align.** As sessões ficam privadas até você compartilhar uma, e o compartilhamento envia só metadados por padrão. O Next.js, framework do app web, envia relatórios de uso ao fabricante se não forem desligados: versões posteriores à 0.5.0 os desligam, e na 0.5.0 e anteriores você define `NEXT_TELEMETRY_DISABLED=1`. Veja a [visão geral de segurança](../trust/security-overview.md) e a [política de privacidade](../trust/privacy-policy.md).
@@ -158,7 +161,7 @@ flowchart LR
 
 - **Ele não confere o trabalho.** O Align registra quais metas foram entregues e lidas, não se o agente as cumpriu. Links de evidência indicam quem os adicionou e não são verificados.
 - **Ele só pode atualizar ou parar sessões que você compartilha pela CLI `align`.** Um app de IA conectado só por MCP pode ler metas, mas o Align não consegue pará-lo nem saber em qual versão ele se baseou.
-- **A cobertura varia por agente.** Por exemplo, o `WebSearch` hospedado do Codex ignora o hook. O Cursor não mostra pedidos de colegas, e o uso de tokens dele não pode ser medido localmente. Veja [o que cada agente suporta](../../packages/align-agent/HARNESS_FACTS.md).
+- **A cobertura varia por agente.** Por exemplo, o `WebSearch` hospedado do Codex ignora o hook. O Cursor não mostra pedidos de colegas, e o uso de tokens dele não pode ser medido localmente. Veja [o que cada agente suporta](../../packages/align-agent/README.md#coding-apps).
 - **Os limites das metas e as regras de bloqueio não são uma barreira de segurança.** Os limites de uma meta chegam ao agente como contexto e não bloqueiam nada. As regras de bloqueio locais que você pode adicionar leem o comando que o agente escreveu, não o que um script, alias ou outro programa faz depois. Para um branch que não pode receber push, use a proteção de branch do seu host Git.
 - **Os registros de decisão de metas não são assinados criptograficamente.** Eles ficam no banco de dados do Align. Isso é separado das assinaturas locais usadas para aprovar transferências.
 - **Nenhum time externo o avaliou de forma independente ainda.** Veja o [roadmap](../roadmap/active-work.md).
@@ -174,11 +177,11 @@ flowchart LR
 | `align doctor` | Verifica armazenamentos locais de estado, sondas dos hooks dos harnesses, status da chave de aprovação e conectividade online opcional (`--fix`, `--online`) |
 | `align audit` | Lê suas sessões de código recentes nesta máquina e mostra o que você repete e onde pode ter corrigido o agente, com uma mudança para testar (`--last <n>`, `--days <n>`, `--show-text`, `--json`). `--since <date>` compara os dias antes e depois de uma mudança que você fez. Nada é enviado nem gravado |
 | `align on` | Configura aprovação multiplataforma (macOS Touch ID ou Linux/SSH Ed25519 TTY), provedor BYOK (Anthropic / OpenAI / local), sandbox sem Docker ou em contêiner selado e Teammate Inbox |
-| `align ask <email> [--files <path>...] "<summary>"` | Cria um link de handoff para um colega: uma revisão por padrão, ou `--change` ou `--message` (`--files` escolhe o que incluir). Você aprova cada um antes na janela do Align |
+| `align ask <email> [--files <path> --files <path>...] "<summary>"` | Cria um link de handoff para um colega: uma revisão por padrão, ou `--change` ou `--message` (`--files` escolhe o que incluir). Você aprova cada um antes na janela do Align |
 | `align sent` | Lista as revisões, edições e solicitações a colegas enviadas para fora da sua máquina (`align sent --show <sha256>` exibe os bytes exatos; `align sent --share-card` imprime um recibo de segurança Markdown sem código pronto para PR). Dados de sessões compartilhadas não aparecem nesta lista: `align sessions` mostra quais são compartilhadas |
 | `align undo` | Desfaz a edição em sandbox mais recente aplicada no repositório atual |
 | `align inbox` | Exibe revisões de código e pedidos de edição recebidos e enviados entre colegas (espelha `/app/inbox`) |
-| `align approve [<id>]` | Responde a um pedido de colega (`rq_...`) ou, em versões posteriores à 0.5.0, assina no seu próprio terminal uma aprovação que um app de código aguarda no Linux ou via SSH (`ap_...`); sem id, lista as que estão aguardando (veja também `align decline`, `align withdraw`) |
+| `align approve [<id>]` | Responde a um pedido de colega (`ho_...`) ou, em versões posteriores à 0.5.0, assina no seu próprio terminal uma aprovação que um app de código aguarda no Linux ou via SSH (`ap_...`); sem id, lista as que estão aguardando (veja também `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Aplica pedidos de edição recebidos de um colega em uma nova branch de rascunho sem mexer nos seus arquivos locais |
 | `align permissions` | Lista ou revoga permissões salvas para um repositório ou colega |
 | `align limit <dollars>` | Define seu limite diário de gasto em USD |

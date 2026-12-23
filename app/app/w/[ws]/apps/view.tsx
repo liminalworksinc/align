@@ -82,8 +82,8 @@ function ReadingCredentials({ ws, me }: { ws: string; me: Me }) {
   const [label, setLabel] = useState("");
   const [secret, setSecret] = useState<{ id: string; value: string } | null>(null);
   return (
-    <Panel title="CI reading credentials">
-      <p className="mb-2 text-[14px] text-(--text-2)">Create a credential for a CI job to send readings to measures configured for CI in this workspace. It works while the person who created it is an owner here. If they leave or change role, readings from that job stop until an owner creates a new one.</p>
+    <Panel title="Keys for builds">
+      <p className="mb-2 text-[14px] text-(--text-2)">A key lets a build job (CI) record the latest value of a measure whose value comes from CI. It works while the person who made it is an owner here. If they leave or change role, the job&apos;s values are refused until an owner makes a new key.</p>
       <form onSubmit={(e) => {
         e.preventDefault();
         if (act.busy) return;
@@ -93,18 +93,18 @@ function ReadingCredentials({ ws, me }: { ws: string; me: Me }) {
           setLabel("");
         }, list.reload);
       }}>
-        <Field label="Label">
+        <Field label="Name of the job">
           <Input value={label} maxLength={80} required onChange={(e) => setLabel(e.target.value)} />
         </Field>
-        <Btn type="submit" disabled={act.busy}>Create CI credential</Btn>
+        <Btn type="submit" disabled={act.busy}>Create a key</Btn>
       </form>
       {act.reauth && <SignInAgain me={me} next={`/app/w/${ws}/apps`}>{act.reauth}</SignInAgain>}
       <Err>{act.error ?? list.error}</Err>
       {secret && (
         <div className="mt-3 space-y-1">
           <p className="text-[14px]">Copy this into your CI secret store. Align shows it once.</p>
-          <CopyRow text={secret.value} label="CI reading credential" />
-          <Btn kind="secondary" onClick={() => setSecret(null)}>Hide credential</Btn>
+          <CopyRow text={secret.value} label="the key" />
+          <Btn kind="secondary" onClick={() => setSecret(null)}>Hide the key</Btn>
         </div>
       )}
       <ul className="mt-3 space-y-2">
@@ -112,8 +112,8 @@ function ReadingCredentials({ ws, me }: { ws: string; me: Me }) {
           <li key={credential.id} className="flex min-w-0 flex-wrap items-center gap-2">
             <span className="[overflow-wrap:anywhere]">{credential.label}</span>
             <span className="text-[14px] text-(--text-2) [overflow-wrap:anywhere]">
-              created by {credential.created_by.id === me.id ? "you" : credential.created_by.name}
-              {!credential.active && ". No longer works: they are not an owner now, so this job's readings are refused. Create a new one."}
+              made by {credential.created_by.id === me.id ? "you" : credential.created_by.name}
+              {!credential.active && ". No longer works: they are not an owner now, so this job's values are refused. Create a new one."}
             </span>
             <Btn kind="secondary" disabled={act.busy} onClick={() => void act.run(
               () => api(`${path}/${credential.id}`, { method: "DELETE" }),
@@ -143,16 +143,17 @@ export default function AppsPage({ me, ws }: { me: Me; ws: string }) {
     <Shell me={me} ws={ws} tab="Apps">
       <div data-surface="apps" className="flex min-w-0 flex-col gap-4">
         <div>
-          <h1 className={`${PAGE_H1} mb-1`}>Connected AI apps</h1>
+          <h1 className={`${PAGE_H1} mb-1`}>Apps</h1>
           <p className="max-w-prose text-[15px] text-(--text-2)">
-            Apps connected to this workspace through Align&apos;s MCP server, each reading as the person who connected it. They can read; they can&apos;t change anything.
+            The AI apps connected to this workspace through Align&apos;s MCP server, each reading as the person who connected it. They can read; they can&apos;t change anything.
           </p>
         </div>
 
-        <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)_minmax(0,0.8fr)]">
+        {/* The steps are long and the two notes short: the notes share one column beside them. */}
+        <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
           {/* Stable anchor: Home and first run in both concepts link to /app/w/<ws>/apps#connect. */}
-          <div id="connect" className="min-w-0 scroll-mt-4 lg:col-span-2 xl:col-span-1">
-            <Panel eyebrow="Set up" title="Connect an AI app" className="h-full">
+          <div id="connect" className="min-w-0 scroll-mt-4">
+            <Panel eyebrow="Set up" title="Connect an AI app">
             {!apps.data || !role ? (
               <p className="text-[14px] text-(--text-2)">{apps.error ?? (detail.error ? "Couldn't read your role in this workspace just now. Reload to try again." : "Loading…")}</p>
             ) : role === "viewer" ? (
@@ -168,6 +169,7 @@ export default function AppsPage({ me, ws }: { me: Me; ws: string }) {
                   {harnessSetupSnippets(apps.data.url).map((snippet) => (
                     <PasteLine key={snippet.id} label={snippet.label} line={snippet.line} />
                   ))}
+                  <p className="text-[13px] text-(--text-3)">If the terminal says a command was not found, that app&apos;s terminal command is not installed on this computer. Install it, then paste the line again.</p>
                   <p className="text-[13px] text-(--text-3)">
                     In Gemini CLI, run <code className="font-mono text-[12.5px]">/mcp auth align</code> once after adding the server. Antigravity, Cursor, and OpenCode use <code className="font-mono text-[12.5px]">align install</code> from step 5 to register local hooks/plugins and MCP.
                   </p>
@@ -193,7 +195,7 @@ export default function AppsPage({ me, ws }: { me: Me; ws: string }) {
                 {agentInstallLine(apps.data.url) !== null && (
                   <Step n={5} title="For goal context, stop controls, and local spend across your coding apps, install the align CLI">
                     <p className="text-[14px] text-(--text-2)" data-connect-cli>
-                      Needs Node 24 or later, and no administrator rights: it installs <code className="font-mono text-[13px]">align</code> into <code className="font-mono text-[13px]">~/.local</code> in your home folder, after checking the release&apos;s checksum. <code className="font-mono text-[13px]">align install</code> auto-detects Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode, then opens Align&apos;s device page with a code: press <strong>Look up</strong>, check the code matches your terminal, tick this workspace and press <strong>Approve</strong>. Keep the terminal open; it says &ldquo;Signed in as&rdquo; you when the device is connected. Run it later as <code className="font-mono text-[13px]">~/.local/bin/align</code>.
+                      Needs Node 24 or later, and no administrator rights: if <code className="font-mono text-[13px]">align</code> is not on this computer yet, it installs it into <code className="font-mono text-[13px]">~/.local</code> in your home folder, after checking the release&apos;s checksum. <code className="font-mono text-[13px]">align install</code> auto-detects Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode (there it adds local rules and spend only), then the terminal links to Align&apos;s device page (on a Mac it opens by itself): check the code matches your terminal, tick this workspace and press <strong>Approve</strong>. Keep the terminal open; it says &ldquo;Signed in as&rdquo; you when the device is connected, then how to share a folder. If a new terminal doesn&apos;t find <code className="font-mono text-[13px]">align</code>, run it as <code className="font-mono text-[13px]">~/.local/bin/align</code>.
                     </p>
                     <PasteLine label="align CLI" line={agentInstallLine(apps.data.url)} />
                   </Step>
@@ -203,6 +205,7 @@ export default function AppsPage({ me, ws }: { me: Me; ws: string }) {
             </Panel>
           </div>
 
+          <div className="flex min-w-0 flex-col gap-4">
           <Panel eyebrow="What Align can tell" title="Connected is not the same as read">
             <dl className="flex flex-col gap-3 text-[14px]">
               <div className="flex flex-col gap-1">
@@ -236,34 +239,36 @@ export default function AppsPage({ me, ws }: { me: Me; ws: string }) {
             </dl>
             <p className="mt-3 text-[13px] text-(--text-3)">{role === "owner" ? "As a workspace owner you see every connection here." : "You see the apps you connected. Owners see everyone's."}</p>
           </Panel>
+          </div>
         </div>
 
-        <Panel eyebrow="Honest boundaries" title="Enforcement by connection type">
+        <Panel eyebrow="Two ways to connect" title="What Align can stop">
           <dl data-enforcement-panel className="grid min-w-0 grid-cols-1 gap-4 text-[14px] md:grid-cols-2">
             <div className="flex min-w-0 flex-col gap-1.5">
               <dt className="flex flex-wrap items-center gap-2 font-semibold text-(--text-1)">
-                CLI hooks (Sessions tab) <Pill tone="green">Tool gate active</Pill>
+                Coding agents (Agents tab) <Pill tone="green">Align can stop these agents</Pill>
               </dt>
               <dd className="space-y-1.5 text-(--text-2)">
                 <p>
-                  Paired through <code className="font-mono text-[13px]">align install</code> for Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode. Local fail-closed hooks deny tool calls on a Stop or Goal Hold and enforce local approval gates.
+                  Claude Code, Codex, Antigravity, Cursor and Gemini CLI, connected on each computer with <code className="font-mono text-[13px]">align install</code>. After a Stop, or a hold on their goal, Align blocks the agent&apos;s next tool call. The rules and approvals set on that computer apply too.
+                </p>
+                <p>
+                  OpenCode sessions can&apos;t be shared yet: your team&apos;s plan, a Goal Hold or a Stop does not reach them. Agents that run in a vendor&apos;s cloud don&apos;t run these hooks either.
                 </p>
                 <p className="text-[13px] text-(--text-3)">
-                  Known harness limits: Codex hosted tools (<code className="font-mono text-[12.5px]">web_search</code>) run outside <code className="font-mono text-[12.5px]">PreToolUse</code> hooks. Cursor keeps token counts cloud-side, so Align shows &ldquo;Spend not metered locally&rdquo; rather than $0.00.
+                  Two limits: Align can&apos;t block Codex&apos;s own hosted tools (<code className="font-mono text-[12.5px]">web_search</code>). Cursor keeps its token counts to itself, so its cost reads &ldquo;No cost data from Cursor&rdquo;.
                 </p>
               </dd>
             </div>
             <div className="flex min-w-0 flex-col gap-1.5">
               <dt className="flex flex-wrap items-center gap-2 font-semibold text-(--text-1)">
-                MCP-only connection (listed below) <Pill tone="neutral">Read-only MCP</Pill>
+                AI apps connected here (listed below) <Pill tone="neutral">Align can&apos;t stop these apps</Pill>
               </dt>
               <dd className="space-y-1.5 text-(--text-2)">
                 <p>
-                  Reads workspace goals and briefs through <code className="font-mono text-[13px]">/api/mcp</code> (plus optional evidence links when approved). Align records a Receipt when the app reads goals, and cannot stop sessions, hold goals, or gate tool calls.
+                  They read the workspace&apos;s goals through <code className="font-mono text-[13px]">/api/mcp</code>, and can add evidence links if you approve that. Align records when it sent an app the goals. A stop or a hold does not reach them.
                 </p>
-                <p className="text-[13px] text-(--text-3)">
-                  MCP-only connections do not meter local token spend.
-                </p>
+                <p className="text-[13px] text-(--text-3)">Align gets no token counts from them, so they are not in Spend.</p>
               </dd>
             </div>
           </dl>

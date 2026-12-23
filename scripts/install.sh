@@ -4,9 +4,10 @@
 # Intended usage:
 #   curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash
 #
-# It installs the released version pinned below, never the tip of main: the web app and CLI source at the release tag,
-# checked against the pinned commit id before any of it is checked out or run, or (--cli-only) the released tarball,
-# checked against its pinned SHA-256. Developers who want unreleased code ask for it with --branch main.
+# It installs the released version pinned below, never the tip of main: the web app's source at the release tag, checked
+# against the pinned commit id before any of it is checked out or run, and the released, already built `align` command,
+# checked against its pinned SHA-256. --from-source builds the command from that same source instead. Developers who want
+# unreleased code ask for it with --branch main.
 #
 # Audit before running, or preview with:
 #   curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/install.sh | bash -s -- --dry-run
@@ -36,6 +37,8 @@ REPO_URL="$DEFAULT_REPO_URL"
 BRANCH="$DEFAULT_BRANCH"
 CLI_ONLY=0
 APP_ONLY=0
+FROM_SOURCE=0
+PREBUILT=0
 TARBALL_URL="${ALIGN_TARBALL_URL:-}"
 TARBALL_SHA256="${ALIGN_TARBALL_SHA256:-}"
 HELPER_URL="${ALIGN_HELPER_URL:-}"
@@ -45,6 +48,7 @@ DRY_RUN=0
 NODE_BIN=""
 CLI_TMP_WORK=""
 NEW_CLONE=""
+WEB_APP_UPDATED=0
 
 cleanup_cli_tmp() {
   if [ -n "${CLI_TMP_WORK:-}" ] && [ -d "$CLI_TMP_WORK" ]; then
@@ -86,27 +90,28 @@ die()  { printf '%s[error]%s %s\n' "$C_RED" "$C_RESET" "$1" >&2; exit 1; }
 
 usage() {
   cat <<EOF
-Align Installer - installs the released Align web app (${PINNED_RELEASE_TAG}) and builds its local \`align\` CLI.
+Align Installer - installs the released Align web app and its \`align\` command (${PINNED_RELEASE_TAG}).
 
 Usage:
   install.sh [options]
 
 Options:
-  --cli-only        Fast path: install the prebuilt verified CLI tarball only (no git clone or web app; default dir: ${DEFAULT_CLI_DIR})
-  --app-only        Get the web app only, without building or installing an \`align\` command (for a Homebrew CLI)
+  --cli-only        Install the \`align\` command only (no git clone or web app; default dir: ${DEFAULT_CLI_DIR})
+  --app-only        Get the web app only, without installing an \`align\` command (for a Homebrew CLI)
+  --from-source     Build the \`align\` command from the downloaded source instead of using the prebuilt one
   --tarball-url <u|p>
-                    Tarball URL or local path for --cli-only (requires --tarball-sha256)
+                    Prebuilt command: tarball URL or local path (requires --tarball-sha256)
   --tarball-sha256 <hex>
                     Expected lowercase 64-char SHA-256 checksum for --tarball-url
   --helper-url <u|p>
-                    macOS Touch ID helper archive URL or local path for --cli-only (requires --helper-sha256)
+                    macOS Touch ID helper archive URL or local path (requires --helper-sha256)
   --helper-sha256 <hex>
                     Expected lowercase 64-char SHA-256 checksum for --helper-url
   --dir <path>      Install directory (default: ${DEFAULT_INSTALL_DIR})
   --bin-dir <path>  Directory for the \`align\` executable wrapper (default: ${DEFAULT_BIN_DIR})
   --repo <url>      Git repository URL or local path (default: ${DEFAULT_REPO_URL})
   --branch <name>   For developers: follow the tip of a git branch, such as main, instead of the pinned release
-                    (unreleased code, with no pinned commit to check it against)
+                    (unreleased code, with no pinned commit to check it against; builds the command from source)
   --skip-helper     Skip installing or building the optional macOS Touch ID confirm helper
   --dry-run         Print planned steps without modifying disk
   -h, --help        Show this help message and exit
@@ -153,8 +158,9 @@ check_prerequisites() {
   step "Checking prerequisites"
 
   if [ "$CLI_ONLY" -eq 0 ]; then
-    if ! command -v git >/dev/null 2>&1; then
-      die "git is not installed. Install git first (macOS: xcode-select --install, Debian/Ubuntu: sudo apt install git)."
+    # A new Mac has a git command that only offers to install Apple's developer tools.
+    if ! git --version >/dev/null 2>&1; then
+      die "git is not installed. Install git first (macOS: xcode-select --install, Debian/Ubuntu: sudo apt install git), then run this again."
     fi
     ok "git found ($(git --version))"
   fi
@@ -183,7 +189,7 @@ check_prerequisites() {
   esac
   ok "Node.js found (${node_ver} at ${NODE_BIN})"
 
-  if [ "$CLI_ONLY" -eq 1 ]; then
+  if [ "$PREBUILT" -eq 1 ]; then
     if ! command -v tar >/dev/null 2>&1; then
       die "tar is not installed or not on PATH."
     fi
@@ -204,7 +210,9 @@ check_prerequisites() {
         fi
         ;;
     esac
-    ok "CLI-only fast-path tools found (tar, sha256 verifier)"
+    ok "Download tools found (tar, sha256 verifier)"
+  fi
+  if [ "$CLI_ONLY" -eq 1 ]; then
     return 0
   fi
 
@@ -231,6 +239,10 @@ parse_args() {
         ;;
       --app-only)
         APP_ONLY=1
+        shift
+        ;;
+      --from-source)
+        FROM_SOURCE=1
         shift
         ;;
       --tarball-url)
@@ -329,12 +341,22 @@ parse_args() {
   if [ "$CLI_ONLY" -eq 1 ] && [ "$APP_ONLY" -eq 1 ]; then
     die "Pass either --cli-only or --app-only, not both."
   fi
-
+  if [ "$CLI_ONLY" -eq 1 ] && [ "$FROM_SOURCE" -eq 1 ]; then
+    die "Pass either --cli-only or --from-source, not both: --cli-only downloads no source."
+  fi
+  # A branch has no prebuilt command.
+  [ -z "$BRANCH" ] || FROM_SOURCE=1
   if [ "$CLI_ONLY" -eq 1 ]; then
-    local using_pinned_tarball=0
+    PREBUILT=1
     if [ "$DIR_EXPLICIT" -eq 0 ] && [ -z "${ALIGN_INSTALL_DIR:-}" ]; then
       INSTALL_DIR="$DEFAULT_CLI_DIR"
     fi
+  elif [ "$APP_ONLY" -eq 0 ] && [ "$FROM_SOURCE" -eq 0 ]; then
+    PREBUILT=1
+  fi
+
+  if [ "$PREBUILT" -eq 1 ]; then
+    local using_pinned_tarball=0
     if [ -z "$TARBALL_URL" ] && [ -z "$TARBALL_SHA256" ]; then
       TARBALL_URL="$PINNED_TARBALL_URL"
       TARBALL_SHA256="$PINNED_TARBALL_SHA256"
@@ -414,17 +436,24 @@ fetch_archive() {
   esac
 }
 
-install_cli_only() {
-  step "Installing prebuilt Align CLI (--cli-only fast path)"
+# Installs the prebuilt command, checked against its SHA-256: its whole package as INSTALL_DIR for --cli-only, else its
+# dist/ folder where a source build would put it, inside the web app's checkout (git ignores it there).
+install_prebuilt() {
+  local target="$INSTALL_DIR" part=""
+  if [ "$CLI_ONLY" -eq 0 ]; then
+    target="${INSTALL_DIR}/packages/align-agent/dist"
+    part="/dist"
+  fi
+  step "Installing the prebuilt align command"
   info "Tarball:   ${TARBALL_URL}"
   info "SHA-256:   ${TARBALL_SHA256}"
   if [ -n "$HELPER_URL" ]; then
     info "Helper:    ${HELPER_URL}"
     info "SHA-256:   ${HELPER_SHA256}"
   fi
-  info "Directory: ${INSTALL_DIR}"
+  info "Directory: ${target}"
 
-  if [ -e "$INSTALL_DIR" ]; then
+  if [ "$CLI_ONLY" -eq 1 ] && [ -e "$INSTALL_DIR" ]; then
     if [ ! -d "$INSTALL_DIR" ]; then
       die "${INSTALL_DIR} exists and is not a directory. Choose another location with --dir <path>."
     fi
@@ -436,16 +465,20 @@ install_cli_only() {
   if [ "$DRY_RUN" -eq 1 ]; then
     info "[dry-run] fetch verified tarball from \"${TARBALL_URL}\""
     info "[dry-run] verify SHA-256 matches ${TARBALL_SHA256}"
-    info "[dry-run] extract tarball into \"${INSTALL_DIR}\" (zero git clone, zero npm ci, zero tsc)"
+    info "[dry-run] extract it into \"${target}\" (nothing is compiled)"
     if [ -n "$HELPER_URL" ]; then
       info "[dry-run] fetch verified macOS Touch ID helper from \"${HELPER_URL}\""
       info "[dry-run] verify helper SHA-256 matches ${HELPER_SHA256}"
-      info "[dry-run] install align-confirm-helper into \"${INSTALL_DIR}/dist/native/align-confirm-helper\""
+      info "[dry-run] install align-confirm-helper beside it"
     fi
     return 0
   fi
 
-  local parent_dir tmp_tgz stage_dir actual_sha backup_dir
+  if [ "$CLI_ONLY" -eq 0 ] && [ ! -f "${INSTALL_DIR}/packages/align-agent/package.json" ]; then
+    die "Expected ${INSTALL_DIR}/packages/align-agent/package.json after checkout, but it was not found."
+  fi
+
+  local parent_dir tmp_tgz stage_dir actual_sha previous
   parent_dir="$(dirname "$INSTALL_DIR")"
   mkdir -p "$parent_dir"
   CLI_TMP_WORK="$(mktemp -d "${parent_dir}/.align-cli-install.XXXXXX")"
@@ -499,20 +532,17 @@ install_cli_only() {
     ok "Installed verified macOS Touch ID helper into dist/native/align-confirm-helper"
   fi
 
-  backup_dir=""
-  if [ -e "$INSTALL_DIR" ]; then
-    backup_dir="${INSTALL_DIR}.prev.$$"
-    mv "$INSTALL_DIR" "$backup_dir"
+  previous="${CLI_TMP_WORK}/previous"
+  if [ -e "$target" ]; then
+    mv "$target" "$previous"
   fi
-  if mv "$stage_dir" "$INSTALL_DIR"; then
-    [ -n "$backup_dir" ] && rm -rf "$backup_dir"
-  else
-    [ -n "$backup_dir" ] && mv "$backup_dir" "$INSTALL_DIR"
-    die "Failed to move extracted CLI into ${INSTALL_DIR}."
+  if ! mv "${stage_dir}${part}" "$target"; then
+    [ ! -e "$previous" ] || mv "$previous" "$target"
+    die "Failed to move the align command into ${target}."
   fi
   cleanup_cli_tmp
   INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
-  ok "Installed verified Align CLI into ${INSTALL_DIR}"
+  ok "Installed the verified align command into ${target}"
 }
 
 # Is there a commit in the checkout that did not come from Align's repository? Counts what HEAD (and the local branch
@@ -546,11 +576,12 @@ no_release_tag() {
   die "Could not fetch ${PINNED_RELEASE_TAG} from ${REPO_URL}. Check the network connection. If this is your own copy of the repository without that tag, name a branch with --branch <name>."
 }
 
-# quickstart installs packages and builds only when they are missing, so an update has to retire what belongs to the
-# commit it replaced: packages when the lockfile changed, and the marker of a finished production build.
+# quickstart installs packages only when they are missing, so an update brings them up to date when the lockfile changed.
+# The old build's marker goes too: without it `npm start` doesn't start the old build, and quickstart builds again.
 refresh_web_app() {
   local before="$1"
   [ -n "$before" ] && [ "$before" != "$(git -C "$INSTALL_DIR" rev-parse HEAD)" ] || return 0
+  WEB_APP_UPDATED=1
   rm -f "${INSTALL_DIR}/.next/BUILD_ID"
   if [ -d "${INSTALL_DIR}/node_modules" ] && ! git -C "$INSTALL_DIR" diff --quiet "$before" HEAD -- package-lock.json; then
     step "Updating the web app's packages"
@@ -775,12 +806,19 @@ EOF
 }
 
 # `align on` asks for an OpenAI key unless --provider names another, and off macOS it needs the software key opt-in.
+# No comment after a printed command: zsh, a Mac's shell, passes a pasted one on as arguments.
 align_on_line() {
   if [ "$(uname -s)" = "Darwin" ]; then
-    printf 'align on   # or: align on --provider anthropic'
+    printf 'align on'
   else
-    printf 'align on --allow-software-key   # or add: --provider anthropic'
+    printf 'align on --allow-software-key'
   fi
+}
+
+start_web_app_step() {
+  printf '  1. Start the local Align web app:\n'
+  [ "$WEB_APP_UPDATED" -eq 0 ] || printf '     (if it is running now, stop it first with Ctrl+C, so that the new version starts)\n'
+  printf '     cd "%s" && npm run quickstart\n' "$INSTALL_DIR"
 }
 
 print_summary() {
@@ -796,8 +834,7 @@ print_summary() {
     printf '%sAlign web app installed (--app-only).%s\n' "$C_GREEN$C_BOLD" "$C_RESET"
     printf '  Install dir: %s\n' "$INSTALL_DIR"
     printf '\n%sNext steps:%s\n' "$C_BOLD" "$C_RESET"
-    printf '  1. Start the local Align web app:\n'
-    printf '     cd "%s" && npm run quickstart\n' "$INSTALL_DIR"
+    start_web_app_step
     printf '  2. In another terminal, pair the align CLI you already have:\n'
     printf '     align login --server http://127.0.0.1:3100 && align install\n'
     printf '  3. In the folder you work in, share its new sessions toward a goal (they stay private until you do):\n'
@@ -807,7 +844,7 @@ print_summary() {
   fi
 
   if [ "$CLI_ONLY" -eq 1 ]; then
-    printf '%sAlign CLI installed (--cli-only fast path).%s\n' "$C_GREEN$C_BOLD" "$C_RESET"
+    printf '%sAlign CLI installed (--cli-only).%s\n' "$C_GREEN$C_BOLD" "$C_RESET"
     printf '  Install dir: %s\n' "$INSTALL_DIR"
     printf '  CLI binary:  %s\n' "$wrapper_path"
 
@@ -824,7 +861,7 @@ print_summary() {
     printf '  2. In the folder you work in, share its new sessions toward a goal (they stay private until you do):\n'
     printf '     align goals\n'
     printf '     align share --dir --workspace "<workspace>" --goal "<goal title>"\n'
-    printf '  3. Optional: approvals, sandbox, and Teammate Inbox (needs a model provider key):\n'
+    printf '  3. Optional: approvals, sandbox and teammate requests (needs an OpenAI key, or add --provider anthropic for an Anthropic one):\n'
     printf '     %s\n' "$(align_on_line)"
     printf '\nNote: Installed CLI-only without cloning the local web app.\n'
     printf 'Re-run with --app-only to add the local web app.\n'
@@ -843,25 +880,24 @@ print_summary() {
   fi
 
   printf '\n%sNext steps:%s\n' "$C_BOLD" "$C_RESET"
-  printf '  1. Start the local Align web app:\n'
-  printf '     cd "%s" && npm run quickstart\n' "$INSTALL_DIR"
+  start_web_app_step
   printf '  2. In another terminal, pair the CLI with your local server:\n'
   printf '     align login --server http://127.0.0.1:3100 && align install\n'
   printf '  3. In the folder you work in, share its new sessions toward a goal (they stay private until you do):\n'
   printf '     align goals\n'
   printf '     align share --dir --workspace "<workspace>" --goal "<goal title>"\n'
-  printf '  4. Optional: approvals, sandbox, and Teammate Inbox (needs a model provider key):\n'
+  printf '  4. Optional: approvals, sandbox and teammate requests (needs an OpenAI key, or add --provider anthropic for an Anthropic one):\n'
   printf '     %s\n' "$(align_on_line)"
 }
 
 main() {
   parse_args "$@"
   check_prerequisites
-  if [ "$CLI_ONLY" -eq 1 ]; then
-    install_cli_only
-  else
-    sync_repo
-    [ "$APP_ONLY" -eq 1 ] || build_agent
+  [ "$CLI_ONLY" -eq 1 ] || sync_repo
+  if [ "$PREBUILT" -eq 1 ]; then
+    install_prebuilt
+  elif [ "$APP_ONLY" -eq 0 ]; then
+    build_agent
   fi
   [ "$APP_ONLY" -eq 1 ] || install_wrapper
   print_summary

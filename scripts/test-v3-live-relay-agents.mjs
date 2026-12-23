@@ -288,6 +288,7 @@ test("requests between two people: real sign-in, the agent's own client, a produ
     assert.equal(shown.statement, `You may send requests to ${cyUser.email}, by invite link (accepting adds them to the workspace) in the workspace Relay [${ws}].\n` +
       "Kinds of request: review.\nA request may not create a draft branch.");
     assert.match(shown.detail, /Files in it \(1\): sync\.ts\./);
+    assert.ok(shown.detail.includes("retries = 3") && !shown.detail.includes(PLANTED_TOKEN), "with the exact text that leaves");
     assert.equal(count(), 1);
 
     expect(await post(`/api/v2/v3/relay/handoff-invites/${made.token}`, { decision: "accept" }, cyUser), 200);

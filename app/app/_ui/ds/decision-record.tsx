@@ -1,7 +1,8 @@
 "use client";
 import Link from "next/link";
-import { useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useGoalTitles } from "../goal-titles";
+import { api, ApiError } from "../kit";
 import type { ChangeRequest } from "../types";
 import { Compare } from "./compare";
 import { DECISION_LINK, DecisionLinks } from "./decision-links";
@@ -11,7 +12,10 @@ import { Panel } from "./panel";
 import { ReviewActions, ReviewBody } from "./review";
 import { useDelivery } from "./evidence-summary";
 import { useRead } from "./read";
-import { auditEvents, changeRequestEvents, deliveryEvent, KIND_WORDS, type AuditRow, type Kind, type RecordEvent } from "./record-events";
+import { useLiveReload } from "../live";
+import type { RecordKind } from "@/lib/v2/record";
+import { auditEvents, changeRequestEvents, deliveryEvent, KIND_WORDS, type AuditRow, type RecordEvent } from "./record-events";
+import { Say } from "./say";
 import { Segmented } from "./segmented";
 import { StatusPill, type StatusKind } from "./status-pill";
 import { Timeline, type TimelineEvent, type TimelineSource } from "./timeline";
@@ -20,8 +24,16 @@ import { Timeline, type TimelineEvent, type TimelineSource } from "./timeline";
 // shells wrap it, and both link here (/app/w/<ws>/record, ?cr=<id> or ?goal=<id> to narrow it). Reads:
 //  - GET …/change-requests (every member): the change requests on goals the reader can read, each with its revisions,
 //    evidence, decision and launch decision;
-//  - GET …/audit (workspace owners; a 403 for anyone else, said as such): the workspace's newest 200 audit rows.
+//  - GET …/audit (workspace owners; a 403 for anyone else, said as such): the workspace's audit rows, PAGE at a time,
+//    each with its sentence, narrowed by the server to who and what the reader picks: both choices come from the whole
+//    record, not from the rows read so far. The change requests' own events join the page they fall in, so the list never
+//    has a gap.
 // Only events Align recorded; the source of each is said as far as Align records it (record-events.ts).
+
+/** Events shown at a time. */
+const PAGE = 50;
+/** One request's or one goal's record reads the audit log only for a time the request doesn't carry. */
+const SCOPED_ROWS = 200;
 
 const FIELD = "min-h-[36px] max-sm:min-h-[44px] rounded-(--radius-s) border border-(--edge) bg-(--bg-raised) px-2.5 text-[14px] text-(--text-1) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus)";
 
@@ -42,7 +54,6 @@ function source(e: RecordEvent): TimelineSource {
   // A person's evidence link is Self-reported (reported_as on the request read), the fourth evidence class.
   if (e.link?.reported === "self-reported") return { kind: "self" };
   if (e.source === "device") return { kind: "reported", detail: "align CLI" };
-  if (e.source === "unrecorded") return { kind: "person", detail: "source not recorded" };
   return { kind: "person" };
 }
 
@@ -55,7 +66,7 @@ function detail(e: RecordEvent, titleOf: (id: string) => string, openCompare: bo
   if (e.noTime)
     parts.push(
       <p key="t" className="text-[13px] text-(--text-3)">
-        Time not recorded in what you can read: the request doesn&apos;t carry it, and the audit log that does is for workspace owners.
+        Time not recorded in what you can read: the proposal doesn&apos;t carry it, and the audit log that does is for workspace owners.
       </p>,
     );
   // Only when there are counts to qualify; a failed read says so in the event itself.
@@ -71,15 +82,9 @@ function detail(e: RecordEvent, titleOf: (id: string) => string, openCompare: bo
         {e.timeNote}
       </p>,
     );
-  if (e.source === "unrecorded")
-    parts.push(
-      <p key="src" className="text-[13px] text-(--text-3)">
-        Align recorded who, not how: this could have come from the browser, their device or their connected app.
-      </p>,
-    );
   if (e.quote)
     parts.push(
-      <blockquote key="q" className="border-l-2 border-(--line-strong) pl-3 text-[14px] text-(--text-1) [overflow-wrap:anywhere]">
+      <blockquote key="q" dir="auto" className="border-s-2 border-(--line-strong) ps-3 text-[14px] text-(--text-1) [overflow-wrap:anywhere]">
         {e.quote}
       </blockquote>,
     );
@@ -117,7 +122,7 @@ function detail(e: RecordEvent, titleOf: (id: string) => string, openCompare: bo
     if (cr.launch === "pending" || cr.launch === "not_yet")
       parts.push(
         <p key="l" className="text-[13px] text-(--text-2)">
-          Approval is not launch: {cr.launch === "not_yet" ? "a launcher decided not yet." : "the launch decision hasn't been made."}
+          Approval is not launch: {cr.launch === "not_yet" ? "someone who can launch it put that off." : "the launch decision hasn't been made."}
         </p>,
       );
     if (cr.approved_without_evidence) parts.push(<p key="ne" className="text-[13px] text-(--text-2)">Approved without evidence.</p>);
@@ -129,17 +134,81 @@ function detail(e: RecordEvent, titleOf: (id: string) => string, openCompare: bo
 
 type Order = "newest" | "oldest";
 
+interface AuditPages {
+  rows: AuditRow[];
+  /** The cursor of the next page, null at the end of the record. */
+  next: number | null;
+  /** 0 while loading or after success; the status of a refusal, or 1 for a network failure. */
+  status: number;
+  message: string | null;
+  loading: boolean;
+  /** The next page didn't come: said at the button that asks for it, and what was read stays. */
+  moreFailed: boolean;
+}
+const NO_PAGES: AuditPages = { rows: [], next: null, status: 0, message: null, loading: true, moreFailed: false };
+
+/** The audit log, `limit` rows at a time in the order asked for, narrowed to one person or kind ("all": not); `more` adds
+ *  the next page. `holds`: who and which kinds the whole record holds. */
+function useAudit(ws: string, order: Order, limit: number, actor: string, kind: string) {
+  const base = `/api/v2/workspaces/${ws}/audit?`;
+  const [s, set] = useState<AuditPages & { path: string | null }>({ ...NO_PAGES, path: null });
+  const [holds, setHolds] = useState<{ actors: AuditRow["actor"][]; kinds: RecordKind[] } | null>(null);
+  // Refused once (not a workspace owner), it is not asked again for each choice.
+  const refused = s.status === 403 && s.path?.startsWith(base) ? s.path : null;
+  const path = refused ?? `${base}order=${order}&limit=${limit}${actor === "all" ? "" : `&actor=${encodeURIComponent(actor)}`}${kind === "all" ? "" : `&kind=${kind}`}`;
+  const asked = useRef(path);
+  const read = useCallback(
+    async (cursor: number | null, from = path) => {
+      try {
+        const d = await api<{ audit: AuditRow[]; next: number | null; holds?: { actors: AuditRow["actor"][]; kinds: RecordKind[] } }>(cursor === null ? from : `${from}&cursor=${cursor}`);
+        if (asked.current !== path) return; // the choices changed meanwhile
+        if (d.holds) setHolds(d.holds);
+        // A page that comes back twice adds nothing.
+        set((p) => (cursor !== null && p.next !== cursor ? p : { ...NO_PAGES, path, rows: cursor !== null ? [...p.rows, ...d.audit] : d.audit, next: d.next, loading: false }));
+      } catch (e) {
+        if (asked.current !== path) return;
+        const status = e instanceof ApiError ? e.status : 1;
+        set((p) => {
+          if (cursor !== null) return { ...p, loading: false, moreFailed: true };
+          // Read again and not answered for a moment: what is on screen stays.
+          if (p.path === path && p.rows.length && (status === 1 || status >= 500)) return p;
+          return { ...NO_PAGES, path, status, message: (e as Error).message, loading: false };
+        });
+      }
+    },
+    [path],
+  );
+  useEffect(() => {
+    asked.current = path;
+    void read(null);
+  }, [path, read]);
+  const now = s.path === path ? s : NO_PAGES;
+  const more = () => {
+    if (now.next === null || now.loading) return;
+    set((p) => ({ ...p, loading: true, moreFailed: false }));
+    void read(now.next);
+  };
+  /** Read again what is on screen. Past what one read can return nothing is read again: the list would lose its end. */
+  const reload = () => {
+    if (now.rows.length <= SCOPED_ROWS) void read(null, path.replace(`&limit=${limit}`, `&limit=${Math.max(limit, now.rows.length)}`));
+  };
+  return { ...now, holds, more, reload };
+}
+
 export function DecisionRecord({ ws, me, goalId, crId }: { ws: string; me: string; goalId?: string; crId?: string }) {
   const crs = useRead<{ waiting_on_me: ChangeRequest[]; mine: ChangeRequest[]; others: ChangeRequest[] }>(`/api/v2/workspaces/${ws}/change-requests`);
   // Workspace owners only; anyone else gets a 403, which is shown as what it means, not as an error.
   // On ?cr= and ?goal= it is read only for times the request read doesn't carry; its rows are listed only workspace-wide.
-  const audit = useRead<{ audit: AuditRow[] }>(`/api/v2/workspaces/${ws}/audit`);
   const scoped = !!(goalId || crId);
+  const [order, setOrder] = useState<Order>("newest");
+  const [actor, setActor] = useState("all");
+  const [kind, setKind] = useState<"all" | RecordKind>("all");
+  const audit = useAudit(ws, scoped ? "newest" : order, scoped ? SCOPED_ROWS : PAGE, scoped ? "all" : actor, scoped ? "all" : kind);
+  useLiveReload(ws, ["changes"], crs.reload);
+  useLiveReload(ws, ["record"], audit.reload);
+  const [visible, setVisible] = useState(PAGE);
   const titles = useGoalTitles(ws);
   const titleOf = (id: string) => titles.get(id) ?? "A goal";
-  const [actor, setActor] = useState("all");
-  const [kind, setKind] = useState<"all" | Kind>("all");
-  const [order, setOrder] = useState<Order>("newest");
 
   const reviewing = useMemo(() => (crId && crs.data ? [...crs.data.waiting_on_me, ...crs.data.mine, ...crs.data.others].find((c) => c.id === crId) : undefined), [crId, crs.data]);
   // ?cr= on a launched request: its delivery is the record's last event (read once; ReviewBody reads its own).
@@ -147,22 +216,51 @@ export function DecisionRecord({ ws, me, goalId, crId }: { ws: string; me: strin
   const all = useMemo(() => {
     const list = crs.data ? [...crs.data.waiting_on_me, ...crs.data.mine, ...crs.data.others] : [];
     const inScope = list.filter((c) => (!crId || c.id === crId) && (!goalId || c.goal.id === goalId));
-    const events = inScope.flatMap((c) => changeRequestEvents(ws, c, audit.data?.audit ?? []));
-    if (audit.data && !scoped) events.push(...auditEvents(audit.data.audit, new Set(list.map((c) => c.id))));
-    if (reviewing && delivery.launched && delivery.value !== undefined) events.push(deliveryEvent(ws, reviewing, delivery.value));
+    // A proposal's events come oldest first and the audit rows in the order asked for: turned round for newest first, so
+    // two of the same moment (approved and launched in one step) stand in that order too.
+    let events = inScope.flatMap((c) => (order === "newest" ? changeRequestEvents(ws, c, me, audit.rows).reverse() : changeRequestEvents(ws, c, me, audit.rows)));
+    if (!scoped && audit.rows.length) {
+      // Only as far as the audit rows go: a request's event past the last row read belongs to a later page.
+      const edge = audit.next !== null ? audit.rows[audit.rows.length - 1].at : null;
+      if (edge) events = events.filter((e) => (order === "newest" ? e.at >= edge : e.at <= edge));
+      events.push(...auditEvents(audit.rows, new Set(list.map((c) => c.id))));
+    }
+    if (reviewing && delivery.launched && delivery.value !== undefined) events.push(deliveryEvent(reviewing, delivery.value));
     return events;
-  }, [crs.data, audit.data, ws, crId, goalId, scoped, reviewing, delivery.launched, delivery.value]);
+  }, [crs.data, audit.rows, audit.next, order, ws, me, crId, goalId, scoped, reviewing, delivery.launched, delivery.value]);
 
+  const holds = scoped ? null : audit.holds;
   const actors = useMemo(() => {
     const m = new Map<string, string>();
-    for (const e of all) m.set(e.actor?.id ?? "align", e.actor?.name ?? "Align");
+    for (const a of [...(holds?.actors ?? []), ...all.map((e) => e.actor)]) m.set(a?.id ?? "align", a?.name ?? "Align");
     return [...m.entries()].sort((a, b) => a[1].localeCompare(b[1]));
-  }, [all]);
-  const kinds = useMemo(() => [...new Set(all.map((e) => e.kind))], [all]);
+  }, [all, holds]);
+  const kinds = useMemo(() => new Set([...(holds?.kinds ?? []), ...all.map((e) => e.kind)]), [all, holds]);
 
-  const shown = all
+  const matching = all
     .filter((e) => (actor === "all" || (e.actor?.id ?? "align") === actor) && (kind === "all" || e.kind === kind))
     .sort((a, b) => (order === "newest" ? b.at.localeCompare(a.at) : a.at.localeCompare(b.at)));
+  // The audit log comes in pages; without it (not an owner, or one goal) every event is here and shows PAGE at a time.
+  const paged = !scoped && audit.rows.length > 0;
+  const shown = paged || crId ? matching : matching.slice(0, visible);
+  const rest = paged ? audit.next !== null : shown.length < matching.length;
+  const list = useRef<HTMLDivElement>(null);
+  /** Where the next rows begin, when the button that asked for them had the focus. */
+  const before = useRef<number | null>(null);
+  const showMore = () => {
+    before.current = shown.length;
+    if (paged) audit.more();
+    else setVisible((n) => n + PAGE);
+  };
+  // The button keeps the focus while there is more to show. With the last page it goes, so the first new event takes it.
+  useEffect(() => {
+    if (before.current === null || shown.length <= before.current) return;
+    const row = rest ? null : list.current?.querySelectorAll<HTMLElement>("ol > li")[before.current];
+    before.current = null;
+    if (!row || (document.activeElement && document.activeElement !== document.body)) return;
+    row.tabIndex = -1;
+    row.focus();
+  }, [shown.length, rest]);
 
   const events: TimelineEvent[] = shown.map((e) => {
     const status = e.tone ? TONE_STATUS[e.tone] : undefined;
@@ -170,39 +268,29 @@ export function DecisionRecord({ ws, me, goalId, crId }: { ws: string; me: strin
       id: e.id,
       who: e.actor ? (e.actor.id === me ? `${e.actor.name} (you)` : e.actor.name) : "Align",
       what: (
-        <span className="inline-flex flex-wrap items-center gap-2">
-          {e.what}
+        <span className="inline-flex max-w-full flex-wrap items-center gap-2">
+          {typeof e.what === "string" ? e.what : <Say say={e.what} />}
           {status && <StatusPill kind={status} size="s" />}
         </span>
       ),
       when: e.noTime || e.asOfNow ? "" : e.at,
-      object: e.object.href ? (
-        <Link href={e.object.href} className="max-sm:inline-flex max-sm:min-h-[44px] max-sm:items-center text-(--accent-text) underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-(--focus)">
-          {e.object.label}
-        </Link>
-      ) : (
-        <span>
-          {e.object.label}
-          {e.object.id && (titles.get(e.object.id) ? <span className="text-(--text-1)"> {titles.get(e.object.id)}</span> : <span className="font-mono text-[12px] text-(--text-3)"> {e.object.id}</span>)}
-        </span>
-      ),
       source: source(e),
       detail: detail(e, titleOf, !crId, crId ? undefined : ws),
     };
   });
 
-  const scope = crId ? "this change request" : goalId ? "this goal" : "this workspace";
+  const scope = crId ? "this proposal" : goalId ? "this goal" : "this workspace";
   // ?goal=: the goals the reader can read, to tell an unknown goal from one with nothing recorded yet.
   const feed = useRead<{ goals: { id: string }[] }>(goalId ? `/api/v2/workspaces/${ws}/goals` : null);
   const unknownGoal = !!goalId && !!feed.data && !feed.data.goals.some((g) => g.id === goalId);
-  const loading = crs.loading || audit.loading;
+  const loading = crs.loading || (audit.loading && !audit.rows.length);
 
   const filters = (
     <div className="flex flex-wrap items-end gap-x-4 gap-y-3">
-      <label className="flex flex-col gap-1.5 text-[13px] font-medium text-(--text-2)">
+      <label className="flex min-w-0 max-w-full flex-col gap-1.5 text-[13px] font-medium text-(--text-2)">
         Who
-        <select className={FIELD} value={actor} onChange={(e) => setActor(e.target.value)}>
-          <option value="all">Everyone ({all.length})</option>
+        <select className={`${FIELD} min-w-0 max-w-full truncate sm:max-w-[320px]`} value={actor} onChange={(e) => setActor(e.target.value)}>
+          <option value="all">Everyone</option>
           {actors.map(([id, name]) => (
             <option key={id} value={id}>
               {id === me ? `${name} (you)` : name}
@@ -212,10 +300,10 @@ export function DecisionRecord({ ws, me, goalId, crId }: { ws: string; me: strin
       </label>
       <label className="flex flex-col gap-1.5 text-[13px] font-medium text-(--text-2)">
         What
-        <select className={FIELD} value={kind} onChange={(e) => setKind(e.target.value as Kind | "all")}>
+        <select className={FIELD} value={kind} onChange={(e) => setKind(e.target.value as RecordKind | "all")}>
           <option value="all">Every kind</option>
-          {(Object.keys(KIND_WORDS) as Kind[])
-            .filter((k) => kinds.includes(k))
+          {(Object.keys(KIND_WORDS) as RecordKind[])
+            .filter((k) => kinds.has(k))
             .map((k) => (
               <option key={k} value={k}>
                 {KIND_WORDS[k]}
@@ -241,18 +329,32 @@ export function DecisionRecord({ ws, me, goalId, crId }: { ws: string; me: strin
       {loading && <p className="text-[14px] text-(--text-2)">Loading the record…</p>}
       {crs.status !== 0 && !crId && <EmptyState title={crs.status === 404 ? "Not found" : "The record didn't load"} body={crs.message} />}
       {!loading && crs.status === 0 && unknownGoal && (
-        <EmptyState title="No such goal in this workspace" body="Align has no goal with this address here that you can read. It may be in another workspace, or a goal you can't see." action={<Link href={`/app/w/${ws}/record`} className={DECISION_LINK}>Whole workspace record</Link>} />
+        <EmptyState title="No such goal in this workspace" body="Align has no goal with this address here that you can read. It may be in another workspace, or a goal you can't see." action={<Link href={`/app/w/${ws}/record`} className={DECISION_LINK}>The whole workspace&apos;s history</Link>} />
       )}
       {!loading && crs.status === 0 && !(crId && !reviewing) && !unknownGoal && (
+        <div ref={list}>
         <Timeline
           events={events}
           empty={
             <EmptyState
               title={all.length ? "No events match these filters" : "Nothing you can see recorded yet"}
-              body={all.length ? "Choose Everyone and Every kind to see the whole record." : `When someone proposes a change, decides one or launches it, it is recorded here with who did it and when. Nothing you can see has happened on ${scope} yet.`}
+              body={all.length ? (rest ? "None of the events read so far do. Show more below, or choose Everyone and Every kind." : "Choose Everyone and Every kind to see them all.") : `When someone proposes a change, decides one or launches it, it is recorded here with who did it and when. Nothing you can see has happened on ${scope} yet.`}
             />
           }
         />
+        {rest && (
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+            <button type="button" onClick={showMore} aria-busy={audit.loading || undefined} aria-describedby={audit.moreFailed ? "record-more-failed" : undefined} data-record-more className="inline-flex min-h-[40px] items-center rounded-(--radius-s) border border-(--edge) bg-(--bg-raised) px-3 text-[14px] text-(--text-1) hover:bg-(--bg-overlay) aria-busy:opacity-60 max-sm:min-h-[44px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus)">
+              {audit.loading ? "Reading more…" : `Show ${PAGE} ${order === "newest" ? "older" : "newer"} events`}
+            </button>
+            {audit.moreFailed && (
+              <p id="record-more-failed" role="alert" className="text-[14px] text-(--st-declined)">
+                The {order === "newest" ? "older" : "newer"} events didn&apos;t load. Try again.
+              </p>
+            )}
+          </div>
+        )}
+        </div>
       )}
     </>
   );
@@ -267,31 +369,31 @@ export function DecisionRecord({ ws, me, goalId, crId }: { ws: string; me: strin
   if (crId)
     return (
       <div data-surface="decision-record" className="flex min-w-0 flex-col gap-4">
-        <section data-arrival="review" data-arrival-state={loading ? "loading" : reviewing ? "ready" : crs.status !== 0 ? "error" : "missing"} aria-label="Review" className="flex min-w-0 flex-col gap-3">
+        <section data-arrival="review" data-arrival-state={loading ? "loading" : reviewing ? "ready" : crs.status !== 0 ? "error" : "missing"} aria-label="Proposal" className="flex min-w-0 flex-col gap-3">
           <Link href={`/app/w/${ws}`} data-to="needs-you" className={`${DECISION_LINK} self-start`}>
             <span aria-hidden="true" className="mr-1.5 font-mono">&lt;</span>Needs you
           </Link>
           {crs.loading && !crs.data && (
-            <Panel eyebrow="Review" title="Loading the request…">
-              <p className="text-[14px] text-(--text-2)">Reading the change request and its evidence.</p>
+            <Panel eyebrow="Proposal" title="Loading the proposal…">
+              <p className="text-[14px] text-(--text-2)">Reading the proposal and its evidence.</p>
             </Panel>
           )}
           {crs.status !== 0 && (
-            <Panel eyebrow="Review" title={crs.status === 403 ? "You can't read this workspace's requests" : crs.status === 404 ? "Not found" : "The request didn't load"}>
+            <Panel eyebrow="Proposal" title={crs.status === 403 ? "You can't read this workspace's proposals" : crs.status === 404 ? "Not found" : "The proposal didn't load"}>
               <p className="text-[14px] text-(--text-2)">{crs.message}</p>
             </Panel>
           )}
           {crs.status === 0 && crs.data && !reviewing && (
-            <Panel eyebrow="Review" title="No such request in this workspace">
+            <Panel eyebrow="Proposal" title="No such proposal in this workspace">
               <EmptyState
                 title="Nothing to review here"
-                body="Align has no change request with this address here that you can read. It may be in another workspace, or on a goal you can't see."
+                body="Align has no proposal with this address here that you can read. It may be in another workspace, or on a goal you can't see."
                 action={<Link href={`/app/w/${ws}`} className={DECISION_LINK}>Back to what needs you</Link>}
               />
             </Panel>
           )}
           {reviewing && (
-            <Panel eyebrow="Review" title={`Change to ${reviewing.goal.title}`}>
+            <Panel eyebrow="Proposal" title={`Change to ${reviewing.goal.title}`}>
               <div className="flex flex-col gap-4">
                 <ReviewBody ws={ws} cr={reviewing} me={me} titleOf={titleOf} onDone={crs.reload} />
                 <div className="border-t border-(--line) pt-3">
@@ -302,9 +404,9 @@ export function DecisionRecord({ ws, me, goalId, crId }: { ws: string; me: strin
           )}
         </section>
         {reviewing && (
-          <section id="record" aria-label="Its record" className="flex min-w-0 scroll-mt-4 flex-col gap-4">
+          <section id="record" aria-label="Its history" className="flex min-w-0 scroll-mt-4 flex-col gap-4">
             <Panel
-              eyebrow="Its record"
+              eyebrow="Its history"
               title={`${shown.length} ${shown.length === 1 ? "event" : "events"}`}
               actions={
                 <Link href={`/app/w/${ws}/record`} className={DECISION_LINK}>
@@ -327,8 +429,8 @@ export function DecisionRecord({ ws, me, goalId, crId }: { ws: string; me: strin
   return (
     <div data-surface="decision-record" className="flex min-w-0 flex-col gap-4">
       <Panel
-        eyebrow="Decision record"
-        title={goalId ? "Everything decided on this goal" : "Everything Align recorded here"}
+        eyebrow={goalId ? "One goal" : "The whole workspace"}
+        title={goalId ? "Everything decided on this goal" : "What people decided and changed"}
         actions={
           goalId && (
             <Link href={`/app/w/${ws}/record`} className="inline-flex min-h-[36px] items-center rounded-(--radius-s) border border-(--edge) px-3 text-[14px] text-(--text-1) max-sm:min-h-[44px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--focus)">
@@ -338,21 +440,21 @@ export function DecisionRecord({ ws, me, goalId, crId }: { ws: string; me: strin
         }
       >
         <p className="max-w-prose text-[14px] text-(--text-2)">
-          Who did what, when, to which object, and where it came from, as Align recorded it. Nothing here is inferred from what agents wrote.
+          Who did what and when, as Align recorded it. Nothing here is worked out from what agents wrote.
         </p>
         <div className="mt-3">{filters}</div>
       </Panel>
       {audit.status === 403 && !scoped && (
         <p role="status" className="rounded-(--radius-m) border border-(--line) bg-(--bg-inset) px-4 py-2.5 text-[14px] text-(--text-2)">
-          You see the change requests on goals you can read. The workspace&apos;s full audit log (invites, roles, devices, apps) is for workspace owners.
+          You see the proposals on goals you can read. The whole workspace&apos;s history (goals, budgets, invites, roles, computers, apps) is for workspace owners.
         </p>
       )}
       {!scoped && audit.status !== 0 && audit.status !== 403 && audit.message && (
         <p role="alert" className="text-[14px] text-(--st-declined)">
-          The audit log didn&apos;t load: {audit.message}
+          The whole workspace&apos;s history didn&apos;t load: {audit.message}
         </p>
       )}
-      <Panel title={`${shown.length} ${shown.length === 1 ? "event" : "events"}`} eyebrow={scope}>
+      <Panel title={`${shown.length} ${shown.length === 1 ? "event" : "events"}${rest ? " so far" : ""}`} eyebrow={scope}>
         {timeline}
       </Panel>
       {footnote}

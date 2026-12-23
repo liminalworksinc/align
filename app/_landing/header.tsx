@@ -2,6 +2,7 @@ import { headers } from "next/headers";
 import Link from "next/link";
 import { connection } from "next/server";
 import { ThemeSettingCompact } from "@/app/app/_ui/ds";
+import { AGENT_REPO } from "@/lib/paste-lines";
 import { currentUser, signInOptions, type Me, type SignInOptions } from "@/app/app/_ui/server";
 
 async function readLandingContext(): Promise<{ me: Me | null; options: SignInOptions }> {
@@ -25,17 +26,14 @@ function HeaderShell({ signedIn, requestAccess }: { signedIn: boolean; requestAc
   return (
     <header className="sticky top-0 z-20 border-b border-(--line) bg-(--bg-page)/95 backdrop-blur-xs">
       <div className="mx-auto flex max-w-[1140px] flex-wrap items-center justify-between gap-x-4 gap-y-2 px-6 py-3 max-sm:px-4">
-        <div className="flex items-center gap-4">
-          <Link href="/" className="font-display text-[26px] leading-none text-(--text-1)">
-            Align
-          </Link>
-          <span className="hidden rounded-full border border-(--line-strong) bg-(--bg-panel) px-2.5 py-0.5 font-mono text-[11px] uppercase tracking-[0.08em] text-(--text-3) sm:inline-flex">
-            Local-first control plane
-          </span>
-        </div>
+        <Link href="/" className="font-display text-[26px] leading-none text-(--text-1)">
+          Align
+        </Link>
         <nav aria-label="Site" className="flex flex-wrap items-center gap-1.5">
-          <a href="#demo" className={navItem}>
-            Try interactive preview
+          {/* These two only where the header still fits on one row: a second or third row would cover the top of the
+              preview. The buttons under the headline have both at every width. */}
+          <a href="#demo" className={`${navItem} max-lg:hidden`}>
+            Try the preview
           </a>
           <Link href="/trust" className={navItem}>
             Trust
@@ -44,7 +42,7 @@ function HeaderShell({ signedIn, requestAccess }: { signedIn: boolean; requestAc
             Privacy
           </Link>
           {!signedIn && requestAccess && (
-            <Link href="/app/request-access" className={navItem}>
+            <Link href="/app/request-access" className={`${navItem} max-md:hidden`}>
               Request access
             </Link>
           )}
@@ -53,7 +51,8 @@ function HeaderShell({ signedIn, requestAccess }: { signedIn: boolean; requestAc
           </div>
           {signedIn ? (
             <Link href="/app" className={primaryCta}>
-              Open your workspaces
+              <span className="sm:hidden">Workspaces</span>
+              <span className="max-sm:hidden">Open your workspaces</span>
             </Link>
           ) : (
             <Link href="/app/sign-in" className={primaryCta}>
@@ -79,7 +78,7 @@ export function LandingHeroActionsFallback() {
   return (
     <div className="mt-7 flex flex-wrap items-center gap-3">
       <a href="#demo" className={primaryCta}>
-        Try interactive preview
+        Try the preview
       </a>
       <Link href="/app/sign-in" className={secondaryCta}>
         Sign in
@@ -94,7 +93,7 @@ export async function LandingHeroActions() {
     <div className="mt-7 flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-3">
         <a href="#demo" className={primaryCta}>
-          Try interactive preview
+          Try the preview
         </a>
         {me ? (
           <Link href="/app" className={secondaryCta}>
@@ -118,9 +117,9 @@ export async function LandingHeroActions() {
       {options.local && !me && (
         <p className="max-w-prose text-[13px] text-(--text-3)">
           Running locally on this machine: use{" "}
-          <code className="rounded-[6px] border border-(--line) bg-(--bg-inset) px-1.5 py-0.5 font-mono text-[12px] text-(--text-2)">npm run sign-in-link</code>{" "}
+          <code className="whitespace-nowrap rounded-[6px] border border-(--line) bg-(--bg-inset) px-1.5 py-0.5 font-mono text-[12px] text-(--text-2)">npm run sign-in-link</code>{" "}
           for a fresh sign-in link (it appears in the server&apos;s terminal and in{" "}
-          <code className="rounded-[6px] border border-(--line) bg-(--bg-inset) px-1.5 py-0.5 font-mono text-[12px] text-(--text-2)">data/v2/sign-in.txt</code>), or click <strong className="font-medium text-(--text-2)">Fill local owner</strong> on the sign-in page.
+          <code className="whitespace-nowrap rounded-[6px] border border-(--line) bg-(--bg-inset) px-1.5 py-0.5 font-mono text-[12px] text-(--text-2)">data/v2/sign-in.txt</code>), or click <strong className="font-medium text-(--text-2)">Fill local owner</strong> on the sign-in page.
         </p>
       )}
     </div>
@@ -130,11 +129,11 @@ export async function LandingHeroActions() {
 export function LandingDemoFooterFallback() {
   return (
     <p className="text-[13px] text-(--text-3)">
-      Ready for a live workspace?{" "}
+      Ready to use it with your own agents?{" "}
       <Link href="/app/sign-in" className="font-medium text-(--accent-text) underline underline-offset-2">
         Sign in
-      </Link>{" "}
-      and create the SQLite-backed Northstar sample in one click.
+      </Link>
+      .
     </p>
   );
 }
@@ -148,14 +147,14 @@ export async function LandingDemoFooter() {
         <Link href="/app" className="font-medium text-(--accent-text) underline underline-offset-2">
           Open your workspaces
         </Link>{" "}
-        to run Align against live Claude Code, Codex, Antigravity, Cursor, and Gemini CLI sessions.
+        to use Align with your own agents.
       </p>
     );
   }
   if (options.local) {
     return (
       <p className="text-[13px] text-(--text-3)">
-        Want the real SQLite-backed Northstar workspace?{" "}
+        Want these steps in the real app?{" "}
         <Link href="/app/sign-in?next=%2Fapp%3Fsample%3D1" className="font-medium text-(--accent-text) underline underline-offset-2">
           Sign in locally
         </Link>{" "}
@@ -165,14 +164,17 @@ export async function LandingDemoFooter() {
   }
   return (
     <p className="text-[13px] text-(--text-3)">
-      Self-host locally with MIT open source, or{" "}
+      <a href={AGENT_REPO} className="font-medium text-(--accent-text) underline underline-offset-2">
+        Run Align yourself
+      </a>{" "}
+      (open source), or{" "}
       {options.requestAccess ? (
         <Link href="/app/request-access" className="font-medium text-(--accent-text) underline underline-offset-2">
           request hosted access
         </Link>
       ) : (
         <Link href="/app/sign-in" className="font-medium text-(--accent-text) underline underline-offset-2">
-          sign in to start a workspace
+          sign in
         </Link>
       )}
       .

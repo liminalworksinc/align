@@ -2,22 +2,27 @@
 import { OutcomePeriods } from "../../../../_ui/outcome-periods";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, Btn, Card, Err, Field, Input, Loading, Note, Pill, scrollToLinkedSection, Select, Shell, TextArea, useAction, useApi, when } from "../../../../_ui/kit";
-import { AnchorsEditor, LimitEditor, MeasuresEditor, TargetShareField, VISIBILITY_LABEL, anchorsDraft, anchorsOut, hasUnlabelledSource, limitsDraft, limitsOut, measuresDraft, measuresOut, takenBy, targetOut, type LimitDraft } from "../../../../_ui/goalform";
+import { useSearchParams } from "next/navigation";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, Btn, Card, Err, Field, Input, Loading, Note, Pill, scrollToLinkedSection, Select, sentence, Shell, TextArea, useAction, useApi, when, ReadErr } from "../../../../_ui/kit";
+import { AnchorsEditor, LimitEditor, MeasuresEditor, TargetShareField, VISIBILITY_LABEL, anchorsDraft, anchorsOut, focusFirstError, limitsDraft, limitsOut, measuresDraft, measuresOut, missingMeasureLabel, takenBy, targetOut, type LimitDraft } from "../../../../_ui/goalform";
+import { ConfirmBtn } from "../../../../_ui/confirm";
 import type { Me } from "../../../../_ui/server";
-import { useLiveReload } from "../../../../_ui/live";
+import { useLive, useLiveReload } from "../../../../_ui/live";
+import { GoalPresenceLine } from "../../../../_ui/home/presence";
 import { ReviewActions, ReviewBody } from "../../../../_ui/ds";
-import { useGoalTitles } from "../../../../_ui/goal-titles";
 import { ProposeChange } from "../../../../_ui/propose-change";
+import { NoticeBox, type Notice } from "../../../../_ui/notice";
 import { ValueCard } from "../../../../_ui/value";
 import { dependsOnFull, hiddenGoals } from "@/lib/v2/change-words.mts";
+import { count } from "@/lib/v2/plural.mts";
+import { iso } from "@/lib/v2/text-core.mts";
 import { GoalLimits, useStashedLimits } from "../../../../_ui/limits";
 import { GoalActivityCard } from "../../../../_ui/activity";
-import { AgentsOnGoalCard, HoldBanner, type HoldState } from "../../../../_ui/requests";
+import { AgentsOnGoalCard, HoldBanner, HoldControl, ReleaseControl, type HoldState } from "../../../../_ui/requests";
 import { MeasureReadings } from "../../../../_ui/measure-readings";
 import type { MeasureReading } from "@/lib/v2/readings";
-import type { ChangeRequest, Goal, MySession } from "../../../../_ui/types";
+import type { ChangeRequest, Goal, MySession, WsDetail } from "../../../../_ui/types";
 
 interface Detail {
   goal: Goal;
@@ -62,8 +67,8 @@ function DropGoal({ ws, goal, onDone }: { ws: string; goal: Goal; onDone: () => 
     <div id="drop-goal" role="region" aria-label="Drop this goal" data-drop-goal className="mb-5 flex flex-col gap-2 rounded-(--radius-m) border border-(--line-strong) bg-(--bg-raised) p-3 text-[15px]">
       <p className="font-semibold text-(--text-1)">Drop “{goal.title}”?</p>
       <p className="text-(--text-2)">
-        It becomes version {goal.version + 1}, marked dropped. Sessions bound to it get that at their next turn, nobody can bind new sessions to it, and people can no longer ask to change it. To bring it back, save a new
-        version marked active.
+        It becomes version {goal.version + 1}, marked dropped. Agents that count toward it get that at their next prompt or tool call, no new agent can count toward it, and nobody can propose changes to it. To bring it
+        back, save a new version marked active.
       </p>
       <div className="flex flex-wrap gap-2">
         <Btn
@@ -105,23 +110,22 @@ function DropGoal({ ws, goal, onDone }: { ws: string; goal: Goal; onDone: () => 
 /** The editor's way in from under the title: moves to the New version form and focuses its first field. */
 function EditThisGoal() {
   return (
-    <div className="mb-5">
-      <Btn
-        onClick={() => {
-          const form = document.getElementById("new-version");
-          form?.scrollIntoView({ behavior: "smooth", block: "start" });
-          form?.querySelector<HTMLElement>("input, select, textarea")?.focus({ preventScroll: true });
-        }}
-      >
-        Edit this goal
-      </Btn>
-    </div>
+    <Btn
+      onClick={() => {
+        const form = document.getElementById("new-version");
+        form?.scrollIntoView({ behavior: "smooth", block: "start" });
+        form?.querySelector<HTMLElement>("input, select, textarea")?.focus({ preventScroll: true });
+      }}
+    >
+      Edit this goal
+    </Btn>
   );
 }
 
 function NewVersion({
   ws,
   goal,
+  goals,
   hiddenDeps,
   loops,
   onDone,
@@ -131,6 +135,8 @@ function NewVersion({
 }: {
   ws: string;
   goal: Goal;
+  /** The workspace's goals this person can read, for this form and the cards above it: read once by the page. */
+  goals: Goal[];
   hiddenDeps: number;
   loops: string[] | null;
   onDone: () => void;
@@ -151,8 +157,7 @@ function NewVersion({
   const [target, setTarget] = useState(goal.target_share === null || goal.target_share === undefined ? "" : String(goal.target_share));
   // "Add to a new version" from suggested limits fills this form in.
   useStashedLimits(goal.id, useCallback((d: LimitDraft[]) => setLimits(d), []));
-  const feed = useApi<{ goals: Goal[] }>(`/api/v2/workspaces/${ws}/goals`);
-  const listed = feed.data?.goals.filter((g) => g.id !== goal.id && g.status === "active") ?? [];
+  const listed = goals.filter((g) => g.id !== goal.id && g.status === "active");
   const others = listed.filter((g) => !loops?.includes(g.id) || (goal.depends_on ?? []).includes(g.id));
   const looping = listed.length - others.length;
   const them = (n: number) => (n === 1 ? "it" : "them");
@@ -178,7 +183,7 @@ function NewVersion({
   return (
     <section id="new-version" ref={here}>
       <Card title="New version">
-        <Note>Each change is a new version. Saving sends it to every session bound to this goal, for its agent to pick up at its next turn.</Note>
+        <Note>Each change is a new version. Saving sends it to every agent that counts toward this goal, and each one has it at its next prompt or tool call.</Note>
         {/* Always here, so a screen reader hears the words when they arrive. */}
         <div role="status">
           {behind && (
@@ -195,8 +200,9 @@ function NewVersion({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (hasUnlabelledSource(measures)) {
+            if (measures.some(missingMeasureLabel)) {
               setShowMeasureLabelErrors(true);
+              focusFirstError(e.currentTarget);
               return;
             }
             void act.run(
@@ -217,7 +223,7 @@ function NewVersion({
               <option value="dropped">Dropped</option>
             </Select>
           </Field>
-          <TargetShareField value={target} onChange={setTarget} taken={takenBy(feed.data?.goals, goal.id)} />
+          <TargetShareField value={target} onChange={setTarget} taken={takenBy(goals, goal.id)} />
           <AnchorsEditor value={anchors} onChange={setAnchors} />
           {(others.length > 0 || hiddenDeps > 0 || looping > 0) && (
             <div className="mb-3">
@@ -268,9 +274,8 @@ function NewVersion({
   );
 }
 
-function RequestAlignment({ ws, goal, me }: { ws: string; goal: Goal; me: Me }) {
+function RequestAlignment({ ws, goal, goals, me }: { ws: string; goal: Goal; goals: Goal[]; me: Me }) {
   const sessions = useApi<{ mine: MySession[] }>(`/api/v2/workspaces/${ws}/sessions`);
-  const feed = useApi<{ goals: Goal[] }>(`/api/v2/workspaces/${ws}/goals`);
   const [choice, setChoice] = useState<"contribution" | "work_toward">("contribution");
   const [keys, setKeys] = useState<string[]>([]);
   const [source, setSource] = useState("");
@@ -282,11 +287,13 @@ function RequestAlignment({ ws, goal, me }: { ws: string; goal: Goal; me: Me }) 
   const onGoal = (s: MySession) => s.governing_goal?.id === goal.id || s.current_epoch?.goal?.id === goal.id;
   const shared = live.filter((s) => !onGoal(s));
   const already = live.length - shared.length;
-  const mineGoals = feed.data?.goals.filter((g) => g.id !== goal.id && g.bindable && g.owner.id === me.id) ?? [];
+  const mineGoals = goals.filter((g) => g.id !== goal.id && g.bindable && g.owner.id === me.id);
   if (goal.status !== "active") return null;
   return (
     <Card title="Align with this goal">
-      <p className="mb-3 text-[15px] text-zinc-600">Ask {goal.owner.id === me.id ? "yourself" : goal.owner.name} to approve. Choose what it should do:</p>
+      <p className="mb-3 text-[15px] text-zinc-600">
+        An alignment lets your work count toward someone else&apos;s goal once they approve it. Ask {goal.owner.id === me.id ? "yourself" : goal.owner.name}, and choose what it should do:
+      </p>
       <label className="mb-2 flex items-start gap-2 text-[15px]">
         <input type="radio" name="choice" checked={choice === "contribution"} onChange={() => setChoice("contribution")} className="mt-1" />
         <span>
@@ -357,10 +364,9 @@ function RequestAlignment({ ws, goal, me }: { ws: string; goal: Goal; me: Me }) 
   );
 }
 
-function Tree({ ws, goal, canEdit, hiddenDeps, onDone }: { ws: string; goal: Goal; canEdit: boolean; hiddenDeps: number; onDone: () => void }) {
-  const feed = useApi<{ goals: Goal[] }>(`/api/v2/workspaces/${ws}/goals`);
+function Tree({ ws, goal, goals, canEdit, hiddenDeps, onDone }: { ws: string; goal: Goal; goals: Goal[]; canEdit: boolean; hiddenDeps: number; onDone: () => void }) {
   const act = useAction();
-  const deps = (goal.depends_on ?? []).map((id) => feed.data?.goals.find((g) => g.id === id)).filter((g): g is Goal => !!g);
+  const deps = (goal.depends_on ?? []).map((id) => goals.find((g) => g.id === id)).filter((g): g is Goal => !!g);
   if (!goal.contributes_to?.length && !deps.length && !hiddenDeps) return null;
   return (
     <Card title="Goal tree">
@@ -415,6 +421,7 @@ function Tree({ ws, goal, canEdit, hiddenDeps, onDone }: { ws: string; goal: Goa
 function ChangeRequests({
   ws,
   goal,
+  titles,
   me,
   canPropose,
   choices,
@@ -424,6 +431,8 @@ function ChangeRequests({
 }: {
   ws: string;
   goal: Goal;
+  /** Titles of the goals this person can read, by id. */
+  titles: Map<string, string>;
   me: Me;
   canPropose: boolean;
   choices: string[] | null;
@@ -435,7 +444,6 @@ function ChangeRequests({
   // Live (LIM-2516): a request sent, answered or decided elsewhere shows here without a reload. Each request keeps
   // its place (keyed by its id), so the read changes it where it is.
   useLiveReload(ws, ["changes"], list.reload);
-  const titles = useGoalTitles(ws);
   const { reload } = list;
   // After a decision: the list first, then the goal, once the list has answered.
   const goalAfterList = useRef(false);
@@ -467,27 +475,51 @@ function ChangeRequests({
   // The person's own open request (pending or countered): one per person and goal, so the form is not offered while it
   // is open, and the page says so before anything is typed (founder ruling, PR 68 pass 1 item 1).
   const myOpen = list.data?.change_requests.find((cr) => cr.requester.id === me.id && (cr.state === "pending" || cr.state === "countered")) ?? null;
+  // "Propose again" on a closed proposal of this person's (?again=<its id>): the form opens filled in from it.
+  const againId = useSearchParams().get("again");
+  const again = list.data?.change_requests.find((cr) => cr.id === againId && cr.requester.id === me.id && ["rejected", "withdrawn", "superseded"].includes(cr.state)) ?? null;
+  // Sent from the form here: the form is gone then, so the new proposal says so and takes the focus.
+  const [sent, setSent] = useState<{ id: string; notice: Notice } | null>(null);
   if (!canPropose && !list.data?.change_requests.length) return null;
   return (
     <section id="change-requests">
-      <Card title="Change requests">
-        {canPropose && myOpen && (
-          <p className="mb-4 text-[14px] text-(--text-2)" data-my-open-request={myOpen.id}>
-            You already have an open request on this goal, below. Align takes one open request per person and goal: add to it or withdraw it, then ask again.
+      <Card title="Proposals">
+        {again && !canPropose && (
+          <p className="mb-4 text-[14px] text-(--text-2)" data-again-closed>
+            {goal.owner.id === me.id ? "You own this goal now, so you change it directly: save a new version below." : `You can't propose this again: the goal is ${goal.status}.`}
           </p>
         )}
-        {canPropose && !myOpen && (
+        {canPropose && myOpen && myOpen.id !== sent?.id && (
+          <p className="mb-4 text-[14px] text-(--text-2)" data-my-open-request={myOpen.id}>
+            You already have an open proposal on this goal, below. Align takes one open proposal per person and goal: add to it or withdraw it, then propose again.
+          </p>
+        )}
+        {canPropose && !myOpen && (list.data || !againId) && (
           <div className="mb-4">
-            <ProposeChange ws={ws} goal={goal} choices={choices} loops={loops} hiddenDeps={hiddenDeps} onDone={reload} />
+            <ProposeChange
+              key={again?.id}
+              ws={ws}
+              goal={goal}
+              choices={choices}
+              loops={loops}
+              hiddenDeps={hiddenDeps}
+              again={again}
+              onDone={(id) => {
+                setSent({ id, notice: { kind: "done", text: "Sent for approval. Nothing changes until someone who decides on this goal approves it and it is launched." } });
+                if (againId) window.history.replaceState(null, "", `${window.location.pathname}#change-requests`);
+                reload();
+              }}
+            />
           </div>
         )}
         {list.loading && <Loading />}
         <Err>{list.error}</Err>
-        {list.data?.change_requests.length === 0 && <Note>No change requests yet.</Note>}
+        {list.data?.change_requests.length === 0 && <Note>No proposals yet.</Note>}
         {list.data?.change_requests.map((cr) => {
           const open = cr.state === "pending" || cr.state === "countered";
           return (
             <div key={cr.id} data-cr={cr.id} data-cr-view={open ? "open" : "record"} className="mb-4 flex min-w-0 flex-col gap-4 rounded-(--radius-m) border border-(--line) bg-(--bg-panel) p-4">
+              {cr.id === sent?.id && open && <NoticeBox notice={sent.notice} />}
               <ReviewBody ws={ws} cr={cr} me={me.id} titleOf={(id) => titles.get(id) ?? "a goal"} onDone={decided} embedded />
               {cr.state === "approved" && <ValueCard ws={ws} cr={cr} me={me.id} titles={titles} />}
               <div className="border-t border-(--line) pt-3">
@@ -501,6 +533,73 @@ function ChangeRequests({
   );
 }
 
+/** Whose agents can work toward an active goal without asking, said to the owner of one without a team, who can give it
+ *  one here, and to a person whose agents can't. */
+function WhoCanWork({ ws, goal, me, detail, onDone }: { ws: string; goal: Goal; me: Me; detail: WsDetail; onDone: () => void }) {
+  const mine = detail.teams.filter((t) => t.my_role);
+  const [picked, setPicked] = useState(mine[0]?.id ?? "");
+  const act = useAction();
+  if (goal.status !== "active" || goal.level === "company" || goal.visibility === "private" || detail.role === "viewer") return null;
+  const box = "mb-5 flex max-w-prose flex-col gap-2 text-[14px] text-(--text-2)";
+  const people = (
+    <Link href={`/app/w/${ws}/people`} className="font-medium text-(--text-1) underline underline-offset-2">
+      People
+    </Link>
+  );
+  if (goal.owner.id !== me.id) {
+    if (goal.bindable) return null;
+    return (
+      <p className={box} data-who-can-work={goal.team ? "other-team" : "owner"}>
+        {goal.team
+          ? `Only the agents of ${iso(goal.owner.name)} and of the team ${iso(goal.team.name)} can work toward this goal without asking. The team's lead or a workspace owner can add you to it.`
+          : `This goal has no team, so only ${iso(goal.owner.name)}'s own agents can work toward it without asking. Ask ${iso(goal.owner.name)} to give it a team you are in.`}{" "}
+        For a single session, ask under “Align with this goal” below.
+      </p>
+    );
+  }
+  if (goal.team || (!detail.teams.length && detail.members.length < 2)) return null;
+  const team = mine.find((t) => t.id === picked) ?? mine[0];
+  const others = team ? team.members.filter((m) => m.id !== me.id).length : 0;
+  return (
+    <div className={box} data-who-can-work="me">
+      <p>
+        This goal has no team, so only your own agents can work toward it without asking you.{" "}
+        {!team && (detail.role === "owner" ? <>To give it one, first join a team or create one on {people}.</> : <>To give it one, first ask a workspace owner to add you to a team, on {people}.</>)}
+      </p>
+      {team && (
+        <div className="flex flex-wrap items-center gap-2">
+          {mine.length > 1 && (
+            <span className="min-w-0 max-w-full">
+              <Select aria-label="Team for this goal" value={team.id} onChange={(e) => setPicked(e.target.value)}>
+                {mine.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </Select>
+            </span>
+          )}
+          <ConfirmBtn
+            disabled={act.busy}
+            onConfirm={() => act.run(() => api(`/api/v2/workspaces/${ws}/goals/${goal.id}/team`, { body: { team_id: team.id } }), onDone, { said: `This goal is ${team.name}'s now.` })}
+            question={
+              <>
+                Give this goal to <bdi>{team.name}</bdi>? Its members ({others ? `you and ${count(others, "other")}` : "only you so far"}) can then work toward it without asking, and its leads can approve changes to it with you. What its work
+                costs, also until now, counts as the team&apos;s spend. You can&apos;t take the team away again.
+              </>
+            }
+          >
+            Give it to {team.name}
+          </ConfirmBtn>
+        </div>
+      )}
+      <Err>{act.error}</Err>
+    </div>
+  );
+}
+
+const NO_GOALS: Goal[] = [];
+
 export default function GoalPage({ me, ws, goal }: { me: Me; ws: string; goal: string }) {
   const d = useApi<Detail>(`/api/v2/workspaces/${ws}/goals/${goal}`);
   // A limit proposed from the Limits card is a new change request: the list below reloads with it.
@@ -510,18 +609,19 @@ export default function GoalPage({ me, ws, goal }: { me: Me; ws: string; goal: s
     reloadDetail();
     setProposed((n) => n + 1);
   }, [reloadDetail]);
-  const ws0 = useApi<{ role: string }>(`/api/v2/workspaces/${ws}`);
+  const ws0 = useApi<WsDetail>(`/api/v2/workspaces/${ws}`);
   const hold = useApi<HoldState>(`/api/v2/workspaces/${ws}/goals/${goal}/hold`);
+  // The workspace's goals, for the cards and the form below: one read for all of them, once the goal itself is here.
+  const feed = useApi<{ goals: Goal[] }>(d.data ? `/api/v2/workspaces/${ws}/goals` : null);
+  const goals = feed.data?.goals ?? NO_GOALS;
+  const titles = useMemo(() => new Map(goals.map((x) => [x.id, x.title])), [goals]);
   const g = d.data?.goal;
-  // Live (LIM-2516): the goal and its hold read again when the workspace's stream says they moved (a hold shows as
-  // presence: the goal's sessions count as paused). The reads keep what is on screen until they land, so nothing
-  // blanks.
+  // Live (LIM-2516): the goal and its hold read again when the workspace's stream says they moved, the hold also when it
+  // gets further to an agent. The reads keep what is on screen until they land, so nothing blanks.
   const { reload: reloadHold } = hold;
-  const reloadLive = useCallback(() => {
-    reloadDetail();
-    reloadHold();
-  }, [reloadDetail, reloadHold]);
-  useLiveReload(ws, ["goals", "changes", "sessions", "presence"], reloadLive);
+  useLiveReload(ws, ["goals", "changes", "sessions", "presence"], reloadDetail);
+  useLiveReload(ws, ["goals", "presence", "holds"], reloadHold);
+  const presence = useLive(ws).presence?.find((p) => p.goal_id === goal);
   // The New version form, once it holds an edit, stays on the version it opened on (`pinned`). A version saved
   // meanwhile, here by a launch or elsewhere by anyone, would otherwise mount the form again and throw the edit away,
   // or slip under it and let the edit be saved over the newer version. The form says so and offers to start again.
@@ -541,11 +641,12 @@ export default function GoalPage({ me, ws, goal }: { me: Me; ws: string; goal: s
   return (
     <Shell me={me} ws={ws} tab="Goals">
       {d.loading && <Loading />}
-      {d.error && <Err>{d.error === "Not found" ? "This goal does not exist or you can't see it." : d.error}</Err>}
+      <ReadErr read={{ ...d, reload: () => (reloadDetail(), reloadHold()) }}>{d.error === "Not found" && "This goal does not exist or you can't see it."}</ReadErr>
       {g && (
         <>
-          <HoldBanner hold={hold.data?.held ?? null} me={me.id} />
-          <h1 className={`${PAGE_H1} mb-2`}>{g.title}</h1>
+          <ReadErr read={hold}>{hold.error && `Align could not read whether this goal is on hold. ${sentence(hold.error)}`}</ReadErr>
+          <HoldBanner goal={g} hold={hold.data?.held ?? null} me={me} agents={hold.data?.agents} release={hold.data?.can_hold && <ReleaseControl ws={ws} goal={g} me={me} onDone={hold.reload} />} />
+          <h1 dir="auto" className={`${PAGE_H1} mb-2`}>{g.title}</h1>
           <div className="mb-5 flex flex-wrap gap-2">
             <Pill tone="violet">{g.status}</Pill>
             <Pill>{g.level === "company" ? "company goal" : "team goal"}</Pill>
@@ -555,15 +656,34 @@ export default function GoalPage({ me, ws, goal }: { me: Me; ws: string; goal: s
             {g.target_share !== null && g.target_share !== undefined && <Pill tone="violet">target {g.target_share}% of agent time</Pill>}
             <span className="text-[14px] text-zinc-500">Owner: {g.owner.id === me.id ? "you" : g.owner.name}</span>
           </div>
-          {d.data!.can_edit && g.status === "active" && <EditThisGoal />}
+          {/* Who works toward it now and which version they have: a launch is seen arriving here (lib/v2/plan-reach.ts). */}
+          {presence && (
+            <div className="mb-5">
+              <GoalPresenceLine p={presence} />
+            </div>
+          )}
+          {/* What a person comes to do in a hurry: change the plan, or hold its agents. */}
+          {g.status === "active" && (d.data!.can_edit || (hold.data?.can_hold && !hold.data.held)) && (
+            <div id="hold" ref={scrollToLinkedSection} className="mb-5 flex flex-wrap items-start gap-2">
+              {d.data!.can_edit && <EditThisGoal />}
+              {hold.data?.can_hold && !hold.data.held && <HoldControl ws={ws} goal={g} me={me} hold={hold.data} onDone={hold.reload} />}
+            </div>
+          )}
+          {ws0.data && <WhoCanWork ws={ws} goal={g} me={me} detail={ws0.data} onDone={d.reload} />}
           <section id="goal-measures" ref={scrollToLinkedSection}>
           <Card title="Measures">
+            <p className="mb-2 text-[14px] text-(--text-2)">A measure is how you tell the goal is reached: one thing you can check, with the number you want.</p>
             {g.measures.length === 0 && <Note>No measures.</Note>}
             <ul className="list-disc pl-5 text-[15px]">
               {g.measures.map((m) => (
                 <li key={m.id} className="mb-3 min-w-0 [overflow-wrap:anywhere]">
-                  {m.text}
-                  {m.target && <span className="text-zinc-500"> (target: {m.target})</span>}
+                  <bdi>{m.text}</bdi>
+                  {m.target && (
+                    <span className="text-zinc-500">
+                      {" "}
+                      (target: <bdi>{m.target}</bdi>)
+                    </span>
+                  )}
                   <MeasureReadings ws={ws} goal={g.id} measure={m.id} me={me.id} latest={d.error ? undefined : d.data!.measure_readings[m.id]}
                     canRecord={!d.error && d.data!.can_record_readings} onDone={d.reload} />
                 </li>
@@ -571,15 +691,15 @@ export default function GoalPage({ me, ws, goal }: { me: Me; ws: string; goal: s
             </ul>
             {(g.anchors.repos.length > 0 || g.anchors.branch_patterns.length > 0 || g.anchors.issues.length > 0) && (
               <p className="mt-3 text-[14px] text-zinc-500">
-                Anchors: {[...g.anchors.repos, ...g.anchors.branch_patterns, ...g.anchors.issues].join(", ")}
+                Repositories and folders: {[...g.anchors.repos, ...g.anchors.branch_patterns, ...g.anchors.issues].join(", ")}
               </p>
             )}
-            {d.data!.contributions.length > 0 && <p className="mt-3 text-[14px] text-zinc-500">Contributing goals: {d.data!.contributions.map((c) => c.goal!.title).join(", ")}</p>}
+            {d.data!.contributions.length > 0 && <p className="mt-3 text-[14px] text-zinc-500">Contributing goals: {d.data!.contributions.map((c) => iso(c.goal!.title)).join(", ")}</p>}
           </Card>
           </section>
           <OutcomePeriods ws={ws} me={me.id} goal={g.id} />
           <GoalLimits ws={ws} goal={g} canEdit={d.data!.can_edit} onDone={limitsDone} />
-          <Tree ws={ws} goal={g} canEdit={d.data!.can_edit} hiddenDeps={d.data!.hidden_depends_on ?? 0} onDone={d.reload} />
+          <Tree ws={ws} goal={g} goals={goals} canEdit={d.data!.can_edit} hiddenDeps={d.data!.hidden_depends_on ?? 0} onDone={d.reload} />
           {/* The plan, then what is being decided about it, then the agents, then the editing form (specs/align/interface.md,
               "Goal page details and new version"; LIM-2513): an approved request's "What this decision gave you" sits
               right after the plan, and the two forms (Align with this goal, New version) come last. */}
@@ -589,6 +709,7 @@ export default function GoalPage({ me, ws, goal }: { me: Me; ws: string; goal: s
             key={proposed}
             ws={ws}
             goal={g}
+            titles={titles}
             me={me}
             canPropose={d.data!.can_propose}
             choices={d.data!.dependency_choices ?? null}
@@ -599,13 +720,14 @@ export default function GoalPage({ me, ws, goal }: { me: Me; ws: string; goal: s
           <GoalActivityCard ws={ws} goal={g} me={me} />
           {/* Not keyed by the goal's version: a new version reloads the card in place (C3-4). Keyed, it shared its key with
               the New version form below, and a launch left a second card beside the first. */}
-          <AgentsOnGoalCard ws={ws} goal={g} me={me} onHoldChanged={hold.reload} />
-          {ws0.data && ws0.data.role !== "viewer" && g.owner.id !== me.id && <RequestAlignment ws={ws} goal={g} me={me} />}
+          <AgentsOnGoalCard ws={ws} goal={g} goals={goals} me={me} />
+          {ws0.data && ws0.data.role !== "viewer" && g.owner.id !== me.id && <RequestAlignment ws={ws} goal={g} goals={goals} me={me} />}
           {d.data!.can_edit && formGoal && (
             <NewVersion
               key={formGoal.version}
               ws={ws}
               goal={formGoal}
+              goals={goals}
               hiddenDeps={d.data!.hidden_depends_on ?? 0}
               loops={d.data!.version_loops ?? null}
               onDone={formDone}

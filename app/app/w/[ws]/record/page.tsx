@@ -4,7 +4,9 @@ import { inWorkspace, param, requireUser } from "../../../_ui/server";
 import { NotInWorkspace } from "../../../_ui/missing";
 import Record from "./view";
 
-export const metadata: Metadata = { title: "Decision record" };
+export async function generateMetadata({ searchParams }: PageProps<"/app/w/[ws]/record">): Promise<Metadata> {
+  return { title: param((await searchParams).cr) ? "Proposal" : "History" };
+}
 
 export default function Page({ params, searchParams }: PageProps<"/app/w/[ws]/record">) {
   return (

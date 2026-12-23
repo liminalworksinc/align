@@ -5,6 +5,7 @@ import { useState } from "react";
 import { api, ApiError, Btn, Err, Loading, Note, Pill, Select, Shell, SignInAgain, useAction, useApi, when, type WsSummary } from "../_ui/kit";
 import { Panel } from "../_ui/ds";
 import type { Me } from "../_ui/server";
+import { loginLine } from "@/lib/paste-lines";
 
 interface Device {
   id: string;
@@ -77,7 +78,11 @@ export default function Devices({ me }: { me: Me }) {
       <Panel className="mb-4">
         {list.loading && <Loading />}
         <Err>{list.error ?? act.error}</Err>
-        {list.data?.devices.length === 0 && <Note>No devices yet. Run align login on your machine to connect one.</Note>}
+        {list.data?.devices.length === 0 && (
+          <Note>
+            No devices yet. To connect one, run <code className="rounded-[6px] bg-(--bg-inset) px-1.5 py-0.5 font-mono text-[13px] text-(--text-1) [overflow-wrap:anywhere]">{loginLine(window.location.origin) ?? "align login"}</code> in a terminal on it.
+          </Note>
+        )}
         <ul className="divide-y divide-(--line)">
           {[...(list.data?.devices ?? [])].sort(byName).map((d) => {
             // Workspaces I am a member of that this device does not reach: one can be given to it here, as when

@@ -82,6 +82,7 @@ assert_contains "$help_out" "--bin-dir" "--help lists --bin-dir"
 assert_contains "$help_out" "--repo" "--help lists --repo"
 assert_contains "$help_out" "--branch" "--help lists --branch"
 assert_contains "$help_out" "--app-only" "--help lists --app-only"
+assert_contains "$help_out" "--from-source" "--help lists --from-source"
 assert_contains "$help_out" "--skip-helper" "--help lists --skip-helper"
 assert_contains "$help_out" "--dry-run" "--help lists --dry-run"
 
@@ -124,6 +125,18 @@ if [ ! -e "$DRY_DIR" ] && [ ! -e "$DRY_BIN" ]; then
 else
   fail "--dry-run does not create target directories" "found created path on disk"
 fi
+
+# A git command that is there and does not run: a new Mac's only offers to install Apple's developer tools.
+NO_GIT="${TMP_ROOT}/no-git"
+mkdir -p "$NO_GIT"
+printf '#!/bin/sh\necho "xcode-select: note: No developer tools were found, requesting install." >&2\nexit 1\n' >"${NO_GIT}/git"
+chmod 755 "${NO_GIT}/git"
+set +e
+no_git_out="$(PATH="${NO_GIT}:${PATH}" bash "$INSTALLER" --dir "$DRY_DIR" --bin-dir "$DRY_BIN" --repo "$TEST_REPO" 2>&1)"
+no_git_rc=$?
+set -e
+if [ "$no_git_rc" -ne 0 ] && [ ! -e "$DRY_DIR" ]; then pass "a git command that does not run stops the install"; else fail "a git command that does not run stops the install" "rc=${no_git_rc} out=${no_git_out}"; fi
+assert_contains "$no_git_out" "xcode-select --install" "a git command that does not run is answered with how to install git"
 
 # 5. Dirty working tree in --dir is refused safely
 DIRTY_DIR="${TMP_ROOT}/dirty-app"
@@ -198,6 +211,12 @@ else
 fi
 assert_contains "$install_out" "align login --server http://127.0.0.1:3100 && align install" "install prints pairing next step"
 assert_contains "$install_out" "align on" "install prints align on next step"
+# zsh, a Mac's shell, would pass such a comment on to the command as arguments.
+if printf '%s\n' "$install_out" | grep -Eq '^ +(cd|align) .*[[:space:]]#'; then
+  fail "no command the installer prints has a comment after it" "$(printf '%s\n' "$install_out" | grep -E '^ +(cd|align) .*[[:space:]]#')"
+else
+  pass "no command the installer prints has a comment after it"
+fi
 assert_contains "$install_out" "export PATH=" "install prints PATH export hint for non-PATH bin dir"
 
 if [ -x "${TMP_BIN}/align" ]; then
@@ -344,7 +363,7 @@ if [ "$cli_dry_rc" -eq 0 ]; then
 else
   fail "--cli-only --dry-run exits 0" "exit code=${cli_dry_rc} out=${cli_dry_out}"
 fi
-assert_contains "$cli_dry_out" "zero git clone, zero npm ci, zero tsc" "--cli-only --dry-run uses fast path"
+assert_contains "$cli_dry_out" "nothing is compiled" "--cli-only --dry-run plans the prebuilt command"
 if printf '%s' "$cli_dry_out" | grep -Fq -- "git clone --depth 1"; then
   fail "--cli-only --dry-run skips git clone" "unexpected git clone in output"
 else
@@ -415,7 +434,7 @@ if [ "$cli_real_rc" -eq 0 ] && [ -x "${CLI_REAL_BIN}/align" ]; then
 else
   fail "--cli-only verified tarball install succeeds" "rc=${cli_real_rc} out=${cli_real_out}"
 fi
-assert_contains "$cli_real_out" "Align CLI installed (--cli-only fast path)." "--cli-only prints fast-path summary"
+assert_contains "$cli_real_out" "Align CLI installed (--cli-only)." "--cli-only prints its summary"
 if printf '%s' "$cli_real_out" | grep -Fq -- "npx -y @liminal/align-agent"; then
   fail "--cli-only post-install note omits unpublished npx package" "found npx -y @liminal/align-agent in output"
 else
@@ -570,8 +589,18 @@ REL_SHA="$(fake_git rev-parse HEAD)"
 fake_commit "tip of main" 2
 TIP_SHA="$(fake_git rev-parse HEAD)"
 
+# The release's prebuilt command, which says so when it runs.
+FAKE_PKG="${TMP_ROOT}/fake-package"
+mkdir -p "${FAKE_PKG}/package/dist"
+printf 'console.log("prebuilt");\n' >"${FAKE_PKG}/package/dist/cli.js"
+FAKE_TGZ="${TMP_ROOT}/fake-release.tgz"
+tar -czf "$FAKE_TGZ" -C "$FAKE_PKG" package
+FAKE_SHA="$( (sha256sum "$FAKE_TGZ" 2>/dev/null || shasum -a 256 "$FAKE_TGZ") | awk '{print tolower($1)}')"
+
 PINNED_COPY="${TMP_ROOT}/install-pinned.sh"
-sed -E "s/^PINNED_RELEASE_COMMIT=.*/PINNED_RELEASE_COMMIT=\"${REL_SHA}\"/" "$INSTALLER" >"$PINNED_COPY"
+sed -E -e "s/^PINNED_RELEASE_COMMIT=.*/PINNED_RELEASE_COMMIT=\"${REL_SHA}\"/" \
+  -e "s#^PINNED_TARBALL_URL=.*#PINNED_TARBALL_URL=\"file://${FAKE_TGZ}\"#" \
+  -e "s/^PINNED_TARBALL_SHA256=.*/PINNED_TARBALL_SHA256=\"${FAKE_SHA}\"/" "$INSTALLER" >"$PINNED_COPY"
 
 REL_DIR="${TMP_ROOT}/release-app"
 REL_BIN="${TMP_ROOT}/release-bin"
@@ -588,17 +617,42 @@ set +e
 rel_out="$(install_pinned)"; rel_rc=$?
 expect "default install checks out the pinned release, not the tip of main" 0 "$rel_rc" "$rel_out" "$REL_SHA" "$REL_DIR"
 assert_contains "$rel_out" "Verified ${REL_TAG} is commit ${REL_SHA}" "default install says which commit it verified"
-assert_contains "$("${REL_BIN}/align" 2>&1)" "released" "default install's align runs the released code"
+assert_contains "$("${REL_BIN}/align" 2>&1)" "prebuilt" "default install's align is the release's prebuilt command"
+assert_contains "$rel_out" "Verified tarball SHA-256 (${FAKE_SHA})" "default install checks the prebuilt command's checksum"
 rel_out="$(install_pinned)"; rel_rc=$?
 expect "default install re-runs cleanly on its own checkout" 0 "$rel_rc" "$rel_out" "$REL_SHA" "$REL_DIR"
+assert_contains "$("${REL_BIN}/align" 2>&1)" "prebuilt" "default install puts the prebuilt command back on a re-run"
+case "$rel_out" in
+  *"if it is running now"*) fail "a re-run that changes nothing asks nobody to stop a running Align" "$rel_out" ;;
+  *) pass "a re-run that changes nothing asks nobody to stop a running Align" ;;
+esac
+
+# The default install compiles nothing and downloads no packages; a source build is asked for.
+NO_NPM="${TMP_ROOT}/no-npm"
+mkdir -p "$NO_NPM"
+printf '#!/bin/sh\n[ "$1" = "-v" ] && { echo 11.0.0; exit 0; }\necho "npm $*" >>"%s/calls"\nexit 1\n' "$NO_NPM" >"${NO_NPM}/npm"
+chmod 755 "${NO_NPM}/npm"
+rel_out="$(PATH="${NO_NPM}:${PATH}"; install_pinned)"; rel_rc=$?
+if [ "$rel_rc" -eq 0 ] && [ ! -e "${NO_NPM}/calls" ]; then pass "default install runs no npm install or build"; else fail "default install runs no npm install or build" "rc=${rel_rc} $(cat "${NO_NPM}/calls" 2>/dev/null)"; fi
+rel_out="$(install_pinned --from-source)"; rel_rc=$?
+expect "--from-source builds the released source" 0 "$rel_rc" "$rel_out" "$REL_SHA" "$REL_DIR"
+assert_contains "$("${REL_BIN}/align" 2>&1)" "released" "--from-source runs the command it built"
+rel_out="$(ALIGN_TARBALL_URL="$FAKE_TGZ" ALIGN_TARBALL_SHA256="$(printf '0%.0s' $(seq 64))" install_pinned)"; rel_rc=$?
+if [ "$rel_rc" -ne 0 ]; then pass "default install refuses a prebuilt command with another checksum"; else fail "default install refuses a prebuilt command with another checksum" "$rel_out"; fi
+assert_contains "$("${REL_BIN}/align" 2>&1)" "released" "the refused command leaves the installed one in place"
+both_out="$(bash "$INSTALLER" --from-source --cli-only --dry-run 2>&1)"; both_rc=$?
+if [ "$both_rc" -ne 0 ]; then pass "--from-source and --cli-only together are refused"; else fail "--from-source and --cli-only together are refused" "$both_out"; fi
 
 # main is a choice, and leaving it returns to the release. A local web app is not left on an old production build.
 rel_out="$(install_pinned --branch main)"; rel_rc=$?
 expect "--branch main follows the tip of main" 0 "$rel_rc" "$rel_out" "$TIP_SHA" "$REL_DIR"
+assert_contains "$("${REL_BIN}/align" 2>&1)" "tip of main" "--branch builds that branch's own command"
 assert_contains "$rel_out" "is not a release" "--branch says the code is not a release"
 mkdir -p "${REL_DIR}/.next"; printf 'x\n' >"${REL_DIR}/.next/BUILD_ID"
 rel_out="$(install_pinned)"; rel_rc=$?
 expect "a checkout on main moves to the pinned release" 0 "$rel_rc" "$rel_out" "$REL_SHA" "$REL_DIR"
+assert_contains "$("${REL_BIN}/align" 2>&1)" "prebuilt" "a checkout on main moves to the release's prebuilt command"
+assert_contains "$rel_out" "if it is running now, stop it first with Ctrl+C" "an update says to stop a running Align before starting the new version"
 if [ ! -e "${REL_DIR}/.next/BUILD_ID" ]; then pass "an update retires the old production build"; else fail "an update retires the old production build"; fi
 
 # The checkout an installer before this pin made: branch main, cloned with --branch main.

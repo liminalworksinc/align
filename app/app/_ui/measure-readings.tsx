@@ -35,15 +35,15 @@ export function MeasureReadings({ ws, goal, measure, latest, canRecord, onDone, 
   const [value, setValue] = useState("");
   const history = useApi<{ readings: MeasureReading[] }>(showHistory ? path : null);
   const act = useAction();
-  const valueError = labelledFieldError(act.error, "value_text", "Reading value");
+  const valueError = labelledFieldError(act.error, "value_text", "Value");
   return (
     <div className="mt-1 min-w-0 [overflow-wrap:anywhere]" data-measure-readings={measure}>
       <p className="text-[14px] text-(--text-2)">
-        {latest === undefined ? "Reading unknown" : latest ? readingWords(latest, me) : "No reading yet"}
+        {latest === undefined ? "Latest value unknown" : latest ? `Latest value: ${readingWords(latest, me)}` : "No value yet"}
       </p>
       <div className="flex flex-wrap gap-2">
-        {canRecord && <Btn kind="secondary" aria-expanded={adding} onClick={() => setAdding(!adding)}>{adding ? "Cancel reading" : "Add reading"}</Btn>}
-        <Btn kind="secondary" aria-expanded={showHistory} onClick={() => setShowHistory(!showHistory)}>{showHistory ? "Hide history" : "Reading history"}</Btn>
+        {canRecord && <Btn kind="secondary" aria-expanded={adding} onClick={() => setAdding(!adding)}>{adding ? "Cancel" : "Add a value"}</Btn>}
+        <Btn kind="secondary" aria-expanded={showHistory} onClick={() => setShowHistory(!showHistory)}>{showHistory ? "Hide earlier values" : "Earlier values"}</Btn>
       </div>
       {adding && canRecord && (
         <form className="mt-2" onSubmit={(e) => {
@@ -56,25 +56,25 @@ export function MeasureReadings({ ws, goal, measure, latest, canRecord, onDone, 
             if (showHistory) history.reload();
           });
         }}>
-          <Field label="Reading value" error={valueError}>
+          <Field label="Value" error={valueError}>
             <Input maxLength={80} value={value} onChange={(e) => {
               setValue(e.target.value);
               if (valueError) act.setError(null);
             }} required />
           </Field>
-          <Btn type="submit" disabled={act.busy || isBlankText(value)}>Save reading</Btn>
+          <Btn type="submit" disabled={act.busy || isBlankText(value)}>Save value</Btn>
           {!valueError && <Err>{act.error}</Err>}
         </form>
       )}
       {showHistory && (
         <div className="mt-2 text-[14px]" data-reading-history>
           {history.loading && <Loading />}
-          {history.error ? <Err>Reading history is unknown. {history.error}</Err> : history.data && (
+          {history.error ? <Err>Align couldn&apos;t read the earlier values. {history.error}</Err> : history.data && (
             history.data.readings.length ? (
               <ul className="space-y-1">
                 {history.data.readings.map((r) => <li key={r.id}>{readingWords(r, me)}</li>)}
               </ul>
-            ) : <p>No reading yet</p>
+            ) : <p>No value yet</p>
           )}
         </div>
       )}

@@ -1,16 +1,18 @@
 import { caps } from "./config";
 import { sessionCapError } from "./creation";
-import { all, audit, get, run, touchWs, tx } from "./db";
+import { all, audit, get, run, sql, touchWs, tx } from "./db";
 import { takeDurable } from "./limits";
 import { V2Error, badRequest, conflict, notFound } from "./errors";
 import { event } from "./events";
+import { markStorageCleanup } from "./excerpt-retention.mts";
 import { nowIso, sha256hex } from "./ids";
-import { goalObj, goalRow, transferFor } from "./goals";
+import { goalCore, goalObj, goalRow, transferFor, type GoalRow } from "./goals";
+import { sessionPlans } from "./plan-reach";
 import { authorize, canReadGoal, type PolicyPrincipal } from "./policy";
-import { stopStatus, writeDirective } from "./directives";
+import { stopStatuses, writeDirective, type StopStatus } from "./directives";
 import type { DevicePrincipal } from "./devices";
 import type { Principal } from "./http";
-import { memberPrincipal, need } from "./workspaces";
+import { memberName, memberPrincipal, need } from "./workspaces";
 import { expireStoppedSessionTargets, holdNewlyBound } from "./requests";
 import { personName } from "./retention";
 import { homeTeamId } from "./spend-home";
@@ -28,6 +30,7 @@ import {
   type MeteringFidelity,
 } from "./core.mts";
 import { EPOCH_ORIGINS, type EpochOrigin } from "./epoch-origin.mts";
+import { isSample, SAMPLE_AGENT_NOTE } from "./sample-data";
 
 // Shared sessions, binding epochs and usage. docs/v2/WIRE.md "Shared sessions".
 // A session belongs to the device (and user) that shared it: any other caller gets 404 for its key, except that any
@@ -81,7 +84,7 @@ const DEFAULT_HARNESS_CAPABILITIES: Readonly<Record<CanonicalHarness, DefaultHar
 const MAX_BYPASS_ITEMS = 20;
 const MAX_BYPASS_ITEM_LEN = 64;
 
-function hasCapabilityColumns(): boolean {
+export function hasCapabilityColumns(): boolean {
   return (get<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0) >= 39;
 }
 
@@ -137,7 +140,7 @@ function storedBypassList(json: string | null | undefined, fallback: readonly st
   return [...fallback];
 }
 
-function sessionCapabilities(s: Pick<SessionRow, "harness" | "enforcement_tier" | "metering_fidelity" | "bypasses_pre_tool_json">) {
+export function sessionCapabilities(s: Pick<SessionRow, "harness" | "enforcement_tier" | "metering_fidelity" | "bypasses_pre_tool_json">) {
   const defaults = DEFAULT_HARNESS_CAPABILITIES[s.harness] ?? DEFAULT_HARNESS_CAPABILITIES["claude-code"];
   const enforcement_tier = s.enforcement_tier ?? defaults.enforcement_tier;
   const metering_fidelity = s.metering_fidelity ?? defaults.metering_fidelity;
@@ -145,6 +148,9 @@ function sessionCapabilities(s: Pick<SessionRow, "harness" | "enforcement_tier" 
   const bypasses_pre_tool_json = s.bypasses_pre_tool_json ?? JSON.stringify(bypasses_pre_tool);
   return { enforcement_tier, metering_fidelity, bypasses_pre_tool, bypasses_pre_tool_json };
 }
+
+/** Whether Align can block this session's tools (a stop or a hold): its app asks Align before each one. */
+export const canBlockTools = (s: Parameters<typeof sessionCapabilities>[0]) => sessionCapabilities(s).enforcement_tier === "hard_fail_closed";
 
 interface EpochRow {
   ws_id: string;
@@ -252,6 +258,8 @@ export async function currentSessionBudget(pp: PolicyPrincipal, key: string, att
 
 export async function putSession(pp: PolicyPrincipal, dev: DevicePrincipal, key: string, b: Body) {
   need(pp, "session.share");
+  // A sample's agent is told by its key (lib/v2/sample.ts), so no device may send one.
+  if (isSample(key)) throw badRequest("This session key belongs to a sample.");
   const rawHarness = str(b, "harness", 64);
   const harness = normalizeHarness(rawHarness);
   if (!harness) throw badRequest(`harness must be one of ${CANONICAL_HARNESSES.join(", ")}`);
@@ -426,6 +434,8 @@ function recordBindingEpoch(pp: PolicyPrincipal, dev: DevicePrincipal, key: stri
   const rootTurn = optStr(b, "root_turn", 200);
   const cause = str(b, "cause", 80);
   const origin = recordedEpochOrigin(pp.wsId, key, cause, optOneOf(b, "origin", EPOCH_ORIGINS), goalId);
+  // The version of this goal the session's agent has in its context (null: none). An older CLI does not say.
+  const inContext = b.in_context === undefined ? undefined : optInt(b, "in_context");
 
   const same = get<EpochRow>("SELECT * FROM v2_epochs WHERE ws_id = ? AND session_key = ? AND epoch_id = ?", pp.wsId, key, epochId);
   if (same) {
@@ -447,6 +457,7 @@ function recordBindingEpoch(pp: PolicyPrincipal, dev: DevicePrincipal, key: stri
   let authority: EpochRow["authority"] = "none";
   let alignmentId: string | null = null;
   let version: number | null = null;
+  let behind: GoalRow | null = null;
   if (goalId) {
     const g = goalRow(pp.wsId, goalId);
     if (!g || !canReadGoal(pp, goalObj(g))) throw notFound();
@@ -456,7 +467,8 @@ function recordBindingEpoch(pp: PolicyPrincipal, dev: DevicePrincipal, key: stri
     if (g.status !== "active") throw conflict("goal_not_active", "That goal is no longer active");
     authority = g.owner_id === pp.userId ? "own" : g.pod_id && pp.pods.has(g.pod_id) ? "pod" : "alignment";
     alignmentId = authority === "alignment" ? transfer : null;
-    version = g.version;
+    version = Math.min(inContext || g.version, g.version);
+    if (inContext !== undefined && inContext !== g.version) behind = g;
   }
 
   const at = nowIso();
@@ -498,6 +510,10 @@ function recordBindingEpoch(pp: PolicyPrincipal, dev: DevicePrincipal, key: stri
   );
   // A held goal holds this session too.
   if (goalId) holdNewlyBound(pp.wsId, goalId, key);
+  // Its agent does not have the goal's version now (it was shared from a terminal, say, or opened offline from an older
+  // copy): sent to it like a launch, so its machine confirms when the agent has it. The same time as the period's marks
+  // it as this one's (lib/v2/plan-reach.ts, lib/v2/value.ts).
+  if (behind) writeDirective(pp.wsId, "goal_version", [key], goalCore(behind), null, undefined, at);
   // First value: the first time a session in this workspace is bound to a goal.
   if (goalId && authority !== "none") event("first_session_bound", { ws: pp.wsId, user: pp.userId, props: { harness: cur.harness, authority }, at });
   return epochOut(get<EpochRow>("SELECT * FROM v2_epochs WHERE ws_id = ? AND session_key = ? AND epoch_id = ?", pp.wsId, key, epochId)!);
@@ -721,16 +737,25 @@ export async function deleteSession(pp: PolicyPrincipal, p: Principal, key: stri
     run("INSERT OR REPLACE INTO v2_deleted_sessions (ws_id, key_hash, deleted_at) VALUES (?, ?, ?)", pp.wsId, deletedKeyHash(s.user_id, key), at);
     run("DELETE FROM v2_directives WHERE ws_id = ? AND NOT EXISTS (SELECT 1 FROM v2_directive_targets t WHERE t.directive_id = v2_directives.id)", pp.wsId);
     audit(pp.wsId, pp.userId, "session.history_deleted", p.kind === "device" ? p.deviceId : null, at);
+    markStorageCleanup(sql);
   });
 }
 
-/** Stop or resume the session's agent (its local stop latch). The session owner or a workspace owner. */
-export async function setAgentStop(pp: PolicyPrincipal, key: string, stop: boolean) {
+/** How long a stop's reason may be, as a hold's (lib/v2/requests.ts NOTE_MAX). */
+const STOP_REASON_MAX = 280;
+
+/** Stop or resume the session's agent (its local stop latch). The session owner or a workspace owner. Who asked and, for
+ *  a stop, why are kept with the directive for the Agents page. An agent that is already stopped keeps the stop it has:
+ *  a second one writes nothing and is answered with the first (`already`). Resuming a stop someone else made is audited
+ *  as session.stop_lifted too: actor, who resumed; object, the person whose stop it was, for their Home. */
+export async function setAgentStop(pp: PolicyPrincipal, key: string, stop: boolean, b: Body = {}) {
+  const reason = stop ? (optStr(b, "reason", STOP_REASON_MAX) ?? null) : null;
   // Checked in the transaction that writes it: sharing may end while this waits for its turn.
-  const id = await tx(() => {
+  return tx(() => {
     const s = sessionRow(pp.wsId, key);
     if (!s) throw notFound();
     need(pp, "session.stop", { kind: "session", ownerId: s.user_id });
+    if (isSample(key)) throw conflict("sample", SAMPLE_AGENT_NOTE);
     // Never report a stop or resume as sent when nothing can deliver it.
     if (s.ended_reason === "device_signed_out") {
       throw conflict(
@@ -743,11 +768,16 @@ export async function setAgentStop(pp: PolicyPrincipal, key: string, stop: boole
     if (s.ended_reason === "member_removed") throw conflict("member_removed", memberRemovedRefusal(pp, s));
     if (s.state === "stopped") throw conflict("sharing_stopped", sharingStoppedRefusal(pp, s));
     const at = nowIso();
-    run("UPDATE v2_sessions SET agent_stopped = ?, updated_at = ? WHERE ws_id = ? AND session_key = ?", stop ? 1 : 0, at, pp.wsId, key);
-    audit(pp.wsId, pp.userId, stop ? "session.agent_stopped" : "session.agent_resumed", null, at);
-    return writeDirective(pp.wsId, stop ? "stop" : "resume", [key], null, null);
+    const before = s.agent_stopped ? stopStatuses(pp.wsId, JSON.stringify([key])).get(key) : undefined;
+    if (stop && before?.kind === "stop") return { directive_id: before.directive_id, agent_stopped: true, already: stopOut(before) };
+    // Not updated_at: a press here is no news from the agent, and heardSessions (lib/v2/plan-reach.ts) reads that as news.
+    run("UPDATE v2_sessions SET agent_stopped = ? WHERE ws_id = ? AND session_key = ?", stop ? 1 : 0, pp.wsId, key);
+    const directive = writeDirective(pp.wsId, stop ? "stop" : "resume", [key], null, null, { hold: { by: pp.userId, reason, at } });
+    // The record names the agent through this directive, never by a key that would outlive its history (lib/v2/record.ts).
+    audit(pp.wsId, pp.userId, stop ? "session.agent_stopped" : "session.agent_resumed", directive, at);
+    if (!stop && before?.kind === "stop" && before.by && before.by !== pp.userId) audit(pp.wsId, pp.userId, "session.stop_lifted", before.by, at);
+    return { directive_id: directive, agent_stopped: stop };
   });
-  return { directive_id: id, agent_stopped: stop };
 }
 
 /** Why a stop or resume can't reach a session that ended when its person left the workspace, and what shares it again
@@ -791,43 +821,33 @@ function sharedFrom(wsId: string, deviceId: string | null) {
 
 /** Per session (of `keys`, a JSON list), its spending periods, latest start first. They can share a start time: the one
  *  recorded last comes first. */
-function epochsOf(ws: string, keys: string): Map<string, EpochRow[]> {
+export function epochsOf(ws: string, keys: string): Map<string, EpochRow[]> {
   return Map.groupBy(
     all<EpochRow>("SELECT * FROM v2_epochs WHERE ws_id = ? AND session_key IN (SELECT value FROM json_each(?)) ORDER BY session_key, starts_at DESC, rowid DESC", ws, keys),
     (e) => e.session_key,
   );
 }
 
-/** Per session (of `keys`, a JSON list), its latest stop or resume and its receipts: stopStatus() (lib/v2/directives.ts)
- *  for a whole list at once. */
-function stopStatuses(ws: string, keys: string): Map<string, NonNullable<ReturnType<typeof stopStatus>>> {
-  type Status = NonNullable<ReturnType<typeof stopStatus>>;
-  const out = new Map<string, Status>();
-  const rows = all<{ session_key: string; id: string; kind: Status["kind"]; created_at: string; state: Status["receipts"][number]["state"] | null; at: string | null }>(
-    `SELECT l.session_key, l.id, l.kind, l.created_at, r.state, r.at FROM (
-       SELECT t.session_key, d.id, d.kind, d.created_at, ROW_NUMBER() OVER (PARTITION BY t.session_key ORDER BY d.seq DESC) AS n
-       FROM v2_directive_targets t JOIN v2_directives d ON d.id = t.directive_id
-       WHERE t.ws_id = ? AND t.session_key IN (SELECT value FROM json_each(?)) AND d.kind IN ('stop','resume')
-     ) l LEFT JOIN v2_receipts r ON r.directive_id = l.id AND r.session_key = l.session_key
-     WHERE l.n = 1 ORDER BY l.session_key, r.at, r.state`,
-    ws,
-    keys,
-  );
-  for (const r of rows) {
-    let s = out.get(r.session_key);
-    if (!s) out.set(r.session_key, (s = { directive_id: r.id, kind: r.kind, created_at: r.created_at, receipts: [] }));
-    if (r.state !== null) s.receipts.push({ state: r.state, at: r.at! });
-  }
-  return out;
-}
+/** A stop or resume as the pages show it: who asked, by name. */
+export const stopOut = (s: StopStatus | undefined) => (s ? { ...s, by: s.by ? { id: s.by, name: memberName(s.by) } : null } : null);
 
 const keysOf = (rows: { session_key: string }[]) => JSON.stringify(rows.map((r) => r.session_key));
 /** SQLite reads LIMIT -1 as no limit. */
 const NO_LIMIT = -1;
 
-/** The caller's own shared sessions in full, newest first (at most `limit`). */
-export function mySessions(pp: PolicyPrincipal, limit = NO_LIMIT) {
-  const rows = all<SessionRow>("SELECT * FROM v2_sessions WHERE ws_id = ? AND user_id = ? ORDER BY started_at DESC, session_key LIMIT ?", pp.wsId, pp.userId, limit);
+/** The sample workspace's agents have no computer behind them, so they are no person's own: owners see them under
+ *  everyone's. */
+const NO_SAMPLE = "substr(session_key, 1, 7) <> 'sample_'";
+
+/** The caller's own shared sessions in full, newest first (at most `limit`; with `only`, those of these keys). */
+export function mySessions(pp: PolicyPrincipal, limit = NO_LIMIT, only: string[] | null = null) {
+  const rows = all<SessionRow>(
+    `SELECT * FROM v2_sessions WHERE ws_id = ?1 AND user_id = ?2 AND ${NO_SAMPLE} AND (?3 IS NULL OR session_key IN (SELECT value FROM json_each(?3))) ORDER BY started_at DESC, session_key LIMIT ?4`,
+    pp.wsId,
+    pp.userId,
+    only && JSON.stringify(only),
+    limit,
+  );
   const keys = keysOf(rows);
   const labels = new Map(all<{ session_key: string; name: string; goal_id: string | null; owner_id: string; visibility: "private" | "pod" | "workspace"; pod_id: string | null }>(
     `SELECT s.session_key, p.name, e.goal_id, g.owner_id, g.visibility, g.pod_id FROM v2_sessions s
@@ -851,6 +871,15 @@ export function mySessions(pp: PolicyPrincipal, limit = NO_LIMIT) {
   const goalLabel = (id: string | null) => (id ? label(id) : null);
   const machine = once((id) => sharedFrom(pp.wsId, id));
   const epochs = epochsOf(pp.wsId, keys);
+  // Which version of its goal each open session has, for the goals this person can read.
+  const plans = sessionPlans(
+    pp.wsId,
+    rows.flatMap((s) => {
+      const e = epochs.get(s.session_key)?.find((x) => x.ends_at === null);
+      const g = goalLabel(e?.goal_id ?? null);
+      return e && g && g.id !== null ? [{ session_key: s.session_key, goal_id: g.id, start: e.goal_version_at_start, now: g.version }] : [];
+    }),
+  );
   const stops = stopStatuses(pp.wsId, keys);
   // TOTAL, not SUM: a sum past what a JavaScript number holds makes node:sqlite throw (see lib/v2/spend.ts).
   const usage = new Map(
@@ -877,6 +906,7 @@ export function mySessions(pp: PolicyPrincipal, limit = NO_LIMIT) {
       ended_reason: s.ended_reason,
       device: s.device_id ? machine(s.device_id) : null,
       current_epoch: e ? { ...epochOut(e), goal: goalLabel(e.goal_id) } : null,
+      plan: plans.get(s.session_key) ?? null,
       last_epoch: !e && earlier[0] ? { origin: earlier[0].origin } : null,
       earlier_bindings: earlier.map((b) => ({
         goal: goalLabel(b.goal_id), origin: b.origin, starts_at: b.starts_at, ends_at: b.ends_at,
@@ -884,7 +914,7 @@ export function mySessions(pp: PolicyPrincipal, limit = NO_LIMIT) {
       team_budget_label: labels.get(s.session_key) ?? null,
       governing_goal: goalLabel(s.governing_goal_id),
       agent_stopped: !!s.agent_stopped,
-      stop_status: stops.get(s.session_key) ?? null,
+      stop_status: stopOut(stops.get(s.session_key)),
       conflicts: s.conflicts,
       usage: usage.get(s.session_key) ?? { requests: 0, input: 0, output: 0 },
     };
@@ -919,7 +949,7 @@ export function everyonesSessions(pp: PolicyPrincipal, limit = NO_LIMIT) {
       origin_scope: e ? (e.ends_at === null ? "current" : "last") : null,
       state: s.state,
       agent_stopped: !!s.agent_stopped,
-      stop_status: stops.get(s.session_key) ?? null,
+      stop_status: stopOut(stops.get(s.session_key)),
     };
   });
 }
@@ -932,7 +962,7 @@ export function listSessions(pp: PolicyPrincipal, limit: number | null = null) {
   const everyone = everyonesSessions(pp, limit ?? NO_LIMIT);
   return {
     mine,
-    mine_total: limit === null ? mine.length : count("user_id = ?", pp.userId),
+    mine_total: limit === null ? mine.length : count(`user_id = ? AND ${NO_SAMPLE}`, pp.userId),
     all: everyone,
     all_total: everyone && (limit === null ? everyone.length : count("state <> 'stopped'")),
   };

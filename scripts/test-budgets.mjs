@@ -74,7 +74,7 @@ async function test(name, fn) {
     db.run("INSERT INTO v2_workspaces (id, name, created_by, created_at) VALUES (?, 'Test workspace', 'owner', ?), ('ws_outside', 'Outside', 'outside', ?)", W, at, at);
     for (const [who, role] of [["owner", "owner"], ["owner2", "owner"], ["lead", "member"], ["lead2", "member"], ["member", "member"], ["viewer", "viewer"], ["other", "member"]]) db.run("INSERT INTO v2_members VALUES (?, ?, ?, ?)", W, who, role, at);
     db.run("INSERT INTO v2_members VALUES ('ws_outside', 'outside', 'owner', ?)", at);
-    db.run("INSERT INTO v2_pods VALUES (?, ?, 'Build', ?), (?, ?, 'Other', ?)", T, W, at, T2, W, at);
+    db.run("INSERT INTO v2_pods (id, ws_id, name, created_at) VALUES (?, ?, 'Build', ?), (?, ?, 'Other', ?)", T, W, at, T2, W, at);
     for (const [who, role] of [["lead", "lead"], ["lead2", "lead"], ["member", "member"], ["viewer", "lead"]]) db.run("INSERT INTO v2_pod_members VALUES (?, ?, ?, ?, ?)", W, T, who, role, at);
     db.run("INSERT INTO v2_pod_members VALUES (?, ?, 'other', 'lead', ?)", W, T2, at);
     await fn();
@@ -701,7 +701,7 @@ await test("monthly CSV matches every table row for each reader role before and 
   db.run("INSERT INTO ba_user VALUES ('unaffiliated', 'Unaffiliated', 'unaffiliated@example.test')");
   db.run("INSERT INTO v2_members VALUES (?, 'unaffiliated', 'member', ?)", W, at);
   db.run("UPDATE v2_pod_members SET role = 'member' WHERE ws_id = ? AND user_id = 'other'", W);
-  db.run("INSERT INTO v2_pods VALUES (?, ?, 'Hidden team', ?)", hiddenTeam, W, at);
+  db.run("INSERT INTO v2_pods (id, ws_id, name, created_at) VALUES (?, ?, 'Hidden team', ?)", hiddenTeam, W, at);
   db.run("INSERT INTO v2_pod_members VALUES (?, ?, 'lead2', 'member', ?)", W, hiddenTeam, at);
   // Open each goal while its uploader owns it, then assign its final owner before any report read.
   const goals = [
@@ -776,7 +776,7 @@ await test("monthly CSV matches every table row for each reader role before and 
     assert.deepEqual(exported, report, who);
     const csv = spendCsv(pp(who), range);
     // These fixture labels contain no CSV metacharacters; compare every serialized data cell exactly.
-    const expectedRows = [...report.rows, { label: "Not bound to a goal", ...report.unallocated }, { label: "Total", ...report.total }];
+    const expectedRows = [...report.rows, { label: "Work with no goal", ...report.unallocated }, { label: "Total", ...report.total }];
     assert.deepEqual(csv.split("\r\n").slice(5, -1), expectedRows.map((r) => [range.month, r.label, ...numbers.map((k) => k === "est_list_usd_micros" ? `${Math.trunc(r[k] / 1_000_000)}.${String(r[k] % 1_000_000).padStart(6, "0")}` : r[k])].map((v) => `"${v}"`).join(",")), who);
     for (const k of numbers) {
       assert.equal(report.total[k], [...report.rows, report.unallocated].reduce((n, r) => n + r[k], 0), `${who}: ${k}`);
@@ -786,7 +786,7 @@ await test("monthly CSV matches every table row for each reader role before and 
     if (who !== "owner") assert.ok(!csv.includes("Hidden team"), who);
     const empty = spendMonth("2030-03"), emptyTable = table(pp(who), "team", empty.from, empty.to);
     assert.deepEqual(emptyTable.rows, [], who);
-    assert.deepEqual(spendCsv(pp(who), empty).split("\r\n").slice(5, -1).map((line) => line.split(",")[1]), ['"Not bound to a goal"', '"Total"'], who);
+    assert.deepEqual(spendCsv(pp(who), empty).split("\r\n").slice(5, -1).map((line) => line.split(",")[1]), ['"Work with no goal"', '"Total"'], who);
     return report;
   });
   const before = check();
@@ -1030,7 +1030,7 @@ await test("Home observes each threshold once for leads and owners, outside Need
   await budget({ amount_usd: 80 });
   const both = spend.homeBudgetCrossings(pp("owner"));
   assert.deepEqual(both.map((c) => c.threshold), [100, 80]);
-  assert.deepEqual(both.find((c) => c.threshold === 80), first[0]);
+  assert.deepEqual(both.find((c) => c.threshold === 80), { ...first[0], as_of: new Date(now).toISOString() }, "still true: the same crossing, shown by the figure read under the new amount");
   assert.equal(JSON.stringify(spend.homeBudgetRequests(pp("owner"))), needs);
   const audit = db.all("SELECT * FROM v2_audit"); (await burn()); spend.homeBudgetCrossings(pp("owner"));
   assert.deepEqual(db.all("SELECT * FROM v2_audit"), audit);
@@ -1237,6 +1237,232 @@ await test("ingestUsage proactively records budget threshold crossings without r
   assert.equal(res.accepted, 1);
   const crossings = spend.homeBudgetCrossings(pp("owner"));
   assert.deepEqual(crossings.map((c) => c.threshold), [80]);
+});
+
+/** Work in one shared session of the team, recorded through the real upload: its cost in dollars, dated `ago` ms back. */
+function worker(goalId = "g_work") {
+  if (goalId) goal(goalId);
+  const key = session("w".repeat(43)), epoch = `ep_${"w".repeat(22)}`;
+  const dev = { kind: "device", deviceId: "dv_spend", deviceName: "Test device", user: { id: "member", name: "member", email: "member@example.test" }, grants: new Set([W]) };
+  let n = 0;
+  return async (dollars, ago = 1000) => {
+    if (!n) await openBindingEpoch(pp("member"), dev, key, { epoch_id: epoch, goal_id: goalId, starts_at: "2030-01-01T00:00:00.000Z", cause: "manual" });
+    now += 60_000;
+    const res = await ingestUsage(pp("member"), dev, key, { rows: [{ request_key: `w${++n}`.padEnd(43, "_"), epoch_id: epoch, ts: new Date(now - ago).toISOString(), model: "test-model", query_source: "main",
+      input: 10, output: 10, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0, cache_write_unsplit: 0, basis: "estimated_list_usd", est_list_usd_micros: Math.round(dollars * 1_000_000), price_table_version: "test", source: "otel" }] });
+    assert.equal(res.accepted, 1);
+    return new Date(now).toISOString();
+  };
+}
+const change = async (amount) => { now += 60_000; return budget(amount === null ? null : { amount_usd: amount }); };
+/** An owner grants some dollars more for some hours. */
+const grant = async (hours, dollars = 10) => { now += 60_000; await act("owner", await ask("member", { amount_usd: dollars }), "approve", { amount_usd: dollars, expires_at: new Date(now + hours * 3600_000).toISOString() }); };
+/** What Home lists, as { threshold: time recorded }. It reads no budget. */
+const listed = () => Object.fromEntries(spend.homeBudgetCrossings(pp("lead")).map((c) => [c.threshold, c.observed_at]));
+/** The same, and what a device reads next: the two always agree. */
+const told = async () => {
+  const home = listed(), read = await burn();
+  assert.deepEqual(read.crossings.map((c) => c.threshold), read.reached_thresholds);
+  assert.deepEqual(Object.fromEntries(read.crossings.map((c) => [c.threshold, c.observed_at])), home);
+  return home;
+};
+
+await test("a raised budget takes a notice away, and only work that reaches the threshold again tells it again", async () => {
+  await change(10);
+  const work = worker();
+  await work(7.9); assert.deepEqual(await told(), {});
+  const at80 = await work(0.1); assert.deepEqual(await told(), { 80: at80 });
+  const at100 = await work(2); assert.deepEqual(await told(), { 80: at80, 100: at100 });
+
+  await change(20); assert.deepEqual(await told(), {}, "50% of the new amount: both notices go");
+  assert.equal(db.all("SELECT * FROM v2_budget_crossings").length, 2, "what was told is remembered");
+  await change(10); assert.deepEqual(await told(), { 80: at80, 100: at100 }, "back down with no work between: nothing is new");
+  await change(20); await change(12); assert.deepEqual(await told(), { 80: at80 }, "83%: up and down again, still the first time");
+
+  await change(20);
+  await work(5.9); assert.deepEqual(await told(), {}, "79.5% of the raised amount");
+  const again80 = await work(0.1); assert.deepEqual(await told(), { 80: again80 }, "reached again by work: told once more");
+  await work(1); assert.deepEqual(await told(), { 80: again80 }, "more work under the same budget tells nothing twice");
+  await change(17); assert.deepEqual(await told(), { 80: again80, 100: new Date(now).toISOString() }, "lowering repeats nothing that is still true; 100% took the work since the raise, so it is new");
+  await change(18); assert.deepEqual(await told(), { 80: again80 });
+  const again100 = await work(1); assert.deepEqual(await told(), { 80: again80, 100: again100 });
+  await change(null); assert.deepEqual(await told(), {});
+  await change(18); assert.deepEqual(await told(), { 80: again80, 100: again100 }, "removed and set again: the same notices");
+});
+
+await test("a cut after a raise and more work tells what that work reached, once", async () => {
+  await change(10);
+  const work = worker(), at100 = await work(10);
+  await change(30); await work(13); assert.deepEqual(await told(), {}, "23 of 30");
+  await change(25); const cut80 = new Date(now).toISOString();
+  assert.deepEqual(await told(), { 80: cut80 }, "92%: the 10 dollars told before would not reach it");
+  await change(20); const cut100 = new Date(now).toISOString();
+  assert.deepEqual(await told(), { 80: cut80, 100: cut100 });
+  await change(30); await change(20); assert.deepEqual(await told(), { 80: cut80, 100: cut100 }, "up and down again without work");
+  await change(12); await change(10); assert.deepEqual(await told(), { 80: cut80, 100: cut100 }, "lower still");
+  assert.notEqual(cut100, at100);
+});
+
+await test("work that counts toward no goal tells a threshold again too", async () => {
+  await change(10);
+  const work = worker(null), at80 = await work(8); assert.deepEqual(await told(), { 80: at80 });
+  await change(20); assert.deepEqual(await told(), {});
+  const again80 = await work(8); assert.deepEqual(await told(), { 80: again80 });
+});
+
+await test("a grant that leaves the team over a threshold keeps that notice on Home, before any budget read", async () => {
+  await change(10);
+  const work = worker(), at100 = await work(10);
+  await grant(1, 2); assert.deepEqual(listed(), { 80: at100 }, "83% of 12 dollars, approved by a person");
+  await budget({ amount_usd: 10, allowance_usd: 2 }); // 83% again, with the grant
+  now += 60_000; await ask("member", { amount_usd: 0.5 }); assert.deepEqual(listed(), { 80: at100 }, "80% of 12.50 dollars, granted from the allowance");
+  assert.deepEqual(await told(), { 80: at100 });
+});
+
+await test("a grant takes a notice away and its expiry brings the same one back; work in between tells it again", async () => {
+  await change(10);
+  const work = worker(), at100 = await work(10);
+  assert.deepEqual(await told(), { 80: at100, 100: at100 });
+  await grant(1); assert.deepEqual(await told(), {}, "the grant makes it 50% at once, before any other read");
+  now += 3600_000; assert.deepEqual(listed(), { 80: at100, 100: at100 }, "the grant ran out: they are back before any budget read");
+  assert.deepEqual(await told(), { 80: at100, 100: at100 }, "the same crossings, not new ones");
+  await grant(2); assert.deepEqual(await told(), {});
+  const again80 = await work(6); assert.deepEqual(await told(), { 80: again80 }, "80% of the amount with the grant");
+  now += 2 * 3600_000; assert.deepEqual(await told(), { 80: again80, 100: at100 }, "the budget fell back: nothing new");
+  // The allowance grants without a decision, in the same way.
+  await budget({ amount_usd: 17, allowance_usd: 5 }); assert.deepEqual(await told(), { 80: again80 });
+  now += 60_000; await ask("member", { amount_usd: 5 }); assert.deepEqual(await told(), {}, "72% of 22 dollars");
+});
+
+await test("a small raise after a grant ran out repeats no notice that stayed true", async () => {
+  await change(10);
+  const work = worker(), at80 = await work(8.5);
+  await grant(1); await work(0.6); assert.deepEqual(await told(), {}, "9.10 of 20");
+  now += 3600_000; assert.deepEqual(await told(), { 80: at80 }, "91% when the grant ran out");
+  await change(11); assert.deepEqual(await told(), { 80: at80 }, "83%");
+});
+
+await test("a read that started before newer work or a newer budget neither removes a notice nor hides one", async () => {
+  await change(10);
+  const work = worker(), at80 = await work(8), earlier = () => spend.budgetBurn(pp("owner"), T, null, now - 30_000);
+  assert.deepEqual((await earlier()).reached_thresholds, []); assert.deepEqual(listed(), { 80: at80 }, "it did not count the work yet");
+  await change(9); db.run("DELETE FROM v2_budget_crossings"); // the change's own read found the database busy and recorded nothing
+  await earlier(); assert.deepEqual(Object.keys(listed()), ["80"], "88%");
+});
+
+await test("work uploaded late counts from when it was recorded, and deleted history takes its notice with it", async () => {
+  await change(10);
+  const work = worker(), at100 = await work(10);
+  await change(20); assert.deepEqual(await told(), {});
+  const late = await work(6, 3600_000);
+  assert.deepEqual(await told(), { 80: late }, "made before the raise, uploaded after it");
+  assert.notEqual(late, at100);
+  const stamp = (await burn()).budget_stamp;
+  const other = session("d".repeat(43)); await usage(other, null, 4_000_000, "d".repeat(43));
+  db.run("UPDATE v2_epochs SET spend_team_id = ? WHERE session_key = ?", T, other);
+  now += 1000; await burn(); assert.deepEqual(Object.keys(await told()), ["80", "100"]);
+  assert.notEqual((await burn()).budget_stamp, stamp);
+  db.run("DELETE FROM v2_sessions WHERE session_key = ?", other);
+  await burn(); assert.deepEqual(await told(), { 80: late }, "16 of 20 again");
+  now += 1000; await usage(session("e".repeat(43)), "g_work", 4_000_000, "e".repeat(43));
+  const recorded = new Date(now).toISOString();
+  await burn(); assert.deepEqual(await told(), { 80: late, 100: recorded });
+});
+
+await test("a notice that stopped being true goes at the next read, also when a grant ran out before it", async () => {
+  await change(10);
+  const work = worker();
+  await work(6); await grant(1);
+  const other = session("d".repeat(43)); await usage(other, "g_work", 10_000_000, "d".repeat(43));
+  now += 1000; await burn(); assert.deepEqual(Object.keys(await told()), ["80"], "16 of 20");
+  db.run("DELETE FROM v2_sessions WHERE session_key = ?", other);
+  now += 3600_000; assert.deepEqual((await burn()).reached_thresholds, []);
+  assert.deepEqual(await told(), {}, "6 of 10: history was deleted, then the grant ran out");
+  const short = session("s".repeat(43)); await usage(short, "g_work", 3_000_000, "s".repeat(43));
+  now += 1000; await burn(); assert.deepEqual(Object.keys(await told()), ["80"], "9 of 10");
+  await grant(1); db.run("DELETE FROM v2_sessions WHERE session_key = ?", short);
+  now += 3600_000; await burn(); assert.deepEqual(await told(), {}, "6 of 10 again: a notice the grant had hidden");
+  await change(0); await grant(1);
+  const at80 = await work(2); assert.deepEqual(await told(), { 80: at80 }, "8 of the 10 granted on a budget of zero");
+  now += 3600_000; assert.deepEqual(await told(), {}, "no amount is left to reach 80% of, so Home says nothing even before a read");
+  await grant(1); await burn(); assert.deepEqual(await told(), { 80: at80 }, "a new grant: the same notice, not a new one");
+});
+
+/** December had a 10 dollar budget with a 2 dollar allowance; it is January 1 now and nobody has decided anything. */
+async function newMonth() {
+  now = Date.parse("2029-12-20T12:00:00.000Z");
+  await budget({ amount_usd: 10, allowance_usd: 2 });
+  now = Date.parse("2030-01-01T00:00:00.000Z");
+}
+await test("a new month without a budget is asked about for seven days, and only of who can set it", async () => {
+  const { workspaceHome } = await import("../lib/v2/home.ts");
+  const { buildNeeds } = await import("../app/app/_ui/home/needs.ts");
+  const asked = (who) => workspaceHome(pp(who)).missing_budgets;
+  await newMonth();
+  const row = { team: { id: T, name: "Build" }, month: "2030-01", previous: { month: "2029-12", amount_usd_micros: 10_000_000, allowance_usd_micros: 2_000_000 } };
+  for (const who of ["owner", "owner2", "lead", "lead2"]) assert.deepEqual(asked(who), [row], who);
+  for (const who of ["member", "viewer", "other"]) assert.deepEqual(asked(who), [], who);
+  assert.deepEqual((await burn("member")).previous_budget, { month: "2029-12", amount_usd_micros: 10_000_000 }, "every reader of the budget is told what the last one was");
+
+  const input = { ws: W, me: "lead", crs: [], asks: [], alignments: [], apps: [], sends: [], requests: [], outcomes: [], budgets: [], missingBudgets: [row] };
+  const { rows: [need], unknown } = buildNeeds(input);
+  assert.deepEqual(unknown, []);
+  assert.deepEqual([need.phase, need.word, need.cause], ["needs_you", "No budget yet", "Build has no budget for January. December's was $10."]);
+  assert.equal(need.who, "Each month has its own budget. December's allowance is not copied: set it on Spend.");
+  assert.equal(need.href, `/app/w/${W}/spend?team=${T}&month=2030-01`);
+  assert.deepEqual(buildNeeds({ ...input, missingBudgets: null }).unknown, ["team budgets"]);
+  assert.deepEqual(buildNeeds({ ...input, missingBudgets: undefined }), { ...buildNeeds({ ...input, missingBudgets: [] }) }, "an older server says nothing about it");
+
+  now = Date.parse("2030-01-07T23:59:59.999Z"); assert.deepEqual(asked("lead"), [row]);
+  now = Date.parse("2030-01-08T00:00:00.000Z"); assert.deepEqual(asked("lead"), []);
+  assert.equal((await burn()).previous_budget.amount_usd_micros, 10_000_000, "the Spend page and the terminal still say it");
+});
+
+await test("setting the month's first budget and choosing none are both one person's recorded decision, and end the question for everyone", async () => {
+  const history = () => db.all("SELECT action, actor_id, amount_usd_micros, allowance_usd_micros FROM v2_team_budget_history WHERE month = '2030-01' ORDER BY rowid").map((r) => ({ ...r }));
+  const audited = () => db.all("SELECT action, actor_id FROM v2_audit WHERE action LIKE 'team_budget.%' ORDER BY rowid").slice(1).map((r) => ({ ...r }));
+  const first = (who, body) => spend.writeBudget(pp(who), T, "2030-01", body, true);
+  const asked = () => ["owner", "lead", "lead2"].flatMap((who) => spend.homeMissingBudgets(pp(who)));
+  await newMonth();
+  await budget(null); assert.deepEqual(history(), [], "removing what is not there still changes nothing");
+  assert.equal(asked().length, 3);
+  await reject(() => first("member", { amount_usd: 10 }), 403, "not_team_lead"); await reject(() => first("viewer", null), 403, "read_only");
+
+  const set = await first("lead", { amount_usd: 10 });
+  assert.equal(set.budget.amount_usd_micros, 10_000_000); assert.equal(set.previous_budget, null);
+  assert.deepEqual(history(), [{ action: "set", actor_id: "lead", amount_usd_micros: 10_000_000, allowance_usd_micros: null }]);
+  assert.deepEqual(audited(), [{ action: "team_budget.set", actor_id: "lead" }]);
+  assert.deepEqual(asked(), []);
+  // A row left open on another screen never replaces what somebody decided meanwhile.
+  await assert.rejects(() => first("owner", { amount_usd: 10 }), (e) => e.status === 409 && e.code === "budget_decided" && e.message.startsWith("lead already decided this month's budget."));
+  await reject(() => first("owner", null), 409, "budget_decided");
+  await assert.rejects(() => first("lead", null), (e) => e.message.startsWith("You already decided"));
+  assert.equal(history().length, 1); assert.equal((await burn()).budget.amount_usd_micros, 10_000_000);
+  await budget(null, "2030-01"); assert.deepEqual(asked(), [], "removed again: decided, so nobody is asked");
+});
+await test("choosing no budget for the month is recorded and can still be changed", async () => {
+  await newMonth();
+  const none = await spend.writeBudget(pp("owner"), T, "2030-01", null, true);
+  assert.equal(none.budget, null);
+  assert.deepEqual(none.history.map((h) => [h.action, h.actor.name, h.amount_usd_micros]), [["removed", "owner", null]]);
+  assert.deepEqual(db.all("SELECT action, actor_id FROM v2_audit WHERE action LIKE 'team_budget.%' ORDER BY rowid").slice(1).map((r) => ({ ...r })), [{ action: "team_budget.removed", actor_id: "owner" }]);
+  assert.deepEqual(["owner", "lead", "lead2"].flatMap((who) => spend.homeMissingBudgets(pp(who))), []);
+  await reject(() => spend.writeBudget(pp("lead"), T, "2030-01", { amount_usd: 10 }, true), 409, "budget_decided");
+  now += 1000; assert.equal((await budget({ amount_usd: 20 })).budget.amount_usd_micros, 20_000_000, "from Spend, as in any month");
+});
+await test("nobody is asked about a month before which there was no budget", async () => {
+  now = Date.parse("2029-12-20T12:00:00.000Z");
+  await budget({ amount_usd: 10 }); now += 1000; await budget(null);
+  now = Date.parse("2030-01-01T00:00:00.000Z");
+  assert.deepEqual(spend.homeMissingBudgets(pp("owner")), []);
+  assert.equal((await burn()).previous_budget, null);
+});
+
+await test("the lines about a team's month name both amounts", async () => {
+  const words = await import("../lib/v2/budget-words.mts");
+  assert.equal(words.usedWords("Build", "2030-01", 8_000_000, "exact", 10_000_000), "Build used $8.00 of $10.00 (80%) of its team budget for January 2030, estimated at list price.");
+  assert.equal(words.usedWords("Build", "2030-01", 9_999_999, "lower", 10_000_000), "Build used at least $10.00 of $10.00 (99%) of its team budget for January 2030, estimated at list price.");
+  assert.equal(words.noBudgetWords("Build", "2030-01", { month: "2029-12", amount_usd_micros: 10_500_000 }), "Build has no budget for January. December's was $10.50.");
 });
 
 console.log(`test-budgets: ${passed} passed, ${failed} failed`);

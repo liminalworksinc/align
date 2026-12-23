@@ -4,7 +4,6 @@ import questionnaire from "@/docs/trust/questionnaire.md";
 import security from "@/docs/trust/security-overview.md";
 import subprocessors from "@/docs/trust/subprocessors.md";
 import retention from "@/docs/RETENTION.md";
-import { TRUST_FILL } from "./entity";
 import { parseMarkdown, type Block, type DocPlace } from "./markdown.mts";
 
 // The public trust documents (PRESEED-008): which Markdown file each page shows, and where a link between them goes.
@@ -43,7 +42,7 @@ export function trustDoc(id: string): TrustDoc {
   return d;
 }
 
-/** A document's blocks, with links to the other trust documents pointed at their pages and placeholders filled. */
+/** A document's blocks, with links to the other trust documents pointed at their pages. */
 export function trustBlocks(d: TrustDoc): Block[] {
-  return parseMarkdown(d.source, { prefix: d.id, resolve: (p) => PLACES.get(p) ?? null, fill: TRUST_FILL });
+  return parseMarkdown(d.source, { prefix: d.id, resolve: (p) => PLACES.get(p) ?? null });
 }

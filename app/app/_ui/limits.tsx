@@ -119,12 +119,12 @@ export function GoalLimits({ ws, goal, canEdit, onDone }: { ws: string; goal: Go
         </ul>
       )}
       <p className="mb-2 text-[14px] text-(--text-3)">
-        Limits are part of the goal: they change only through a new version, and agents of sessions bound to this goal get them with it as context set by the people who approve it.
+        A limit says what work toward this goal must do, must not do, or leaves out. Limits change only with a new version, and every agent that counts toward this goal gets them with it.
         {canEdit && " Edit them in New version below."}
       </p>
       {sent && (
         <p role="status" data-limit-sent className="mb-2 rounded-(--radius-s) border border-(--line) bg-(--bg-inset) px-3 py-2 text-[14px] text-(--text-1)">
-          Sent for approval. The goal&apos;s owner or a lead of its team decides; nothing changes until they approve and someone launches. It is under Change requests below.
+          Sent for approval. The goal&apos;s owner or a lead of its team decides; nothing changes until they approve and someone launches. It is under Proposals below.
         </p>
       )}
       {canPropose && !suggesting && !sent && (
@@ -150,7 +150,7 @@ export function GoalLimits({ ws, goal, canEdit, onDone }: { ws: string; goal: Go
   );
 }
 
-/** A change request that adds limits: the goal's limits plus the new ones, for its approval set to decide. */
+/** A proposal that adds limits: the goal's limits plus the new ones, for its approval set to decide. */
 function SuggestLimit({ ws, goal, onClose, onDone }: { ws: string; goal: Goal; onClose: () => void; onDone: () => void }) {
   const [limits, setLimits] = useState<LimitDraft[]>(() => [...limitsDraft(goal.limits), { type: "must", text: "", source_title: "", source_date: "" }]);
   const [reason, setReason] = useState("");
@@ -175,7 +175,7 @@ function SuggestLimit({ ws, goal, onClose, onDone }: { ws: string; goal: Goal; o
         });
       }}
     >
-      <p className="mb-2 text-[14px] text-(--text-2)">This sends a change request. The goal&apos;s owner or a lead of its team decides; once approved the limits are part of version {goal.version + 1}.</p>
+      <p className="mb-2 text-[14px] text-(--text-2)">This sends a proposal. The goal&apos;s owner or a lead of its team decides; once approved the limits are part of version {goal.version + 1}.</p>
       <LimitEditor value={limits} onChange={setLimits} />
       <Field label="Why this limit" hint="Never sent to agents. 1 to 2000 characters.">
         <TextArea rows={2} value={reason} maxLength={2000} onChange={(e) => setReason(e.target.value)} required />
@@ -190,7 +190,7 @@ function SuggestLimit({ ws, goal, onClose, onDone }: { ws: string; goal: Goal; o
       </div>
       {error?.code === "already_open" ? (
         <Err>
-          You already have an open change request on this goal. <a href="#change-requests" className="font-medium text-(--accent-text) underline underline-offset-2">See it below.</a>
+          You already have an open proposal on this goal. <a href="#change-requests" className="font-medium text-(--accent-text) underline underline-offset-2">See it below.</a>
         </Err>
       ) : (
         <Err>{error?.message ?? null}</Err>
@@ -225,7 +225,7 @@ export function LimitEditor({ value, onChange }: { value: LimitDraft[]; onChange
           <details className="min-w-0 sm:col-start-2">
             <summary className="cursor-pointer text-[14px] text-(--text-2)">Examples and file paths</summary>
             {l.type !== "must" && (
-              <Field label="File path anchors" hint="One repo-relative pattern per line, such as services/billing/**.">
+              <Field label="File paths" hint="One repo-relative pattern per line, such as services/billing/**.">
                 <TextArea rows={2} value={l.path_anchors ?? ""} onChange={(e) => set(i, { path_anchors: e.target.value })} />
               </Field>
             )}
@@ -300,7 +300,7 @@ function GoalGroup({ ws, group, title, date, onDone }: { ws: string; group: Goal
       </ul>
       {sent ? (
         <Note>
-          Proposed. The goal&apos;s owner or a lead of its team decides on the <Link href={`/app/w/${ws}/requests`} className="font-medium text-(--accent-text) underline underline-offset-2">Requests</Link> tab.
+          Proposed. The goal&apos;s owner or a lead of its team decides on the <Link href={`/app/w/${ws}/requests`} className="font-medium text-(--accent-text) underline underline-offset-2">Proposals</Link> tab.
         </Note>
       ) : (
         <div className="mt-2 flex flex-wrap gap-2">

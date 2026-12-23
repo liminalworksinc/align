@@ -3,6 +3,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import type { ChangeRequest, Goal } from "../types";
 import { changeFacts, deliveryStatement, FACT_WORD, goalFacts, type Delivery, type Fact } from "./evidence-facts.mts";
 import { EvidenceLabel } from "./evidence-label";
+import { useLiveReload } from "../live";
 import { useRead } from "./read";
 
 // EvidenceSummary (LIM-2472 direction 9b5b870f): the one renderer for "the evidence behind this item", so Home's rows,
@@ -143,10 +144,15 @@ function Full({ facts, unread }: { facts: Fact[]; unread: number | null }) {
  * A launched request's delivery (GET …/change-requests/<id>/value), read once for a page that shows it twice (the
  * statement and the summary): `undefined` while reading or when the request isn't launched, `null` when the read
  * failed. Pass the result to EvidenceSummary's `value` once it isn't undefined, so the summary doesn't read it again.
+ * `live`: read again when an agent's receipt arrives, so the counts never stay behind the page's own list of agents.
  */
-export function useDelivery(ws: string, cr: ChangeRequest | null | undefined): { launched: boolean; value: Delivery | null | undefined } {
+export function useDelivery(ws: string, cr: ChangeRequest | null | undefined, live = true): { launched: boolean; value: Delivery | null | undefined } {
   const launched = !!cr && cr.launch === "launched" && !!cr.version;
   const r = useRead<ValueRead>(launched ? `/api/v2/workspaces/${ws}/goals/${cr!.goal.id}/change-requests/${cr!.id}/value` : null);
+  const reload = r.reload;
+  useLiveReload(ws, ["sessions", "presence"], () => {
+    if (live && launched) reload();
+  });
   return { launched, value: !launched || r.loading ? undefined : r.status === 0 ? (r.data ?? null) : null };
 }
 

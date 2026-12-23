@@ -1,5 +1,5 @@
 import { eventActor, purgeWorkspace, RESTORE_DAYS, sessionMaxDays, testIdpEnabled, type Sql } from "./core.mts";
-import { deleteExpiredExcerpts } from "./excerpt-retention.mts";
+import { deleteExpiredExcerpts, markStorageCleanup } from "./excerpt-retention.mts";
 import {
   deleteOldLiveRelayRows, expireLiveHandoffs, RELAY_RETENTION_BATCH, RELAY_RETENTION_MAX_BATCHES,
 } from "./v3-relay-retention.mts";
@@ -511,7 +511,13 @@ export async function runRetention(
     }
     return c;
   }
-  for (const s of STEPS) while ((await tx(() => s(db, now, c, { env, secret, namesReleased }))) === true);
+  const removed = () => Object.values(c).reduce((sum, n) => sum + n, 0);
+  for (const s of STEPS) while ((await tx(() => {
+    const before = removed();
+    const more = s(db, now, c, { env, secret, namesReleased });
+    if (removed() !== before) markStorageCleanup(db);
+    return more;
+  })) === true);
   return c;
 }
 

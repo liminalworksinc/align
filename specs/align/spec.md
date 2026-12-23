@@ -9,12 +9,12 @@ kind: product
 Align is a web application, a read-only MCP server and a local agent package. People in an organization sign
 in as themselves, set goals that roll up from team goals to company goals, and change another team's goal
 only with the approval of someone entitled to approve for it. Coding agents (Claude Code, Codex, Antigravity,
-Cursor, Gemini CLI, and OpenCode) that
+Cursor, and Gemini CLI) that
 people choose to share count toward a goal: they receive its current version and any change to it at the
 next turn, their usage is metered locally (or marked unmetered where cloud-billed) and reported per goal, and their owner or a workspace owner can
 stop them. Connected AI apps read the same goals and decision records through MCP, as the person who
-connected them. People can also exchange redacted code reviews and edit requests through Teammate Inbox
-(`/app/inbox` and zero-bytes-at-rest `/app/h/<token>` handoff invites) and run multi-provider BYOK reviews
+connected them. People can also exchange redacted code reviews and edit requests through Teammate requests
+(`/app/inbox`, and `/app/h/<token>` links, each for one person) and run multi-provider BYOK reviews
 or undoable sandbox edits (`patch_worktree` zero-Docker or sealed container) confirmed locally with macOS
 Touch ID or Linux/SSH Ed25519 TTY keys.
 
@@ -48,7 +48,7 @@ agent hooks and screens), not the framework, hosting, or language choices.
 | Known priced subtotal | The sum of requests with list-price estimates; incomplete pricing or attribution can make it only a lower bound |
 | Budget request | A recorded request for more team budget; a device request always waits for a person |
 | Change request | A proposed new version of someone else's goal, approved or rejected by the goal's approval set |
-| Session | A coding-agent session (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, or OpenCode) that its owner shared toward a goal, identified by a keyed `session_key` |
+| Session | A coding-agent session (Claude Code, Codex, Antigravity, Cursor, or Gemini CLI) that its owner shared toward a goal, identified by a keyed `session_key` |
 | Directive | A sequence-numbered message Align delivers to a person's running sessions: `goal_version`, `binding_changed`, `binding_suspended`, `stop` or `resume` |
 | Mode L | The default local mode: the server answers only loopback requests on one machine, with a local owner account |
 | Hosted | The internet-facing mode (`HOSTED=1`) |
@@ -62,8 +62,8 @@ agent hooks and screens), not the framework, hosting, or language choices.
 - `workspaces`: identity and sign-in, workspaces, members, teams, invites, devices, shared sessions, usage and spend, activity, and hosted mode
 - `budgets`: monthly team budgets, estimated team spend and recorded requests for more
 - `metrics`: content-free product events, operator-recorded LOIs and the operator's metrics report
-- `local-agent`: the `align` CLI (`0.5.0`), its hooks across six coding harnesses (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, and OpenCode), the one-pass sync, local metering, multi-provider BYOK reviews, and zero-Docker `patch_worktree` / sealed-container sandboxes
+- `local-agent`: the `align` CLI, its hooks across five coding harnesses (Claude Code, Codex, Antigravity, Cursor, and Gemini CLI) and its local plugin for OpenCode, the one-pass sync, local metering, multi-provider BYOK reviews, and zero-Docker `patch_worktree` / sealed-container sandboxes
 - `session-audit`: `align audit`, the local audit of a person's own coding sessions, and its comparison of the days before and after a change
-- `transfer-authorization`: server-issued single-use grants bound to exact redacted digests, browser and native consent boundaries, standing rules, author outbox, owner ceiling presets, zero-bytes-at-rest `/app/h/<token>` handoff invites, and weekly receipts
+- `transfer-authorization`: server-issued single-use grants bound to exact redacted digests, browser and native consent boundaries, standing rules, author outbox, owner ceiling presets, `/app/h/<token>` links whose files stay on the sender's computer until they are accepted, and weekly receipts
 - `interface`: the public `/` landing preview, the web app under `/app` (including `/app/inbox`, `/app/h/<token>`, and `/app/approval-key`), and the OAuth consent page
 - `work-record`: stamps that tie agent commits and PRs to the goal version in context, and the work record of each shared session per goal version with its review (specified, not built)

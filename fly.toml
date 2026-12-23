@@ -18,11 +18,14 @@ primary_region = "sjc"
   # Sign-in codes by email (all three settings, or none and a Google or GitHub client; the key is a secret).
   ALIGN_EMAIL_API_URL = "https://api.resend.com/emails"
   ALIGN_EMAIL_FROM = "Align <signin@theliminalspace.io>"
-  # Teammate Inbox live relay: on again from 2026-12-18 (founder ruling), after invites by email needed the sender's
+  # The relay for teammate requests: on again from 2026-12-18 (founder ruling), after invites by email needed the sender's
   # approval and only owners could invite people from outside. Set "0" to turn it off; with it off,
   # /api/v2/v3/relay/* and /app/relay answer 404. Schema 40 either way.
   ALIGN_V3_RELAY = "1"
+  # Once a deploy has raised this, every later one needs the same number or a higher one (docs/HOSTING.md).
   ALIGN_SCHEMA_MAX = "40"
+  # Refuse to start on a volume without an Align database that has an account. Set it once the first person signed in.
+  # ALIGN_REQUIRE_DATA = "1"
   # The one address that may make the first account by email code. Set it before the first deploy.
   # ALIGN_FIRST_OWNER_EMAIL = "owner@example.com"
   # Who may create workspaces: codes (default; issue with scripts/align-admin.mjs), open (Phase A self-serve once

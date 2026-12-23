@@ -85,7 +85,7 @@ export const measureChanged = (before: MeasureLike, after: MeasureLike) =>
 export function limitDetails(limit?: LimitLike): [string, string[]][] {
   const source = limit?.source;
   return [
-    ["File path anchors", limit?.path_anchors ?? []],
+    ["File paths", limit?.path_anchors ?? []],
     ["Example that crosses the limit", limit?.example_crossing ? [limit.example_crossing] : []],
     ["Example within the limit", limit?.example_within ? [limit.example_within] : []],
     ["Source", source ? [source.title || (source.kind === "manual" ? "Written by hand" : "Meeting"), source.date] : []],
@@ -152,9 +152,58 @@ export function changeWords(field: string, d: FieldDiff, o: ChangeWordsOptions =
     // The reader sees only the dependencies they can read: the change was to one they can't (one swapped for another).
     return out.length ? out : ["Dependencies you can't see changed"];
   }
+  if (field === "target_share") {
+    const t = (v: unknown) => (typeof v === "number" ? `${v}%` : "none");
+    return [`Share of agent time ${t(d.before)} ${arrow} ${t(d.after)}`];
+  }
+  if (field === "anchors") {
+    const of = (v: unknown) => Object.values((v ?? {}) as Record<string, string[]>).flat();
+    const [b, a] = [of(d.before), of(d.after)];
+    const [added, removed] = [a.filter((x) => !b.includes(x)), b.filter((x) => !a.includes(x))];
+    const out = [added.length && `Added ${added.map(q).join(", ")}`, removed.length && `Removed ${removed.map(q).join(", ")}`].filter((x): x is string => !!x);
+    return out.length ? out : ["Repositories and folders reordered"];
+  }
   if (field === "title") return [`Title ${q(String(d.before ?? ""))} ${arrow} ${q(String(d.after ?? ""))}`];
   if (field === "status") return [`Status ${String(d.before ?? "—")} ${arrow} ${String(d.after ?? "—")}`];
   return [`${field}: ${String(d.before ?? "—")} ${arrow} ${String(d.after ?? "—")}`];
+}
+
+interface ChangeSet {
+  title?: string;
+  status?: string;
+  measures?: MeasureLike[];
+  limits?: LimitLike[];
+  depends_on?: string[];
+}
+/** A closed proposal's own changes, made again on `now`, the goal as it is today: what the proposal itself did not change
+ *  stays as others have it since. `gone`: the measures and limits it changed that the goal no longer has. */
+export function changesOnto<T extends ChangeSet>(diff: { before: T; after: T }, now: T): { changes: T; gone: string[] } {
+  const { before, after } = diff;
+  const gone: string[] = [];
+  const items = <I extends { id: string; text: string }>(was: I[] = [], asked: I[] = [], have: I[] = [], differs: (a: I, b: I) => boolean) => {
+    let out = have;
+    for (const { before: b, after: a } of keyedChanges(was, asked, (x) => x.id, differs)) {
+      if (!b) out = [...out, a!];
+      else if (!a) out = out.filter((x) => x.id !== b.id);
+      else if (!out.some((x) => x.id === a.id)) gone.push(b.text);
+      else {
+        const own = (Object.keys({ ...b, ...a }) as (keyof I)[]).filter((k) => JSON.stringify(a[k]) !== JSON.stringify(b[k]));
+        out = out.map((x) => (x.id === a.id ? { ...x, ...Object.fromEntries(own.map((k) => [k, a[k]])) } : x));
+      }
+    }
+    return out;
+  };
+  const without = (a: string[] = [], b: string[] = []) => a.filter((x) => !b.includes(x));
+  const kept = without(now.depends_on, without(before.depends_on, after.depends_on));
+  return {
+    changes: {
+      ...after,
+      ...(after.measures ? { measures: items(before.measures, after.measures, now.measures, measureChanged) } : {}),
+      ...(after.limits ? { limits: items(before.limits, after.limits, now.limits, limitChanged) } : {}),
+      ...(after.depends_on ? { depends_on: [...kept, ...without(without(after.depends_on, before.depends_on), kept)] } : {}),
+    },
+    gone,
+  };
 }
 
 /** Every changed field's lines, in the record's field order. */
@@ -171,15 +220,15 @@ export function diffWords(diff: Record<string, FieldDiff | undefined>, o: Change
  *  "nothing on the goal" (C8-2). */
 export function counterNoChange(baseVersion: number, goalVersion: number): string {
   return baseVersion === goalVersion
-    ? "This suggestion changes nothing on the goal, so there is nothing to suggest. Change a field to suggest something else, or decline the request."
-    : `This suggestion changes nothing on version ${baseVersion}, the version this request was made against (the goal is now at version ${goalVersion}), so there is nothing to suggest. Change a field to suggest something else, or decline the request.`;
+    ? "This suggestion changes nothing on the goal, so there is nothing to suggest. Change a field to suggest something else, or decline the proposal."
+    : `This suggestion changes nothing on version ${baseVersion}, the version this proposal was made against (the goal is now at version ${goalVersion}), so there is nothing to suggest. Change a field to suggest something else, or decline the proposal.`;
 }
 
 /** Why the counter form's Review this decision is disabled: what it would send is the request's base (W3, C8-2). */
 export function counterSameAsBase(baseVersion: number, goalVersion: number): string {
   return baseVersion === goalVersion
-    ? "This suggestion is the same as the request's base; change a field to suggest something."
-    : `This suggestion is the same as the request's base, version ${baseVersion} (the goal is now at version ${goalVersion}); change a field to suggest something.`;
+    ? "This suggestion is the same as the version the proposal was made against; change a field to suggest something."
+    : `This suggestion is the same as version ${baseVersion}, the version the proposal was made against (the goal is now at version ${goalVersion}); change a field to suggest something.`;
 }
 
 /** A counter identical to the request with no "Accept if…" condition: the server's 409 no_change and the form's reason
@@ -189,5 +238,5 @@ export function counterSameAsBase(baseVersion: number, goalVersion: number): str
 export const COUNTER_SAME_AS_PROPOSAL = "That's what the proposal already asks for: approve it instead.";
 
 export function counterSameAsRequest(requester: string, baseVersion: number, goalVersion: number): string {
-  return baseVersion === goalVersion ? "That's what the request already asks for: approve it instead." : `That's what the request already asks for: approve it once ${requester} updates it to version ${goalVersion}.`;
+  return baseVersion === goalVersion ? "That's what the proposal already asks for: approve it instead." : `That's what the proposal already asks for: approve it once ${requester} updates it to version ${goalVersion}.`;
 }

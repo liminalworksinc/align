@@ -1,7 +1,8 @@
-import { all } from "./db";
+import { all, openDb } from "./db";
 import { badRequest } from "./errors";
 import { goalObj, type GoalRow } from "./goals";
 import { canReadGoal, type PolicyPrincipal } from "./policy";
+import { IN_RANGE } from "./spend";
 import { need } from "./workspaces";
 
 // Allocation (PORT29, main #29): where the workspace's shared agent time goes, against the target share each goal's
@@ -23,26 +24,27 @@ interface GoalAgg {
   est: number;
   unpriced: number;
   sessions: number;
+  /** Usage rows read for it. */
+  rows: number;
 }
 
-/** Fresh tokens, list price, unpriced requests and sessions per goal (null: no goal) in [from, to). */
-function sums(wsId: string, from: string | null, to: string | null): GoalAgg[] {
+/** Fresh tokens, list price, unpriced requests and sessions per goal (null: no goal) in [from, to). `samples: false`
+ *  leaves out the sample workspace's agents (lib/v2/sample-data.ts). */
+function sums(wsId: string, from: string | null, to: string | null, { samples = true } = {}): GoalAgg[] {
   const live = all<GoalAgg>(
     `SELECT e.goal_id, TOTAL(${freshTokensSql("u.")}) AS fresh,
             TOTAL(u.est_list_usd_micros) AS est,
-            SUM(CASE WHEN u.est_list_usd_micros IS NULL THEN 1 ELSE 0 END) AS unpriced, COUNT(DISTINCT u.session_key) AS sessions
+            SUM(CASE WHEN u.est_list_usd_micros IS NULL THEN 1 ELSE 0 END) AS unpriced, COUNT(DISTINCT u.session_key) AS sessions, COUNT(*) AS rows
      FROM v2_usage u
      JOIN v2_epochs e ON e.ws_id = u.ws_id AND e.session_key = u.session_key AND e.epoch_id = u.epoch_id
-     WHERE u.ws_id = ? AND (? IS NULL OR u.ts >= ?) AND (? IS NULL OR u.ts < ?)
+     WHERE u.ws_id = ? AND ${IN_RANGE}${samples ? "" : " AND substr(u.session_key, 1, 7) <> 'sample_'"}
      GROUP BY e.goal_id`,
     wsId,
     from,
-    from,
-    to,
     to,
   );
   const rolled = all<GoalAgg>(
-    `SELECT NULLIF(goal_id, '') AS goal_id, TOTAL(${freshTokensSql()}) AS fresh, TOTAL(est_list_usd_micros) AS est, SUM(unpriced_requests) AS unpriced, 0 AS sessions
+    `SELECT NULLIF(goal_id, '') AS goal_id, TOTAL(${freshTokensSql()}) AS fresh, TOTAL(est_list_usd_micros) AS est, SUM(unpriced_requests) AS unpriced, 0 AS sessions, 0 AS rows
      FROM v2_spend_rollups
      WHERE ws_id = ? AND (? IS NULL OR day || 'T00:00:00.000Z' >= ?) AND (? IS NULL OR day || 'T00:00:00.000Z' < ?)
      GROUP BY goal_id`,
@@ -56,9 +58,29 @@ function sums(wsId: string, from: string | null, to: string | null): GoalAgg[] {
   for (const r of [...live, ...rolled]) {
     const a = by.get(r.goal_id);
     if (!a) by.set(r.goal_id, { ...r });
-    else Object.assign(a, { fresh: a.fresh + r.fresh, est: a.est + r.est, unpriced: a.unpriced + r.unpriced, sessions: a.sessions + r.sessions });
+    else Object.assign(a, { fresh: a.fresh + r.fresh, est: a.est + r.est, unpriced: a.unpriced + r.unpriced, sessions: a.sessions + r.sessions, rows: a.rows + r.rows });
   }
   return [...by.values()];
+}
+
+// The last 7 days' sums are in every goals feed, which every sync and every open page asks for, and reading a row takes
+// about 2 µs of the server's one thread. So a busy workspace's are kept 100 times as long as they took to read, at most
+// 30 s; one with fewer rows than BUSY_ROWS always gets its newest. On globalThis, as the route bundles share it.
+const BUSY_ROWS = 5_000;
+const KEPT_MS_PER_ROW = 0.2;
+const KEPT_MS = 30_000;
+const gw = globalThis as unknown as { __alignWeekSums?: Map<string, { db: object; at: number; ms: number; sums: GoalAgg[] }> };
+
+function weekSums(wsId: string, now: number): GoalAgg[] {
+  const kept = (gw.__alignWeekSums ??= new Map());
+  const db = openDb().domain;
+  const last = kept.get(wsId);
+  if (last && last.db === db && now >= last.at && now - last.at < last.ms) return last.sums;
+  const fresh = sums(wsId, new Date(now - 7 * DAY).toISOString(), null, { samples: false });
+  const rows = fresh.reduce((a, r) => a + r.rows, 0);
+  kept.delete(wsId);
+  if (rows >= BUSY_ROWS) kept.set(wsId, { db, at: now, ms: Math.min(KEPT_MS, rows * KEPT_MS_PER_ROW), sums: fresh });
+  return fresh;
 }
 
 const pct = (part: number, total: number, digits = 1) => (total > 0 ? Math.round((part / total) * 100 * 10 ** digits) / 10 ** digits : 0);
@@ -126,7 +148,7 @@ export function allocation(pp: PolicyPrincipal, from: string | null, to: string 
     total_est_list_usd_micros: rows.reduce((a, r) => a + r.est, 0),
     unpriced_requests: rows.reduce((a, r) => a + r.unpriced, 0),
     rows: out,
-    note: "Agent time is counted in fresh tokens (input, output and cache writes) for every model. Costs are estimates at list price, not a bill.",
+    note: "Agent time is counted in tokens without cache reads, for every model. Costs are estimates at list price, not a bill.",
   };
 }
 
@@ -164,9 +186,9 @@ export interface FeedAllocation {
 }
 
 /** Trailing-7-day share (a whole percent) and gap (to one decimal, as `allocation` gives it) per active goal the caller
- *  can read, for the goals feed. */
+ *  can read, for the goals feed. Real agents only: Home calls it reported by agents, and reminders act on it. */
 export function feedAllocation(pp: PolicyPrincipal, now = Date.now()): Map<string, FeedAllocation> {
-  const rows = sums(pp.wsId, new Date(now - 7 * DAY).toISOString(), null);
+  const rows = weekSums(pp.wsId, now);
   const total = rows.reduce((a, r) => a + r.fresh, 0);
   const byGoal = new Map(rows.filter((r) => r.goal_id).map((r) => [r.goal_id as string, r.fresh]));
   const held = new Set(all<{ goal_id: string }>("SELECT goal_id FROM v2_goal_holds WHERE ws_id = ?", pp.wsId).map((h) => h.goal_id));

@@ -4,8 +4,8 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 // One decision as lanes: one lane per role, in order, with the states it can be in as cards. Lanes are columns, so the
 // map fits the review drawer. The caller says what connects to what; the map routes the lines, through the gutters and
 // behind the cards, so a line never crosses text and carries no text itself (the action's words belong in a card's
-// `action` slot). Below 42rem of its own width it is not shown; the caller keeps the one-sentence answer, and hides any
-// disclosure around the map at the same point (`className="hidden md:block"`), so nothing opens onto nothing.
+// `action` slot). Below 42rem of its own width the same answer is a list: who is in each role, then the cards the request
+// has passed and the one it is in now.
 
 export type LaneCardState = "now" | "done" | "next" | "idle";
 export type LaneLinkKind = "live" | "done" | "muted";
@@ -108,6 +108,33 @@ export function LaneMap({ lanes, cards, links = [], caption }: { lanes: Lane[]; 
   const columns = { gridTemplateColumns: `repeat(${lanes.length}, minmax(0, 1fr))` } as CSSProperties;
   return (
     <div className="@container min-w-0">
+      <div className="flex min-w-0 flex-col gap-3 @2xl:hidden" data-lane-list>
+        <dl className="flex flex-col gap-2">
+          {lanes.map((l) => (
+            <div key={l.id} className="min-w-0">
+              <dt className="text-[13px] text-(--text-2)">
+                <span className="font-medium text-(--text-1)">{l.label}</span>
+                {l.role && ` · ${l.role}`}
+              </dt>
+              {l.people && <dd className="text-[14px] text-(--text-1) [overflow-wrap:anywhere]">{l.people}</dd>}
+            </div>
+          ))}
+        </dl>
+        <ol className="flex flex-col gap-2">
+          {cards
+            .filter((c) => c.state === "done" || c.state === "now")
+            .map((c) => (
+              <li key={c.id} aria-current={c.state === "now" ? "step" : undefined} className={`min-w-0 rounded-(--radius-s) border p-2.5 ${CARD[c.state!]}`}>
+                <div className="flex items-baseline justify-between gap-2">
+                  <p className="text-[14px] font-semibold text-(--text-1)">{c.title}</p>
+                  <span className={`text-[12px] ${c.state === "now" ? "text-(--accent-text)" : "text-(--text-3)"}`}>{STATE_WORD[c.state!]}</span>
+                </div>
+                {c.body && <div className="mt-0.5 text-[13px] text-(--text-2)">{c.body}</div>}
+                {c.action && <div className="mt-2">{c.action}</div>}
+              </li>
+            ))}
+        </ol>
+      </div>
       <div className="hidden @2xl:block">
         <p className="sr-only">{caption}</p>
         <p className="sr-only" aria-live="polite">

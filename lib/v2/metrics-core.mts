@@ -8,7 +8,8 @@ import { ESTIMATES, NOTE_REF_RE, recordEvent, type Sql } from "./core.mts";
 //
 // Definitions (also in specs/align/metrics.md):
 //   - Weeks run Monday 00:00 UTC to the next Monday.
-//   - A sample workspace (v2_workspaces.is_sample, or workspace_created with kind sample) is left out of every workspace count.
+//   - A sample workspace (v2_workspaces.is_sample, or workspace_created with kind sample) is left out of every workspace
+//     count and of goal binding: it comes with two agents and usage that nobody's machine reported.
 //   - The workspace funnel follows the workspaces created on or after --since (all kept ones without it) and counts
 //     those that ever reached each step.
 //   - A workspace is active in a week when in that week a session was shared to it, opened a binding epoch or uploaded
@@ -140,6 +141,8 @@ export function buildReport(db: Sql, { since = null, now = new Date() }: { since
       )
       .map((r) => r.ws_id),
   );
+  const sampleList = [...sample];
+  const notSample = (col = "ws_id") => (sampleList.length ? `AND ${col} NOT IN (${sampleList.map(() => "?").join(",")})` : "");
 
   // First time of each event per workspace.
   const firsts = new Map<string, Map<string, string>>();
@@ -230,21 +233,24 @@ export function buildReport(db: Sql, { since = null, now = new Date() }: { since
   // ---- goal binding, from the session and usage tables ----
   const sess = db.get<{ n: number; bound: number | null }>(
     `SELECT COUNT(*) AS n, SUM(EXISTS (SELECT 1 FROM v2_epochs e WHERE e.ws_id = s.ws_id AND e.session_key = s.session_key AND e.goal_id IS NOT NULL)) AS bound
-     FROM v2_sessions s WHERE s.created_at >= ?`,
+     FROM v2_sessions s WHERE s.created_at >= ? ${notSample("s.ws_id")}`,
     from,
+    ...sampleList,
   );
   const live = db.get<{ requests: number; bound_requests: number | null; usd: number | null; bound_usd: number | null }>(
     `SELECT COUNT(*) AS requests, SUM(e.goal_id IS NOT NULL) AS bound_requests, TOTAL(u.est_list_usd_micros) AS usd,
             TOTAL(CASE WHEN e.goal_id IS NOT NULL THEN u.est_list_usd_micros END) AS bound_usd
      FROM v2_usage u LEFT JOIN v2_epochs e ON e.ws_id = u.ws_id AND e.session_key = u.session_key AND e.epoch_id = u.epoch_id
-     WHERE u.ts >= ?`,
+     WHERE u.ts >= ? ${notSample("u.ws_id")}`,
     from,
+    ...sampleList,
   );
   const rolled = db.get<{ requests: number | null; bound_requests: number | null; usd: number | null; bound_usd: number | null }>(
     `SELECT SUM(requests) AS requests, SUM(CASE WHEN goal_id <> '' THEN requests END) AS bound_requests,
             TOTAL(est_list_usd_micros) AS usd, TOTAL(CASE WHEN goal_id <> '' THEN est_list_usd_micros END) AS bound_usd
-     FROM v2_spend_rollups WHERE day >= ?`,
+     FROM v2_spend_rollups WHERE day >= ? ${notSample()}`,
     from,
+    ...sampleList,
   );
   const requests = (live?.requests ?? 0) + (rolled?.requests ?? 0);
   const boundRequests = (live?.bound_requests ?? 0) + (rolled?.bound_requests ?? 0);
@@ -261,15 +267,13 @@ export function buildReport(db: Sql, { since = null, now = new Date() }: { since
   }
 
   // ---- decision value (PORT-004) ----
-  const sampleList = [...sample];
-  const notSample = sampleList.length ? `AND ws_id NOT IN (${sampleList.map(() => "?").join(",")})` : "";
   const wsEvents = (name: string, extra = "", ...p: string[]) =>
-    db.all<{ ws_id: string }>(`SELECT ws_id FROM v2_events WHERE name = ? AND at >= ? AND ws_id IS NOT NULL ${notSample} ${extra}`, name, from, ...sampleList, ...p);
+    db.all<{ ws_id: string }>(`SELECT ws_id FROM v2_events WHERE name = ? AND at >= ? AND ws_id IS NOT NULL ${notSample()} ${extra}`, name, from, ...sampleList, ...p);
   const viewedRows = wsEvents("value_card_viewed");
   const byEstimate = Object.fromEntries(ESTIMATES.map((e) => [e, wsEvents("value_reported", "AND json_extract(props, '$.estimate') = ?", e).length])) as Report["value"]["reported"]["by_estimate"];
   const value: Report["value"] = {
     workspaces_with_approved_request:
-      db.get<{ n: number }>(`SELECT COUNT(DISTINCT ws_id) AS n FROM v2_change_requests WHERE state = 'approved' AND decided_at >= ? ${notSample}`, from, ...sampleList)?.n ?? 0,
+      db.get<{ n: number }>(`SELECT COUNT(DISTINCT ws_id) AS n FROM v2_change_requests WHERE state = 'approved' AND decided_at >= ? ${notSample()}`, from, ...sampleList)?.n ?? 0,
     viewed: { people: viewedRows.length, workspaces: new Set(viewedRows.map((r) => r.ws_id)).size },
     reported: { people: Object.values(byEstimate).reduce((a, b) => a + b, 0), by_estimate: byEstimate },
     follow_up_clicked: wsEvents("follow_up_clicked").length,

@@ -25,59 +25,45 @@ const BTN_PRIMARY = `${BTN_BASE} border-(--accent) bg-(--accent) text-(--text-on
 
 type AssuranceCopy = {
   badgeKind: "approved" | "launched" | "pending" | "draft";
+  /** How a person approves with this key. The same three names everywhere in the app. */
   badgeLabel: string;
-  heading: string;
   subtitle: string;
-  button: string;
-  done: string;
 };
+
+const TRUST = "Confirm this once. Align then accepts the approvals you make on that computer";
 
 const ASSURANCE_META: Record<ApprovalAssurance, AssuranceCopy> = {
   "touch-id": {
     badgeKind: "approved",
-    badgeLabel: "Touch ID (Secure Enclave)",
-    heading: "Confirm Mac Touch ID approval key code",
-    subtitle:
-      "Confirm this verification code from your terminal to trust this Mac's Secure Enclave approval key. Future desktop approvals on this Mac will be signed locally with Touch ID or your Mac password.",
-    button: "Confirm approval key code",
-    done: "Approval key confirmed. You can close this page and return to your Mac.",
+    badgeLabel: "Touch ID on this Mac",
+    subtitle: `${TRUST}, each one with Touch ID or the Mac's password. The key stays inside the Mac and cannot be copied.`,
   },
   passkey: {
     badgeKind: "launched",
-    badgeLabel: "Passkey (WebAuthn UV)",
-    heading: "Confirm device approval key code",
-    subtitle:
-      "Confirm this verification code from your terminal to register this computer's approval key. Confirming this code does not run a browser WebAuthn ceremony; approvals will be signed by the key reported by your computer.",
-    button: "Confirm approval key code",
-    done: "Approval key confirmed. You can close this page and return to your computer.",
+    badgeLabel: "Passkey",
+    subtitle: `${TRUST}, each one with your passkey. This page does not ask for the passkey itself.`,
   },
   "software-key": {
     badgeKind: "pending",
-    badgeLabel: "Software key (Ed25519 TTY)",
-    heading: "Confirm software approval key code",
-    subtitle:
-      "Confirm this verification code from your terminal to register this computer's local Ed25519 software key. Approvals on this computer are confirmed in an interactive terminal rather than with Touch ID.",
-    button: "Confirm approval key code",
-    done: "Approval key confirmed. You can close this page and return to your terminal.",
+    badgeLabel: "Passphrase",
+    subtitle: `${TRUST}, each one with your passphrase in the terminal.`,
   },
 };
 
-const DEFAULT_ASSURANCE_META: AssuranceCopy = {
+const UNKNOWN_ASSURANCE: AssuranceCopy = {
   badgeKind: "draft",
-  badgeLabel: "Unverified assurance",
-  heading: "Confirm approval key code",
-  subtitle:
-    "Confirm this verification code from your terminal to register this computer's approval key. Confirming this code only trusts the key printed by your terminal and does not run a browser WebAuthn ceremony.",
-  button: "Confirm approval key code",
-  done: "Approval key confirmed. You can close this page and return to your computer.",
+  badgeLabel: "Not known",
+  subtitle: `${TRUST}. Its version of Align did not say how you confirm them.`,
 };
 
 function assuranceMeta(assurance: ApprovalAssurance | string | null | undefined): AssuranceCopy {
   if (assurance === "touch-id" || assurance === "passkey" || assurance === "software-key") {
     return ASSURANCE_META[assurance];
   }
-  return DEFAULT_ASSURANCE_META;
+  return UNKNOWN_ASSURANCE;
 }
+
+const KEY_TYPE: Record<ApprovalKeyAlg, string> = { "ecdsa-p256": "ECDSA P-256", ed25519: "Ed25519" };
 
 const grouped = (id: string) => id.replace(/(.{4})(?=.)/g, "$1 ");
 
@@ -137,7 +123,6 @@ export default function ApprovalKey({ code, me = null }: { code: string; me?: Me
   }
 
   const assurance = pending?.assurance;
-  const keyAlg = pending?.key_alg ?? "unknown";
   const copy = assuranceMeta(assurance);
   const signIn = new URLSearchParams({ next: `/app/approval-key?${new URLSearchParams({ code })}` });
   if (error?.signIn === "again") signIn.set("reauth", "1");
@@ -145,8 +130,8 @@ export default function ApprovalKey({ code, me = null }: { code: string; me?: Me
   const content = (
     <div className="mx-auto max-w-2xl space-y-5">
       <header className="space-y-1.5">
-        <h1 className={PAGE_H1}>{copy.heading}</h1>
-        <p className="text-[15px] text-(--text-2)">{copy.subtitle}</p>
+        <h1 className={PAGE_H1}>Confirm your computer&apos;s approval key</h1>
+        {pending && <p className="text-[15px] text-(--text-2)">{copy.subtitle}</p>}
       </header>
 
       {error && (
@@ -171,33 +156,31 @@ export default function ApprovalKey({ code, me = null }: { code: string; me?: Me
       )}
 
       {pending && !error && !done && (
-        <Panel eyebrow="Confirm computer" title={pending.device_name}>
+        <Panel eyebrow="Computer" title={<bdi>{pending.device_name}</bdi>}>
           <div className="space-y-4">
             {assurance === "software-key" && (
               <div className="rounded-(--radius-s) border border-(--st-pending)/40 bg-(--st-pending-soft) p-3 text-[13px] text-(--text-1)">
-                This key is stored in software on disk (not a Secure Enclave). Approvals on this computer are confirmed in an interactive terminal rather than with Touch ID.
+                This key is a file on that computer, locked with a passphrase. Anyone who has both the file and the passphrase can approve as you.
               </div>
             )}
             <p className="text-[14px] text-(--text-2)">
-              Check that this key ID matches the one printed in your terminal when you ran <code className="rounded bg-(--bg-inset) px-1.5 py-0.5 font-mono text-[13px] text-(--text-1)">align on</code>.
-              {pending.replaces ? " Always-allowed rules approved on the earlier key for this computer will stop now." : ""}
+              Check that this key is the one printed in your terminal when you ran <code className="rounded bg-(--bg-inset) px-1.5 py-0.5 font-mono text-[13px] text-(--text-1)">align on</code>.
+              {pending.replaces ? " It replaces that computer's earlier key, and the always-allowed rules approved with that one stop now." : ""}
             </p>
             <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2 rounded-(--radius-s) border border-(--line) bg-(--bg-inset) p-3 text-[13px]">
-              <dt className="font-mono text-(--text-3)">Assurance</dt>
+              <dt className="text-(--text-3)">You approve with</dt>
               <dd className="min-w-0">
                 <StatusPill kind={copy.badgeKind} label={copy.badgeLabel} size="s" />
               </dd>
-              <dt className="font-mono text-(--text-3)">Algorithm</dt>
-              <dd className="font-mono text-(--text-2)">
-                <code>{keyAlg}</code>
-              </dd>
-              <dt className="font-mono text-(--text-3)">Key ID</dt>
+              <dt className="text-(--text-3)">Kind of key</dt>
+              <dd className="text-(--text-2)">{pending.key_alg ? (KEY_TYPE[pending.key_alg as ApprovalKeyAlg] ?? pending.key_alg) : "Not known"}</dd>
+              <dt className="text-(--text-3)">Key</dt>
               <dd className="break-all font-mono font-medium text-(--text-1)">
                 <code>{grouped(pending.key_id)}</code>
               </dd>
               {pending.replaces && (
                 <>
-                  <dt className="font-mono text-(--text-3)">Replaces</dt>
+                  <dt className="text-(--text-3)">Earlier key</dt>
                   <dd className="break-all font-mono text-(--text-2)">
                     <code>{grouped(pending.replaces)}</code>
                   </dd>
@@ -206,7 +189,7 @@ export default function ApprovalKey({ code, me = null }: { code: string; me?: Me
             </dl>
             <div>
               <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={() => void verify()}>
-                {copy.button}
+                Confirm the key
               </button>
             </div>
           </div>
@@ -216,7 +199,7 @@ export default function ApprovalKey({ code, me = null }: { code: string; me?: Me
       {done && (
         <Panel>
           <p role="status" className="text-[15px] font-medium text-(--st-approved)">
-            {copy.done}
+            The key is confirmed. You can close this page and go back to your terminal.
           </p>
         </Panel>
       )}

@@ -3,10 +3,8 @@
 Start here. This file points to the spec; it does not restate it.
 
 1. Build spec: Sean's Build A plan, amended by review rounds 1 and 2 (Linear LIM-2424 comments 93a73357, 1f7e37fa).
-   https://docs.google.com/document/d/1Kdk1j3uzz3__IVdMb1gSRYPTgnY7elXx_c_iR-A9fXg/edit
 2. Rulings and status: Linear LIM-2424 (latest founder-rulings comment wins).
 3. Clock, cut list, never-cut and the 30-day roadmap rule: Sprint Brief §4.10.
-   https://docs.google.com/document/d/1LNZbtfbHNzkClQXSe5T3HBJHFMzlZJtgpa3eWCwPsI4/edit
 
 Rules
 - Minimum slice first (plan §7), one-shot, evaluate, fix. 6:00 PM Wed gate: minimum slice end to end + Sean's sign-off.

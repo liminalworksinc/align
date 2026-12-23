@@ -16,6 +16,8 @@ export async function register() {
         await ready();
         const { ensureLocalOwner } = await import("./lib/v2/local-owner");
         await ensureLocalOwner();
+        const { warnIfEmpty } = await import("./lib/v2/new-align");
+        warnIfEmpty();
         const { startRetention } = await import("./lib/v2/retention");
         await startRetention(process.env.HOSTED === "1");
       }

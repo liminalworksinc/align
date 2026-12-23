@@ -53,6 +53,8 @@ jobs:
           for f in scripts/*.sh; do bash -n "$f"; done
       - name: Check docs links and path hygiene
         run: node scripts/check-docs.mjs
+      - name: Tests of the docs check
+        run: node scripts/test-check-docs.mjs
       - name: Check that every test script runs here and in test-all.sh
         run: node scripts/check-gates.mjs
       - name: Paste-lines shell matrix
@@ -85,6 +87,8 @@ jobs:
         run: node --test --test-reporter=tap scripts/test-v3-live-relay-schema.mjs
       - name: Migration upgrade drill
         run: node --test --test-reporter=tap scripts/test-migration-upgrade.mjs
+      - name: Quickstart tests
+        run: node --test --test-reporter=tap scripts/test-quickstart.mjs
       - name: Installer tests
         run: bash scripts/test-install.sh
       - name: Stage static site check
@@ -177,11 +181,15 @@ jobs:
           path: .next
       - name: Run test-v2
         run: node scripts/test-v2.mjs 3600 --no-build
+      - name: Run Agents, hold and Spend page tests
+        run: node scripts/test-agents-pages.mjs 3600 --no-build
 
   test-oauth-and-relay:
     needs: build-app
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      CHROME_PATH: /usr/bin/google-chrome
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -197,6 +205,7 @@ jobs:
         run: |
           bash scripts/retry.sh sudo apt-get update
           bash scripts/retry.sh sudo apt-get install -y --no-install-recommends lsof procps openssl
+          test -x "$CHROME_PATH"
       - name: Install dependencies and build agent
         run: |
           npm ci

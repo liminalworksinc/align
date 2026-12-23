@@ -124,11 +124,14 @@ align share --dir --workspace "Northstar (sample)" --goal "Pass the security rev
 
 Starte nun in diesem Ordner eine neue Claude-Code- oder Codex-Session: Sie beginnt mit dem Ziel, seinen Messgrößen und Grenzen. Öffne in Codex zuerst `/hooks` und vertraue den Align-Hooks. Um nur die aktuelle Sitzung zu teilen, tippe darin `::align share`. `align unshare --dir` entfernt die Ordnerregel.
 
+Um alle Agenten auf diesem Computer zu sehen und was sie von dir brauchen, führe `align open` aus (in Versionen nach 0.5.0): Der Befehl öffnet **Mission Control** im Browser und startet den Hintergrunddienst von Align, falls er nicht läuft. Hat er ihn gestartet, lass `align supervise up` in Schritt 5 weg.
+
 **5. Optional: Schalte Reviews, Sandbox-Änderungen und Anfragen von Teammitgliedern ein.**
 
 ```sh
 align on --provider anthropic                # oder openai (Standard) oder openai-compatible mit --base-url und --model
                                              # unter Linux --allow-software-key ergänzen
+align supervise install
 align supervise up                           # der Dienst für diese Reviews und die Inbox; laufen lassen
 ```
 
@@ -148,7 +151,7 @@ flowchart LR
 ```
 
 1. **Menschen entscheiden.** Alle können eine Änderung an einem Ziel vorschlagen. Annehmen können sie nur die Personen, die für dieses Ziel freigeben dürfen. **Freigeben ist nicht Ausrollen:** Geteilte Sitzungen bleiben auf der aktuellen Version, bis eine freigebende Person die neue ausrollt. Die für ein Ziel verantwortliche Person kann eine neue Version auch direkt ohne Vorschlag speichern; die Sitzungen erhalten sie in der nächsten Runde.
-2. **Lokale Hooks liefern aus.** Hooks lesen nur lokale Dateien, nie das Netzwerk, und haben ein Zeitlimit von 300 ms. Eine kurze Synchronisierung im Hintergrund holt Aktualisierungen. Pausen und Stopps blockieren Tool-Aufrufe, bis sie aufgehoben werden. Sie wirken, sobald eine Synchronisierung sie auf den Computer gebracht hat; ein Tool-Aufruf kurz davor läuft noch.
+2. **Lokale Hooks liefern aus.** Hooks lesen nur lokale Dateien, nie das Netzwerk, und haben ein Zeitlimit von 300 ms. Eine kurze Synchronisierung im Hintergrund holt Aktualisierungen, und ein Prompt in einer geteilten Sitzung wartet höchstens 1,5 Sekunden auf den neuesten Plan. Pausen und Stopps blockieren Tool-Aufrufe, bis sie aufgehoben werden. Sie wirken, sobald eine Synchronisierung sie auf den Computer gebracht hat; ein Tool-Aufruf kurz davor läuft noch.
 3. **Du gibst frei, was deinen Computer verlässt.** Reviews, Sandbox-Änderungen und Anfragen an Teammitglieder brauchen deine Bestätigung mit Touch ID unter macOS oder einem lokalen Schlüssel unter Linux und SSH. Für Personen und Repositorys, denen du vertraust, kannst du Berechtigungen speichern.
 
 **Deine Prompts und dein Modellverkehr laufen nie über Align.** Sitzungen bleiben privat, bis du eine teilst, und beim Teilen werden standardmäßig nur Metadaten gesendet. Next.js, das Framework der Web-App, sendet Nutzungsberichte an seinen Hersteller, sofern sie nicht abgeschaltet sind: Versionen nach 0.5.0 schalten sie ab, in 0.5.0 und früher setzt du `NEXT_TELEMETRY_DISABLED=1`. Siehe [Sicherheitsübersicht](../trust/security-overview.md) und [Datenschutzerklärung](../trust/privacy-policy.md).
@@ -158,7 +161,7 @@ flowchart LR
 
 - **Es prüft die Arbeit nicht.** Align zeichnet auf, welche Ziele zugestellt und gelesen wurden, nicht, ob der Agent sie erreicht hat. Nachweis-Links zeigen, wer sie hinzugefügt hat, und werden nicht überprüft.
 - **Es kann nur Sitzungen aktualisieren oder stoppen, die du über die `align` CLI teilst.** Eine nur über MCP verbundene KI-App kann Ziele lesen, aber Align kann sie nicht stoppen und nicht erkennen, nach welcher Version sie gehandelt hat.
-- **Die Abdeckung unterscheidet sich je nach Agent.** Zum Beispiel umgeht das gehostete `WebSearch` von Codex den Hook. Cursor zeigt keine Anfragen von Teammitgliedern an, und sein Token-Verbrauch lässt sich lokal nicht messen. Siehe [was jeder Agent unterstützt](../../packages/align-agent/HARNESS_FACTS.md).
+- **Die Abdeckung unterscheidet sich je nach Agent.** Zum Beispiel umgeht das gehostete `WebSearch` von Codex den Hook. Cursor zeigt keine Anfragen von Teammitgliedern an, und sein Token-Verbrauch lässt sich lokal nicht messen. Siehe [was jeder Agent unterstützt](../../packages/align-agent/README.md#coding-apps).
 - **Zielgrenzen und Blockierregeln sind keine Sicherheitsgrenze.** Die Grenzen eines Ziels erreichen den Agenten als Kontext und blockieren nichts. Die lokalen Blockierregeln, die du hinzufügen kannst, lesen den Befehl, den der Agent geschrieben hat, nicht das, was ein Skript, ein Alias oder ein anderes Programm danach tut. Für einen Branch, auf den nicht gepusht werden darf, nutze den Branch-Schutz deines Git-Hosts.
 - **Entscheidungseinträge zu Zielen sind nicht kryptografisch signiert.** Sie liegen in der Datenbank von Align. Das ist getrennt von den lokalen Signaturen, mit denen Übertragungen freigegeben werden.
 - **Noch kein externes Team hat es unabhängig bewertet.** Siehe die [Roadmap](../roadmap/active-work.md).
@@ -174,11 +177,11 @@ flowchart LR
 | `align doctor` | Prüft lokale Zustandsspeicher, Hook-Probes der Harnesses, Status des Freigabeschlüssels und optionale Online-Konnektivität (`--fix`, `--online`) |
 | `align audit` | Liest deine letzten Coding-Sitzungen auf diesem Computer und zeigt, was du wiederholst und wo du den Agenten vielleicht korrigiert hast, mit einer Änderung zum Ausprobieren (`--last <n>`, `--days <n>`, `--show-text`, `--json`). `--since <date>` vergleicht die Tage vor und nach einer Änderung von dir. Es wird nichts gesendet oder geschrieben |
 | `align on` | Konfiguriert Cross-OS-Freigabe (macOS Touch ID oder Linux/SSH Ed25519 TTY), BYOK-Provider (Anthropic / OpenAI / lokal), Zero-Docker- oder abgeschottete Container-Sandbox und Teammate Inbox |
-| `align ask <email> [--files <path>...] "<summary>"` | Erstellt einen Übergabelink für ein Teammitglied: standardmäßig ein Review, oder `--change` oder `--message` (`--files` wählt den Inhalt aus). Du gibst jeden zuerst im Align-Fenster frei |
+| `align ask <email> [--files <path> --files <path>...] "<summary>"` | Erstellt einen Übergabelink für ein Teammitglied: standardmäßig ein Review, oder `--change` oder `--message` (`--files` wählt den Inhalt aus). Du gibst jeden zuerst im Align-Fenster frei |
 | `align sent` | Listet Reviews, Änderungen und Kollegen-Anfragen auf, die deinen Rechner verlassen haben (`align sent --show <sha256>` zeigt die exakten Bytes; `align sent --share-card` erstellt eine codefreie Markdown-PR-Sicherheitsquittung). Daten geteilter Sessions stehen nicht in dieser Liste: `align sessions` zeigt, welche geteilt sind |
 | `align undo` | Macht die zuletzt im aktuellen Repository angewendete Sandbox-Änderung rückgängig |
 | `align inbox` | Zeigt ein- und ausgehende Code-Reviews und Änderungsanfragen von Kollegen (entspricht `/app/inbox`) |
-| `align approve [<id>]` | Beantwortet die Anfrage eines Teammitglieds (`rq_...`) oder signiert, in Versionen nach 0.5.0, in deinem eigenen Terminal eine Freigabe, auf die eine Coding-App unter Linux oder über SSH wartet (`ap_...`); ohne ID werden die wartenden aufgelistet (siehe auch `align decline`, `align withdraw`) |
+| `align approve [<id>]` | Beantwortet die Anfrage eines Teammitglieds (`ho_...`) oder signiert, in Versionen nach 0.5.0, in deinem eigenen Terminal eine Freigabe, auf die eine Coding-App unter Linux oder über SSH wartet (`ap_...`); ohne ID werden die wartenden aufgelistet (siehe auch `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Übernimmt eingehende Änderungsanfragen eines Kollegen auf einen neuen Draft-Branch, ohne deine Arbeitsdateien zu berühren |
 | `align permissions` | Listet gespeicherte Berechtigungen für ein Repository oder einen Kollegen auf oder widerruft sie |
 | `align limit <dollars>` | Setzt dein tägliches Ausgabenlimit in USD |

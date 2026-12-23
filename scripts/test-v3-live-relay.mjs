@@ -140,9 +140,9 @@ test("v3 live relay", { timeout: 420_000 }, async (t) => {
     assert.deepEqual(read("SELECT name FROM sqlite_master WHERE name IN ('v3_handoffs','v3_person_rules','v3_approval_keys')"), []);
     await stop();
 
-    // Local mode without ALIGN_SCHEMA_MAX migrates to 44 by default; explicit ALIGN_V3_RELAY=0 turns the relay off.
+    // Local mode without ALIGN_SCHEMA_MAX migrates to 45 by default; explicit ALIGN_V3_RELAY=0 turns the relay off.
     await start(false, { relay: false });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 44);
+    assert.equal(read("PRAGMA user_version")[0].user_version, 45);
     for (const r of [get(`/directory?workspace_id=${ws}`, A), propose(A, bo, "hello"), get(`/requests?workspace_id=${ws}`, ann), get("/poll?cursor=0", A),
       send("/approval-key", { public_key: approver().publicKey }, A), rule(ann, bo, "send"), decide(ann, "ho_none", "accept"), account(A, { opted_in: true }),
       send("/rules", { nonsense: true }, ann), request("GET", `/app/relay?workspace_id=${ws}`, undefined, ann),
@@ -157,7 +157,7 @@ test("v3 live relay", { timeout: 420_000 }, async (t) => {
 
     // Local mode defaults: neither ALIGN_V3_RELAY nor ALIGN_SCHEMA_MAX set, and no test identity provider.
     await start(false, { relay: "default", env: { ALIGN_TEST_IDP: "" } });
-    assert.equal(read("PRAGMA user_version")[0].user_version, 44);
+    assert.equal(read("PRAGMA user_version")[0].user_version, 45);
     const directory = await ok(get(`/directory?workspace_id=${ws}`, A));
     assert.deepEqual(directory.account, { opted_in: false, held: false });
     assert.deepEqual(directory.approval_key, { registered: false, key_id: null });
@@ -204,8 +204,9 @@ test("v3 live relay", { timeout: 420_000 }, async (t) => {
     await refused(send("/approval-key/confirm", { code: asked.code }, ann), 403, "reauth_required");
     assert.equal(count("v3_approval_keys"), 0);
     fresh(ann);
+    // The page says what kind of key it is before the person confirms it: this one is Touch ID on their Mac.
     assert.deepEqual(await ok(get(`/approval-key/confirm?code=${asked.code.toLowerCase().replace("-", " ")}`, ann)),
-      { device_name: "Fixture adapter", key_id: keyA.keyId, replaces: null, expires_at: asked.expires_at });
+      { device_name: "Fixture adapter", key_id: keyA.keyId, key_alg: "ecdsa-p256", assurance: "touch-id", replaces: null, expires_at: asked.expires_at });
     assert.deepEqual(await ok(send("/approval-key/confirm", { code: asked.code }, ann)), { device_id: A.adapterId, key_id: keyA.keyId, registered: true });
     await refused(send("/approval-key/confirm", { code: asked.code }, ann), 404);
     assert.deepEqual(await ok(send("/approval-key", { public_key: keyA.publicKey }, A)), { registered: true, key_id: keyA.keyId });

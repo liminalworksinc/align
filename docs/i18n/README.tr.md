@@ -124,11 +124,14 @@ align share --dir --workspace "Northstar (sample)" --goal "Pass the security rev
 
 Şimdi o klasörde yeni bir Claude Code veya Codex oturumu başlatın: hedef, ölçütleri ve sınırlarıyla açılır. Codex'te önce `/hooks` ekranını açıp Align hook'larına güvenin. Yalnızca içinde bulunduğunuz oturumu paylaşmak için oturuma `::align share` yazın. `align unshare --dir` klasör kuralını kaldırır.
 
+Bu bilgisayardaki tüm ajanları ve sizden ne beklediklerini görmek için `align open` çalıştırın (0.5.0'dan sonraki sürümlerde): komut tarayıcınızda **Mission Control** sayfasını açar ve çalışmıyorsa Align'ın arka plan hizmetini başlatır. Başlattıysa 5. adımdaki `align supervise up` komutunu atlayın.
+
 **5. İsteğe bağlı: incelemeleri, sandbox düzenlemelerini ve ekip arkadaşı isteklerini açın.**
 
 ```sh
 align on --provider anthropic                # ya da openai (varsayılan), ya da --base-url ve --model ile openai-compatible
                                              # Linux'ta --allow-software-key ekleyin
+align supervise install
 align supervise up                           # bu incelemelerin ve gelen kutusunun kullandığı servis; açık bırakın
 ```
 
@@ -148,7 +151,7 @@ flowchart LR
 ```
 
 1. **Kararı insanlar verir.** Bir hedefte değişikliği herkes önerebilir. Yalnızca o hedefin onaylayıcıları kabul edebilir. **Onaylamak yayınlamak değildir:** bir onaylayıcı yeni sürümü yayınlayana kadar paylaşılan oturumlar mevcut sürümde kalır. Hedefin sorumlusu, teklif olmadan yeni bir sürümü doğrudan da kaydedebilir; oturumlar bunu bir sonraki turda alır.
-2. **Teslimatı yerel hook'lar yapar.** Hook'lar yalnızca yerel dosyaları okur, ağa asla çıkmaz ve 300 ms süre sınırına sahiptir. Güncellemeleri arka planda kısa bir eşitleme getirir. Duraklatmalar ve durdurmalar kaldırılana kadar araç çağrılarını engeller. Bir eşitleme onları bilgisayara getirdikten sonra geçerli olurlar; bu yüzden hemen öncesindeki araç çağrısı yine çalışır.
+2. **Teslimatı yerel hook'lar yapar.** Hook'lar yalnızca yerel dosyaları okur, ağa asla çıkmaz ve 300 ms süre sınırına sahiptir. Güncellemeleri arka planda kısa bir eşitleme getirir; paylaşılan bir oturumdaki istem en yeni planı en fazla 1,5 saniye bekler. Duraklatmalar ve durdurmalar kaldırılana kadar araç çağrılarını engeller. Bir eşitleme onları bilgisayara getirdikten sonra geçerli olurlar; bu yüzden hemen öncesindeki araç çağrısı yine çalışır.
 3. **Bilgisayarınızdan çıkanı siz onaylarsınız.** İncelemeler, sandbox düzenlemeleri ve ekip arkadaşlarına giden istekler, macOS'ta Touch ID ile, Linux ve SSH'de yerel bir anahtarla onayınızı gerektirir. Güvendiğiniz kişiler ve depolar için izin kaydedebilirsiniz.
 
 **İstemleriniz ve model trafiğiniz asla Align üzerinden geçmez.** Oturumlar siz paylaşana kadar gizli kalır ve paylaşım varsayılan olarak yalnızca meta veri gönderir. Web uygulamasının çatısı olan Next.js, kapatılmadıkça üreticisine kullanım raporları gönderir: 0.5.0'dan sonraki sürümler bunları kapatır, 0.5.0 ve öncesinde `NEXT_TELEMETRY_DISABLED=1` ayarlamanız gerekir. [Güvenlik özetine](../trust/security-overview.md) ve [gizlilik politikasına](../trust/privacy-policy.md) bakın.
@@ -158,7 +161,7 @@ flowchart LR
 
 - **Yapılan işi denetlemez.** Align hangi hedeflerin teslim edilip okunduğunu kaydeder, ajanın onları karşılayıp karşılamadığını kaydetmez. Kanıt bağlantılarında kimin eklediği yazar, ancak doğrulanmazlar.
 - **Yalnızca `align` CLI ile paylaştığınız oturumları güncelleyebilir veya durdurabilir.** Sadece MCP ile bağlanan bir yapay zeka uygulaması hedefleri okuyabilir, ancak Align onu durduramaz ve hangi sürüme göre hareket ettiğini bilemez.
-- **Kapsam ajana göre değişir.** Örneğin Codex'in barındırılan `WebSearch` aracı hook'u atlar. Cursor ekip arkadaşlarının isteklerini göstermez ve token kullanımı yerel olarak ölçülemez. [Her ajanın neyi desteklediğine](../../packages/align-agent/HARNESS_FACTS.md) bakın.
+- **Kapsam ajana göre değişir.** Örneğin Codex'in barındırılan `WebSearch` aracı hook'u atlar. Cursor ekip arkadaşlarının isteklerini göstermez ve token kullanımı yerel olarak ölçülemez. [Her ajanın neyi desteklediğine](../../packages/align-agent/README.md#coding-apps) bakın.
 - **Hedef sınırları ve engelleme kuralları bir güvenlik sınırı değildir.** Bir hedefin sınırları ajana bağlam olarak ulaşır ve hiçbir şeyi engellemez. Ekleyebileceğiniz yerel engelleme kuralları ajanın yazdığı komutu okur; sonrasında bir betiğin, takma adın veya başka bir programın ne yaptığını görmez. Push yapılmaması gereken bir dal için Git barındırıcınızın dal korumasını kullanın.
 - **Hedef karar kayıtları kriptografik olarak imzalanmaz.** Align'ın veritabanında tutulurlar. Bu, aktarımları onaylamak için kullanılan yerel imzalardan ayrıdır.
 - **Henüz hiçbir dış ekip bağımsız bir değerlendirme yapmadı.** [Yol haritasına](../roadmap/active-work.md) bakın.
@@ -174,11 +177,11 @@ flowchart LR
 | `align doctor` | Yerel durum depolarını, harness hook yoklamalarını, onay anahtarı durumunu ve isteğe bağlı çevrimiçi bağlantıyı doğrular (`--fix`, `--online`) |
 | `align audit` | Bu makinedeki son kodlama oturumlarınızı okur; neleri tekrarladığınızı ve ajanı nerede düzeltmiş olabileceğinizi, denenecek bir değişiklikle birlikte yazdırır (`--last <n>`, `--days <n>`, `--show-text`, `--json`). `--since <date>`, yaptığınız bir değişikliğin öncesindeki ve sonrasındaki günleri karşılaştırır. Hiçbir şey gönderilmez veya yazılmaz |
 | `align on` | Çapraz OS onayını (macOS Touch ID veya Linux/SSH Ed25519 TTY), BYOK sağlayıcısını (Anthropic / OpenAI / yerel), Docker'sız veya mühürlü konteyner sandbox'ı ve Teammate Inbox'ı yapılandırır |
-| `align ask <email> [--files <path>...] "<summary>"` | Bir ekip arkadaşı için devir bağlantısı oluşturur: varsayılan olarak inceleme, ya da `--change` veya `--message` (`--files` nelerin ekleneceğini seçer). Her birini önce Align penceresinde siz onaylarsınız |
+| `align ask <email> [--files <path> --files <path>...] "<summary>"` | Bir ekip arkadaşı için devir bağlantısı oluşturur: varsayılan olarak inceleme, ya da `--change` veya `--message` (`--files` nelerin ekleneceğini seçer). Her birini önce Align penceresinde siz onaylarsınız |
 | `align sent` | Bilgisayarınızdan dışarı gönderilen incelemeleri, düzenlemeleri ve ekip arkadaşı isteklerini listeler (`align sent --show <sha256>` tam baytları yazdırır; `align sent --share-card` kod içermeyen PR güvenlik makbuzu Markdown kartı üretir). Paylaşılan oturumların verileri bu listede yoktur: hangilerinin paylaşıldığını `align sessions` gösterir |
 | `align undo` | Mevcut depoda uygulanan en son sandbox düzenlemesini geri alır |
 | `align inbox` | Gelen ve giden ekip arkadaşı kod incelemelerini ve düzenleme isteklerini görüntüler (`/app/inbox` ile aynıdır) |
-| `align approve [<id>]` | Bir ekip arkadaşı isteğini (`rq_...`) yanıtlar veya 0.5.0'dan sonraki sürümlerde, Linux'ta ya da SSH üzerinden bir kodlama uygulamasının beklediği onayı (`ap_...`) kendi terminalinizde imzalar; id verilmezse bekleyenleri listeler (ayrıca bkz. `align decline`, `align withdraw`) |
+| `align approve [<id>]` | Bir ekip arkadaşı isteğini (`ho_...`) yanıtlar veya 0.5.0'dan sonraki sürümlerde, Linux'ta ya da SSH üzerinden bir kodlama uygulamasının beklediği onayı (`ap_...`) kendi terminalinizde imzalar; id verilmezse bekleyenleri listeler (ayrıca bkz. `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Bir ekip arkadaşının gelen düzenleme isteklerini çalışma dosyalarınıza dokunmadan yeni bir taslak dalına indirir |
 | `align permissions` | Bir depo veya ekip arkadaşı için kayıtlı izinleri listeler veya iptal eder |
 | `align limit <dollars>` | Günlük harcama limitinizi USD cinsinden ayarlar |

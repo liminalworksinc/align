@@ -2,14 +2,18 @@
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useState } from "react";
-import { api, Btn, Card, Err, Field, Input, Loading, Note, Pill, scrollToLinkedSection, Select, Shell, useAction, useApi } from "../../../_ui/kit";
-import { AnchorsEditor, LimitEditor, MeasuresEditor, TargetShareField, VISIBILITY_LABEL, anchorsDraft, anchorsOut, hasUnlabelledSource, limitsOut, measuresDraft, measuresOut, takenBy, targetOut, type LimitDraft } from "../../../_ui/goalform";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { FreshTag } from "../../../_ui/ds";
+import { freshSentence, useFresh } from "../../../_ui/fresh";
+import { useLiveReload } from "../../../_ui/live";
+import { Btn, Card, Loading, Note, Pill, ReadErr, sentence, Shell, useApi } from "../../../_ui/kit";
+import { VISIBILITY_LABEL } from "../../../_ui/goalform";
 import { LimitChips, NotesSuggest } from "../../../_ui/limits";
 import type { Me } from "../../../_ui/server";
 import type { Goal, WsDetail } from "../../../_ui/types";
-import { isBlankText } from "@/lib/v2/text-core.mts";
 import { GoalListReviewCard } from "./goal-list-review";
+import { NextStep } from "../share-step";
+import { NewGoal } from "./new-goal";
 
 const STATUS_TONE = { active: "violet", achieved: "green", dropped: "neutral" } as const;
 
@@ -22,32 +26,36 @@ export default function Goals({ me, ws }: { me: Me; ws: string }) {
   const feed = useApi<{ goals: Goal[] }>(`/api/v2/workspaces/${ws}/goals`);
   const holds = useApi<{ holds: { goal: { id: string } }[] }>(`/api/v2/workspaces/${ws}/holds`);
   const held = new Set(holds.data?.holds.map((h) => h.goal.id) ?? []);
-  const [title, setTitle] = useState("");
-  const [level, setLevel] = useState<Goal["level"]>("team");
-  const [visibility, setVisibility] = useState<Goal["visibility"]>("workspace");
-  const [team, setTeam] = useState("");
-  const [measures, setMeasures] = useState(measuresDraft());
-  const [showMeasureLabelErrors, setShowMeasureLabelErrors] = useState(false);
-  const [anchors, setAnchors] = useState(anchorsDraft());
-  const [limits, setLimits] = useState<LimitDraft[]>([]);
-  const [target, setTarget] = useState("");
-  const act = useAction();
+  // Live, as Home is: a goal someone else creates, launches, holds or closes shows here, marked for a moment.
+  const goals = feed.data?.goals;
+  const { marks, said, arm } = useFresh(goals, (g) => g.id, (g) => `${g.version}|${g.status}|${g.target_share ?? ""}|${g.owner.id}`);
+  const { reload: readGoals } = feed;
+  useLiveReload(ws, ["goals"], useCallback(() => (arm(), readGoals()), [arm, readGoals]));
+  useLiveReload(ws, ["holds"], holds.reload);
   const [created, setCreated] = useState<{ id: string; title: string; first: boolean } | null>(null);
-  const myTeams = detail.data?.teams.filter((p) => p.my_role) ?? [];
+  // The form folds away once a goal is made, so an empty copy of it never follows the good news.
+  const [again, setAgain] = useState(false);
+  const done = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (created) done.current?.focus();
+  }, [created]);
   const canCreate = detail.data && detail.data.role !== "viewer";
-  const owner = detail.data?.role === "owner";
-  const company = owner && level === "company";
 
   return (
     <Shell me={me} ws={ws} tab="Goals">
       <h1 className={`${PAGE_H1} mb-5`}>Goals</h1>
-      <Err>{detail.error ?? feed.error}</Err>
-      {detail.data?.can_review_goals && !first && <GoalListReviewCard ws={ws} openOnArrival={params.get("review") === "1"} />}
+      <ReadErr read={{ ...(detail.error ? detail : feed.error ? feed : holds), reload: () => (detail.reload(), feed.reload(), holds.reload()) }}>
+        {!detail.error && !feed.error && holds.error && `Align could not read which goals are on hold. ${sentence(holds.error)}`}
+      </ReadErr>
+      {detail.data?.can_review_goals && !first && !!feed.data?.goals.length && <GoalListReviewCard ws={ws} openOnArrival={params.get("review") === "1"} />}
       {/* Arriving from "Set the first goal" with no goals: no empty list card above the form. */}
       {!(first && feed.data?.goals.length === 0) && (
       <Card>
         {feed.loading && <Loading />}
         {feed.data?.goals.length === 0 && !first && <Note>No goals you can see yet.</Note>}
+        <p role="status" className="sr-only">
+          {said && freshSentence(said.marks, (n) => `${n} new ${n === 1 ? "goal" : "goals"}.`, (n) => `${n} ${n === 1 ? "goal" : "goals"} changed just now.`)}
+        </p>
         <ul className="divide-y divide-zinc-200">
           {feed.data?.goals.map((g) => (
             <li key={g.id} className="py-3">
@@ -55,15 +63,16 @@ export default function Goals({ me, ws }: { me: Me; ws: string }) {
                 <Link href={`/app/w/${ws}/goals/${g.id}`} className="text-[17px] text-zinc-900 hover:underline">
                   {g.title}
                 </Link>
+                {marks.has(g.id) && <FreshTag fresh={marks.get(g.id)!} />}
                 <Pill tone={STATUS_TONE[g.status]}>{g.status}</Pill>
                 {g.level === "company" && <Pill tone="violet">company</Pill>}
                 <Pill>{VISIBILITY_LABEL[g.visibility]}</Pill>
                 {g.team && <Pill tone="violet">{g.team.name}</Pill>}
                 {/* Binding is about active goals only: a dropped or achieved goal says nothing about it (DEFECT 15, PR 68 pass 1). */}
-                {g.status === "active" && (g.bindable ? <Pill tone="green">you can bind sessions</Pill> : <Pill tone="amber">needs alignment to bind</Pill>)}
+                {g.status === "active" && (g.bindable ? <Pill tone="green">your work can count here</Pill> : <Pill tone="amber">ask before your work counts here</Pill>)}
                 {held.has(g.id) && (
                   <span data-held-goal={g.id}>
-                    <Pill tone="red">agents on hold</Pill>
+                    <Pill tone="amber">On hold</Pill>
                   </span>
                 )}
                 {g.target_share !== null && g.target_share !== undefined && <Pill tone="violet">target {g.target_share}%</Pill>}
@@ -82,117 +91,51 @@ export default function Goals({ me, ws }: { me: Me; ws: string }) {
       </Card>
       )}
       {created && (
-        <div role="status" data-goal-created={created.first ? "first" : "more"} className="mb-4 rounded-(--radius-m) border border-(--line-strong) bg-(--bg-panel) px-4 py-3 text-[15px] text-(--text-1)">
+        <div ref={done} tabIndex={-1} role="status" data-notice="done" data-goal-created={created.first ? "first" : "more"} className="mb-4 rounded-(--radius-m) border border-(--line-strong) bg-(--bg-panel) px-4 py-3 text-[15px] text-(--text-1)">
           <p className="font-semibold">
             Goal created:{" "}
-            <Link href={`/app/w/${ws}/goals/${created.id}`} className="underline underline-offset-2">
+            <Link href={`/app/w/${ws}/goals/${created.id}`} dir="auto" className="underline underline-offset-2">
               {created.title}
             </Link>
           </p>
           {created.first ? (
-            <>
-              <p className="mt-1 text-(--text-2)">Next: connect one agent. A coding session gets this goal once you share it (align share). An app connected over MCP reads it when it asks.</p>
-              <Link
-                href={`/app/w/${ws}?connect=1`}
-                className="mt-3 inline-flex min-h-[40px] items-center rounded-(--radius-s) bg-(--accent) px-3.5 text-[14px] font-medium text-(--text-on-accent) hover:bg-(--accent-hover) max-sm:min-h-[44px]"
-                data-goal-created-next
-              >
-                Connect one agent
-              </Link>
-            </>
+            <div className="mt-1 flex min-w-0 flex-col gap-2">
+              <p className="text-(--text-2)">Next, give it to a coding agent: share a project folder toward it.</p>
+              <NextStep ws={ws} goal={created.id} />
+              <p className="text-[14px] text-(--text-2)">
+                Another AI app can read it over MCP: see the{" "}
+                <Link href={`/app/w/${ws}/apps#connect`} className="font-medium text-(--text-1) underline underline-offset-2">
+                  Apps tab
+                </Link>
+                .
+              </p>
+            </div>
           ) : (
-            <p className="mt-1 text-(--text-2)">It is version 1. People can ask to change it from its page.</p>
+            <p className="mt-1 text-(--text-2)">It is version 1. People can propose changes to it from its page.</p>
+          )}
+          {!again && (
+            <div className="mt-3">
+              <Btn kind="secondary" onClick={() => setAgain(true)}>
+                Set another goal
+              </Btn>
+            </div>
           )}
         </div>
       )}
-      {canCreate && (
-        <section id="new-goal" ref={scrollToLinkedSection}>
-        <Card title="New goal">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (hasUnlabelledSource(measures)) {
-                setShowMeasureLabelErrors(true);
-                return;
-              }
-              // The workspace's first active goal gets "Connect one agent" as its next step (founder ruling, PR 68 pass 1 item 7).
-              // Unknown until the goals are read: then it is not called the first (PR 68 audit Low 4).
-              const firstGoal = !!feed.data && !feed.data.goals.some((g) => g.status === "active");
-              const sentTitle = title.trim();
-              void act.run(
-                async () => {
-                  const g = await api<{ id: string }>(`/api/v2/workspaces/${ws}/goals`, {
-                    body: company
-                      ? { title, level: "company", visibility: "workspace", measures: measuresOut(measures, true), anchors: anchorsOut(anchors), limits: limitsOut(limits), target_share: targetOut(target) }
-                      : { title, level: "team", visibility, team_id: team || null, measures: measuresOut(measures, true), anchors: anchorsOut(anchors), limits: limitsOut(limits), target_share: targetOut(target) },
-                  });
-                  setCreated({ id: g.id, title: sentTitle, first: firstGoal });
-                },
-                () => {
-                  setTitle("");
-                  setMeasures(measuresDraft());
-                  setShowMeasureLabelErrors(false);
-                  setAnchors(anchorsDraft());
-                  setLimits([]);
-                  setTarget("");
-                  feed.reload();
-                },
-              );
-            }}
-          >
-            <Field label="Goal">
-              <Input value={title} onChange={(e) => setTitle(e.target.value)} maxLength={300} required autoFocus={first} />
-            </Field>
-            <MeasuresEditor value={measures} onChange={setMeasures} configureSource showLabelErrors={showMeasureLabelErrors} keepOne />
-            <LimitEditor value={limits} onChange={setLimits} />
-            {owner && (
-              <Field label="Level" hint="Only workspace owners create company goals. A company goal has no team and everyone in the workspace sees it.">
-                <Select value={level} onChange={(e) => setLevel(e.target.value as Goal["level"])}>
-                  <option value="team">Team goal</option>
-                  <option value="company">Company goal</option>
-                </Select>
-              </Field>
-            )}
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Who can see it">
-                <Select
-                  value={company ? "workspace" : visibility}
-                  disabled={company}
-                  onChange={(e) => {
-                    const v = e.target.value as Goal["visibility"];
-                    setVisibility(v);
-                    if (v === "team" && !team && myTeams[0]) setTeam(myTeams[0].id);
-                  }}
-                >
-                  <option value="workspace">{VISIBILITY_LABEL.workspace}</option>
-                  <option value="team" disabled={!myTeams.length}>
-                    {VISIBILITY_LABEL.team}
-                  </option>
-                  <option value="private">{VISIBILITY_LABEL.private}</option>
-                </Select>
-              </Field>
-              {!company && (
-                <Field label="Team" hint="Members of the team can bind their sessions to it">
-                  <Select value={team} onChange={(e) => setTeam(e.target.value)}>
-                    <option value="">No team</option>
-                    {myTeams.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </Select>
-                </Field>
-              )}
-            </div>
-            <TargetShareField value={target} onChange={setTarget} taken={takenBy(feed.data?.goals)} />
-            <AnchorsEditor value={anchors} onChange={setAnchors} />
-            <Btn type="submit" disabled={act.busy || isBlankText(title) || (!company && visibility === "team" && !team)}>
-              Create goal
-            </Btn>
-            <Err>{act.error}</Err>
-          </form>
-        </Card>
-        </section>
+      {canCreate && (!created || again) && (
+        <NewGoal
+          key={created?.id}
+          ws={ws}
+          detail={detail.data!}
+          goals={feed.data?.goals}
+          focus={first || again}
+          onTeams={detail.reload}
+          onCreated={(g) => {
+            setCreated(g);
+            setAgain(false);
+            feed.reload();
+          }}
+        />
       )}
       {/* A second way in, after the form rather than above it (founder ruling, PR 68 pass 1 item 19). */}
       {canCreate && <NotesSuggest ws={ws} onDone={feed.reload} />}

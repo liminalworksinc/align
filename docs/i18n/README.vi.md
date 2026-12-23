@@ -124,11 +124,14 @@ align share --dir --workspace "Northstar (sample)" --goal "Pass the security rev
 
 Bây giờ hãy mở một phiên Claude Code hoặc Codex mới trong thư mục đó: phiên bắt đầu với mục tiêu, các thước đo và giới hạn của nó. Trong Codex, trước tiên hãy mở `/hooks` và tin cậy các hook của Align. Để chỉ chia sẻ phiên bạn đang mở, hãy gõ `::align share` trong phiên đó. `align unshare --dir` gỡ quy tắc của thư mục.
 
+Để xem mọi agent trên máy tính này và chúng cần gì từ bạn, hãy chạy `align open` (ở các phiên bản sau 0.5.0): lệnh mở **Mission Control** trong trình duyệt và khởi động dịch vụ nền của Align nếu nó chưa chạy. Nếu lệnh đã khởi động dịch vụ, hãy bỏ qua `align supervise up` ở bước 5.
+
 **5. Tùy chọn: bật review, chỉnh sửa trong sandbox và yêu cầu từ đồng đội.**
 
 ```sh
 align on --provider anthropic                # hoặc openai (mặc định), hoặc openai-compatible kèm --base-url và --model
                                              # trên Linux, thêm --allow-software-key
+align supervise install
 align supervise up                           # dịch vụ mà các review đó và hộp thư dùng; hãy để nó chạy
 ```
 
@@ -148,7 +151,7 @@ flowchart LR
 ```
 
 1. **Con người quyết định.** Ai cũng có thể đề xuất thay đổi một mục tiêu. Chỉ người phê duyệt của mục tiêu đó mới có thể chấp nhận. **Phê duyệt chưa phải là phát hành:** các phiên được chia sẻ giữ phiên bản hiện tại cho đến khi người phê duyệt phát hành phiên bản mới. Người phụ trách mục tiêu cũng có thể lưu thẳng một phiên bản mới mà không cần đề xuất, và các phiên nhận được ở lượt kế tiếp.
-2. **Hook cục bộ chuyển giao.** Hook chỉ đọc tệp cục bộ, không bao giờ gọi mạng, và có thời hạn 300 ms. Một lần đồng bộ ngắn ở chế độ nền lấy các cập nhật. Lệnh tạm giữ và lệnh dừng chặn các lệnh gọi công cụ cho đến khi được gỡ. Chúng có hiệu lực sau khi một lần đồng bộ đưa về máy, nên lệnh gọi công cụ ngay trước đó vẫn chạy.
+2. **Hook cục bộ chuyển giao.** Hook chỉ đọc tệp cục bộ, không bao giờ gọi mạng, và có thời hạn 300 ms. Một lần đồng bộ ngắn ở chế độ nền lấy các cập nhật, và một prompt trong phiên được chia sẻ chờ kế hoạch mới nhất tối đa 1,5 giây. Lệnh tạm giữ và lệnh dừng chặn các lệnh gọi công cụ cho đến khi được gỡ. Chúng có hiệu lực sau khi một lần đồng bộ đưa về máy, nên lệnh gọi công cụ ngay trước đó vẫn chạy.
 3. **Bạn phê duyệt những gì rời khỏi máy tính của mình.** Review, chỉnh sửa trong sandbox và yêu cầu gửi đồng đội cần bạn xác nhận bằng Touch ID trên macOS hoặc khóa cục bộ trên Linux và SSH. Bạn có thể lưu quyền cho những người và kho mã mà bạn tin tưởng.
 
 **Prompt và lưu lượng mô hình của bạn không bao giờ đi qua Align.** Các phiên ở chế độ riêng tư cho đến khi bạn chia sẻ, và việc chia sẻ mặc định chỉ gửi siêu dữ liệu. Next.js, framework của ứng dụng web, gửi báo cáo sử dụng cho nhà phát triển của nó nếu không được tắt: các phiên bản sau 0.5.0 tắt báo cáo này, còn ở 0.5.0 trở về trước bạn hãy đặt `NEXT_TELEMETRY_DISABLED=1`. Xem [tổng quan bảo mật](../trust/security-overview.md) và [chính sách quyền riêng tư](../trust/privacy-policy.md).
@@ -158,7 +161,7 @@ flowchart LR
 
 - **Align không kiểm tra kết quả công việc.** Align ghi nhận mục tiêu nào đã được chuyển và đã được đọc, không ghi nhận agent có đạt mục tiêu hay không. Liên kết bằng chứng cho biết ai đã thêm nhưng không được xác minh.
 - **Align chỉ có thể cập nhật hoặc dừng các phiên bạn chia sẻ qua `align` CLI.** Ứng dụng AI chỉ kết nối qua MCP có thể đọc mục tiêu, nhưng Align không thể dừng nó và không biết nó đã làm theo phiên bản nào.
-- **Mức hỗ trợ khác nhau theo từng agent.** Ví dụ, `WebSearch` hosted của Codex bỏ qua hook. Cursor không hiển thị yêu cầu từ đồng đội, và mức dùng token của nó không đo được cục bộ. Xem [từng agent hỗ trợ những gì](../../packages/align-agent/HARNESS_FACTS.md).
+- **Mức hỗ trợ khác nhau theo từng agent.** Ví dụ, `WebSearch` hosted của Codex bỏ qua hook. Cursor không hiển thị yêu cầu từ đồng đội, và mức dùng token của nó không đo được cục bộ. Xem [từng agent hỗ trợ những gì](../../packages/align-agent/README.md#coding-apps).
 - **Giới hạn mục tiêu và quy tắc chặn không phải là ranh giới bảo mật.** Giới hạn của mục tiêu đến với agent dưới dạng ngữ cảnh và không chặn gì cả. Các quy tắc chặn cục bộ bạn có thể thêm chỉ đọc lệnh mà agent đã viết, không thấy được script, alias hay chương trình khác làm gì sau đó. Với nhánh không được phép push, hãy dùng tính năng bảo vệ nhánh của dịch vụ Git.
 - **Hồ sơ quyết định mục tiêu không được ký bằng mật mã.** Chúng nằm trong cơ sở dữ liệu của Align. Điều này tách biệt với chữ ký cục bộ dùng để phê duyệt việc truyền dữ liệu.
 - **Chưa có nhóm bên ngoài nào đánh giá độc lập.** Xem [lộ trình](../roadmap/active-work.md).
@@ -174,11 +177,11 @@ flowchart LR
 | `align doctor` | Kiểm tra kho trạng thái cục bộ, đầu dò hook của harness, trạng thái khóa phê duyệt và kết nối trực tuyến tùy chọn (`--fix`, `--online`) |
 | `align audit` | Đọc các phiên lập trình gần đây của bạn trên máy này và in ra những gì bạn lặp lại cùng những chỗ bạn có thể đã sửa agent, kèm một thay đổi để thử (`--last <n>`, `--days <n>`, `--show-text`, `--json`). `--since <date>` so sánh các ngày trước và sau một thay đổi bạn đã thực hiện. Không gửi hay ghi gì |
 | `align on` | Cấu hình phê duyệt đa hệ điều hành (macOS Touch ID hoặc Linux/SSH Ed25519 TTY), nhà cung cấp BYOK (Anthropic / OpenAI / cục bộ), sandbox không cần Docker hoặc container cô lập và Teammate Inbox |
-| `align ask <email> [--files <path>...] "<summary>"` | Tạo liên kết chuyển giao cho đồng đội: mặc định là review, hoặc `--change` hoặc `--message` (`--files` chọn nội dung đưa vào). Bạn phê duyệt từng liên kết trong cửa sổ Align trước |
+| `align ask <email> [--files <path> --files <path>...] "<summary>"` | Tạo liên kết chuyển giao cho đồng đội: mặc định là review, hoặc `--change` hoặc `--message` (`--files` chọn nội dung đưa vào). Bạn phê duyệt từng liên kết trong cửa sổ Align trước |
 | `align sent` | Liệt kê các review, chỉnh sửa và yêu cầu tới đồng đội đã gửi khỏi máy của bạn (`align sent --show <sha256>` in chính xác từng byte; `align sent --share-card` in biên nhận an toàn Markdown PR không chứa mã nguồn). Dữ liệu của các phiên được chia sẻ không nằm trong danh sách này: `align sessions` cho biết phiên nào đang chia sẻ |
 | `align undo` | Đảo ngược chỉnh sửa sandbox gần nhất đã áp dụng trong kho lưu trữ hiện tại |
 | `align inbox` | Xem các review mã và yêu cầu chỉnh sửa gửi đến và gửi đi của đồng đội (đồng bộ với `/app/inbox`) |
-| `align approve [<id>]` | Trả lời yêu cầu của đồng đội (`rq_...`) hoặc, ở các phiên bản sau 0.5.0, ký trong terminal của chính bạn một phê duyệt mà ứng dụng lập trình đang chờ trên Linux hoặc qua SSH (`ap_...`); nếu không có id thì liệt kê các mục đang chờ (xem thêm `align decline`, `align withdraw`) |
+| `align approve [<id>]` | Trả lời yêu cầu của đồng đội (`ho_...`) hoặc, ở các phiên bản sau 0.5.0, ký trong terminal của chính bạn một phê duyệt mà ứng dụng lập trình đang chờ trên Linux hoặc qua SSH (`ap_...`); nếu không có id thì liệt kê các mục đang chờ (xem thêm `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Đưa các yêu cầu chỉnh sửa gửi đến từ một đồng đội vào nhánh nháp mới mà không chạm vào tệp đang làm việc của bạn |
 | `align permissions` | Liệt kê hoặc thu hồi các quyền đã lưu cho một kho lưu trữ hoặc đồng đội |
 | `align limit <dollars>` | Đặt hạn mức chi tiêu hằng ngày theo USD |

@@ -121,7 +121,7 @@ export function workspaceDetail(pp: PolicyPrincipal) {
     "SELECT u.id, u.name, u.email, m.role FROM v2_members m JOIN ba_user u ON u.id = m.user_id WHERE m.ws_id = ? ORDER BY u.name, u.id",
     pp.wsId,
   );
-  const teams = all<{ id: string; name: string }>("SELECT id, name FROM v2_pods WHERE ws_id = ? ORDER BY name, id", pp.wsId).map((pod) => ({
+  const teams = all<{ id: string; name: string }>(`SELECT id, name FROM v2_pods WHERE ws_id = ?${hasTeamArchive() ? " AND archived_at IS NULL" : ""} ORDER BY name, id`, pp.wsId).map((pod) => ({
     ...pod,
     my_role: pp.pods.get(pod.id) ?? null,
     members: all<{ id: string; name: string; role: PodRole }>(
@@ -142,6 +142,8 @@ export function workspaceDetail(pp: PolicyPrincipal) {
     me: pp.userId,
     members,
     teams,
+    /** Teams an owner archived, for the owners who can bring them back. null: this server can't archive teams yet. */
+    archived_teams: !hasTeamArchive() ? null : pp.wsRole !== "owner" ? [] : all<{ id: string; name: string; archived_at: string }>("SELECT id, name, archived_at FROM v2_pods WHERE ws_id = ? AND archived_at IS NOT NULL ORDER BY name, id", pp.wsId),
     can_review_goals: canReviewGoalList(pp),
   };
 }
@@ -172,9 +174,11 @@ export async function updateWorkspace(pp: PolicyPrincipal, b: Body) {
     if (!hasQuestions()) throw new V2Error(503, "questions_schema_unavailable", "This setting is not available on this server yet. Agents don't ask goal owners here.");
   }
   const at = nowIso();
+  let was = "";
   const steering = await tx(() => {
     need(memberPrincipal(pp.wsId, pp.userId), "workspace.manage");
-    if (name !== undefined) {
+    was = get<{ name: string }>("SELECT name FROM v2_workspaces WHERE id = ?", pp.wsId)!.name;
+    if (name !== undefined && name !== was) {
       run("UPDATE v2_workspaces SET name = ? WHERE id = ?", name, pp.wsId);
       audit(pp.wsId, pp.userId, "workspace.renamed", pp.wsId, at);
     }
@@ -194,6 +198,7 @@ export async function updateWorkspace(pp: PolicyPrincipal, b: Body) {
   return {
     id: pp.wsId,
     name: row.name,
+    was,
     steering,
     agent_questions: workspaceAsksOwners(pp.wsId),
     members_may_send_handoff_invites: Boolean(row.members_may_send_handoff_invites),
@@ -305,26 +310,12 @@ export async function removeMember(pp: PolicyPrincipal, userId: string, { delete
   notifyRelayChange({ workspaceId: pp.wsId, userIds: [userId] });
 }
 
-// ---- audit trail (owners only) ----
-
-/** Audit actions written before teams were called teams are shown with the new name. */
-const shownAction = (a: string) => a.replace(/^pod\./, "team.");
-
-export function auditTrail(pp: PolicyPrincipal) {
-  need(pp, "workspace.manage");
-  return all<{ at: string; actor_id: string | null; actor_name: string | null; action: string; object_id: string | null }>(
-    `SELECT a.at, a.actor_id, u.name AS actor_name, a.action, a.object_id FROM v2_audit a LEFT JOIN ba_user u ON u.id = a.actor_id
-     WHERE a.ws_id = ? ORDER BY a.seq DESC LIMIT 200`,
-    pp.wsId,
-  ).map((r) => ({ at: r.at, actor: r.actor_id ? { id: r.actor_id, name: personName(r.actor_id, r.actor_name) } : null, action: shownAction(r.action), object_id: r.object_id }));
-}
-
 // ---- invites (shown as a link to copy; Align sends no email) ----
 
 export async function createInvite(pp: PolicyPrincipal, email: string, role: WsRole, team: { id: string | null; role: PodRole | null } = { id: null, role: null }) {
   need(pp, "workspace.manage");
   if (team.role && !team.id) throw badRequest("team_role needs a team_id");
-  if (team.id && !get("SELECT 1 AS x FROM v2_pods WHERE ws_id = ? AND id = ?", pp.wsId, team.id)) throw notFound();
+  if (team.id) openTeam(pp.wsId, team.id);
   const teamId = team.id;
   const teamRole = teamId ? (team.role ?? "member") : null;
   if (role === "viewer" && teamRole === "lead") throw forbidden("viewer_lead", "A viewer can't lead a team. Invite them as a member of it, or with another workspace role.");
@@ -340,7 +331,7 @@ export async function createInvite(pp: PolicyPrincipal, email: string, role: WsR
   const at = nowIso();
   await tx(() => {
     need(memberPrincipal(pp.wsId, pp.userId), "workspace.manage");
-    if (teamId && !get("SELECT 1 AS x FROM v2_pods WHERE ws_id = ? AND id = ?", pp.wsId, teamId)) throw notFound();
+    if (teamId) openTeam(pp.wsId, teamId);
     if (get("SELECT 1 AS x FROM v2_members m JOIN ba_user u ON u.id = m.user_id WHERE m.ws_id = ? AND lower(u.email) = ?", pp.wsId, e)) {
       throw conflict("already_member", "That person is already a member.");
     }
@@ -493,8 +484,8 @@ export async function acceptInvite(token: string, user: { id: string; email: str
     if (updated !== 1) throw notFound();
     run("INSERT INTO v2_members (ws_id, user_id, role, created_at) VALUES (?, ?, ?, ?)", r.ws_id, user.id, r.role, at);
     cancelDeparture(r.ws_id, user.id);
-    // An invite that names a team joins that team too (a team removed meanwhile is simply skipped).
-    if (r.team_id && get("SELECT 1 AS x FROM v2_pods WHERE ws_id = ? AND id = ?", r.ws_id, r.team_id)) {
+    // An invite that names a team joins that team too (a team archived meanwhile is simply skipped).
+    if (r.team_id && teamState(r.ws_id, r.team_id) === "open") {
       run("INSERT INTO v2_pod_members (ws_id, pod_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?)", r.ws_id, r.team_id, user.id, r.team_role ?? "member", at);
     } else r.team_id = null;
     audit(r.ws_id, user.id, "invite.accepted", r.id, at);
@@ -508,24 +499,67 @@ export async function acceptInvite(token: string, user: { id: string; email: str
 
 // ---- teams (stored as pods) ----
 
-export async function createTeam(pp: PolicyPrincipal, name: string) {
+/** `lead`: the person who makes the team is its first lead. Without one nobody could set a goal for it. */
+export async function createTeam(pp: PolicyPrincipal, name: string, lead: boolean) {
   need(pp, "workspace.manage");
   const id = newId("pod");
   const at = nowIso();
   await tx(() => {
     run("INSERT INTO v2_pods (id, ws_id, name, created_at) VALUES (?, ?, ?, ?)", id, pp.wsId, name, at);
     audit(pp.wsId, pp.userId, "team.created", id, at);
+    if (!lead) return;
+    run("INSERT INTO v2_pod_members (ws_id, pod_id, user_id, role, created_at) VALUES (?, ?, ?, 'lead', ?)", pp.wsId, id, pp.userId, at);
+    audit(pp.wsId, pp.userId, "team.member_set", id, at);
   });
   return { id, name };
 }
 
+const hasTeamArchive = () => (get<{ user_version: number }>("PRAGMA user_version")?.user_version ?? 0) >= 45;
+
+export function teamState(wsId: string, podId: string): "open" | "archived" | null {
+  const t = get<{ archived_at?: string | null }>(`SELECT ${hasTeamArchive() ? "archived_at" : "NULL AS archived_at"} FROM v2_pods WHERE ws_id = ? AND id = ?`, wsId, podId);
+  return t ? (t.archived_at ? "archived" : "open") : null;
+}
+
+/** The team is there and takes new goals, members, invites and asks: 404 for none, 409 team_archived for an archived one. */
+export function openTeam(wsId: string, podId: string) {
+  const state = teamState(wsId, podId);
+  if (!state) throw notFound();
+  if (state === "archived") throw conflict("team_archived", "This team is archived. Choose another team. A workspace owner can bring it back on the People page.");
+}
+
+/** PATCH (owners) { name?, archived? }: rename a team, archive it or bring it back. An archived team leaves every list to
+ *  choose from; its goals, members and history stay as they are. */
+export async function updateTeam(pp: PolicyPrincipal, podId: string, b: Body) {
+  need(pp, "workspace.manage");
+  if (b.name === undefined && b.archived === undefined) throw badRequest("Send name or archived");
+  const name = b.name === undefined ? undefined : oneLine(b, "name", 100);
+  const archived = b.archived;
+  if (archived !== undefined && typeof archived !== "boolean") throw badRequest("archived must be true or false");
+  if (archived !== undefined && !hasTeamArchive()) throw new V2Error(503, "team_archive_unavailable", "This server can't archive teams yet.");
+  return tx(() => {
+    need(memberPrincipal(pp.wsId, pp.userId), "workspace.manage");
+    const state = teamState(pp.wsId, podId);
+    if (!state) throw notFound();
+    const at = nowIso();
+    const called = () => get<{ name: string }>("SELECT name FROM v2_pods WHERE ws_id = ? AND id = ?", pp.wsId, podId)!.name;
+    const was = called();
+    if (name !== undefined && run("UPDATE v2_pods SET name = ? WHERE ws_id = ? AND id = ? AND name <> ?", name, pp.wsId, podId, name)) audit(pp.wsId, pp.userId, "team.renamed", podId, at);
+    if (archived !== undefined && archived !== (state === "archived")) {
+      run("UPDATE v2_pods SET archived_at = ? WHERE ws_id = ? AND id = ?", archived ? at : null, pp.wsId, podId);
+      audit(pp.wsId, pp.userId, archived ? "team.archived" : "team.restored", podId, at);
+    }
+    return { id: podId, name: called(), was, archived: teamState(pp.wsId, podId) === "archived" };
+  });
+}
+
 function teamInWs(wsId: string, podId: string) {
-  if (!get("SELECT 1 AS x FROM v2_pods WHERE ws_id = ? AND id = ?", wsId, podId)) throw notFound();
+  if (!teamState(wsId, podId)) throw notFound();
 }
 
 export async function setTeamMember(pp: PolicyPrincipal, podId: string, userId: string, role: PodRole) {
   await tx(() => {
-    teamInWs(pp.wsId, podId);
+    openTeam(pp.wsId, podId);
     const actor = memberPrincipal(pp.wsId, pp.userId);
     need(actor, "pod.manage_members", { kind: "pod", podId });
     // A lead adds and removes members; only a workspace owner makes someone a lead (or changes a lead's role).

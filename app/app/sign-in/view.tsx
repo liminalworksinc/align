@@ -1,4 +1,5 @@
 "use client";
+import { AboutAlign, AboutLinks } from "@/app/_landing/about";
 import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import Link from "next/link";
 import { useEffect, useState } from "react";
@@ -78,6 +79,8 @@ export default function SignIn({ next, options, email: email0, code: code0 }: { 
   // Passkeys: a button, and the email field's autofill where the browser offers it. Only on the passkey host.
   const place = usePasskeyPlace(options.passkeyHost);
   const passkeys = place === "here";
+  // From an invite link. The page says nothing of the workspace or the address: whoever has the link can open it.
+  const invited = next.startsWith("/app/invite/");
 
   useEffect(() => {
     if (!passkeys || step !== "email") return;
@@ -149,7 +152,10 @@ export default function SignIn({ next, options, email: email0, code: code0 }: { 
     <main className="grid min-h-screen place-items-center bg-(--bg-page) p-6 text-(--text-1) max-sm:p-3">
       <div className="al-in w-full max-w-[460px] rounded-(--radius-l) border border-(--line) bg-(--bg-panel) p-8 max-sm:p-5">
         <h1 className={`${PAGE_H1} mb-1`}>Align</h1>
-        <p className="mb-6 text-[16px] text-(--text-2)">Sign in as yourself to see your workspaces, goals and shared sessions.</p>
+        <AboutAlign />
+        <p className="mb-6 text-[16px] text-(--text-2)">
+          {invited ? "This link is an invite to a workspace on Align. Sign in with the email address the invite was made for." : "Sign in as yourself to see your workspaces, goals and shared sessions."}
+        </p>
         {(options.google || options.github) && (
           <div className="mb-5 flex flex-col gap-2">
             {options.google && (
@@ -170,12 +176,6 @@ export default function SignIn({ next, options, email: email0, code: code0 }: { 
               Sign in with a passkey
             </Btn>
           </div>
-        )}
-        {place === "elsewhere" && (
-          <Note>
-            Passkeys work only at <a className="font-medium text-(--accent-text) underline underline-offset-2" href={`${options.passkeyOrigin}/app/sign-in`}>{options.passkeyOrigin}</a>
-            {options.local ? " (a passkey needs a domain name, and this address is a number)." : "."}
-          </Note>
         )}
         {options.email && step === "email" && (
           <form
@@ -298,7 +298,20 @@ export default function SignIn({ next, options, email: email0, code: code0 }: { 
           </form>
         )}
         <Err>{error}</Err>
-        {options.requestAccess && (
+        {/* After the form, so signing in here comes first: the other address keeps a sign-in of its own. Its link takes
+            what is filled in here along. */}
+        {place === "elsewhere" && (
+          <div className="mt-5">
+            <Note>
+              Passkeys work only at{" "}
+              <a className="font-medium text-(--accent-text) underline underline-offset-2" href={`${options.passkeyOrigin}/app/sign-in?${new URLSearchParams({ next, ...(email && { email }), ...(code && { code }) })}`}>
+                {options.passkeyOrigin}
+              </a>
+              {options.local ? " (a passkey needs a domain name, and this address is a number)" : ""}. You would sign in there separately.
+            </Note>
+          </div>
+        )}
+        {options.requestAccess && !invited && (
           <div className="mt-5 space-y-1.5 border-t border-(--line) pt-4 text-[15px] text-(--text-2)">
             <p>Have a creation code? Sign in first, then enter it to create a workspace.</p>
             <p>
@@ -309,6 +322,7 @@ export default function SignIn({ next, options, email: email0, code: code0 }: { 
             </p>
           </div>
         )}
+        <AboutLinks />
         <TrustLinks />
       </div>
     </main>

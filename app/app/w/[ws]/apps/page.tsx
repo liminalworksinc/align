@@ -4,7 +4,7 @@ import { inWorkspace, requireUser } from "../../../_ui/server";
 import { NotInWorkspace } from "../../../_ui/missing";
 import Apps from "./view";
 
-export const metadata: Metadata = { title: "Connected AI apps" };
+export const metadata: Metadata = { title: "Apps" };
 
 export default function Page({ params }: PageProps<"/app/w/[ws]/apps">) {
   return (

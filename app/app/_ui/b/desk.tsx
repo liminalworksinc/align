@@ -5,16 +5,17 @@ import { DataTable, EmptyState, EvidenceSummary, FreshTag, hasEvidence, NeedActi
 import { freshSentence, useFresh } from "../fresh";
 import { useApi } from "../kit";
 import type { ChangeRequest } from "../types";
+import { iso } from "@/lib/v2/text-core.mts";
 import { needForChangeRequest } from "../home/needs";
 import { useNarrow, waited } from "../home/needs-list";
 import { actsFor, QuietBtn } from "./act";
 import { crStatus, nameList, oneLine, PHASE_WORDS, phaseOf, versions, waitsOn, type Phase } from "./model";
 
-// LIM-2472: the decision desk as one piece, mountable in any shell (the integrated candidate's Requests tab). One read,
+// LIM-2472: the decision desk as one piece, mountable in any shell (the integrated candidate's Proposals tab). One read,
 // GET …/change-requests: every change request this person can read, filtered client-side into Waiting on me / Waiting on
-// others / Decided / All with counts, searchable, sortable. Each row carries Home's label for it (KIND_WORDS, through
-// needForChangeRequest) and one outlined action in Home's words ("Review", "Launch v<n>", a returned request's verb),
-// shown only when its `can` flags give this person something to do. A row never decides: every action opens the
+// others / Decided / All with counts, searchable, sortable. Each row carries its state (crStatus) and one outlined
+// action in Home's words ("Review", "Launch v<n>", a returned proposal's verb: needForChangeRequest), shown only when
+// its `can` flags give this person something to do. A row never decides: every action opens the
 // review (`?review=<goal>.<id>`, no choice), where the evidence is and the one filled action lives, unless the page
 // passes `onOpen`. No shell, no first run: the page around it owns those.
 
@@ -114,7 +115,7 @@ export function Desk({
     const rest = new Map([...fresh.said.marks].filter(([id]) => !mine.has(id)));
     return [
       freshSentence(mine, (n) => `${n} new ${n === 1 ? "decision waits" : "decisions wait"} on you.`, () => ""),
-      freshSentence(rest, (n) => `${n} new ${n === 1 ? "request" : "requests"}.`, (n) => `${n} ${n === 1 ? "request" : "requests"} changed just now.`),
+      freshSentence(rest, (n) => `${n} new ${n === 1 ? "proposal" : "proposals"}.`, (n) => `${n} ${n === 1 ? "proposal" : "proposals"} changed just now.`),
     ]
       .filter(Boolean)
       .join(" ");
@@ -123,17 +124,17 @@ export function Desk({
   const columns: Column<ChangeRequest>[] = [
     {
       key: "request",
-      header: "Request",
+      header: "Proposal",
       width: "26%",
       sortValue: (r) => r.goal.title.toLowerCase(),
       render: (r) => (
         <span className="flex min-w-0 flex-col gap-0.5" data-row={r.id}>
           <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-            <span className="text-[14px] font-medium text-(--text-1)">{r.goal.title}</span>
+            <bdi className="text-[14px] font-medium text-(--text-1)">{r.goal.title}</bdi>
             {fresh.marks.has(r.id) && <FreshTag fresh={fresh.marks.get(r.id)!} />}
           </span>
           <span className="text-[12px] font-normal text-(--text-3)">
-            {oneLine(r)} · {r.requester.id === me ? (r.can.approve ? "your request, on your own goal" : "your request") : `${r.requester.name}'s request`}
+            {oneLine(r)} · {r.requester.id === me ? (r.can.approve ? "your proposal, on your own goal" : "your proposal") : `${iso(r.requester.name)}'s proposal`}
           </span>
           {/* The one-click result reads on its own line under the title, the row's widest cell, never squeezed in
               beside the buttons. */}
@@ -144,16 +145,13 @@ export function Desk({
     {
       key: "state",
       header: "State",
-      sortValue: (r) => needForChangeRequest(r, me)?.word ?? crStatus(r).label,
+      sortValue: (r) => crStatus(r).label,
       width: "210px",
-      render: (r) => {
-        const n = needForChangeRequest(r, me);
-        return (
-          <span className="unstacked:whitespace-nowrap">
-            <StatusPill kind={n?.tone ?? crStatus(r).kind} label={n?.word ?? crStatus(r).label} size="s" />
-          </span>
-        );
-      },
+      render: (r) => (
+        <span className="unstacked:whitespace-nowrap">
+          <StatusPill kind={crStatus(r).kind} label={crStatus(r).label} size="s" />
+        </span>
+      ),
     },
     {
       key: "versions",
@@ -250,21 +248,21 @@ export function Desk({
       </p>
       <p className="text-[14px] text-(--text-2)" data-desk-summary>
         {loading
-          ? "Reading the change requests…"
+          ? "Reading the proposals…"
           : feed.error
-            ? "Align couldn't read the change requests just now, so what is waiting is unknown."
+            ? "Align couldn't read the proposals just now, so what is waiting is unknown."
             : counts.on_me
               ? `${counts.on_me} decision${counts.on_me === 1 ? "" : "s"} waiting on you. ${counts.on_others} waiting on others.`
               : `Nothing is waiting on you. ${counts.on_others} waiting on others.`}
       </p>
       {feed.error && (
         <EmptyState
-          title="Change requests unknown"
-          body="Align couldn't read the change requests just now. Nothing here means nothing is waiting; it means the read failed."
+          title="Proposals unknown"
+          body="Align couldn't read the proposals just now. Nothing here means nothing is waiting; it means the read failed."
           action={<QuietBtn onClick={feed.reload}>Try again</QuietBtn>}
         />
       )}
-      {feed.data && !rows.length && (empty ?? <EmptyState title="No change requests yet" body="Nobody has asked to change a goal you can see. When someone does, it lands here with who decides and what they may do." />)}
+      {feed.data && !rows.length && (empty ?? <EmptyState title="No proposals yet" body="Nobody has asked to change a goal you can see. When someone does, it lands here with who decides and what they may do." />)}
       {!!rows.length && (
         <>
           <div className="flex flex-wrap items-end gap-3">
@@ -280,7 +278,7 @@ export function Desk({
               }}
             />
             <label className="ml-auto flex min-w-[220px] flex-1 flex-col gap-1 sm:max-w-[320px]">
-              <span className="sr-only">Search change requests</span>
+              <span className="sr-only">Search proposals</span>
               <input
                 type="search"
                 value={q}
@@ -296,7 +294,7 @@ export function Desk({
           <div className="rounded-(--radius-m) border border-(--line) bg-(--bg-panel) max-[1199px]:border-0 max-[1199px]:bg-transparent">
             <DataTable
               stackBelow={1200}
-              caption={`Change requests: ${filters.find((x) => x.value === f)?.label ?? ""}`}
+              caption={`Proposals: ${filters.find((x) => x.value === f)?.label ?? ""}`}
               columns={columns}
               rows={shown}
               rowKey={(r) => r.id}
@@ -307,7 +305,7 @@ export function Desk({
               empty={
                 <div className="p-4">
                   <EmptyState
-                    title={q ? "No change requests match" : f === "on_me" ? "Nothing is waiting on you" : f === "on_others" ? "Nothing is waiting on others" : "No decided requests"}
+                    title={q ? "No proposals match" : f === "on_me" ? "Nothing is waiting on you" : f === "on_others" ? "Nothing is waiting on others" : "No decided proposals"}
                     body={q ? `Nothing in this view mentions "${q}".` : "Pick another view above."}
                   />
                 </div>
