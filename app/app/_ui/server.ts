@@ -4,7 +4,7 @@ import { connection } from "next/server";
 import { passkeyPromptDue } from "@/lib/v2/account";
 import { getAuth, passkeyParty } from "@/lib/v2/auth";
 import { config } from "@/lib/config";
-import { creationMode, emailSignInEnabled, githubConfigured, googleConfigured, testIdpEnabled, turnstile } from "@/lib/v2/config";
+import { creationMode, emailSignInEnabled, firebase, githubConfigured, googleConfigured, testIdpEnabled, turnstile } from "@/lib/v2/config";
 import { needsCode } from "@/lib/v2/creation";
 import { ready } from "@/lib/v2/init";
 import { memberPrincipal } from "@/lib/v2/workspaces";
@@ -55,6 +55,8 @@ export async function inWorkspace(me: Me, ws: string): Promise<boolean> {
 export interface SignInOptions {
   google: boolean;
   github: boolean;
+  /** Google sign-in through the operator's Firebase project: what the browser needs to open it, else null. */
+  firebase: { projectId: string; apiKey: string; authDomain: string } | null;
   email: boolean;
   testIdp: boolean;
   /** Mode L: codes are printed, not emailed. */
@@ -71,9 +73,11 @@ export interface SignInOptions {
 
 export function signInOptions(): SignInOptions {
   const party = passkeyParty();
+  const fb = firebase();
   return {
     google: googleConfigured(),
     github: githubConfigured(),
+    firebase: fb && { projectId: fb.projectId, apiKey: fb.apiKey, authDomain: fb.authDomain },
     email: emailSignInEnabled(),
     testIdp: testIdpEnabled(),
     local: !config().hosted,

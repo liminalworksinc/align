@@ -14,6 +14,7 @@ import { liveCodeFor } from "./core.mts";
 import { audit, authDb, dbDir, get, run, sql, tx } from "./db";
 import { displayName } from "./display-name";
 import { isDisposable } from "./disposable";
+import { FIREBASE_LINK, FIREBASE_SIGN_IN, firebasePlugin } from "./firebase";
 import { nowIso, rand32 } from "./ids";
 import { hasUsableInvite } from "./invite-policy";
 import { durableCount, durableRetryAfterMs, durableRoom, otpEmailKey, retryAfterMs, takeAll } from "./limits";
@@ -22,6 +23,7 @@ import { sendSignInCode } from "./mail";
 // Authentication only (who you are): Better Auth, mounted at /api/v2/auth. Authorization (what you may do) is ours,
 // in lib/v2/policy.ts. Sign-in methods:
 //   - Google and GitHub, each only when its client id and secret are set;
+//   - Google through the operator's own Firebase project, for the listed emails only (lib/v2/firebase.ts);
 //   - an emailed one-time code (emailOtp, type sign-in): always in Mode L (printed, lib/v2/mail.ts), hosted only with
 //     the email API settings. 6 digits, 5 minutes, 3 attempts, stored hashed. Sends are limited to 3 per email per
 //     10 minutes and, hosted, 10 per client per hour, 5 per email per hour (durable, keyed by an HMAC of the address)
@@ -93,6 +95,8 @@ export const OPEN_AUTH_PATHS: readonly string[] = [
   "/sign-out",
   OTP_SEND,
   OTP_SIGN_IN,
+  FIREBASE_SIGN_IN,
+  FIREBASE_LINK,
   "/passkey/generate-register-options",
   "/passkey/verify-registration",
   "/passkey/generate-authenticate-options",
@@ -144,6 +148,7 @@ const RECENT_PATHS: Record<string, string> = {
   "/passkey/generate-register-options": "add a passkey",
   "/passkey/verify-registration": "add a passkey",
   "/link-social": "link an account",
+  [FIREBASE_LINK]: "link an account",
 };
 export const reauthMessage = (what: string) => `Sign in again to ${what}. This needs a sign-in from the last 15 minutes.`;
 
@@ -313,6 +318,8 @@ export function authOptions(): BetterAuthOptions {
       }),
     );
   }
+  const fb = firebasePlugin();
+  if (fb) plugins.push(fb);
   const testOAuth = testOAuthUrl();
   if (testOAuth) {
     plugins.push(
@@ -419,6 +426,8 @@ export function authOptions(): BetterAuthOptions {
         // 3 code sends per client per minute; the per-email and per-client-hour limits are ours, in beforeHook.
         [OTP_SEND]: { window: 60, max: 3 },
         [OTP_SIGN_IN]: { window: 60, max: 10 },
+        [FIREBASE_SIGN_IN]: { window: 60, max: 10 },
+        [FIREBASE_LINK]: { window: 60, max: 10 },
         "/passkey/generate-authenticate-options": { window: 60, max: 20 },
         "/passkey/verify-authentication": { window: 60, max: 10 },
       },

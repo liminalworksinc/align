@@ -94,6 +94,9 @@ Hosted workspaces cannot receive full transcripts. Workspace owners can block mo
   `email`, `profile`; GitHub `read:user`, `user:email`). Accounts are linked only explicitly, from the account page,
   never by a matching email. An account whose email the provider did not verify can't be taken over with an email
   code. <!-- lib/v2/auth.ts -->
+- **Google through Firebase.** Off unless the operator configures their own Firebase project. The server checks the
+  signed ID token itself and lets in only listed email addresses. The refresh token is stored encrypted and used only
+  for the records a person chooses to share. <!-- lib/v2/firebase.ts; docs/v2/FIREBASE.md -->
 - **Passkeys.** WebAuthn passkeys, added from the account page after a recent sign-in, with the public host as the
   relying party. Signing in with a passkey is phishing-resistant. <!-- lib/v2/auth.ts passkey() -->
 - **No passwords.** A password sign-in exists only as a local test switch, which a hosted server refuses to start

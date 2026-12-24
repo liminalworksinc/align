@@ -4,6 +4,7 @@ import { PAGE_H1 } from "@/app/app/_ui/page-title";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Btn, Err, Field, Input, Note, TrustLinks, go } from "../_ui/kit";
+import { firebaseGoogle, preloadFirebase } from "../_ui/firebase";
 import { autofillAvailable, passkeySignInMessage, signInWithPasskey, usePasskeyPlace } from "../_ui/passkey";
 import type { SignInOptions } from "../_ui/server";
 import { useTurnstile } from "../_ui/turnstile";
@@ -81,6 +82,10 @@ export default function SignIn({ next, options, email: email0, code: code0 }: { 
   const passkeys = place === "here";
   // From an invite link. The page says nothing of the workspace or the address: whoever has the link can open it.
   const invited = next.startsWith("/app/invite/");
+  const fb = options.firebase;
+  useEffect(() => {
+    if (fb) preloadFirebase();
+  }, [fb]);
 
   useEffect(() => {
     if (!passkeys || step !== "email") return;
@@ -113,6 +118,14 @@ export default function SignIn({ next, options, email: email0, code: code0 }: { 
     run(async () => {
       const d = await post("/sign-in/social", { provider, callbackURL: next, errorCallbackURL: "/app/sign-in" });
       if (d.url) window.location.href = d.url;
+    });
+
+  const google = () =>
+    run(async () => {
+      const tokens = await firebaseGoogle(fb!);
+      if (!tokens) return;
+      await post("/sign-in/firebase", tokens);
+      go(next);
     });
 
   const passkey = () =>
@@ -156,8 +169,13 @@ export default function SignIn({ next, options, email: email0, code: code0 }: { 
         <p className="mb-6 text-[16px] text-(--text-2)">
           {invited ? "This link is an invite to a workspace on Align. Sign in with the email address the invite was made for." : "Sign in as yourself to see your workspaces, goals and shared sessions."}
         </p>
-        {(options.google || options.github) && (
+        {(fb || options.google || options.github) && (
           <div className="mb-5 flex flex-col gap-2">
+            {fb && (
+              <Btn kind="secondary" disabled={busy} onClick={() => void google()}>
+                {options.google ? "Continue with Google (Firebase)" : "Continue with Google"}
+              </Btn>
+            )}
             {options.google && (
               <Btn kind="secondary" onClick={() => void social("google")}>
                 Continue with Google

@@ -1,5 +1,6 @@
 import { revokeGrantsOfPerson } from "../oauth/grants";
 import { softDeleteWorkspace } from "./core.mts";
+import { firebase } from "./config";
 import { all, audit, get, LIVE_WS, run, sql, tx } from "./db";
 import { revokeDevicesOf } from "./devices";
 import { actorOf } from "./events";
@@ -91,6 +92,7 @@ export async function signOutEverywhere(userId: string, also: { devices: boolean
 
 // Deleting your own account (DELETE /api/v2/me, recent sign-in, the email typed to confirm). One transaction:
 //   - refused (409 last_owner) while the person is the only owner of a workspace that has other members;
+//   - refused (503) while a copy of their records in Firebase can't be deleted (lib/v2/firebase-share.ts);
 //   - a workspace where they are the only member is deleted with the account (soft: purged after 30 days);
 //   - every membership ends the way member removal does (team places, device grants, connected AI apps);
 //   - in every workspace whose rows name them, they become "Former member #n" at once (lib/v2/retention.ts), so goals,
@@ -137,6 +139,8 @@ export async function deleteAccount(p: WebPrincipal, confirmEmail: string) {
   const email = p.user.email.trim().toLowerCase();
   if (confirmEmail.trim().toLowerCase() !== email) throw badRequest("Type your email address exactly to confirm");
   refuseLastOwner(userId);
+  // Loaded only where Firebase is on: it brings in the whole sign-in module.
+  if (firebase()) await (await import("./firebase-share")).withdrawCopy(userId);
   const at = nowIso();
   await tx(() => {
     refuseLastOwner(userId);

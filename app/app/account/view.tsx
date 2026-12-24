@@ -5,6 +5,8 @@ import { api, Btn, Err, Field, Input, Loading, Note, Pill, Shell, SignInAgain, l
 import { ConfirmBtn } from "../_ui/confirm";
 import { Panel } from "../_ui/ds";
 import { ThemeSetting } from "../_ui/ds/theme";
+import Link from "next/link";
+import { linkFirebaseGoogle, preloadFirebase } from "../_ui/firebase";
 import { addPasskey, usePasskeyPlace } from "../_ui/passkey";
 import type { Me, SignInOptions } from "../_ui/server";
 import { isBlankText } from "@/lib/v2/text-core.mts";
@@ -25,7 +27,7 @@ interface LinkedAccount {
 
 const PROVIDERS = { google: "Google", github: "GitHub" } as const;
 type Provider = keyof typeof PROVIDERS;
-const LABELS: Record<string, string> = { ...PROVIDERS, credential: "Test password (this machine only)" };
+const LABELS: Record<string, string> = { ...PROVIDERS, firebase: "Google (Firebase)", credential: "Test password (this machine only)" };
 
 // LIM-2472 (stream R): token-only styling in both themes. Each row is a name over its detail, and the rows wrap, so a
 // long email never squeezes a label to one letter per line at 320 (defect 5).
@@ -209,6 +211,20 @@ export default function Account({ me, options, linkError }: { me: Me; options: S
   const trimmedName = displayName.trim();
   const canSaveName = !nameAct.busy && !isBlankText(displayName) && trimmedName.length <= 80 && trimmedName !== savedName.trim();
 
+  const fb = options.firebase;
+  useEffect(() => {
+    if (fb) preloadFirebase();
+  }, [fb]);
+  const linkGoogle = async () => {
+    setBusy(true);
+    setError(null);
+    const r = await linkFirebaseGoogle(fb!);
+    if (r.reauth) setReauth(r.reauth);
+    if (r.error) setError(r.error);
+    if (r.ok) list.reload();
+    setBusy(false);
+  };
+
   const link = async (provider: Provider) => {
     setBusy(true);
     setError(null);
@@ -313,6 +329,11 @@ export default function Account({ me, options, linkError }: { me: Me; options: S
         </ul>
         {list.data && (
           <div className="mt-3 flex flex-wrap gap-2">
+            {fb && !linked.has("firebase") && (
+              <Btn kind="secondary" disabled={busy} onClick={() => void linkGoogle()}>
+                {options.google ? "Link Google (Firebase)" : "Link Google"}
+              </Btn>
+            )}
             {(Object.keys(PROVIDERS) as Provider[])
               .filter((p) => options[p] && !linked.has(p))
               .map((p) => (
@@ -323,6 +344,13 @@ export default function Account({ me, options, linkError }: { me: Me; options: S
           </div>
         )}
         <Note>Linking lets that Google or GitHub account sign you in to this Align account. Align never links accounts on its own because their emails match.</Note>
+        {fb && linked.has("firebase") && (
+          <p className="mt-3 text-[15px]">
+            <Link href="/app/shared" className="font-medium text-(--accent-text) underline underline-offset-2">
+              Choose what to share with your partner
+            </Link>
+          </p>
+        )}
         <Err>{error}</Err>
       </Panel>
       <Passkeys options={options} onReauth={setReauth} />

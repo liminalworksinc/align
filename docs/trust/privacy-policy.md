@@ -74,6 +74,10 @@ any AI model provider.
 - **Our subprocessors**: Fly.io (hosting), our email provider (Resend in the default configuration) and, when the bot
   check is on, Cloudflare Turnstile. See the [subprocessor list](subprocessors.md).
 - **Google and GitHub**, if you choose to sign in with them.
+- **Google Firebase**, only where the operator set it up and you turn on a workspace to share: your own goals that are
+  not private, your shared sessions' titles, agents, repository names, goals and times, the workspace's name, and your
+  name and Google email. The people the operator listed can read them. Turning sharing off, or deleting your account,
+  deletes them. <!-- lib/v2/firebase-share.ts; docs/v2/FIREBASE.md -->
 - **People in your workspace**, according to their role and the visibility of each goal. Only you and the people
   you name can read an excerpt you share.
 - **The decision service you select for goal suggestions**, if you turn on that separate choice. Your machine sends
