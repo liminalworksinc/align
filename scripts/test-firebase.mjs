@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createSign, generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire, registerHooks } from "node:module";
 import os from "node:os";
@@ -44,8 +44,10 @@ const PROJECT = "align-test-project";
 
 // ---- the stand-in ----
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-const pem = privateKey.export({ type: "pkcs8", format: "pem" });
-const cert = execFileSync("openssl", ["req", "-x509", "-new", "-key", "/dev/stdin", "-subj", "/CN=align-test", "-days", "2"], { input: pem, stdio: ["pipe", "pipe", "ignore"] }).toString();
+// A file: Linux can't open /dev/stdin when Node made it.
+const keyFile = path.join(dir, "test-key.pem");
+writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+const cert = execFileSync("openssl", ["req", "-x509", "-new", "-key", keyFile, "-subj", "/CN=align-test", "-days", "2"], { stdio: ["ignore", "pipe", "ignore"] }).toString();
 const otherKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
 const b64 = (v) => Buffer.from(JSON.stringify(v)).toString("base64url");
 const nowS = () => Math.floor(Date.now() / 1000);
