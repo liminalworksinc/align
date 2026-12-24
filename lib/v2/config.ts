@@ -25,6 +25,64 @@ export function testOAuthUrl(env: NodeJS.ProcessEnv = process.env): string | nul
 export const googleConfigured = (env: NodeJS.ProcessEnv = process.env) => !!(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET);
 export const githubConfigured = (env: NodeJS.ProcessEnv = process.env) => !!(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET);
 
+const FIREBASE_KEYS = ["ALIGN_FIREBASE_PROJECT_ID", "ALIGN_FIREBASE_API_KEY", "ALIGN_FIREBASE_EMAILS"] as const;
+const FIREBASE_PROJECT = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+const EMAIL_SHAPE = /^[^\s@,]+@[^\s@,]+\.[^\s@,]+$/;
+
+export interface FirebaseSettings {
+  projectId: string;
+  /** Firebase's web API key. It names the project to Google and is sent to the browser; it is not a secret. */
+  apiKey: string;
+  authDomain: string;
+  /** The only email addresses that may sign in this way, lower case. */
+  emails: ReadonlySet<string>;
+  keysUrl: string;
+  tokenUrl: string;
+  /** The Firestore documents of the project's default database. */
+  documentsUrl: string;
+}
+
+/** Tests only (with ALIGN_TEST_IDP=1, never hosted): ALIGN_TEST_FIREBASE_URL, a loopback stand-in for the three Google
+ *  services below. Null otherwise. */
+function testFirebaseUrl(env: NodeJS.ProcessEnv): string | null {
+  if (!testIdpEnabled(env) || !env.ALIGN_TEST_FIREBASE_URL) return null;
+  try {
+    const u = new URL(env.ALIGN_TEST_FIREBASE_URL);
+    return ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname) && u.protocol === "http:" ? u.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Google sign-in and shared records through a Firebase project (docs/v2/FIREBASE.md): on only when all three settings
+ *  are set and well formed. */
+export function firebase(env: NodeJS.ProcessEnv = process.env): FirebaseSettings | null {
+  if (firebaseProblems(env).length || !FIREBASE_KEYS.every((k) => env[k])) return null;
+  const projectId = env.ALIGN_FIREBASE_PROJECT_ID!.trim();
+  const test = testFirebaseUrl(env);
+  return {
+    projectId,
+    apiKey: env.ALIGN_FIREBASE_API_KEY!.trim(),
+    authDomain: `${projectId}.firebaseapp.com`,
+    emails: new Set(list(env.ALIGN_FIREBASE_EMAILS)),
+    keysUrl: `${test ?? "https://www.googleapis.com"}/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com`,
+    tokenUrl: `${test ?? "https://securetoken.googleapis.com"}/v1/token`,
+    documentsUrl: `${test ?? "https://firestore.googleapis.com"}/v1/projects/${projectId}/databases/(default)/documents`,
+  };
+}
+
+/** What is wrong with the Firebase settings: refused at startup when hosted, warned about in Mode L. */
+export function firebaseProblems(env: NodeJS.ProcessEnv = process.env): string[] {
+  const missing = FIREBASE_KEYS.filter((k) => !env[k]);
+  if (missing.length === FIREBASE_KEYS.length) return [];
+  if (missing.length) return [`Set all of ${FIREBASE_KEYS.join(", ")} or none (missing ${missing.join(", ")})`];
+  const p: string[] = [];
+  if (!FIREBASE_PROJECT.test(env.ALIGN_FIREBASE_PROJECT_ID!.trim())) p.push("ALIGN_FIREBASE_PROJECT_ID must be a Firebase project ID");
+  const emails = list(env.ALIGN_FIREBASE_EMAILS);
+  if (!emails.length || !emails.every((e) => EMAIL_SHAPE.test(e))) p.push("ALIGN_FIREBASE_EMAILS must be email addresses separated by commas");
+  return p;
+}
+
 const EMAIL_KEYS = ["ALIGN_EMAIL_API_URL", "ALIGN_EMAIL_API_KEY", "ALIGN_EMAIL_FROM"] as const;
 
 /** The hosted email API settings: all three set and the URL https (checked at startup by v2Problems). */
@@ -125,6 +183,7 @@ function gateProblems(env: NodeJS.ProcessEnv): string[] {
 export function v2Warnings(env: NodeJS.ProcessEnv = process.env): string[] {
   const w: string[] = [];
   if (hostedEnv(env) && !turnstile(env)) w.push("Warning: ALIGN_TURNSTILE_SITE_KEY and ALIGN_TURNSTILE_SECRET_KEY are not set, so sign-in, access requests and workspace creation have no bot check.");
+  if (!hostedEnv(env)) for (const p of firebaseProblems(env)) w.push(`Warning: Google sign-in through Firebase is off. ${p}.`);
   const followUp = followUpProblem(env);
   if (followUp) w.push(followUp);
   return w;
@@ -167,14 +226,16 @@ export function v2Problems(env: NodeJS.ProcessEnv = process.env): string[] {
   ]) {
     if (!!env[id] !== !!env[sec]) p.push(`${id} and ${sec} must be set together`);
   }
-  if (!emailSet.length && !googleConfigured(env) && !githubConfigured(env)) {
-    p.push("Sign-in needs the email settings (ALIGN_EMAIL_API_URL, ALIGN_EMAIL_API_KEY, ALIGN_EMAIL_FROM) or a Google or GitHub client (id and secret)");
+  p.push(...firebaseProblems(env));
+  if (!emailSet.length && !googleConfigured(env) && !githubConfigured(env) && !firebase(env)) {
+    p.push("Sign-in needs the email settings (ALIGN_EMAIL_API_URL, ALIGN_EMAIL_API_KEY, ALIGN_EMAIL_FROM), a Google or GitHub client (id and secret), or the Firebase settings");
   }
   const maxDays = (env.ALIGN_SESSION_MAX_DAYS ?? "").trim();
   if (maxDays && !validMaxDays(maxDays)) p.push("ALIGN_SESSION_MAX_DAYS must be a whole number of days from 1 to 365");
   if (env.ALIGN_TEST_IDP) p.push("ALIGN_TEST_IDP is not allowed when hosted");
   if (env.ALIGN_TEST_NOW) p.push("ALIGN_TEST_NOW is not allowed when hosted (tests only)");
   if (env.ALIGN_TEST_OAUTH_URL) p.push("ALIGN_TEST_OAUTH_URL is not allowed when hosted (tests only)");
+  if (env.ALIGN_TEST_FIREBASE_URL) p.push("ALIGN_TEST_FIREBASE_URL is not allowed when hosted (tests only)");
   if (env.ALIGN_LOCAL_OWNER_EMAIL) p.push("ALIGN_LOCAL_OWNER_EMAIL is not allowed when hosted (Mode L only)");
   const ipHeader = (env.ALIGN_TRUSTED_IP_HEADER ?? "").trim().toLowerCase();
   if (ipHeader && !HEADER_NAME_RE.test(ipHeader)) p.push("ALIGN_TRUSTED_IP_HEADER must be a valid HTTP header name");

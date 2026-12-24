@@ -20,6 +20,8 @@ export async function register() {
         warnIfEmpty();
         const { startRetention } = await import("./lib/v2/retention");
         await startRetention(process.env.HOSTED === "1");
+        const { startFirebaseShare } = await import("./lib/v2/firebase-share");
+        startFirebaseShare();
       }
     } catch (e) {
       console.error((e as Error).message);

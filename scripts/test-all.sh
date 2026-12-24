@@ -62,6 +62,8 @@ step health node --test --test-reporter=tap scripts/test-health.mjs
 # The read-only goal registry snapshot against the real migrations and goal code (no server).
 step goal-registry node scripts/test-goal-registry.mjs
 step budgets node scripts/test-budgets.mjs
+# Google sign-in and shared records through Firebase, against a loopback stand-in for Google (no server).
+step firebase node --test --test-reporter=tap scripts/test-firebase.mjs
 # Stamps against the real domain modules and migrations (no server).
 step stamps node --test --test-reporter=tap scripts/test-stamps.mjs
 # LIM-2529: every route a device token can call, and every MCP tool, is classed by what it may carry (no server).
@@ -136,7 +138,7 @@ count "$LOGDIR/server-load.log" '^test-server-load: ([0-9]+) passed, ([0-9]+) fa
 count "$LOGDIR/invite-races.log" '^test-invite-races: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-install.log" '^Summary: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-agent-live.log" '^([0-9]+) passed, ([0-9]+) failed$'
-for s in decision-inbox quickstart health access questions mcp-authority stamps live-relay-schema migration-drill live-relay live-relay-agents handoff-invites; do # node:test steps report "# pass N" and "# fail N"
+for s in decision-inbox quickstart health access firebase questions mcp-authority stamps live-relay-schema migration-drill live-relay live-relay-agents handoff-invites; do # node:test steps report "# pass N" and "# fail N"
   TAP_PASS="$(sed -nE 's/^# pass ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
   TAP_FAIL="$(sed -nE 's/^# fail ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
   if [[ -n "$TAP_PASS" && -n "$TAP_FAIL" ]]; then

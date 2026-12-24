@@ -75,6 +75,8 @@ jobs:
         run: node --test --test-reporter=tap scripts/test-access.mjs
       - name: Server load tests
         run: node scripts/test-server-load.mjs
+      - name: Firebase sign-in and sharing tests
+        run: node --test --test-reporter=tap scripts/test-firebase.mjs
       - name: Budget tests
         run: node scripts/test-budgets.mjs
       - name: Stamp tests

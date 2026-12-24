@@ -42,6 +42,7 @@ provider's account id. It reads no other data from either service.
 | Provider | Used for | Hosts the server calls | When it is used |
 | --- | --- | --- | --- |
 | Google LLC | "Continue with Google" | `accounts.google.com`, `oauth2.googleapis.com`, `www.googleapis.com` | Only when `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set <!-- lib/v2/config.ts googleConfigured; @better-auth/core social-providers/google --> |
+| Google LLC (Firebase) | "Continue with Google" through the operator's own Firebase project, and the goals and sessions people choose to share through it: their own goals that are not private, their shared sessions' titles, agents, repository names, goals and times, workspace names, and their name and email | `www.googleapis.com`, `securetoken.googleapis.com`, `firestore.googleapis.com`. The browser also loads Google's sign-in page from the project's `firebaseapp.com` address and calls `identitytoolkit.googleapis.com` and `apis.google.com`. `securetoken.google.com` appears only as the issuer's name in a token | Only when the three `ALIGN_FIREBASE_*` settings are set. Records are sent only for a workspace a person turns on <!-- lib/v2/firebase.ts; lib/v2/firebase-share.ts; docs/v2/FIREBASE.md --> |
 | GitHub, Inc. | "Continue with GitHub" | `github.com`, `api.github.com` | Only when `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` are set <!-- lib/v2/config.ts githubConfigured; @better-auth/core social-providers/github --> |
 
 ## Not subprocessors
@@ -70,6 +71,7 @@ Any recipient that processes data on Align's behalf must be approved, added to t
 | `api.resend.com` | Resend | Sending email, in the default configuration (any https email API can be configured instead) |
 | `challenges.cloudflare.com` | Cloudflare | Checking a Turnstile token (the browser also loads the widget from here) |
 | `accounts.google.com`, `oauth2.googleapis.com`, `www.googleapis.com` | Google | Google sign-in |
+| `www.googleapis.com`, `securetoken.googleapis.com`, `firestore.googleapis.com` | Google (Firebase) | Google sign-in and shared records through the operator's Firebase project, when it is configured |
 | `github.com`, `api.github.com` | GitHub | GitHub sign-in |
 | The address an AI app names as its client document | The app's maker | Reading the app's public name and return addresses, never sending personal data |
 
@@ -77,7 +79,8 @@ Any recipient that processes data on Align's behalf must be approved, added to t
 
 In local mode the database stays in `data/v2/align.sqlite` on the person's own machine. Sign-in codes are printed on
 that machine, not emailed, and the bot check is off. The local server reaches the internet only to sign in with
-Google or GitHub, if the person configured them, and to read the client document of an AI app the person connects.
+Google or GitHub, if the person configured them, to share the goals and sessions the person chooses through a Firebase
+project they configured, and to read the client document of an AI app the person connects.
 Setting it up downloads npm packages, and its fonts from Google (`fonts.googleapis.com`, `fonts.gstatic.com`) when the
 pages are first built. The usage reports that Next.js, the framework, sends to its maker by default are turned off in
 every script Align ships after version 0.5.0; in 0.5.0 and earlier, set `NEXT_TELEMETRY_DISABLED=1` to turn them off. <!-- package.json; scripts/next.mjs; scripts/quickstart.mjs -->

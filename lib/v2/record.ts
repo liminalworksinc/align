@@ -388,6 +388,7 @@ export function recordTeller(pp: PolicyPrincipal) {
     if (family === "account") {
       if (verb === "signed_out_everywhere") return said(owner, "signed out everywhere");
       if (verb === "name_updated") return said(owner, "changed their name");
+      if (verb === "google_linked") return said(owner, "linked a Google account");
       if (verb === "deleted") return said(owner, "deleted an account");
     }
     return plain(row);
@@ -415,6 +416,8 @@ export function recordTeller(pp: PolicyPrincipal) {
     "data_sharing.excerpts_off": "stopped shared text from a computer",
     "data_sharing.results_deleted": "deleted the shared results",
     "data_sharing.results_expired": "removed shared results that were past their time",
+    "firebase_share.on": "started sharing their goals and sessions from this workspace through Firebase",
+    "firebase_share.off": "stopped sharing their goals and sessions from this workspace through Firebase",
     "goal_list_review.reviewed": "reviewed the goal list",
     "goal_list_review.deferred": "put the goal list review off",
     "goal_list_review.snoozed": "put the goal list review off",
@@ -495,7 +498,7 @@ function kindOf(action: string): RecordKind {
   if (/\.(launched|launched_with_condition_open|not_yet)$/.test(action)) return "launch";
   if (/^(change_request|alignment|reallocation|ask|request)$/.test(family)) return "decision";
   if (/^(goal|measure|goal_list_review)$/.test(family)) return "goal";
-  if (/^(invite|handoff_invite|member|team|device|oauth|passkey|account|workspace|data_sharing)$/.test(family)) return "access";
+  if (/^(invite|handoff_invite|member|team|device|oauth|passkey|account|workspace|data_sharing|firebase_share)$/.test(family)) return "access";
   if (family === "session" || family === "session_excerpt") return "session";
   return "other";
 }

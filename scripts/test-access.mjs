@@ -303,7 +303,7 @@ test("every Better Auth route installed is known, and only the open ones are ser
   const hostedEnv = {
     HOSTED: "1", ALIGN_HOSTS: "align.test", ALIGN_PUBLIC_ORIGIN: "https://align.test", BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
     ALIGN_EMAIL_API_URL: "https://mail.test/send", ALIGN_EMAIL_API_KEY: "k", ALIGN_EMAIL_FROM: "a@align.test", GOOGLE_CLIENT_ID: "g", GOOGLE_CLIENT_SECRET: "g",
-    GITHUB_CLIENT_ID: "h", GITHUB_CLIENT_SECRET: "h", ALIGN_TURNSTILE_SITE_KEY: "t", ALIGN_TURNSTILE_SECRET_KEY: "t",
+    GITHUB_CLIENT_ID: "h", GITHUB_CLIENT_SECRET: "h", ALIGN_FIREBASE_PROJECT_ID: "align-test-project", ALIGN_FIREBASE_API_KEY: "f", ALIGN_FIREBASE_EMAILS: "a@align.test", ALIGN_TURNSTILE_SITE_KEY: "t", ALIGN_TURNSTILE_SECRET_KEY: "t",
   };
   Object.assign(process.env, hostedEnv);
   const hosted = (() => {

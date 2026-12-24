@@ -1,0 +1,28 @@
+rules_version = '2';
+
+// The records Align shares between the people listed in config/members (docs/v2/FIREBASE.md). That list is written by
+// the project's owner with their own Google Cloud sign-in, never by a client: no rule below allows it.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function member() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && request.auth.token.email.lower() in get(/databases/$(database)/documents/config/members).data.emails;
+    }
+
+    // One document for each person: every member reads it, only its owner writes it, and it names its real owner.
+    match /people/{uid} {
+      allow read: if member();
+      allow create, update: if member()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['v', 'email', 'name', 'snapshot'])
+        && request.resource.data.keys().hasAll(['v', 'email', 'name', 'snapshot'])
+        && request.resource.data.v == 1
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.name is string && request.resource.data.name.size() <= 200
+        && request.resource.data.snapshot is string && request.resource.data.snapshot.size() <= 900000;
+      allow delete: if member() && request.auth.uid == uid;
+    }
+  }
+}
