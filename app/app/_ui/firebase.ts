@@ -19,13 +19,14 @@ export function preloadFirebase() {
 
 const words: Record<string, string> = {
   "auth/popup-blocked": "Your browser blocked Google's window. Allow pop-ups for this page, then try again.",
+  "auth/popup-closed-by-user": "Google's window closed before the sign-in finished. Try again and choose an account.",
   "auth/network-request-failed": "Google could not be reached. Check your connection, then try again.",
   "auth/unauthorized-domain": "This address is not on the Firebase project's list of allowed domains, so Google sign-in can't run here.",
   "auth/operation-not-allowed": "Google sign-in is not turned on in the Firebase project yet.",
   "auth/configuration-not-found": "Google sign-in is not turned on in the Firebase project yet.",
 };
 
-/** Open Google's window. Null when the person closed it. */
+/** Open Google's window. Null when a second click replaced it. */
 export async function firebaseGoogle(cfg: FirebaseWeb): Promise<GoogleTokens | null> {
   const [{ initializeApp, deleteApp }, auth] = await library();
   const app = initializeApp(cfg, `align-${Date.now()}`);
@@ -37,7 +38,7 @@ export async function firebaseGoogle(cfg: FirebaseWeb): Promise<GoogleTokens | n
     return { idToken: await user.getIdToken(), refreshToken: user.refreshToken };
   } catch (e) {
     const code = (e as { code?: string }).code ?? "";
-    if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") return null;
+    if (code === "auth/cancelled-popup-request") return null;
     throw new Error(words[code] ?? "Google sign-in didn't work. Try again.");
   } finally {
     await deleteApp(app).catch(() => undefined);

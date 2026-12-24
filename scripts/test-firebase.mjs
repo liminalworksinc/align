@@ -210,6 +210,8 @@ test("a stranger, an old sign-in and a forged token get no session and no accoun
     assert.equal(r.status, 403, r.text);
     assert.equal(r.cookie, "");
   }
+  assert.match((await signIn(stranger)).json.message, /^stranger@example\.test can't sign in here\./, "a genuine sign-in is told which account was refused");
+  assert.doesNotMatch((await signIn(bo, { key: otherKey, claims: { email: "stranger@example.test" } })).text, /stranger/, "a forged one is not");
   assert.equal(db.get("SELECT COUNT(*) AS n FROM ba_user").n, before);
 });
 

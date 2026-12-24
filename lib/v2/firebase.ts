@@ -33,6 +33,14 @@ export interface FirebaseIdentity {
 
 /** The token is not one this server accepts. The message says why, for a log or a test, never for the person. */
 export class FirebaseTokenError extends Error {}
+/** A genuine Google sign-in with an email that is not on the list. */
+class EmailNotListed extends FirebaseTokenError {
+  readonly email: string;
+  constructor(email: string) {
+    super("email not allowed");
+    this.email = email;
+  }
+}
 
 const Header = z.object({ alg: z.literal("RS256"), kid: z.string().min(1).max(200) });
 const Claims = z.object({
@@ -89,7 +97,7 @@ export async function verifyIdToken(s: FirebaseSettings, token: string, nowS = D
   if (c.iat > nowS + SKEW_S || c.auth_time > nowS + SKEW_S) throw new FirebaseTokenError("issued in the future");
   if (c.firebase.sign_in_provider !== "google.com") throw new FirebaseTokenError("not a Google sign-in");
   const email = c.email.trim().toLowerCase();
-  if (!s.emails.has(email)) throw new FirebaseTokenError("email not allowed");
+  if (!s.emails.has(email)) throw new EmailNotListed(email);
   return { uid: c.sub, email, name: c.name ?? "", authTime: c.auth_time };
 }
 
@@ -116,14 +124,16 @@ export async function refreshIdToken(s: FirebaseSettings, uid: string, refreshTo
 }
 
 const Body = z.object({ idToken: z.string().min(20).max(8192), refreshToken: z.string().min(10).max(4096) });
-const refused = () => new APIError("FORBIDDEN", { code: "cannot_sign_in", message: "This Google account can't sign in here. Ask the person who runs this Align to add its email address." });
+/** Names the email only to the person Google just signed in with it. */
+const refused = (email?: string) =>
+  new APIError("FORBIDDEN", { code: "cannot_sign_in", message: `${email ?? "This Google account"} can't sign in here. Choose another Google account, or ask the person who runs this Align to add ${email ? "it" : "its email address"}.` });
 
 async function identify(s: FirebaseSettings, idToken: string): Promise<FirebaseIdentity> {
   let who: FirebaseIdentity;
   try {
     who = await verifyIdToken(s, idToken);
   } catch (e) {
-    if (e instanceof FirebaseTokenError) throw refused();
+    if (e instanceof FirebaseTokenError) throw refused(e instanceof EmailNotListed ? e.email : undefined);
     console.error("Google sign-in check failed:", (e as Error)?.name ?? "unknown");
     throw new APIError("SERVICE_UNAVAILABLE", { code: "google_unavailable", message: "Google's sign-in service didn't answer. Try again in a minute." });
   }
