@@ -15,7 +15,7 @@
     "test": "bash scripts/test-all.sh ${ALIGN_TEST_PORT:-3600}"
   },
   "dependencies": {
-    "@better-auth/passkey": "1.7.10",
+    "@better-auth/passkey": "1.7.31",
     "@firebase/app": "0.16.8",
     "@firebase/auth": "1.13.13",
     "@modelcontextprotocol/server": "^2.5.0",
