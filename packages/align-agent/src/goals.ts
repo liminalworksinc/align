@@ -1,5 +1,5 @@
 import type { Ctx } from "./context.ts";
-import { renderEndedShares, renderHot, snapshot } from "./hot.ts";
+import { normalizeWorkspaceLaunchPolicy, renderEndedShares, renderHot, snapshot } from "./hot.ts";
 import { endSharesWithoutAccess, noticeWorkspacesAdded } from "./share.ts";
 import { api, apiOk, DeviceChanged, HttpError, loadCredentials, NetworkError } from "./api.ts";
 import { tx } from "./db.ts";
@@ -119,6 +119,7 @@ export async function refreshFeed(ctx: Ctx, ws: string, deadline?: number): Prom
     due_expectations: Array.isArray(r.json?.due_expectations) ? r.json.due_expectations : undefined,
     steering: r.json?.steering === "on" ? "on" : "off",
     questions: r.json?.questions === "on" ? "on" : "off",
+    ...(r.json && Object.hasOwn(r.json, "launch_policy") ? { launch_policy: normalizeWorkspaceLaunchPolicy(r.json.launch_policy) } : {}),
   };
   const { stored, value: feed } = storeAnswer<FeedFile>(ctx, layout.feed(ctx.home, ws), asked, () => answer);
   if (feed) syncSnapshots(ctx, feed, stored);

@@ -70,6 +70,8 @@ step stamps node --test --test-reporter=tap scripts/test-stamps.mjs
 step transfer-routes node scripts/test-transfer-routes.mjs
 # Agents' questions to goal owners: every rule, against the real migrations and transactions (no server).
 step questions node --test --test-reporter=tap scripts/test-questions.mjs
+# Optional workspace launch policies (migration 46, validation, authz, sync delivery, local offline snapshot).
+step launch-policy node --test --test-reporter=tap scripts/test-launch-policy.mjs
 # The live relay's database rules and approval format against the local agent's own code, and the backup, migrate
 # and restore drill over every schema step from 36 (no server).
 step live-relay-schema node --test --test-reporter=tap scripts/test-v3-live-relay-schema.mjs
@@ -138,7 +140,7 @@ count "$LOGDIR/server-load.log" '^test-server-load: ([0-9]+) passed, ([0-9]+) fa
 count "$LOGDIR/invite-races.log" '^test-invite-races: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-install.log" '^Summary: ([0-9]+) passed, ([0-9]+) failed$'
 count "$LOGDIR/test-agent-live.log" '^([0-9]+) passed, ([0-9]+) failed$'
-for s in decision-inbox quickstart health access firebase questions mcp-authority stamps live-relay-schema migration-drill live-relay live-relay-agents handoff-invites; do # node:test steps report "# pass N" and "# fail N"
+for s in decision-inbox quickstart health access firebase questions launch-policy mcp-authority stamps live-relay-schema migration-drill live-relay live-relay-agents handoff-invites; do # node:test steps report "# pass N" and "# fail N"
   TAP_PASS="$(sed -nE 's/^# pass ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
   TAP_FAIL="$(sed -nE 's/^# fail ([0-9]+)$/\1/p' "$LOGDIR/$s.log" 2>/dev/null)"
   if [[ -n "$TAP_PASS" && -n "$TAP_FAIL" ]]; then
