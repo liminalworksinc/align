@@ -10,6 +10,12 @@
 
 ## Unreleased
 
+- Governed Launch, Live Session Plane, and CLI Policy Gates:
+  - Added CLI-level bypass, cloud-escape, capability-escalation, and audit-destroying command guards (`cli_hook_bypass`, `cli_permission_escalation`, `cli_cloud_escape`, `cli_capability_escalation`, and `cli_audit_destroy`) plus subshell and wrapper unwrapping for nested `claude` and `codex` invocations.
+  - Added `align launch`, `align go <fix|ui|review|remote|<recipe>>`, and `align attach`, backed by supervision ledger schema 15 (`launches`, `lane_ui_evidence`, and AFK columns on `fleet_state`), built-in and D37-validated `.align/recipes.json` repo recipes, and native Claude Code / Codex startup flag mapping.
+  - Added Remote Control URL bridge (`align remote allow-escalate`), cross-harness Baton lane handoff (`align relay`), and AFK autopilot (`align afk` / `align back`) with executive delta summaries.
+  - Added scoped per-lane `chrome-devtools-mcp` wiring (`--with chrome-devtools`), passive `PostToolUse` UI evidence verification, Visual Proof Cards in `align open` (`/ui/evidence/<lane_id>`), `t` / `b` hotkeys in `align top`, and honest UI check lines in `align update --pr`.
+  - Added optional workspace launch policies (server schema 46, `GET/PUT /api/v2/workspaces/:ws/launch-policy` with owner fresh 15-minute sign-in, People page card, offline `align sync` snapshot, and `align doctor` status check).
 - A line with several checks whose exit status is hidden (`npx tsc --noEmit | head; npm test | tail`) no longer counts as passed because one of them printed a pass, and an `error TS...` line counts as a failure.
 - The README and the guide name `align supervise install`, which gives your coding apps the review tools. Without it, `align on` left an agent with no way to ask for a review.
 - A version launched, a hold or a stop now reaches a shared session at its very next prompt, also after a long pause. The prompt waits up to 1.5 seconds for it, and not at all when Align's server could not be reached. A slow server holds up one prompt or tool call a minute, not each of them. During a long turn it arrives within seconds, and the first tool call after 15 quiet seconds waits for it as a prompt does. A new session in a shared folder opens with the version in force, also when another session heard of it a moment earlier.

@@ -34,7 +34,7 @@ import { DEV_SERVER, loadConfig, saveConfig, type Config, type Ctx } from "../co
 import { kvGet, kvSet } from "../db.ts";
 import { forgetCursor, pullEndedSessions } from "../directives.ts";
 import { loadFeed, loadMe, refreshFeed, refreshMe, takeWorkspacesAdded } from "../goals.ts";
-import { DEVICE_SIGNED_OUT, endedState, getShare, releaseOf, renderEndedShares } from "../hot.ts";
+import { DEVICE_SIGNED_OUT, endedState, getShare, readWorkspaceLaunchPolicy, releaseOf, renderEndedShares } from "../hot.ts";
 import { ADAPTERS, resolveHarnessPaths } from "../adapters/registry.ts";
 import type { BuiltinHarnessId, DoctorCheck } from "../adapters/types.ts";
 import { appsNotFound, install, uninstall, type InstallRecord } from "../install.ts";
@@ -1035,6 +1035,18 @@ export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: stri
     }
   } else if (v3.inbox.linked) {
     add("teammate requests", "OK", `linked to ${v3.inbox.relayWorkspaceHome} (pass --online to probe server)`);
+  }
+
+  const wsPolicy = readWorkspaceLaunchPolicy(home);
+  if (wsPolicy) {
+    const parts: string[] = [];
+    if (wsPolicy.default_tier) parts.push(`tier=${wsPolicy.default_tier}`);
+    if (wsPolicy.max_effort_without_approval) parts.push(`max-effort=${wsPolicy.max_effort_without_approval}`);
+    if (wsPolicy.allow_cloud_sessions !== "allow") parts.push(`cloud=${wsPolicy.allow_cloud_sessions}`);
+    if (wsPolicy.allow_live_chrome !== "allow") parts.push(`chrome=${wsPolicy.allow_live_chrome}`);
+    if (wsPolicy.allow_remote_plugins !== "allow") parts.push(`remote-plugins=${wsPolicy.allow_remote_plugins}`);
+    if (wsPolicy.default_session_budget_usd != null) parts.push(`budget=$${wsPolicy.default_session_budget_usd}`);
+    add("launch policy", "OK", parts.length ? `synced offline (${parts.join(", ")})` : "synced offline (defaults)");
   }
 
   const failed = checks.some((ch) => ch[1] === "FAIL");

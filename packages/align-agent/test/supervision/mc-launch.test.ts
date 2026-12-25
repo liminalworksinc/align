@@ -8,7 +8,6 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { commandHelp } from "../../src/commands/common.ts";
 import { openDb } from "../../src/supervision/db/open.ts";
 import {
@@ -470,8 +469,11 @@ test("recordLaunch, getLaunch, findLaunchForAttach, listLaunches, updateLaunch, 
 
 // ---- 6. platform/spawn.ts helpers ----------------------------------------------------------------------------------
 
-function mockChild(opts: { pid?: number; exitCode?: number } = {}): ChildProcess {
-  const ee = new EventEmitter() as ChildProcess;
+type FakeChild = ReturnType<SpawnFn>;
+type FakeSpawnOptions = Parameters<SpawnFn>[2];
+
+function mockChild(opts: { pid?: number; exitCode?: number } = {}): FakeChild {
+  const ee = new EventEmitter() as unknown as FakeChild;
   (ee as { pid: number }).pid = opts.pid ?? 7777;
   (ee as { stdin: PassThrough }).stdin = new PassThrough();
   (ee as { unref: () => void }).unref = () => {};
@@ -503,7 +505,7 @@ test("launchInteractive, launchBackground, and attachSession enforce shell:false
   assert.equal(winAttach.note, WIN32_SCRIPT_REFUSAL);
 
   // Linux systemd-run --user --scope wrapping preserved on launchBackground
-  const calls: { file: string; args: readonly string[]; options: SpawnOptions }[] = [];
+  const calls: { file: string; args: readonly string[]; options: FakeSpawnOptions }[] = [];
   const spawnFn: SpawnFn = (file, args, options) => {
     calls.push({ file, args, options });
     return mockChild({ pid: 8888, exitCode: 0 });

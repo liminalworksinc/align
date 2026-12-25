@@ -9,6 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { commandHelp } from "../commands/common.ts";
 import { hasTable, openDb, openDbReadOnly, stmt, type Db } from "./db/open.ts";
+import { writeLaneDevtoolsMcpConfig } from "./engine/devtools.ts";
+import { preflightRemoteControl } from "./engine/remote-control.ts";
 import {
   buildLaunchSpec,
   findLaunchForAttach,
@@ -55,7 +57,7 @@ import {
 } from "./engine/recipes.ts";
 import { validateAgentVerify, verifyCmdProblem } from "./engine/verify-gate.ts";
 import { McStop, personPresentIn, requirePersonFor } from "./mc-person.ts";
-import { ensureHome, layout, lockFile } from "./paths.ts";
+import { ensureHome, layout } from "./paths.ts";
 import {
   attachArgv,
   attachSession,
@@ -207,24 +209,7 @@ function resolveWorkspacePolicy(
 
 /** Write a private 0600 scoped MCP config JSON for `chrome-devtools` pinned to an isolated profile directory. */
 function writeDevtoolsMcpConfig(supervisionHome: string, runtimeKey: string, port: number | null, platform: NodeJS.Platform): string {
-  const runtimeDir = path.join(supervisionHome, "runtime", runtimeKey);
-  const profileDir = path.join(runtimeDir, "chrome-profile");
-  ensureHome(runtimeDir, platform);
-  ensureHome(profileDir, platform);
-  const cfgPath = path.join(runtimeDir, "mcp.json");
-  const args = ["-y", "chrome-devtools-mcp@latest", `--user-data-dir=${profileDir}`];
-  if (port !== null) args.push(`--browser-url=http://127.0.0.1:${port}`);
-  const payload = {
-    mcpServers: {
-      "chrome-devtools": {
-        command: "npx",
-        args,
-      },
-    },
-  };
-  fs.writeFileSync(cfgPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
-  lockFile(cfgPath, platform);
-  return cfgPath;
+  return writeLaneDevtoolsMcpConfig(supervisionHome, runtimeKey, { port, platform }).mcpConfigPath;
 }
 
 function parseExecMode(p: ParsedArgs, recipe: RecipeSpec | null): LaunchExecMode {
@@ -574,6 +559,15 @@ async function runLaunchPipeline(
     } catch (e) {
       if (e instanceof LaunchError) throw new McStop(e.message, 1);
       throw e;
+    }
+
+    if (spec.effective.exec_mode === "remote") {
+      const preflight = preflightRemoteControl(spec.harness, spec.env);
+      const mergedWarnings = [...spec.warnings];
+      for (const w of [...preflight.warnings, ...preflight.blockers]) {
+        if (!mergedWarnings.includes(w)) mergedWarnings.push(w);
+      }
+      spec = { ...spec, warnings: mergedWarnings };
     }
 
     if (dryRun) {

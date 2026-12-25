@@ -71,6 +71,7 @@ export interface RemoteCliDeps {
 
 export const REMOTE_USAGE = `usage: align remote slack setup --channel <id> --allow <user-id>[,<user-id>] [--allow-software-key]
        align remote slack status | test | off [--forget]
+       align remote allow-escalate on | off | status [--allow-software-key] [--dry-run] [--json]
 
   setup     get alerts, deny held sends and pause sessions from Slack, using a Slack app you create, and approve a
             held command its card shows in full (a person only, confirmed with their approval key; on Linux with
@@ -497,6 +498,20 @@ export async function remoteCommand(argv: readonly string[], env: NodeJS.Process
       return 0;
     }
     if (transport === undefined) usage("Name the remote: align remote slack setup, status, test or off.");
+    if (transport === "allow-escalate") {
+      const { remoteEscalateCommand } = await import("./relay-afk-cli.ts");
+      const escArgs = sub === undefined ? [] : [sub, ...rest];
+      return await remoteEscalateCommand(escArgs, env, {
+        out: deps.out,
+        err: deps.err,
+        now: deps.now,
+        clock: deps.clock,
+        platform: deps.platform,
+        personPresent: deps.personPresent,
+        approvalPort: deps.approvalPort,
+        verifier: deps.verifier,
+      });
+    }
     if (transport !== "slack") usage(`Unknown remote: ${plain(transport, 40)}. Slack is the one Align has.`);
     if (sub === undefined) usage("Name a command: align remote slack setup, status, test or off.");
     if (sub === "setup") return await setupCommand(r, rest);

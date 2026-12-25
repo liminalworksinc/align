@@ -103,6 +103,12 @@ export const HELP = `align ${VERSION}: Align local agent
                                start a coding app with Align mode, model tier, budget and isolation flags
   align attach [<launch-or-mission-id>] [--harness claude|codex] [--dry-run] [--json]
                                attach your terminal to a running background session launched by Align
+  align relay [<mission-id>] --to claude|codex [--mode design_only|draft_only|gated] [--exec-mode bg|interactive|remote] [--dry-run] [--json]
+                               hand a mission and its align lane worktree from one coding app to another with a verified handoff
+  align afk [--arm-remote <mission-id>] [--until <duration>] [--dry-run] [--json]
+                               turn on AFK autopilot (tighten unlocked missions to draft_only, hold alerts, optionally arm Remote Control)
+  align back [--dry-run] [--json]
+                               clear AFK autopilot and print a short executive summary since you went AFK
   align lane create|list|land|drop
                                a folder, branch, ports and files of its own for each agent working side by side
   align brief [--window 2h|24h|7d|30d] [--group-by project|workstream|repo|harness] [--json]
