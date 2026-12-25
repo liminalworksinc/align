@@ -68,6 +68,15 @@ import { archiveExtracts, findDeletes, fixerWrites, INFLATERS, optionWrites, PS_
 import { dbProofVerifier } from "./modes.ts";
 import { enqueueNotification } from "./notify.ts";
 import { followed } from "./places.ts";
+export {
+  evaluateUiEvidence,
+  formatPrUiCheckLine,
+  formatUiEvidenceSummary,
+  getLaneUiEvidence,
+  listMissionUiEvidence,
+  type LaneUiEvidenceRow,
+  type UiEvidenceVerdict,
+} from "./ui-evidence.ts";
 
 /** B2. What the gate decides at a stop. */
 export type GateVerdict = { kind: "none" } | { kind: "pass"; event_id: number; at: number } | { kind: "pending"; command: string }

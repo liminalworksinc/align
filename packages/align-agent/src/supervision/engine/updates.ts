@@ -26,6 +26,7 @@ import { getMission } from "./missions.ts";
 import { ranNoTests } from "./check-words.ts";
 import { besideText, checkLabel, checkoutsText, checkTexts, latestOutcome, narrativeFacts, openCheckText, partialRecordFor, partialText, STUCK_WINDOW_MS, verificationFor, type LastCheck, type OpenCheck, type Where } from "./status.ts";
 import { clipText } from "./watches.ts";
+import { formatPrUiCheckLine, latestFreshMissionUiEvidence } from "./ui-evidence.ts";
 import { resolveRepo } from "../workstream.ts";
 
 /** First line of a PR receipt. Distinct from v3/share-card.ts's `align-receipt:v1` and the audit receipt's marker. */
@@ -102,6 +103,8 @@ export interface UpdateFacts {
   readonly check_evidence: string | null;
   /** What this text lacks: calls the sessions lost, or that align-d is off and since when. One clause, no full stop. */
   readonly not_recorded: string | null;
+  /** Concise honest UI check line for fresh passive lane UI evidence (never includes local screenshot paths). */
+  readonly ui_check?: string | null;
 }
 
 export interface RubricItem { readonly kind: string; readonly text: string; readonly at: string | null; readonly evidence: string | null }
@@ -607,6 +610,11 @@ export function gatherUpdateFacts(db: Db, m: MissionRef, o: { now: number; windo
   const nf = tolerant(() => narrativeFacts(db, w, win, allFiles.length, 0), null);
   const tally = nf && nf.commands > 0 ? `${plural(nf.commands, "command")} run${nf.commands_failed ? `, ${nf.commands_failed} failed` : ""}` : null;
 
+  // Fresh passive UI evidence (never includes screenshot files or local filesystem paths).
+  const freshUi = tolerant(() => latestFreshMissionUiEvidence(db, m.id, win), null);
+  const rawUiLine = freshUi ? formatPrUiCheckLine(freshUi) : null;
+  const ui_check = rawUiLine ? field(rawUiLine, 200, c) || null : null;
+
   const repoParts = (m.repo_root ?? "").split(/[\\/]+/).filter(Boolean);
   return {
     mission: {
@@ -645,6 +653,7 @@ export function gatherUpdateFacts(db: Db, m: MissionRef, o: { now: number; windo
     stuck_file,
     check_evidence,
     not_recorded: [o.off, partial && partialText(partial)].filter(Boolean).join("; ") || null,
+    ...(ui_check ? { ui_check } : {}),
   };
 }
 
@@ -878,6 +887,7 @@ export function renderPrReceipt(f: UpdateFacts, now: number, marker: string = PR
     for (const ch of f.checks) L.push(`| ${cell(ch.label)} | ${ch.status} | ${utc(ch.at).replace(/ UTC$/, "")} |`);
   } else L.push("No test, build or lint runs were recorded.");
   L.push("");
+  if (f.ui_check) L.push(prText(f.ui_check), "");
 
   L.push("**Commits**");
   if (f.commits.length) {
@@ -930,6 +940,7 @@ export function renderJira(f: UpdateFacts, now: number): { markdown: string; jso
   for (const ch of f.checks) {
     sv.push({ kind: "check", text: `${ch.label} ${ch.status}${ch.afterLastEdit ? " after the last code change" : " before the last code change"}`, at: iso(ch.at), evidence: null });
   }
+  if (f.ui_check) sv.push({ kind: "ui_check", text: f.ui_check, at: null, evidence: null });
   for (const cm of f.commits) sv.push({ kind: "commit", text: `${cm.sha7}${cm.subject ? ` ${cm.subject}` : ""}`, at: iso(cm.at), evidence: `commit ${cm.sha7}` });
   // The lists stop at 20; the count of the rest, so the review never reads as the whole of a longer window.
   if (f.commits_total > f.commits.length) sv.push({ kind: "commits_more", text: `+${plural(f.commits_total - f.commits.length, "more commit")}`, at: null, evidence: null });

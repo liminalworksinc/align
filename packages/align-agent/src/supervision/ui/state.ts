@@ -19,9 +19,10 @@
 // count. The badge counts of engine/notify.ts (needs_call, high) ride along for a terminal bell in `align top`
 // (PLAN Deferred item 24).
 import { ledgerFaultOf, ledgerFaultText, metDamage, tolerant } from "../db/ledger-fault.ts";
-import { openDbReadOnly, stmt, type Db } from "../db/open.ts";
+import { hasTable, openDbReadOnly, stmt, type Db } from "../db/open.ts";
 import { getAction, LIST_ACTIONS_MAX, listActions, RESULT_LOOKBACK_MS, resultAt, sendScreenOf, type ActionRow } from "../engine/actions.ts";
 import type { ProofVerifier } from "../engine/confirm.ts";
+import { detectClaudeDevtools, isSafeLaneId } from "../engine/devtools.ts";
 import { failoverCard, getFailover } from "../engine/failover.ts";
 import { readFleet, UI_PAUSE_REASON } from "../engine/fleet.ts";
 import { harnessLabel, homeRelative, maskRecipient, plainAgentText, stripControls } from "../engine/human-voice.ts";
@@ -31,6 +32,7 @@ import { dbProofVerifier, modeStatus } from "../engine/modes.ts";
 import { needsYou, needsYouCounts, type NeedsYou, type WaitingQuestion } from "../engine/needs-you.ts";
 import { latestResourcesSnapshot } from "../engine/resources.ts";
 import { activityFor, besideText, checkoutsText, STUCK_WINDOW_MS, verificationFor } from "../engine/status.ts";
+import { formatUiEvidenceSummary, hasCodeEditAfterEvidence, listMissionUiEvidence } from "../engine/ui-evidence.ts";
 import { missionWhere, prCiFor } from "../engine/updates.ts";
 import { clipText } from "../engine/watches.ts";
 import { approvalCard, sendLabel } from "../remote/remote-text.ts";
@@ -56,7 +58,17 @@ export interface UiStateV1 {
   warnings: string[];
   /** The status badge's counts (engine/notify.ts badgeCounts, the same numbers status.json holds). */
   badge: { needs_call: number; high: number };
-  fleet: { on_a_call: boolean; since: number | null; paused_by_call: number };
+  fleet: {
+    on_a_call: boolean;
+    since: number | null;
+    paused_by_call: number;
+    /** v15: epoch ms when AFK autopilot started; omitted when not AFK. */
+    afk_since_ts?: number | null;
+    /** v15: optional mission id armed for Remote Control while AFK; omitted when unset. */
+    afk_remote_mission_id?: string | null;
+  };
+  /** True when `claude-devtools` was detected locally (read-only PATH/app check). */
+  claude_devtools_installed?: boolean;
   /**
    * What waits for the person, in the order of engine/needs-you.ts: every open question and permission prompt, then held
    * sends, then one alert row for each session, then questions asked long ago. At most UI_NEEDS_CALL_MAX.
@@ -148,6 +160,35 @@ export interface UiPausedSession { session: string; harness: string; paused_by_l
  */
 export interface UiMissionNow { word: "waiting" | "working" | "quiet" | "limit" | "paused" | "stopped"; at: number | null }
 
+/** One governed launch associated with a mission (Schema 15 `launches` table). */
+export interface UiMissionLaunch {
+  launch_id: string;
+  lane_id: string | null;
+  harness: string;
+  label: string;
+  recipe: string | null;
+  exec_mode: "interactive" | "bg" | "tmux" | "remote" | "headless";
+  bg_handle: string | null;
+  active: boolean;
+  created_at: number;
+  /** Terminal attach command for an active background/tmux launch, or null. */
+  attach_command: string | null;
+}
+
+/** Passive UI check summary for a mission's lane (Schema 15 `lane_ui_evidence` table). Never exposes local file paths. */
+export interface UiMissionEvidence {
+  lane_id: string;
+  route: string | null;
+  console_errors: number;
+  network_5xx: number;
+  observed_at: number;
+  stale: boolean;
+  /** Authenticated loopback path `/ui/evidence/<lane_id>` when a copied screenshot exists, else null. */
+  screenshot_url: string | null;
+  /** Honest observed summary (never claims UI is bug-free). */
+  summary: string;
+}
+
 export interface UiMission {
   id: string;
   /** Its name: the folder and branch it works in, or a few words where there is no repository. */
@@ -173,6 +214,10 @@ export interface UiMission {
   paused: UiPausedSession[];
   /** Said while Align's hooks do not run in a live session of it: a pause cannot stop that one. */
   log_only: string | null;
+  /** Recent/active governed launches for this mission (from Schema 15 `launches`); omitted when none. */
+  launches?: UiMissionLaunch[];
+  /** Latest passive UI evidence for this mission's lane(s) (from Schema 15 `lane_ui_evidence`); omitted when none. */
+  ui_evidence?: UiMissionEvidence[];
   attention: string[];
   actions: UiAction[];
 }
@@ -222,6 +267,10 @@ export interface UiStateInput {
   mission_off?: string | null;
   /** What the Align home knows (ui/workspace.ts workspaceReader); without it no hook, plan or goal is named. */
   workspace?: UiWorkspace | null;
+  /** Pre-computed read-only check for local `claude-devtools` installation. */
+  claudeDevtoolsInstalled?: boolean;
+  /** Optional process environment for read-only `claude-devtools` detection when `claudeDevtoolsInstalled` is omitted. */
+  env?: NodeJS.ProcessEnv;
 }
 
 export const UI_STATE_MAX_BYTES = 64 * 1024;
@@ -261,6 +310,127 @@ export const GUARDRAILS_OFF_INSTALLED_WARNING =
 
 const MISSION_STATUSES = ["active", "waiting_human", "stalled", "paused"] as const;
 const LIVE_SESSION_STATUSES = "('active','waiting_for_input','idle')";
+const UI_LAUNCHES_PER_MISSION_MAX = 4;
+const UI_EVIDENCE_PER_MISSION_MAX = 4;
+
+interface SchemaCaps {
+  readonly launches: boolean;
+  readonly uiEvidence: boolean;
+  readonly afkSince: boolean;
+  readonly afkRemote: boolean;
+}
+
+const SCHEMA_CAPS = new WeakMap<Db, SchemaCaps>();
+
+/** Cached schema capability check so `--offline` on older v14 read-only ledgers never crashes on v15 tables/columns. */
+function schemaCaps(db: Db): SchemaCaps {
+  let caps = SCHEMA_CAPS.get(db);
+  if (!caps) {
+    let afkSince = false;
+    let afkRemote = false;
+    if (hasTable(db, "fleet_state")) {
+      try {
+        const cols = new Set((db.prepare("PRAGMA table_info(fleet_state)").all() as { name: string }[]).map((r) => r.name));
+        afkSince = cols.has("afk_since_ts");
+        afkRemote = cols.has("afk_remote_mission_id");
+      } catch {
+        /* older or unreadable schema */
+      }
+    }
+    caps = {
+      launches: hasTable(db, "launches"),
+      uiEvidence: hasTable(db, "lane_ui_evidence"),
+      afkSince,
+      afkRemote,
+    };
+    SCHEMA_CAPS.set(db, caps);
+  }
+  return caps;
+}
+
+function readAfkState(db: Db): { afk_since_ts: number | null; afk_remote_mission_id: string | null } {
+  const caps = schemaCaps(db);
+  if (!caps.afkSince) return { afk_since_ts: null, afk_remote_mission_id: null };
+  const sql = caps.afkRemote
+    ? "SELECT afk_since_ts, afk_remote_mission_id FROM fleet_state WHERE id = 1"
+    : "SELECT afk_since_ts FROM fleet_state WHERE id = 1";
+  const r = tolerant(db, () => stmt(db, sql).get() as { afk_since_ts?: number | null; afk_remote_mission_id?: string | null } | undefined, undefined);
+  const since = r?.afk_since_ts != null && Number.isFinite(Number(r.afk_since_ts)) ? Number(r.afk_since_ts) : null;
+  const remote = typeof r?.afk_remote_mission_id === "string" && r.afk_remote_mission_id.trim() ? r.afk_remote_mission_id.trim() : null;
+  return { afk_since_ts: since, afk_remote_mission_id: remote };
+}
+
+const VALID_EXEC_MODES: ReadonlySet<string> = new Set(["interactive", "bg", "tmux", "remote", "headless"]);
+
+function missionLaunches(db: Db, c: Clean, mission_id: string): UiMissionLaunch[] {
+  if (!schemaCaps(db).launches) return [];
+  const rows = tolerant(
+    db,
+    () =>
+      stmt(
+        db,
+        `SELECT launch_id, lane_id, harness, recipe, exec_mode, bg_handle, created_at, ended_at
+           FROM launches WHERE mission_id = ?
+           ORDER BY (ended_at IS NOT NULL) ASC, created_at DESC, launch_id DESC
+           LIMIT ${UI_LAUNCHES_PER_MISSION_MAX}`,
+      ).all(mission_id) as {
+        launch_id: string;
+        lane_id: string | null;
+        harness: string;
+        recipe: string | null;
+        exec_mode: string;
+        bg_handle: string | null;
+        created_at: number;
+        ended_at: number | null;
+      }[],
+    [],
+  );
+  const out: UiMissionLaunch[] = [];
+  for (const r of rows) {
+    const launch_id = line(c, r.launch_id, 40);
+    if (!launch_id) continue;
+    const exec_mode = VALID_EXEC_MODES.has(r.exec_mode) ? (r.exec_mode as UiMissionLaunch["exec_mode"]) : "interactive";
+    const active = r.ended_at == null;
+    const bg_handle = r.bg_handle ? orNull(line(c, r.bg_handle, 80)) : null;
+    const attachable = active && (exec_mode === "bg" || exec_mode === "tmux" || bg_handle !== null);
+    out.push({
+      launch_id,
+      lane_id: r.lane_id ? orNull(line(c, r.lane_id, 64)) : null,
+      harness: line(c, r.harness, 40),
+      label: line(c, harnessLabel(r.harness), 40),
+      recipe: r.recipe ? orNull(line(c, r.recipe, 40)) : null,
+      exec_mode,
+      bg_handle,
+      active,
+      created_at: Number(r.created_at) || 0,
+      attach_command: attachable ? commandText(["attach", launch_id]) : null,
+    });
+  }
+  return out;
+}
+
+function missionUiEvidence(db: Db, c: Clean, mission_id: string): UiMissionEvidence[] {
+  if (!schemaCaps(db).uiEvidence) return [];
+  const rows = tolerant(db, () => listMissionUiEvidence(db, mission_id, UI_EVIDENCE_PER_MISSION_MAX), []);
+  const out: UiMissionEvidence[] = [];
+  for (const r of rows) {
+    if (!isSafeLaneId(r.lane_id)) continue;
+    const stale = r.stale === 1 || tolerant(db, () => hasCodeEditAfterEvidence(db, r), false);
+    const hasScreenshot = typeof r.screenshot_path === "string" && r.screenshot_path.length > 0;
+    const summary = line(c, formatUiEvidenceSummary({ ...r, stale: stale ? 1 : 0 }), UI_DETAIL_MAX);
+    out.push({
+      lane_id: r.lane_id,
+      route: r.route ? orNull(line(c, r.route, 120)) : null,
+      console_errors: r.console_errors,
+      network_5xx: r.network_5xx,
+      observed_at: r.observed_at,
+      stale,
+      screenshot_url: hasScreenshot ? `/ui/evidence/${r.lane_id}` : null,
+      summary,
+    });
+  }
+  return out;
+}
 
 // ---- Small helpers --------------------------------------------------------------------------------------------------
 
@@ -626,6 +796,9 @@ function buildMission(db: Db, c: Clean, verifier: ProofVerifier, m: MissionDbRow
   }
   if (failover) actions.push({ id: "failover", label: "Choose where it goes on", relaxing: false, command: commandText(["mission", "failover", id]) });
 
+  const launches = missionLaunches(db, c, id);
+  const ui_evidence = missionUiEvidence(db, c, id);
+
   return {
     id,
     title: agentLine(c, m.title, UI_TITLE_MAX) || "Untitled mission",
@@ -646,6 +819,8 @@ function buildMission(db: Db, c: Clean, verifier: ProofVerifier, m: MissionDbRow
     paused_sessions: (Number(counts.paused) || 0) - marked.length,
     paused,
     log_only: logOnlyText(unstopped, live),
+    ...(launches.length ? { launches } : {}),
+    ...(ui_evidence.length ? { ui_evidence } : {}),
     attention: attention.slice(0, UI_ATTENTION_MAX),
     actions,
   };
@@ -767,6 +942,13 @@ export function buildUiState(db: Db, input: UiStateInput): UiStateV1 {
   const verifier = input.verifier ?? dbProofVerifier(db);
   const titles = new Map<string, string | null>();
   const fleet = tolerant(db, () => readFleet(db), { on_a_call: false, since: null, paused: [] });
+  const afk = readAfkState(db);
+  const claude_devtools_installed =
+    input.claudeDevtoolsInstalled !== undefined
+      ? input.claudeDevtoolsInstalled === true
+      : input.env
+        ? detectClaudeDevtools(input.env, input.platform).installed
+        : false;
   const waiting = needsYou(db, now);
   const waits = new Map<string, Waits[]>();
   const wait = (id: string | null, w: Waits): void => void (id && waits.set(id, [...(waits.get(id) ?? []), w]));
@@ -802,7 +984,14 @@ export function buildUiState(db: Db, input: UiStateInput): UiStateV1 {
     },
     warnings,
     badge: needsYouCounts(waiting),
-    fleet: { on_a_call: fleet.on_a_call, since: fleet.since, paused_by_call: fleet.paused.length },
+    fleet: {
+      on_a_call: fleet.on_a_call,
+      since: fleet.since,
+      paused_by_call: fleet.paused.length,
+      ...(afk.afk_since_ts !== null ? { afk_since_ts: afk.afk_since_ts } : {}),
+      ...(afk.afk_remote_mission_id !== null ? { afk_remote_mission_id: line(c, afk.afk_remote_mission_id, 40) } : {}),
+    },
+    claude_devtools_installed,
     needs_call: calls.rows,
     more_needs_call: calls.more,
     missions,
@@ -823,7 +1012,7 @@ export interface UiStateCacheSlot { cache: { at: number; key: string; state: UiS
  * (and not before it) returns the same object without reading the ledger.
  */
 export function cachedUiState(slot: UiStateCacheSlot, db: Db, input: UiStateInput): UiStateV1 {
-  const key = JSON.stringify([input.home, input.platform, input.version, input.service, input.confirm, input.offline === true, input.dayStart, input.gauges]);
+  const key = JSON.stringify([input.home, input.platform, input.version, input.service, input.confirm, input.offline === true, input.dayStart, input.gauges, input.claudeDevtoolsInstalled ?? null]);
   const hit = slot.cache;
   if (hit && hit.key === key && input.now >= hit.at && input.now - hit.at < UI_STATE_CACHE_MS) return hit.state;
   const state = buildUiState(db, input);
