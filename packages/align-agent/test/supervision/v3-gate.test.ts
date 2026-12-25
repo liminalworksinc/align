@@ -333,9 +333,45 @@ test("a launch behind a wrapper option that takes a value is still a launch, and
     "gnohup codex exec x", "gtimeout -k 5 60 codex exec x", "genv -u SYNTHETIC_VAR codex exec x", "gnice -n 10 codex exec x",
   ];
   for (const command of starts) assert.equal(executorLaunched(command), "codex", command);
-  for (const command of ["command -v codex", "command -V claude", "command -v codex >/dev/null && echo ok"]) {
+  for (const command of ["command -v codex", "command -V claude", "command -v codex >/dev/null && echo ok", "command -pv claude"]) {
     assert.equal(executorLaunched(command), null, command);
   }
+});
+
+test("subshells, command groupings, xargs, doas, and nested bash -c wrappers cannot slip past v3/gate", () => {
+  const starts: [string, string][] = [
+    ["(claude -p 'review')", "claude"],
+    ["((claude -p 'review'))", "claude"],
+    ["({ claude -p 'review'; })", "claude"],
+    ["{ (claude -p 'review'); }", "claude"],
+    ["{ claude -p 'review'; }", "claude"],
+    ["{ A=1 claude -p 'review'; }", "claude"],
+    ["{ 2>/dev/null claude -p 'review'; }", "claude"],
+    ["if true; then A=1 codex exec x; fi", "codex"],
+    ["\"$( (echo hi); claude -p 'review' )\"", "claude"],
+    ["nohup claude -p 'review' &", "claude"],
+    ["command -p claude -p 'review'", "claude"],
+    ["exec -a fake claude -p 'review'", "claude"],
+    ["env -- claude -p 'review'", "claude"],
+    ["sudo -uuser claude -p 'review'", "claude"],
+    ["doas claude -p 'review'", "claude"],
+    ["xargs claude -p", "claude"],
+    ["echo hi | xargs claude -p", "claude"],
+    ["echo hi | xargs -I{} claude -p {}", "claude"],
+    ["echo hi | xargs -0I{} codex exec {}", "codex"],
+    ["bash -ce \"claude -p 'review'\"", "claude"],
+    ["bash -c -e \"codex exec x\"", "codex"],
+    ["bash -o pipefail -c \"(claude -p 'review')\"", "claude"],
+    ["bash -c -- \"{ A=1 claude -p 'review'; }\"", "claude"],
+  ];
+  for (const [command, executor] of starts) assert.equal(executorLaunched(command), executor, command);
+  assert.equal(executorLaunched("(claude --help)"), null, "harmless --help in a subshell still passes executorLaunched");
+  assert.equal(executorLaunched("{ claude --version; }"), null);
+  assert.equal(ownCommand("xargs align mode off"), "align mode off");
+  assert.equal(ownCommand("doas align mode off"), "align mode off");
+  assert.equal(ownCommand("{ A=1 align mode off; }"), "align mode off");
+  assert.equal(ownCommand("\"\$( (echo hi); align mode off )\""), "align mode off");
+  assert.equal(ownCommand("sudo -uuser align mode off"), "align mode off");
 });
 
 test("a different letter case of the closed directory is closed too, on a volume that does not tell case apart", t => {

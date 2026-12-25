@@ -29,7 +29,7 @@ import { anyLiveLease, LANE_NAME, laneForPath, leaseConflict, leaseDenial, listL
 import { allLiveModes, allLiveModesRead, lockedRepoKeys, lockWriteCount, writeLockMirror } from "./lock-mirror.ts";
 import { lockWatchStale, reconcileLocks } from "./lock-watch.ts";
 import {
-  agentLaunched, atLeastAsStrict, branchUnsureText, capabilitiesOf, checkModes, effectiveRows, elsewhereDenyText, escapeCommand, escapeContextFor, laneCreateCommand, laneCreateText, laneLandHold, liveModes,
+  agentLaunched, atLeastAsStrict, branchUnsureText, capabilitiesOf, checkModes, cliLockDenyText, cliLockHit, effectiveRows, elsewhereDenyText, escapeCommand, escapeContextFor, laneCreateCommand, laneCreateText, laneLandHold, liveModes,
   protectedRemoteKeys, strictFindings, strictWorkDenial, unheldSend, unreadCommandDenial, mayEscape, modeVerdict, outboundCapability,
   planModeRelax, reachesRemote, REMOTE_UNKNOWN_TEXT, remoteReach, strictLaunchText, strictLocalRow, strictSteerText, supervisorSteerCommand, UNPLACED_WRITE_TEXT, writesElsewhere, writtenPaths, type Capability, type ModeRow,
   type Targets,
@@ -626,6 +626,19 @@ function modeLayer(
       ?? followedDenial(db, verifier, input, session, items, modeRows, outbound, userHome, now, platform);
     return other ? deny(other, "mode") : null;
   }
+  // Any active non-unrestricted scope mode blocks CLI hook-bypass and permission-escalation flags even before a
+  // separate permanent boundary row is added.
+  const activeLock = modeRows.find((r) => r.mode === "design_only")
+    ?? modeRows.find((r) => r.mode === "draft_only")
+    ?? modeRows.find((r) => r.mode !== "unrestricted");
+  if (activeLock) {
+    let cliCtx: { cwd: string | null; repo_root: string | null; home: string | null; platform: NodeJS.Platform } | null = null;
+    for (const it of items) {
+      if ((it.kind !== "shell" && it.kind !== "git") || typeof it.target !== "string") continue;
+      const hit = cliLockHit(it.target, (cliCtx ??= { cwd: input.cwd, repo_root: session.repo_root, home: userHome, platform }));
+      if (hit) return deny(cliLockDenyText(activeLock, hit), "mode");
+    }
+  }
   const strict = modeRows.find((r) => r.mode === "design_only") ?? modeRows.find((r) => r.mode === "draft_only");
   // A session or workstream lock does not follow work into another session: starting another coding agent from the
   // shell is the same hand-off align_delegate refuses (D35), and so is making a lane for other sessions to work in
@@ -836,7 +849,7 @@ export function checkMission(
 function localLockLive(db: Db, verifier: ProofVerifier, now: number, any: boolean): boolean {
   try {
     return allLiveModes(db, verifier, now).some((m) => m.mode !== "unrestricted")
-      || liveBoundaries(db, verifier, now).some((b) => (any || b.kind.startsWith("deny_")) && b.enforcement !== "observe");
+      || liveBoundaries(db, verifier, now).some((b) => (any || b.kind.startsWith("deny_") || b.kind.startsWith("cli_")) && b.enforcement !== "observe");
   } catch {
     return false;
   }
