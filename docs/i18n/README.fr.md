@@ -104,7 +104,7 @@ cd ~/.align-app
 npm run quickstart    # installe les dépendances, démarre Align et ouvre le lien de connexion prérempli
 ```
 
-Au premier lancement, Align sert l'aperçu public interactif sur `/` (sans connexion requise), crée un compte **Local owner** (`owner@align.localhost`) et affiche dans votre terminal un lien de connexion à usage unique (également enregistré dans `data/v2/sign-in.txt`). Ouvrez-le pour créer un workspace ou explorer le workspace d'exemple **Northstar** intégré. Laissez l'application tourner.
+Au premier lancement, Align sert l'aperçu public interactif sur `/` (sans connexion requise), crée un compte **Local owner** (`owner@align.localhost`) et affiche dans votre terminal un lien de connexion à usage unique (également enregistré dans `data/v2/sign-in.txt`). Ouvrez-le, créez un workspace et définissez son premier objectif. Laissez l'application tourner.
 
 **3. Connectez vos agents de code dans un second terminal.**
 
@@ -113,13 +113,13 @@ align login --server http://127.0.0.1:3100   # approuvez le code sur /app/device
 align install                                # installe les hooks pour les harnesses détectés (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 ```
 
-**4. Partagez les nouvelles sessions d'un dossier vers un objectif.** Seules les sessions partagées reçoivent les mises à jour du plan, les suspensions et les arrêts. Les noms utilisés ici viennent du workspace d'exemple ; remplacez-les par les vôtres.
+**4. Partagez les nouvelles sessions d'un dossier vers un objectif.** Seules les sessions partagées reçoivent les mises à jour du plan, les suspensions et les arrêts. Mettez les noms de votre workspace et de votre objectif.
 
 ```sh
 cd ~/your-project
 align goals                                  # les objectifs possibles
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # affiche ce qui sera envoyé
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # active le partage
+align share --dir --workspace "<workspace>" --goal "<goal title>"         # affiche ce qui sera envoyé
+align share --dir --workspace "<workspace>" --goal "<goal title>" --yes   # active le partage
 ```
 
 Démarrez maintenant une nouvelle session Claude Code ou Codex dans ce dossier : elle s'ouvre avec l'objectif, ses mesures et ses limites. Dans Codex, ouvrez d'abord `/hooks` et approuvez les hooks Align. Pour ne partager que la session en cours, tapez-y `::align share`. `align unshare --dir` supprime la règle du dossier.

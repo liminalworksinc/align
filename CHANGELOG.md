@@ -10,6 +10,7 @@
 
 ## Unreleased
 
+- A new person sets up Align in three steps on one path: name a workspace, set its first goal, connect a coding agent. The made-up Northstar workspace is no longer offered in the app or used in the Quick Start. Samples people already made keep working. The last step follows along: it ticks your computer when you approve it, ends when your first session is shared, and survives a reload.
 - A line with several checks whose exit status is hidden (`npx tsc --noEmit | head; npm test | tail`) no longer counts as passed because one of them printed a pass, and an `error TS...` line counts as a failure.
 - The README and the guide name `align supervise install`, which gives your coding apps the review tools. Without it, `align on` left an agent with no way to ask for a review.
 - A version launched, a hold or a stop now reaches a shared session at its very next prompt, also after a long pause. The prompt waits up to 1.5 seconds for it, and not at all when Align's server could not be reached. A slow server holds up one prompt or tool call a minute, not each of them. During a long turn it arrives within seconds, and the first tool call after 15 quiet seconds waits for it as a prompt does. A new session in a shared folder opens with the version in force, also when another session heard of it a moment earlier.

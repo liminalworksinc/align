@@ -104,7 +104,7 @@ cd ~/.align-app
 npm run quickstart    # cài đặt gói phụ thuộc, khởi chạy Align và mở liên kết đăng nhập điền sẵn
 ```
 
-Trong lần khởi chạy đầu tiên, Align phục vụ bản xem trước công khai có tương tác tại `/` (không cần đăng nhập), tạo một tài khoản **Local owner** (`owner@align.localhost`) và in liên kết đăng nhập dùng một lần ra terminal (đồng thời lưu tại `data/v2/sign-in.txt`). Mở liên kết này để tạo workspace hoặc khám phá workspace mẫu **Northstar** có sẵn. Hãy để ứng dụng tiếp tục chạy.
+Trong lần khởi chạy đầu tiên, Align phục vụ bản xem trước công khai có tương tác tại `/` (không cần đăng nhập), tạo một tài khoản **Local owner** (`owner@align.localhost`) và in liên kết đăng nhập dùng một lần ra terminal (đồng thời lưu tại `data/v2/sign-in.txt`). Mở liên kết này, tạo workspace và đặt mục tiêu đầu tiên cho nó. Hãy để ứng dụng tiếp tục chạy.
 
 **3. Kết nối các coding agent của bạn trong một terminal thứ hai.**
 
@@ -113,13 +113,13 @@ align login --server http://127.0.0.1:3100   # phê duyệt mã tại /app/devic
 align install                                # cài đặt hook cho các harness được phát hiện (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 ```
 
-**4. Chia sẻ các phiên mới của một thư mục cho một mục tiêu.** Chỉ các phiên được chia sẻ mới nhận cập nhật kế hoạch, lệnh tạm giữ và lệnh dừng. Các tên ở đây thuộc workspace mẫu; hãy dùng tên của bạn.
+**4. Chia sẻ các phiên mới của một thư mục cho một mục tiêu.** Chỉ các phiên được chia sẻ mới nhận cập nhật kế hoạch, lệnh tạm giữ và lệnh dừng. Hãy điền tên workspace và mục tiêu của bạn.
 
 ```sh
 cd ~/your-project
 align goals                                  # các mục tiêu bạn có thể chọn
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # in ra những gì sẽ được gửi
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # bật chia sẻ
+align share --dir --workspace "<workspace>" --goal "<goal title>"         # in ra những gì sẽ được gửi
+align share --dir --workspace "<workspace>" --goal "<goal title>" --yes   # bật chia sẻ
 ```
 
 Bây giờ hãy mở một phiên Claude Code hoặc Codex mới trong thư mục đó: phiên bắt đầu với mục tiêu, các thước đo và giới hạn của nó. Trong Codex, trước tiên hãy mở `/hooks` và tin cậy các hook của Align. Để chỉ chia sẻ phiên bạn đang mở, hãy gõ `::align share` trong phiên đó. `align unshare --dir` gỡ quy tắc của thư mục.

@@ -62,6 +62,7 @@ export function NewGoal({
   detail,
   goals,
   focus,
+  first: setup = false,
   onTeams,
   onCreated,
 }: {
@@ -69,11 +70,15 @@ export function NewGoal({
   detail: WsDetail;
   goals: Goal[] | undefined;
   focus: boolean;
+  /** Step 2 of the setup: the page's heading says what this is, and a person alone in the workspace is not asked who
+   *  approves changes, which can only be them (it is under More). */
+  first?: boolean;
   /** The person joined a team here: the workspace's teams are read again. */
   onTeams: () => void;
   onCreated: (g: { id: string; title: string; first: boolean }) => void;
 }) {
   const owner = detail.role === "owner";
+  const alone = setup && detail.members.length === 1 && detail.teams.length === 0;
   const teams = detail.teams.filter((t) => t.my_role);
   const [title, setTitle] = useState("");
   const [measures, setMeasures] = useState(measuresDraft());
@@ -99,6 +104,7 @@ export function NewGoal({
   const proposers = visibility === "private" ? "Nobody else sees this goal." : "Members who can see it can propose a change.";
   const list = [anchors.repos, anchors.branch_patterns, anchors.issues].filter((x) => !isBlankText(x)).length;
   const filled = [
+    alone && company && "a company goal",
     measures.length > 1 && count(measures.length - 1, "more measure"),
     first.source && "where the value comes from",
     limits.length && count(limits.length, "limit"),
@@ -110,10 +116,42 @@ export function NewGoal({
   const reveal = (e: SyntheticEvent) => {
     if (more.current && !more.current.open && more.current.contains(e.target as Node)) more.current.open = true;
   };
+  const approvers = teams.length || owner ? (
+      <Field
+        label="Who approves changes to it"
+        hint={
+          company
+            ? "A company goal has no team, and everyone in the workspace sees it."
+            : visibility === "private"
+              ? proposers
+              : team
+                ? `${proposers} Members of ${team.name} can count their work toward this goal without asking.`
+                : `${proposers} Someone else's work counts toward this goal only after you say yes.`
+        }
+      >
+        <Select name="approver" value={approver} onChange={(e) => setApprover(e.target.value)}>
+          <option value="me">Only you</option>
+          {teams.map((t) => (
+            <option key={t.id} value={t.id}>
+              {teamWords(t)}
+            </option>
+          ))}
+          {owner && <option value="company">You or any workspace owner, as a company goal</option>}
+        </Select>
+      </Field>
+    ) : (
+      <p className="mb-3 text-[14px] text-(--text-2)" data-approver="me">
+        You approve changes to it. {proposers}
+      </p>
+    );
   return (
     <section id="new-goal" ref={scrollToLinkedSection}>
-      <Card title="New goal">
-        <p className="mb-3 max-w-prose text-[15px] text-(--text-2)">A goal is the outcome your team agreed on: Align sends it to every agent that works on it, and again each time it changes.</p>
+      <Card title={setup ? undefined : "New goal"}>
+        <p className="mb-3 max-w-prose text-[15px] text-(--text-2)">
+          {setup ? "A goal is one outcome you want. Your coding agents start with it, and get the new version when you change it." : "A goal is the outcome your team agreed on: Align sends it to every agent that works on it, and again each time it changes."}
+        </p>
+        {/* In the setup the example is a hint at each field: one button to press, and no made-up goal to save by mistake. */}
+        {!setup && (
         <div data-goal-example className="mb-4 flex flex-wrap items-end justify-between gap-x-4 gap-y-2 rounded-(--radius-s) border border-(--line) bg-(--bg-inset) px-3 py-2.5 text-[14px]">
           <dl className="grid min-w-0 flex-[1_1_18rem] grid-cols-[max-content_minmax(0,1fr)] gap-x-3 gap-y-0.5 max-sm:grid-cols-1">
             <dt className="text-(--text-3)">For example</dt>
@@ -136,6 +174,7 @@ export function NewGoal({
             Use this example
           </Btn>
         </div>
+        )}
         <form
           onInvalidCapture={reveal}
           onSubmit={(e) => {
@@ -161,50 +200,24 @@ export function NewGoal({
               // The workspace's first active goal gets "Connect one agent" as its next step (founder ruling, PR 68 pass 1
               // item 7). Unknown until the goals are read: then it is not called the first (PR 68 audit Low 4).
               onCreated({ id: g.id, title: sent, first: !!goals && !goals.some((x) => x.status === "active") });
-            });
+              // In the setup the next step says that the goal is saved: no second notice over it.
+            }, undefined, setup ? { said: null } : {});
           }}
         >
           <div ref={titleRef}>
-            <Field label="Goal">
+            <Field label="Goal" hint={setup ? `For example: ${EXAMPLE.title}` : undefined}>
               <Input dir="auto" value={title} onChange={(e) => setTitle(e.target.value)} maxLength={300} required autoFocus={focus} placeholder="The outcome, in one sentence" />
             </Field>
           </div>
           <div className="grid gap-x-3 sm:grid-cols-[minmax(0,1fr)_180px]">
-            <Field label="What done looks like (optional)" hint="One thing you can measure. You can add more under More." error={labelError}>
+            <Field label="What done looks like (optional)" hint={setup ? `For example: ${EXAMPLE.text}` : "One thing you can measure. You can add more under More."} error={labelError}>
               <Input dir="auto" name="measure" value={first.text} onChange={(e) => set({ text: e.target.value })} maxLength={300} placeholder="What you will measure" />
             </Field>
-            <Field label="Target (optional)">
+            <Field label="Target (optional)" hint={setup ? `For example: ${EXAMPLE.target}` : undefined}>
               <Input dir="auto" name="target" value={first.target} onChange={(e) => set({ target: e.target.value })} maxLength={100} placeholder="The number you want" />
             </Field>
           </div>
-          {teams.length || owner ? (
-            <Field
-              label="Who approves changes to it"
-              hint={
-                company
-                  ? "A company goal has no team, and everyone in the workspace sees it."
-                  : visibility === "private"
-                    ? proposers
-                    : team
-                      ? `${proposers} Members of ${team.name} can count their work toward this goal without asking.`
-                      : `${proposers} Someone else's work counts toward this goal only after you say yes.`
-              }
-            >
-              <Select name="approver" value={approver} onChange={(e) => setApprover(e.target.value)}>
-                <option value="me">Only you</option>
-                {teams.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {teamWords(t)}
-                  </option>
-                ))}
-                {owner && <option value="company">You or any workspace owner, as a company goal</option>}
-              </Select>
-            </Field>
-          ) : (
-            <p className="mb-3 text-[14px] text-(--text-2)" data-approver="me">
-              You approve changes to it. {proposers}
-            </p>
-          )}
+          {!alone && approvers}
           {!teams.length && (detail.teams.length > 0 || detail.members.length > 1) && (
             <InNoTeam
               ws={ws}
@@ -229,10 +242,11 @@ export function NewGoal({
                 More
               </span>
               <span className="min-w-0 text-[13px] text-(--text-2)" data-more-holds={filled.length}>
-                {filled.length ? `Filled in: ${filled.join(", ")}` : "Limits, who can see it, share of agent time, repositories. All optional."}
+                {filled.length ? `Filled in: ${filled.join(", ")}` : `Limits, ${alone ? "who approves changes, " : ""}who can see it, share of agent time, repositories. All optional.`}
               </span>
             </summary>
             <div className="border-t border-(--line) px-3 pt-3">
+              {alone && approvers}
               <MeasureSourceFields label={isBlankText(first.text) ? "Where the first measure's value comes from" : `Where the value of “${first.text.trim()}” comes from`} source={first.source} onChange={(source) => set({ source })} />
               <MeasuresEditor value={measures} onChange={setMeasures} from={1} configureSource showLabelErrors={missingLabel} />
               <LimitEditor value={limits} onChange={setLimits} />
@@ -249,9 +263,16 @@ export function NewGoal({
               <AnchorsEditor value={anchors} onChange={setAnchors} open />
             </div>
           </details>
-          <Btn type="submit" disabled={act.busy || isBlankText(title) || needsTeam}>
-            Create goal
-          </Btn>
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+            <Btn type="submit" disabled={act.busy || isBlankText(title) || needsTeam}>
+              Create goal
+            </Btn>
+            {setup && (
+              <Link href={`/app/w/${ws}`} className="inline-flex min-h-[44px] items-center text-[15px] font-medium text-(--text-1) underline underline-offset-2 sm:min-h-[36px]" data-first-skip>
+                Skip for now
+              </Link>
+            )}
+          </div>
           <Err>{act.error}</Err>
         </form>
       </Card>

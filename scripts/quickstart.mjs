@@ -20,7 +20,7 @@ const DEFAULT_EMAIL = "owner@align.localhost";
 const HEALTH_TIMEOUT_MS = 90_000;
 /** How long the server gets to finish what it is doing once it is asked to stop. */
 const STOP_TIMEOUT_MS = 2_000;
-const SIGN_IN_NEXT = "/app?sample=1";
+const SIGN_IN_NEXT = "/app";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 /** What the web app's build reads. */

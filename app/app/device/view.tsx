@@ -32,11 +32,11 @@ const quoted = (names: string[]) => {
  *  names the device it replaces), so the page never promises a name the device does not get (C8-3). With none of them
  *  live, another pairing approved a moment ago holds the name. */
 function connectedLine(asked: string, name: string, same: string[]): string {
-  if (name === asked) return `${name} is connected. You can close this page.`;
+  if (name === asked) return `${name} is connected. Go back to the terminal to finish. You can close this page.`;
   const lead = `${asked} is connected as “${name}”`;
-  if (!same.length) return `${lead}: another device you approved a moment ago has the name “${asked}”. You can close this page.`;
-  if (same.length === 1) return `${lead}: you already have a device named ${quoted(same)}. If this is a new align login on that same machine, it keeps that device's name instead. You can close this page.`;
-  return `${lead}: you already have devices named ${quoted(same)}. If this is a new align login on one of those machines, it keeps that machine's name instead. You can close this page.`;
+  if (!same.length) return `${lead}: another device you approved a moment ago has the name “${asked}”. Go back to the terminal to finish. You can close this page.`;
+  if (same.length === 1) return `${lead}: you already have a device named ${quoted(same)}. If this is a new align login on that same machine, it keeps that device's name instead. Go back to the terminal to finish. You can close this page.`;
+  return `${lead}: you already have devices named ${quoted(same)}. If this is a new align login on one of those machines, it keeps that machine's name instead. Go back to the terminal to finish. You can close this page.`;
 }
 
 /** The server's refusal for a code nobody is waiting on any more (approved or denied in another tab, or expired). The

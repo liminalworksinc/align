@@ -15,7 +15,7 @@ import { useLive, useLiveReload } from "../../_ui/live";
 import { Loading, Shell, useApi } from "../../_ui/kit";
 import { NotInWorkspace } from "../../_ui/missing";
 import { PROPOSED_EVENT } from "../../_ui/propose";
-import type { CreationOptions, Me } from "../../_ui/server";
+import type { Me } from "../../_ui/server";
 import type { ChangeRequest, Goal, MySession } from "../../_ui/types";
 import FirstRun from "./first-run";
 import type { HomeBudgets } from "./spend/budgets";
@@ -75,7 +75,7 @@ function needsHeading(n: number | null, partial: boolean) {
   return `${n} ${n === 1 ? "thing needs" : "things need"} you`;
 }
 
-export default function Home({ me, ws, creation }: { me: Me; ws: string; creation?: CreationOptions }) {
+export default function Home({ me, ws }: { me: Me; ws: string }) {
   const d = useRead<HomeData>(`/api/v2/workspaces/${ws}/home`);
   const c = useApi<Groups>(`/api/v2/workspaces/${ws}/change-requests`);
   const feed = useApi<{ goals: Goal[] }>(`/api/v2/workspaces/${ws}/goals`);
@@ -181,7 +181,7 @@ export default function Home({ me, ws, creation }: { me: Me; ws: string; creatio
         </header>
 
         {/* Only on what was read: an unread Home says nothing about goals or apps, so it can't choose a first-run card. */}
-        {h?.goals && h.apps && <FirstRun ws={ws} onSeen={reloadAll} onSettled={onFirstRunSettled} me={me.id} hasGoals={h.goals.length > 0} creation={creation} feed={feed} sessions={sessions} changes={c.data ? allCrs : null} />}
+        {h?.goals && h.apps && <FirstRun ws={ws} onSeen={reloadAll} onSettled={onFirstRunSettled} me={me.id} hasGoals={h.goals.length > 0} feed={feed} sessions={sessions} changes={c.data ? allCrs : null} />}
 
         <div className={quietList ? "hidden" : "contents"}>
           <NeedsList key={JSON.stringify([ws, me.id])} ws={ws} me={me.id} selected={selected} onCount={onCount} reloadToken={reloadToken} liveToken={liveToken} onItems={setItems} decided={decided} onOutcomeReported={reloadAll} />

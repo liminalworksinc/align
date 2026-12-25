@@ -24,7 +24,7 @@ The server binds `127.0.0.1:3100` and answers only loopback host names. On its f
 Align sign-in for owner@align.localhost: http://127.0.0.1:3100/app/sign-in?email=owner%40align.localhost&code=123456
 ```
 
-Open the link, enter the code, then create a workspace or the Northstar sample on `/app`. The same line is written to `data/v2/sign-in.txt`. A code lasts 5 minutes; for a fresh one, with the server running:
+Open the link, enter the code, then create a workspace on `/app`. The same line is written to `data/v2/sign-in.txt`. A code lasts 5 minutes; for a fresh one, with the server running:
 
 | Command | What it does |
 | --- | --- |

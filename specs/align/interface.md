@@ -463,12 +463,25 @@ sign-in is older than 15 minutes.
 - **WHEN** the person's sign-in is older than 15 minutes, or the server answers 403 `reauth_required`
 - **THEN** the card is replaced by "Sign in again to delete your account. This needs a sign-in from the last 15 minutes." with **Sign in again** (coming back to `/app/account`); any other refusal, such as 409 `last_owner`, shows the server's message in red
 
-### Requirement: Workspace list and first-run sample
+### Requirement: Workspace list and first workspace
 
 The `/app` page SHALL list the person's workspaces from `GET /api/v2/workspaces` with their role and teams, let them
 create a workspace (with a "Creation code" field and a **Request access** link when the hosted creation gate needs a
-code from them, the Turnstile widget when the bot check is on, and only a note when creation is closed), and offer
-**Create the Northstar sample** only when they have no workspaces and need no code.
+code from them, the Turnstile widget when the bot check is on, and only a note when creation is closed). It SHALL NOT offer a
+sample workspace.
+
+A person in no workspace SHALL get one path of three steps, named at the top of each page with the current one marked
+(`app/app/_ui/first-steps.tsx`: Workspace, First goal, Coding agent): a workspace's name on `/app`, then its first goal
+and then a coding agent on `/app/w/<ws>/goals?first=1`. Each step SHALL ask for one thing, with its example as a hint at the
+field, and SHALL have a way out that is not a dead end: an invite link, **Skip for now**, **Finish later**.
+
+Step 3 (`app/app/w/[ws]/goals/connect-step.tsx`) SHALL be in the address (`&goal=<goal>`), so a reload keeps it. It SHALL show
+two parts, marked from what the server received and never by a click: "Connect this computer", with the command, done
+once a paired computer has the workspace; then "Share the folder and start a session", done once a session of this person
+is shared toward a goal. It SHALL say what Align receives before the folder is shared, SHALL say what it is waiting for in
+a status line, and SHALL read the computers and the sessions every 5 seconds while its tab is visible. A person whose computer was paired before gets the share command alone in the second part; one who paired it on this page gets it
+under "Closed the terminal?". Then the page SHALL read "Your agent is connected", name the app, the computer and the goal,
+and lead with **Open Home**.
 
 #### Scenario: Workspaces listed
 
@@ -478,7 +491,7 @@ code from them, the Turnstile widget when the bot check is on, and only a note w
 #### Scenario: First run
 
 - **WHEN** a person in no workspace opens `/app`
-- **THEN** the page shows "You are not in a workspace yet. Create one, open an invite link someone sent you, or start from a sample." and a "Try Align with a sample" card with **Create the Northstar sample**, which posts to `POST /api/v2/workspaces/sample` and opens the new "Northstar (sample)" workspace; the button is not shown once the person has any workspace
+- **THEN** the page reads "Name your workspace" at step 1 with one field, focused, and **Create workspace**; creating it opens `/app/w/<ws>/goals?first=1`, "Set your first goal" at step 2, with the goal form alone (for a person alone in the workspace, who approves changes to it is under **More**); **Skip for now** leaves for Home; creating the goal turns the page to "Connect a coding agent" at step 3; no sample is offered on any of them (`scripts/test-v2.mjs` "ui (Chrome): first run is one path ...")
 
 #### Scenario: Deleted workspaces
 
@@ -487,13 +500,13 @@ code from them, the Turnstile widget when the bot check is on, and only a note w
 
 #### Scenario: Create refused
 
-- **WHEN** creating a workspace or the sample returns an error (for example 429 `rate_limited`, 403 `creation_code_invalid` or 403 `owned_workspace_cap`)
+- **WHEN** creating a workspace returns an error (for example 429 `rate_limited`, 403 `creation_code_invalid` or 403 `owned_workspace_cap`)
 - **THEN** the card shows the server's message in red and stays on `/app`
 
 #### Scenario: Creation code
 
 - **WHEN** a hosted person who needs a code opens `/app`
-- **THEN** "Create a workspace" has Name, "Creation code" (hint: each code creates one workspace and came in the email that answered the access request), "No code yet? **Request access**", the widget when the bot check is on, and **Create**, disabled until the name, the code and the check are filled, posting `{name, creation_code}`; the sample card is not shown, and a person in no workspace reads "You are not in a workspace yet. Create one with a creation code, or open an invite link someone sent you." (no sample is mentioned)
+- **THEN** "Create a workspace" has Name, "Creation code" (hint: each code creates one workspace and came in the email that answered the access request), "No code yet? **Request access**", the widget when the bot check is on, and **Create**, disabled until the name, the code and the check are filled, posting `{name, creation_code}`; a person in no workspace reads "You are not in a workspace yet. Create one with a creation code, or open an invite link someone sent you."
 
 #### Scenario: Creation closed
 
@@ -647,7 +660,7 @@ E2E-WEB cycle 11 W4).
 #### Scenario: Approve a device
 
 - **WHEN** a person enters the code, presses **Look up**, ticks at least one workspace and presses **Approve**
-- **THEN** the page calls `GET /api/v2/device/requests/<code>` (showing the device name and "Asked <n> seconds ago" or "Asked <n> minutes ago", with the count-and-noun helper `lib/v2/plural.mts`, so "Asked 1 minute ago" for a code 60 to 89 seconds old: `scripts/test-v2.mjs` "C6-4 (ui): ...") and then `POST /api/v2/device/approve` with `{user_code, workspace_ids}`, and says "<device> is connected. You can close this page." with the name the approval answers (`device_name`, decided at approval: `workspaces` "Device pairing flow"); when that is not the name the device asked for, because one of the person's devices already has it, it says why, naming the person's live devices of that name (the approval's `same_name`) as the machines a new align login on one of them keeps the name of: with one, "<asked> is connected as “<asked> (2)”: you already have a device named “<asked>”. If this is a new align login on that same machine, it keeps that device's name instead. You can close this page." (`scripts/test-v2.mjs` "W4 (ui): ..."); with several, "<asked> is connected as “<asked> (3)”: you already have devices named “<asked>” and “<asked> (2)”. If this is a new align login on one of those machines, it keeps that machine's name instead. You can close this page." (`scripts/test-v2.mjs` "C8-3 (ui, E2E-AGENT cycle 8): ...", where the re-login of `<asked> (2)` keeps `<asked> (2)`); and with none (another pairing approved a moment ago holds the name) "<asked> is connected as “<asked> (2)”: another device you approved a moment ago has the name “<asked>”. You can close this page."; never a name the device is not stored under, nor a name a re-login does not keep (a re-login on any machine it names keeps that machine's name, also when a lower number is free: `workspaces` "Device pairing flow"); **Approve** stays disabled until a workspace is ticked, and the workspaces of each device looked up start unticked (but for a person's only one): a new **Look up** clears the ticks made for the device looked up before, so a workspace ticked for one device is never approved for another (`scripts/test-v2.mjs` "C9-2 (ui, E2E-WEB cycle 9): ..."). A ticked workspace that is no longer the person's (deleted or left in another tab) is refused with "A workspace you ticked is not one of yours any more (it was deleted, or you left it or were removed from it), so nothing was approved. Tick your workspaces again.", and the page reads the workspace list again
+- **THEN** the page calls `GET /api/v2/device/requests/<code>` (showing the device name and "Asked <n> seconds ago" or "Asked <n> minutes ago", with the count-and-noun helper `lib/v2/plural.mts`, so "Asked 1 minute ago" for a code 60 to 89 seconds old: `scripts/test-v2.mjs` "C6-4 (ui): ...") and then `POST /api/v2/device/approve` with `{user_code, workspace_ids}`, and says "<device> is connected. Go back to the terminal to finish. You can close this page." with the name the approval answers (`device_name`, decided at approval: `workspaces` "Device pairing flow"); when that is not the name the device asked for, because one of the person's devices already has it, it says why, naming the person's live devices of that name (the approval's `same_name`) as the machines a new align login on one of them keeps the name of: with one, "<asked> is connected as “<asked> (2)”: you already have a device named “<asked>”. If this is a new align login on that same machine, it keeps that device's name instead. Go back to the terminal to finish. You can close this page." (`scripts/test-v2.mjs` "W4 (ui): ..."); with several, "<asked> is connected as “<asked> (3)”: you already have devices named “<asked>” and “<asked> (2)”. If this is a new align login on one of those machines, it keeps that machine's name instead. Go back to the terminal to finish. You can close this page." (`scripts/test-v2.mjs` "C8-3 (ui, E2E-AGENT cycle 8): ...", where the re-login of `<asked> (2)` keeps `<asked> (2)`); and with none (another pairing approved a moment ago holds the name) "<asked> is connected as “<asked> (2)”: another device you approved a moment ago has the name “<asked>”. Go back to the terminal to finish. You can close this page."; never a name the device is not stored under, nor a name a re-login does not keep (a re-login on any machine it names keeps that machine's name, also when a lower number is free: `workspaces` "Device pairing flow"); **Approve** stays disabled until a workspace is ticked, and the workspaces of each device looked up start unticked (but for a person's only one): a new **Look up** clears the ticks made for the device looked up before, so a workspace ticked for one device is never approved for another (`scripts/test-v2.mjs` "C9-2 (ui, E2E-WEB cycle 9): ..."). A ticked workspace that is no longer the person's (deleted or left in another tab) is refused with "A workspace you ticked is not one of yours any more (it was deleted, or you left it or were removed from it), so nothing was approved. Tick your workspaces again.", and the page reads the workspace list again
 
 #### Scenario: Unknown code or deny
 
@@ -1265,16 +1278,13 @@ The Home SHALL mount its first-run card ("Get started") once its read returned b
 dismiss: it has no **Hide** button and keeps nothing in browser storage. It takes one of these forms:
 
 - In a workspace with no active goal the person can see, for an owner or member: "Start with a goal", "A goal comes
-  first: it is what people decide on here, and what Align sends to agents." then "Set the first one, or look around the
-  sample first." (when the sample is offered), "Set the first one, or connect one agent first." or "Set the first
-  one.", with **Set the first goal** (the one filled action, a link to `/app/w/<ws>/goals?first=1`), **Explore the
-  sample** (when the sample can be had, as below) and, until an app the person connected has made a request,
+  first: it is what people decide on here, and what Align sends to agents." then "Set the first one, or connect one agent first." or "Set the first
+  one.", with **Set the first goal** (the one filled action, a link to `/app/w/<ws>/goals?first=1`), and, until an app the person connected has made a request,
   **Connect one agent**, which opens the connect steps in place ("Hide the steps" closes them). This form shows whether or not the person has connected an agent. For
   a viewer it is one line, "This workspace has no goals yet. A workspace owner or member sets them."
 - Once the person can read a goal, for an owner or member who has shared no session here, while no app they connected has
   a `last_used_at` or `last_read_at`: a compact card, "Connect your agent" and "Share a project folder toward a goal. New Claude
-  Code and Codex sessions there open with it, and get the new version when it changes.", the share step below, **Explore
-  the sample** (a link, when the person has a sample in another workspace) and **Connect another AI app**, which opens the
+  Code and Codex sessions there open with it, and get the new version when it changes.", the share step below and **Connect another AI app**, which opens the
   connect steps in place ("Hide the steps" closes them).
 - Once they have shared a session here, in the card's place, while one is shared: "Shared now: <repository> (<app>) on
   <computer>, toward “<goal>”. Its agent has version <v>, the newest.", or with where the newer version is, in the words of
@@ -1283,14 +1293,11 @@ dismiss: it has no **Hide** button and keeps nothing in browser storage. It take
   own Home the line "Northstar is fictional. Its company, teams, goals, proposal, agents and spend are made up so you can try
   each step." stays (it is also at the top of the compact card there).
 
-A sample is a workspace named "Northstar (sample)" in `GET /api/v2/workspaces`. In the empty-workspace form,
-**Explore the sample** links to the person's sample when they have one in another workspace; otherwise, when the
-server's creation options are open and need no creation code, it creates one with `POST /api/v2/workspaces/sample`
-(the same route and bot check as `/app`'s, the check shown only once the person asks: "The sample is Northstar, a
-made-up company in its own workspace, with goals and a change request to try. Nothing in it is real." and "Complete
-the check, then press Explore the sample again.") and opens it; a failure reads "Not created. <message>".
+A sample is a workspace that `GET /api/v2/workspaces` marks `is_sample`, or, from a server that does not say, one named
+"Northstar (sample)". The web app SHALL NOT offer to create one; a sample made earlier, or through the API, keeps the line
+above and the lesson below.
 
-The share step (`app/app/w/[ws]/share-step.tsx`, also on the Goals tab after a workspace's first goal) SHALL show one
+The share step (`app/app/w/[ws]/share-step.tsx`, also on the Goals tab after a workspace's first goal made outside the setup) SHALL show one
 command, built by `lib/paste-lines.ts`, with **Copy**, to paste into a terminal in the folder of a project: it finds `align` (off this computer it installs it first, if it is
 missing), pairs the computer with this server by address, adds Align to its coding apps, and shares the folder toward the goal. The workspace and the goal are named in it as they
 are, or by id where the name would be read as something else. The goal is the one just made, else the newest one the person's

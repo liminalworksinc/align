@@ -104,7 +104,7 @@ cd ~/.align-app
 npm run quickstart    # bağımlılıkları kurar, Align'ı başlatır ve ön doldurulmuş giriş bağlantısını açar
 ```
 
-İlk başlatmada Align `/` adresinde etkileşimli herkese açık önizlemeyi sunar (giriş gerekmez), bir **Local owner** hesabı (`owner@align.localhost`) oluşturur ve terminalinize tek kullanımlık bir giriş bağlantısı yazdırır (aynı zamanda `data/v2/sign-in.txt` dosyasına kaydedilir). Bir çalışma alanı oluşturmak veya yerleşik **Northstar** örnek çalışma alanını incelemek için bu bağlantıyı açın. Uygulamayı çalışır durumda bırakın.
+İlk başlatmada Align `/` adresinde etkileşimli herkese açık önizlemeyi sunar (giriş gerekmez), bir **Local owner** hesabı (`owner@align.localhost`) oluşturur ve terminalinize tek kullanımlık bir giriş bağlantısı yazdırır (aynı zamanda `data/v2/sign-in.txt` dosyasına kaydedilir). Bu bağlantıyı açın, bir çalışma alanı oluşturun ve ilk hedefini belirleyin. Uygulamayı çalışır durumda bırakın.
 
 **3. İkinci bir terminalde kodlama ajanlarınızı bağlayın.**
 
@@ -113,13 +113,13 @@ align login --server http://127.0.0.1:3100   # kodu /app/device adresinde onayla
 align install                                # algılanan harness'lar için hook'ları kurun (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 ```
 
-**4. Bir klasörün yeni oturumlarını bir hedef için paylaşın.** Plan güncellemelerini, duraklatmaları ve durdurmaları yalnızca paylaşılan oturumlar alır. Buradaki adlar örnek çalışma alanındandır; kendi adlarınızı kullanın.
+**4. Bir klasörün yeni oturumlarını bir hedef için paylaşın.** Plan güncellemelerini, duraklatmaları ve durdurmaları yalnızca paylaşılan oturumlar alır. Kendi çalışma alanınızın ve hedefinizin adlarını yazın.
 
 ```sh
 cd ~/your-project
 align goals                                  # seçebileceğiniz hedefler
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # ne gönderileceğini gösterir
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # etkinleştirir
+align share --dir --workspace "<workspace>" --goal "<goal title>"         # ne gönderileceğini gösterir
+align share --dir --workspace "<workspace>" --goal "<goal title>" --yes   # etkinleştirir
 ```
 
 Şimdi o klasörde yeni bir Claude Code veya Codex oturumu başlatın: hedef, ölçütleri ve sınırlarıyla açılır. Codex'te önce `/hooks` ekranını açıp Align hook'larına güvenin. Yalnızca içinde bulunduğunuz oturumu paylaşmak için oturuma `::align share` yazın. `align unshare --dir` klasör kuralını kaldırır.

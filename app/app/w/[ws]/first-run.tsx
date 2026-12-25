@@ -1,9 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { api, Btn, go, when, type WsSummary } from "../../_ui/kit";
-import type { CreationOptions } from "../../_ui/server";
-import { useTurnstile } from "../../_ui/turnstile";
+import { api, Btn, when, type WsSummary } from "../../_ui/kit";
 import type { ChangeRequest, Goal, MySession } from "../../_ui/types";
 import { CopyLine } from "../../_ui/copy-line";
 import { ShareStep, useComputers } from "./share-step";
@@ -138,7 +136,6 @@ export default function FirstRun({
   onSettled,
   me,
   hasGoals = false,
-  creation,
   feed,
   sessions,
   changes,
@@ -149,17 +146,11 @@ export default function FirstRun({
   onSettled?: () => void;
   me: string;
   hasGoals?: boolean;
-  /** The server's rules for creating a workspace, so an empty workspace offers to create the sample only when it can. */
-  creation?: CreationOptions;
   feed: { data: { goals: Goal[] } | null; loading: boolean };
   sessions: { data: { mine: MySession[] } | null; status: number; reload: () => void };
   changes: ChangeRequest[] | null;
 }) {
   const [open, setOpen] = useState(false);
-  // Creating the sample from an empty workspace: the same route and gate as /app's "Create the Northstar sample". The
-  // bot check (hosted) is shown only once the person asks for the sample.
-  const [makeSample, setMakeSample] = useState<{ asked: boolean; busy: boolean; error: string | null }>({ asked: false, busy: false, error: null });
-  const bot = useTurnstile(makeSample.asked ? (creation?.captchaSiteKey ?? null) : null);
   const [apps, setApps] = useState<{ url: string; apps: FirstRunApp[]; at: number } | null>(null);
   const [failed, setFailed] = useState(false);
   const [list, setList] = useState<WsSummary[] | null>(null);
@@ -227,10 +218,8 @@ export default function FirstRun({
   const viewer = self?.role === "viewer";
   // An empty workspace is its own state (below), shown whether or not this person has connected an agent: the first
   // goal is the step that matters, and it must not vanish with the connect panel.
-  const isSample = (w: WsSummary | undefined) =>
-    Boolean(w && (w.is_sample === true || (w.is_sample === undefined && w.name === SAMPLE_NAME)));
-  const sample = isSample(self) ? self : list.find((w) => isSample(w) && w.id !== ws);
-  const inSample = sample?.id === ws;
+  // No sample is offered here; a workspace that was made as one still says so.
+  const inSample = !!self && (self.is_sample === true || (self.is_sample === undefined && self.name === SAMPLE_NAME));
   // The sample label describes the workspace, so it survives connecting an app and read-only access.
   const sampleNotice = inSample ? (
     <p data-sample-fictional className="text-[14px] text-(--text-2)">
@@ -310,8 +299,8 @@ export default function FirstRun({
   );
 
   // A workspace with no goals (LIM-2472 round 2): what this person can do first. An owner or member: "Set the first goal"
-  // is the one filled action, then the two paths (the sample, one agent) outlined, the connect steps folded behind
-  // their action. A viewer, who can do neither, gets one line.
+  // is the one filled action, then connecting one agent, outlined, its steps folded behind the action.
+  // A viewer, who can do neither, gets one line.
   if (!hasGoals) {
     if (viewer)
       return (
@@ -321,26 +310,8 @@ export default function FirstRun({
       );
     const pathBtn =
       "inline-flex min-h-[40px] items-center justify-center rounded-(--radius-s) border border-(--line-strong) px-3.5 text-[14px] font-medium text-(--text-1) hover:bg-(--bg-raised) disabled:opacity-50 max-sm:min-h-[44px]";
-    // The sample is always offered when it can be had: a link when this person already has one, else created on click.
-    const canMake = !!creation && !creation.closed && !creation.needsCode;
-    const sampleHere = sample && !inSample ? sample : null;
-    const offerSample = !!sampleHere || canMake;
-    const createSample = async () => {
-      if (!bot.ready) {
-        setMakeSample((m) => ({ ...m, asked: true }));
-        return;
-      }
-      setMakeSample((m) => ({ ...m, asked: true, busy: true, error: null }));
-      try {
-        const w = await api<{ id: string }>("/api/v2/workspaces/sample", { body: {}, headers: bot.headers });
-        go(`/app/w/${w.id}`);
-      } catch (e) {
-        bot.reset();
-        setMakeSample((m) => ({ ...m, busy: false, error: e instanceof Error ? e.message : "Align couldn't create the sample just now." }));
-      }
-    };
     // Only what the page shows is promised.
-    const next = offerSample ? "Set the first one, or look around the sample first." : !connected ? "Set the first one, or connect one agent first." : "Set the first one.";
+    const next = !connected ? "Set the first one, or connect one agent first." : "Set the first one.";
     return (
       <section aria-label="Get started" className="min-w-0 rounded-(--radius-m) border border-(--line-strong) bg-(--bg-panel) px-4 py-4 text-[14px] text-(--text-1)" data-first-run="empty">
         <p className="text-[16px] font-semibold">Start with a goal</p>
@@ -353,17 +324,6 @@ export default function FirstRun({
           >
             Set the first goal
           </Link>
-          {sampleHere ? (
-            <Link href={`/app/w/${sampleHere.id}`} className={pathBtn} aria-label="Explore the Northstar sample (fictional)" data-sample-link>
-              Explore the sample
-            </Link>
-          ) : (
-            canMake && (
-              <button type="button" className={pathBtn} disabled={makeSample.busy} onClick={() => void createSample()} aria-label="Explore the sample: create the Northstar sample (fictional)" data-sample-create>
-                {makeSample.busy ? "Creating the sample…" : "Explore the sample"}
-              </button>
-            )
-          )}
           {!connected && (
             <button type="button" className={pathBtn} aria-expanded={open} onClick={() => setOpen((o) => !o)}>
               {open ? "Hide the steps" : "Connect one agent"}
@@ -373,18 +333,6 @@ export default function FirstRun({
             Open teammate requests
           </Link>
         </div>
-        {makeSample.asked && !sampleHere && (
-          <div className="mt-3 flex min-w-0 flex-col gap-1 text-[14px] text-(--text-2)">
-            <p>The sample is Northstar, a made-up company in its own workspace, with goals and a change request to try. Nothing in it is real.</p>
-            {bot.widget}
-            {creation?.captchaSiteKey && !bot.ready && <p>Complete the check, then press Explore the sample again.</p>}
-            {makeSample.error && (
-              <p role="alert" className="font-medium text-(--st-declined)">
-                Not created. {makeSample.error}
-              </p>
-            )}
-          </div>
-        )}
         {open && !connected && (
           <div className="mt-3 flex min-w-0 flex-col gap-2 border-t border-(--line) pt-3 text-[15px]" data-first-run-path="connect">
             {connect}
@@ -402,15 +350,6 @@ export default function FirstRun({
           <p className="font-semibold">Connect your agent</p>
           <p className="text-(--text-2)">Share a project folder toward a goal. New Claude Code and Codex sessions there open with it, and get the new version when it changes.</p>
         </div>
-        {sample && !inSample && (
-          <Link
-            href={`/app/w/${sample.id}`}
-            className="inline-flex min-h-[40px] items-center text-[14px] text-(--text-2) hover:text-(--text-1) hover:underline max-sm:min-h-[44px]"
-            data-sample-link
-          >
-            Explore the sample
-          </Link>
-        )}
       </div>
       <div className="mt-2">
         {apps && feed.data && computers ? (

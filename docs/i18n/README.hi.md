@@ -104,7 +104,7 @@ cd ~/.align-app
 npm run quickstart    # निर्भरताएँ इंस्टॉल करता है, Align शुरू करता है और प्री-फ़िल्ड साइन-इन लिंक खोलता है
 ```
 
-पहली बार शुरू होने पर, Align `/` पर इंटरैक्टिव पब्लिक प्रीव्यू दिखाता है (लॉगिन की आवश्यकता नहीं), एक **Local owner** खाता (`owner@align.localhost`) बनाता है, और आपके टर्मिनल में एक वन-टाइम साइन-इन लिंक प्रिंट करता है (यह `data/v2/sign-in.txt` में भी सेव होता है)। नया workspace बनाने या इन-बिल्ट **Northstar** सैंपल workspace देखने के लिए इसे खोलें। ऐप को चलता रहने दें।
+पहली बार शुरू होने पर, Align `/` पर इंटरैक्टिव पब्लिक प्रीव्यू दिखाता है (लॉगिन की आवश्यकता नहीं), एक **Local owner** खाता (`owner@align.localhost`) बनाता है, और आपके टर्मिनल में एक वन-टाइम साइन-इन लिंक प्रिंट करता है (यह `data/v2/sign-in.txt` में भी सेव होता है)। इसे खोलें, एक workspace बनाएं और उसका पहला लक्ष्य तय करें। ऐप को चलता रहने दें।
 
 **3. दूसरे टर्मिनल में अपने coding agents जोड़ें।**
 
@@ -113,13 +113,13 @@ align login --server http://127.0.0.1:3100   # /app/device पर कोड स�
 align install                                # पहचाने गए हार्नेस के लिए hooks इंस्टॉल करें (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 ```
 
-**4. किसी फ़ोल्डर के नए sessions को एक लक्ष्य के लिए साझा करें।** योजना के अपडेट, holds और stops केवल साझा sessions को मिलते हैं। यहां के नाम नमूना workspace के हैं; अपने नाम इस्तेमाल करें।
+**4. किसी फ़ोल्डर के नए sessions को एक लक्ष्य के लिए साझा करें।** योजना के अपडेट, holds और stops केवल साझा sessions को मिलते हैं। यहां अपने workspace और लक्ष्य के नाम लिखें।
 
 ```sh
 cd ~/your-project
 align goals                                  # वे लक्ष्य जिन्हें आप चुन सकते हैं
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # दिखाता है कि क्या भेजा जाएगा
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # चालू करता है
+align share --dir --workspace "<workspace>" --goal "<goal title>"         # दिखाता है कि क्या भेजा जाएगा
+align share --dir --workspace "<workspace>" --goal "<goal title>" --yes   # चालू करता है
 ```
 
 अब उसी फ़ोल्डर में नया Claude Code या Codex session शुरू करें: वह लक्ष्य, उसके माप और उसकी सीमाओं के साथ खुलता है। Codex में पहले `/hooks` खोलकर Align hooks पर भरोसा करें। केवल अपना मौजूदा session साझा करने के लिए उसी में `::align share` टाइप करें। `align unshare --dir` फ़ोल्डर का नियम हटाता है।

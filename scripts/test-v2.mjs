@@ -4624,7 +4624,7 @@ try {
       const w4Name = withDb((d) => d.prepare("SELECT name FROM v2_devices WHERE id = ?").get(w4Tok.json?.device_id ?? "")?.name);
       check(
         "W4 (ui): approving a pairing named as a live device of mine says \"U5's zed cart is connected as “U5's zed cart (2)”: you already have a device named “U5's zed cart”. …\" and the device is then stored under that name (never \"U5's zed cart is connected\" for a device stored as \"(2)\")",
-        w4Text.includes("U5's zed cart is connected as “U5's zed cart (2)”: you already have a device named “U5's zed cart”. If this is a new align login on that same machine, it keeps that device's name instead. You can close this page.") &&
+        w4Text.includes("U5's zed cart is connected as “U5's zed cart (2)”: you already have a device named “U5's zed cart”. If this is a new align login on that same machine, it keeps that device's name instead. Go back to the terminal to finish. You can close this page.") &&
           w4Tok.status === 200 && w4Name === "U5's zed cart (2)",
         `${w4Text.slice(0, 600)} | ${w4Tok.status} ${w4Name}`,
       );
@@ -4647,7 +4647,7 @@ try {
       const c83Name = withDb((d) => d.prepare("SELECT name FROM v2_devices WHERE id = ?").get(c83Tok.json?.device_id ?? "")?.name);
       check(
         "C8-3 (ui, E2E-AGENT cycle 8): approving \"U5's zed cart\" while \"U5's zed cart\" and \"U5's zed cart (2)\" are live says it is connected as \"(3)\" and that a new align login on one of those machines keeps that machine's name (naming both), never that it keeps \"that device's name\" (the plain one); the re-login of \"(2)\" then keeps \"(2)\"",
-        c83Text.includes("U5's zed cart is connected as “U5's zed cart (3)”: you already have devices named “U5's zed cart” and “U5's zed cart (2)”. If this is a new align login on one of those machines, it keeps that machine's name instead. You can close this page.") &&
+        c83Text.includes("U5's zed cart is connected as “U5's zed cart (3)”: you already have devices named “U5's zed cart” and “U5's zed cart (2)”. If this is a new align login on one of those machines, it keeps that machine's name instead. Go back to the terminal to finish. You can close this page.") &&
           !c83Text.includes("keeps that device's name") && c83Tok.status === 200 && c83Revoke.status === 204 && c83Name === "U5's zed cart (2)",
         `${c83Text.slice(0, 600)} | ${c83Tok.status} ${c83Revoke.status} ${c83Name}`,
       );
@@ -6092,9 +6092,39 @@ try {
       await page.type('#test-idp input[type="email"]', "ui@example.test");
       await page.type('#test-idp input[type="password"]', "browser-pass-1");
       await Promise.all([page.waitForNavigation({ waitUntil: "networkidle0" }), page.evaluate(() => document.querySelector("#test-idp button[type=submit]")?.click())]);
-      await page.waitForFunction(() => document.body.innerText.includes("No workspaces yet") && document.body.innerText.includes("Create the Northstar sample"), { timeout: 15000 });
-      // First run: the sample, then its pending change request approved from the Requests tab.
-      await Promise.all([page.waitForNavigation({ waitUntil: "networkidle0" }), page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Create the Northstar sample")?.click())]);
+      // First run is one path: a workspace's name, its first goal, the command that connects an agent. No sample on the way.
+      const stepOf = () =>
+        page.evaluate(() => ({
+          at: document.querySelector("[data-first-steps]")?.getAttribute("data-first-steps") ?? null,
+          now: document.querySelector('[data-first-steps] [aria-current="step"]')?.textContent ?? "",
+          h1: document.querySelector("h1")?.textContent ?? "",
+          focus: document.activeElement?.tagName ?? "",
+          sample: /northstar|sample/i.test(document.body.innerText),
+          path: location.pathname + location.search,
+        }));
+      await page.waitForSelector('[data-first-steps="1"]', { timeout: 15000 });
+      const s1 = await stepOf();
+      await page.type("main form input", "My first workspace");
+      await Promise.all([page.waitForNavigation({ waitUntil: "networkidle0" }), page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Create workspace")?.click())]);
+      await page.waitForSelector('[data-first-steps="2"]', { timeout: 15000 });
+      const s2 = { ...(await stepOf()), fields: await page.$$eval("#new-goal input, #new-goal select, #new-goal textarea", (els) => els.filter((e) => e.checkVisibility({ contentVisibilityAuto: true }) && e.getBoundingClientRect().height > 0).length) };
+      await page.type("#new-goal form input", "My first goal");
+      await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Create goal")?.click());
+      await page.waitForSelector('[data-first-steps="3"]', { timeout: 15000 });
+      await page.waitForSelector("[data-share-step] [data-first-run-line]", { timeout: 15000 });
+      const s3 = { ...(await stepOf()), line: await page.$eval("[data-share-step] [data-first-run-line]", (e) => e.textContent), form: !!(await page.$("#new-goal")) };
+      await Promise.all([page.waitForNavigation({ waitUntil: "networkidle0" }), page.click("[data-first-home]")]).catch(() => undefined);
+      await page.waitForSelector('h1[data-home-count="1"], [data-first-run="compact"]', { timeout: 15000 });
+      const s4 = await stepOf();
+      check(
+        "ui (Chrome): first run is one path: /app asks a new person for a workspace name (step 1, the field focused), which opens its first goal (step 2, focused, asking only for the goal and one measure with its target), which turns into the one command that shares a folder toward that goal (step 3, the form gone), then Home; no page on the way names a sample",
+        s1.at === "1" && s1.h1 === "Name your workspace" && s1.focus === "INPUT" && s2.at === "2" && s2.h1 === "Set your first goal" && s2.focus === "INPUT" && s2.fields === 3 && /^\/app\/w\/ws_[^/]+\/goals\?first=1$/.test(s2.path) &&
+          s3.at === "3" && s3.h1 === "Connect a coding agent" && !s3.form && s3.line.includes("My first workspace") && s3.line.includes("My first goal") && s4.at === null && /^\/app\/w\/ws_[^/]+$/.test(s4.path) && ![s1, s2, s3, s4].some((s) => s.sample),
+        JSON.stringify([s1, s2, s3, s4]),
+      );
+      // The sample comes from the API only: its pending change request is approved from the Requests tab.
+      const madeSample = await page.evaluate(async () => (await fetch("/api/v2/workspaces/sample", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).json());
+      await page.goto(`${BASE}/app/w/${madeSample.id}`, { waitUntil: "networkidle0" });
       await page.waitForFunction(() => document.body.innerText.includes("Expand to regulated customers") && document.body.innerText.includes("Pass the security review"), { timeout: 15000 });
       const sampleUrl = page.url();
       await page.goto(`${sampleUrl}/requests`, { waitUntil: "networkidle0" });
@@ -6166,9 +6196,9 @@ try {
       await page.goto(`${sampleUrl}/goals/${sampleGoal}`, { waitUntil: "networkidle0" });
       await page.waitForFunction(() => document.body.innerText.includes("Proposals") && document.body.innerText.includes("Launched v2") && document.body.innerText.includes("version 2"), { timeout: 15000 });
       const ownGoalText = await page.evaluate(() => document.body.innerText);
-      check("ui (Chrome): first run offers the Northstar sample; its request is approved and launched from the Requests tab; the owner's goal page lists it (\"Launched v2\", \"Launched by you\", \"Self-reported\") without its own Full change form (the rail's Propose a change is on every page)", !ownGoalText.includes("Full change form") && ownGoalText.includes("Launched v2") && ownGoalText.includes("Launched by you") && ownGoalText.includes("Self-reported") && /Waiting on me 1/.test(requestsText), `${requestsText.slice(0, 200)} | ${ownGoalText.slice(0, 400)}`);
+      check("ui (Chrome): in a sample workspace the request is approved and launched from the Requests tab; the owner's goal page lists it (\"Launched v2\", \"Launched by you\", \"Self-reported\") without its own Full change form (the rail's Propose a change is on every page)", !ownGoalText.includes("Full change form") && ownGoalText.includes("Launched v2") && ownGoalText.includes("Launched by you") && ownGoalText.includes("Self-reported") && /Waiting on me 1/.test(requestsText), `${requestsText.slice(0, 200)} | ${ownGoalText.slice(0, 400)}`);
       await page.goto(`${BASE}/app`, { waitUntil: "networkidle0" });
-      await page.waitForFunction(() => document.body.innerText.includes("Northstar (sample)") && !document.body.innerText.includes("Create the Northstar sample"), { timeout: 15000 });
+      await page.waitForFunction(() => document.body.innerText.includes("Northstar (sample)"), { timeout: 15000 });
       await page.type("main form input", "UI workspace");
       await Promise.all([page.waitForNavigation({ waitUntil: "networkidle0" }), page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Create")?.click())]);
       // A new workspace opens on its Home, which says it has no goals and leads with "Set the first goal" (LIM-2472 round 2:
@@ -6178,10 +6208,12 @@ try {
       const newWsH1 = await page.$eval("h1[data-home-count]", (e) => e.textContent);
       await Promise.all([page.waitForNavigation({ waitUntil: "networkidle0" }), page.evaluate(() => document.querySelector('[data-first-run="empty"] a[data-first-goal]')?.click())]);
       check("ui (Chrome, LIM-2472 round 2): a new workspace opens on its Home (\"No goals here yet\"); its first-run card's \"Set the first goal\" opens the Goals tab at /app/w/<ws>/goals?first=1", newWsH1 === "No goals here yet" && new URL(page.url()).pathname === `${new URL(wsUrl).pathname}/goals` && new URL(page.url()).searchParams.get("first") === "1", `${newWsH1} ${page.url()}`);
-      await page.waitForFunction(() => document.body.innerText.includes("New goal") && document.body.innerText.includes("Who approves changes to it"), { timeout: 15000 });
+      await page.waitForFunction(() => document.body.innerText.includes("Set your first goal") && !!document.querySelector("#new-goal form"), { timeout: 15000 });
       await page.type("#new-goal form input", "Browser goal");
       await page.type('#new-goal input[name="measure"]', "Browser measure");
       await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Create goal")?.click());
+      await page.waitForSelector('[data-first-steps="3"]', { timeout: 15000 });
+      await page.goto(`${wsUrl}/goals`, { waitUntil: "networkidle0" });
       await page.waitForFunction(() => document.body.innerText.includes("Browser goal") && document.body.innerText.includes("Browser measure"), { timeout: 15000 });
       await page.goto(`${wsUrl}/spend`, { waitUntil: "networkidle0" });
       await page.waitForFunction(() => document.querySelector("main h1")?.textContent === "Spend" && document.body.innerText.includes("No spend in the last 30 days") && document.body.innerText.includes("See all time"), { timeout: 15000 });
@@ -6198,7 +6230,7 @@ try {
       await page.goto(`${BASE}/app/devices`, { waitUntil: "networkidle0" });
       await page.waitForFunction(() => document.body.innerText.includes("Your devices"), { timeout: 15000 });
       const allText = spendText + peopleText + (await page.evaluate(() => document.body.innerText));
-      check("ui (Chrome): test sign-up, create a workspace and a goal (the form asks who approves changes to it), then spend, people (teams, leave), sessions, alignments, apps and devices render without page errors", errors.length === 0 && /estimate/i.test(spendText), errors.join(" | "));
+      check("ui (Chrome): test sign-up, create a workspace and a goal, then spend, people (teams, leave), sessions, alignments, apps and devices render without page errors", errors.length === 0 && /estimate/i.test(spendText), errors.join(" | "));
       check("ui (Chrome): the People and Spend tabs say team, never pod", !/\bpods?\b/i.test(peopleText + spendText), "pod found");
       check("ui (Chrome): no em dashes in rendered copy", !allText.includes("\u2014"), "em dash found");
 
@@ -6235,7 +6267,7 @@ try {
       await pk.type('#test-idp input[type="email"]', "pk@example.test");
       await pk.type('#test-idp input[type="password"]', "browser-pass-2");
       await Promise.all([pk.waitForNavigation({ waitUntil: "networkidle0" }), pk.evaluate(() => document.querySelector("#test-idp button[type=submit]")?.click())]);
-      await pk.waitForFunction(() => document.body.innerText.includes("No workspaces yet"), { timeout: 15000 });
+      await pk.waitForFunction(() => document.body.innerText.includes("Name your workspace"), { timeout: 15000 });
       const firstRunText = await pkText();
       // Past the first run: here, a workspace they were in before this sign-in.
       await call("PK", "POST", "/api/v2/workspaces", { cookie: await pkCookie(), body: { name: "Pat's first workspace" } });
@@ -8653,12 +8685,12 @@ try {
 
         const po = await pageAs(FO);
         await home(po, FW);
-        await po.click('[data-first-run="empty"] button:not([data-sample-create])');
+        await po.click('[data-first-run="empty"] button');
         await po.waitForSelector('[data-first-run-line]');
         const a = await cardOf(po);
         check(
-          "ui (Chrome, first run): empty Home offers the first goal and fictional sample; Connect an agent reveals the command, read tools, limits and observed connection status",
-          a?.kind === "empty" && /Set the first goal/.test(a.text) && a.sample === `/app/w/${SW}` && /fictional/.test(a.sampleLabel) &&
+          "ui (Chrome, first run): empty Home offers the first goal and no sample, also to someone who has one; Connect an agent reveals the command, read tools, limits and observed connection status",
+          a?.kind === "empty" && /Set the first goal/.test(a.text) && a.sample === null && !/sample/i.test(a.text) &&
             !!a.line && a.copyBeforeLine && serverTools.every((t) => a.tools.includes(t)) &&
             /can.t.*propose, approve, launch or change/.test(a.text.replace(/\s+/g, " ")) && /Connecting is not a read/.test(a.text) &&
             a.statusText === "No AI app is connected to this workspace yet." && errors.length === 0,
@@ -8832,7 +8864,7 @@ try {
           });
         };
         await pn.goto(`${BASE}/app/w/${NW}/goals?first=1`, { waitUntil: "networkidle0" });
-        await pn.waitForFunction(() => document.body.innerText.includes("New goal"), { timeout: 15000 });
+        await pn.waitForFunction(() => document.body.innerText.includes("Set your first goal"), { timeout: 15000 });
         await pn.type("main form input:not([aria-label])", "Sell $5 loaves");
         await pn.type('#new-goal input[name="measure"]', "Loaves sold");
         await press(pn, /^Create goal$/);
@@ -8842,6 +8874,25 @@ try {
         });
         await press(pn, /^Copy$/, "[data-goal-created]");
         const copied = await pn.evaluate(() => window.__copied ?? null);
+        // The setup's last step in a tab of its own: what it shows as the computer, then the session, reach the server.
+        const cs = await pageAs(NO);
+        const goalInUrl = new URL(pn.url()).searchParams.get("goal");
+        await cs.goto(pn.url(), { waitUntil: "networkidle0" });
+        const part = async (at) => {
+          await cs.waitForFunction((want) => (document.querySelector("[data-connected]") ? "done" : `${document.querySelector('[data-part="computer"]')?.dataset.state}/${document.querySelector('[data-part="session"]')?.dataset.state}`) === want, { timeout: 15000 }, at).catch(() => undefined);
+          return cs.evaluate(() => ({
+            step: document.querySelector("[data-first-steps]")?.getAttribute("data-first-steps") ?? null,
+            h1: document.querySelector("h1")?.textContent ?? "",
+            computer: document.querySelector('[data-part="computer"]')?.getAttribute("data-state") ?? null,
+            session: document.querySelector('[data-part="session"]')?.getAttribute("data-state") ?? null,
+            text: (document.querySelector("[data-goal-created]")?.innerText ?? "").replace(/\s+/g, " "),
+            status: document.querySelector("[data-connect-status]")?.textContent ?? "",
+            exit: document.querySelector("[data-first-home]")?.textContent ?? "",
+            sameLoad: window.__sameLoad === true,
+          }));
+        };
+        const c0 = await part("now/later");
+        await cs.evaluate(() => void (window.__sameLoad = true));
         await pn.goto(`${BASE}/app/w/${NW}`, { waitUntil: "networkidle0" });
         const onHome = await step("first");
         await press(pn, /^Connect another AI app$/);
@@ -8858,12 +8909,25 @@ try {
         const elsewhere = await step("needs-workspace");
         give(laptop, NW);
         const paired = await step("paired");
+        await cs.bringToFront(); // it reads only while its tab is visible
+        const c1 = await part("done/now");
         const hostedPaired = await step("paired", ph);
         await ph.close();
         const loaves = (await call("NO", "GET", `/api/v2/workspaces/${NW}/goals`, { cookie: NO.cookie })).json?.goals?.[0];
         await share(laptop, NW, "bakery", loaves?.id);
         // A share is two requests, the session and then its goal, so Home may first name the session alone.
         await pn.waitForFunction(() => /Its agent has version/.test(document.querySelector("[data-first-run-session]")?.innerText ?? ""), { timeout: 15000 }).catch(() => undefined);
+        const c2 = await part("done");
+        await cs.close();
+        await pn.bringToFront();
+        await pn.waitForFunction(() => !!document.querySelector("[data-first-run-session]"), { timeout: 15000 }).catch(() => undefined);
+        check(
+          "setup, step 3 (ui): the step is in the address, so another load of it still shows the goal and its command; without a reload it then follows what the server receives: the computer is ticked by name once it is approved, the session is next, and the first shared session ends the setup with the app, the computer and the goal by name; until then Finish later leaves for Home, after it Open Home does",
+          !!goalInUrl && c0.step === "3" && c0.computer === "now" && c0.session === "later" && c0.text.includes("Sell $5 loaves is saved.") && /^Waiting for your terminal\./.test(c0.status) && c0.exit === "Finish later" &&
+            c1.computer === "done" && c1.session === "now" && c1.text.includes("Nell's laptop is connected") && c1.text.includes("Closed the terminal?") && /^Waiting for your first session\./.test(c1.status) &&
+            c2.step === "4" && c2.h1 === "Your agent is connected" && c2.text.includes("A Claude Code session on Nell's laptop is working toward Sell $5 loaves.") && c2.exit === "Open Home" && c2.sameLoad,
+          JSON.stringify([goalInUrl, c0, c1, c2]),
+        );
         const after = await pn.evaluate(() => ({ now: document.querySelector("[data-first-run-session]")?.innerText.replace(/\s+/g, " ") ?? null, card: !!document.querySelector("[data-first-run]"), sameLoad: window.__sameLoad === true }));
         const PATHS = 'PATH="$PATH:$HOME/.local/bin"';
         const toward = "align share --dir --workspace 'Nell'\\''s bakery' --goal 'Sell $5 loaves'";
@@ -20025,13 +20089,14 @@ try {
     opsSecond.status === 403 && opsSecond.json?.error === "creation_code_required" && /Request access/.test(opsSecond.json?.message) && opsSample.status === 403 && opsSample.json?.error === "creation_code_required" && opsHome2.text.includes('name="creation_code"') && opsHome2.text.includes('href="/app/request-access"'),
     `${opsSecond.status} ${opsSecond.text} ${opsSample.status}`,
   );
-  // B8: /app's line for a person in no workspace names the sample only where its card is shown.
+  // B8: /app's line for a person in no workspace names what they can do there, and no sample.
   const wordsMod = await import(pathToFileURL(path.join(ROOT, "app/app/_ui/words.ts")).href);
   check(
-    "B8: /app's first-run line offers the sample only where it is shown: a person who needs a creation code reads \"Create one with a creation code, or open an invite link someone sent you.\" and creation closed only the invite link; no sample is mentioned in either",
+    "B8: /app's first-run line names only what the person can do: one who needs a creation code reads \"Create one with a creation code, or open an invite link someone sent you.\" and creation closed only the invite link; no sample is mentioned in any",
     wordsMod.firstRunWords({ closed: false, needsCode: true }) === "You are not in a workspace yet. Create one with a creation code, or open an invite link someone sent you." &&
       wordsMod.firstRunWords({ closed: true, needsCode: true }) === "You are not in a workspace yet. Open an invite link someone sent you." &&
-      /start from a sample/.test(wordsMod.firstRunWords({ closed: false, needsCode: false })),
+      /^A workspace holds your goals .* Name it after your company, team or project\. If someone sent you an invite link, open that instead\.$/.test(wordsMod.firstRunWords({ closed: false, needsCode: false })) &&
+      ![[false, false], [false, true], [true, true]].some(([closed, needsCode]) => /sample/i.test(wordsMod.firstRunWords({ closed, needsCode }))),
     "",
   );
   // -- request access (hosted: token required, disposable domains refused) --
