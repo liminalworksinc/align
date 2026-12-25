@@ -18,6 +18,7 @@ import { outputText } from "../engine/outcomes.ts";
 import { safeWakeUrl } from "../endpoint.ts";
 import { claimLaneOwner } from "../engine/lanes.ts";
 import { gateMark, proofGate, resetGate, shellResponseBackgrounded, undoGateHold, type GateMark } from "../engine/verify-gate.ts";
+import { captureDevtoolsPostToolUse, isDevtoolsToolName } from "../engine/ui-evidence.ts";
 import { MISSION_STOP_MAX_CHARS } from "../workspace-hook.ts";
 import { captureRepoRules, updateSessionSteering, type SourceInput } from "../engine/steering.ts";
 import { ledgerWorkstreamId } from "../engine/workstream-name.ts";
@@ -614,7 +615,9 @@ function afterGuard(
   return out;
 }
 
-function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): HookOutput {
+let devtoolsEvidenceFaultLogged = false;
+
+function postTool(db: Db, home: string | null, input: HookInput, now: number, observeOnly: boolean): HookOutput {
   const session = ensureSession(db, input, now);
   const tool = normalizeTool(input.tool_name, input.tool_input, session.cwd);
   const code = exitCodeOf(input.tool_response);
@@ -622,7 +625,9 @@ function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): 
   // send from them (recipient, subject, payload hash), so the result settles the row the hold and approval used. A
   // Codex code-mode script's arguments are its source text, not a call's, so they are left out as the tailer does.
   const args = isCodeModeScript(input.tool_name, input.tool_input) ? null : input.tool_input;
+  const isDevtools = input.event === "post_tool" && isDevtoolsToolName(input.tool_name);
   const record = toolEventRecorder(db, args, now);
+  let sawOkDevtools = false;
   tool.items.forEach((it, i) => {
     const t = it.target;
     const call_id = callIdFor(input, i, tool.items.length);
@@ -641,12 +646,38 @@ function postTool(db: Db, input: HookInput, now: number, observeOnly: boolean): 
     else if (it.kind === "file_edit" && input.flavor !== "claude") status = before && after && before === after ? "unconfirmed" : "ok"; // Codex has no success flag: confirm by content
     else if ((it.kind === "shell" || it.kind === "git") && code == null && input.flavor === "codex") status = "unconfirmed";
     else status = "ok";
+    if (isDevtools && it.kind === "mcp" && status === "ok") sawOkDevtools = true;
     record({
       ts: now, session_id: input.session_id, subagent_id: input.agent_id, harness: input.harness, cwd: input.cwd, folder: it.folder, model: input.model, call_id, kind: it.kind, tool_name: input.tool_name,
       target: t, status, exit_code: it.via === "shell" ? null : code, exit_unknown: code === null && input.flavor !== "claude", error: status === "error" ? input.error ?? (typeof input.tool_response === "string" ? input.tool_response : null) ?? `exit ${code}` : null,
       file_hash_before: before, file_hash_after: after, output: it.kind === "shell" || it.kind === "git" || it.kind === "mcp" ? outputText(input.tool_response) : null,
+      skip_ui_evidence: isDevtools,
     });
   });
+  // Passive UI evidence capture (D2): fast-path skipped for all non-devtools tools; fail-open on errors.
+  if (sawOkDevtools) {
+    try {
+      captureDevtoolsPostToolUse(
+        db,
+        home,
+        {
+          session_id: input.session_id,
+          mission_id: session.mission_id,
+          cwd: input.cwd ?? session.cwd,
+          repo_root: session.repo_root,
+          tool_name: input.tool_name,
+          tool_input: args,
+          tool_response: input.tool_response,
+        },
+        now,
+      );
+    } catch (err) {
+      if (!devtoolsEvidenceFaultLogged) {
+        devtoolsEvidenceFaultLogged = true;
+        process.stderr.write(`align-d: passive UI evidence capture failed and was skipped: ${(err as Error)?.message ?? String(err)}\n`);
+      }
+    }
+  }
   if (tool.escalation) resolveOpenEscalations(db, input.session_id, "answered", now, input.call_id ? `esc_${input.call_id}` : undefined);
   answerPermissionPrompts(db, input.session_id, { call_id: input.call_id ?? null, tool_name: input.tool_name ?? null }, now);
   if (!observeOnly && input.flavor === "claude" && !input.agent_id) return contextOutput(input, formatMessages(deliver(db, input, ["mid_turn_advisory"], now), peerLabels(db)));
@@ -786,7 +817,7 @@ export function handleHook(db: Db, home: string | null, input: HookInput, now = 
       return preTool(db, home, input, now, observeOnly, deniedReason, enforceGuardrails, enforceGate, enforceMission, opts);
     case "post_tool":
     case "post_tool_failure":
-      return postTool(db, input, now, observeOnly);
+      return postTool(db, home, input, now, observeOnly);
     case "pre_invocation": {
       ensureSession(db, input, now);
       captureRulesIfNew(db, input, now);
