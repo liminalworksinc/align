@@ -97,6 +97,7 @@ export function migrate(db: Db): void {
     if (!cols.includes(c.column)) db.exec(c.ddl);
   }
   admitOwnerQuestions(db); // v14: before the indexes, one of which is over a column it adds
+  admitCliGuardBoundaries(db); // v15: widen permanent_boundaries.kind CHECK for CLI guard kinds
   db.exec(POST_MIGRATION);
   const stored = Number((db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value: string } | undefined)?.value ?? SCHEMA_VERSION);
   if (stored < 4) reclassifyCommands(db); // v3, v4: command classification rules changed
@@ -334,6 +335,48 @@ function admitOwnerQuestions(db: Db): void {
     ALTER TABLE escalations_v14 RENAME TO escalations;
     CREATE INDEX IF NOT EXISTS escalations_status ON escalations(status, created_at);
     CREATE INDEX IF NOT EXISTS escalations_session ON escalations(session_id);`);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+/** v15: widen permanent_boundaries.kind CHECK to include the 4 CLI guard kinds while preserving all rows. */
+function admitCliGuardBoundaries(db: Db): void {
+  const sql = (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'permanent_boundaries'").get() as { sql: string } | undefined)?.sql ?? "";
+  if (
+    !sql ||
+    (sql.includes("'cli_hook_bypass'") &&
+      sql.includes("'cli_permission_escalation'") &&
+      sql.includes("'cli_cloud_escape'") &&
+      sql.includes("'cli_capability_escalation'"))
+  ) {
+    return;
+  }
+  const columns = "boundary_id, kind, config_json, enforcement, active, created_by, created_at, expires_at, removed_at, removed_by, removed_proof_id";
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(`CREATE TABLE permanent_boundaries_v15 (
+      boundary_id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL CHECK (kind IN ('require_approval_external_send','require_approval_public_push','deny_outbound_terms',
+        'deny_em_dash_external','deny_secrets_and_local_paths','deny_destructive_shell',
+        'cli_hook_bypass','cli_permission_escalation','cli_cloud_escape','cli_capability_escalation')),
+      config_json TEXT NOT NULL DEFAULT '{}',
+      enforcement TEXT NOT NULL DEFAULT 'block' CHECK (enforcement IN ('block','approve','observe')),
+      active INTEGER NOT NULL DEFAULT 1,
+      created_by TEXT NOT NULL DEFAULT 'human_cli' CHECK (created_by IN ('human_cli','human_ui','human_remote','agent_mcp','agent_cli','auto_policy')),
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER,
+      removed_at INTEGER,
+      removed_by TEXT CHECK (removed_by IS NULL OR removed_by IN ('human_cli','human_ui','human_remote')),
+      removed_proof_id TEXT,
+      CHECK (active = 1 OR (removed_at IS NOT NULL AND removed_by IS NOT NULL AND removed_proof_id IS NOT NULL))
+    );
+    INSERT INTO permanent_boundaries_v15 (${columns}) SELECT ${columns} FROM permanent_boundaries ORDER BY rowid;
+    DROP TABLE permanent_boundaries;
+    ALTER TABLE permanent_boundaries_v15 RENAME TO permanent_boundaries;
+    CREATE INDEX IF NOT EXISTS boundaries_active ON permanent_boundaries(active, kind);`);
     db.exec("COMMIT");
   } catch (err) {
     db.exec("ROLLBACK");

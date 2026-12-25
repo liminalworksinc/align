@@ -1,5 +1,5 @@
 // Schema for <ALIGN_HOME>/align.db. Every time column is integer epoch milliseconds (UTC).
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -449,7 +449,8 @@ CREATE INDEX IF NOT EXISTS scope_modes_lookup ON scope_modes(active, scope, targ
 CREATE TABLE IF NOT EXISTS permanent_boundaries (
   boundary_id TEXT PRIMARY KEY,                      -- 'pb_' + 16 hex
   kind TEXT NOT NULL CHECK (kind IN ('require_approval_external_send','require_approval_public_push','deny_outbound_terms',
-    'deny_em_dash_external','deny_secrets_and_local_paths','deny_destructive_shell')),
+    'deny_em_dash_external','deny_secrets_and_local_paths','deny_destructive_shell',
+    'cli_hook_bypass','cli_permission_escalation','cli_cloud_escape','cli_capability_escalation')),
   config_json TEXT NOT NULL DEFAULT '{}',            -- terms, channels, repos, missions, surfaces; terms are operator config (D7)
   enforcement TEXT NOT NULL DEFAULT 'block' CHECK (enforcement IN ('block','approve','observe')),
   active INTEGER NOT NULL DEFAULT 1,
@@ -581,6 +582,8 @@ CREATE TABLE IF NOT EXISTS fleet_state (
   paused_by_call_json TEXT NOT NULL DEFAULT '[]',
   quiet_hours_json TEXT,
   focus_targets_json TEXT,                           -- [{ "match": "<focus key>", "share": 0..100 }]; written by align focus (PR 1), read by audit
+  afk_since_ts INTEGER,                              -- v15: AFK autopilot latch start time
+  afk_remote_mission_id TEXT,                        -- v15: optional flagship mission armed for Remote Control while AFK
   updated_at INTEGER NOT NULL
 );
 INSERT OR IGNORE INTO fleet_state (id, on_a_call, updated_at) VALUES (1, 0, 0);
@@ -682,6 +685,38 @@ CREATE TABLE IF NOT EXISTS failovers (
   decided_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS failovers_open ON failovers(from_harness, status, created_at);
+
+-- v15: Governed launches and passive lane UI verification evidence.
+CREATE TABLE IF NOT EXISTS launches (
+  launch_id TEXT PRIMARY KEY,
+  mission_id TEXT,
+  lane_id TEXT,
+  session_id TEXT,
+  harness TEXT NOT NULL,
+  recipe TEXT,
+  exec_mode TEXT NOT NULL CHECK (exec_mode IN ('interactive','bg','tmux','remote','headless')),
+  bg_handle TEXT,
+  remote_url_expires_at INTEGER,
+  launched_by TEXT NOT NULL CHECK (launched_by IN ('human_cli','human_ui')),
+  policy_digest TEXT,
+  created_at INTEGER NOT NULL,
+  ended_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS launches_mission ON launches(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS launches_session ON launches(session_id) WHERE session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS launches_created ON launches(created_at);
+
+CREATE TABLE IF NOT EXISTS lane_ui_evidence (
+  lane_id TEXT PRIMARY KEY,
+  mission_id TEXT,
+  route TEXT,
+  console_errors INTEGER NOT NULL DEFAULT 0,
+  network_5xx INTEGER NOT NULL DEFAULT 0,
+  screenshot_path TEXT,
+  observed_at INTEGER NOT NULL,
+  stale INTEGER NOT NULL DEFAULT 0 CHECK (stale IN (0,1))
+);
+CREATE INDEX IF NOT EXISTS lane_ui_evidence_mission ON lane_ui_evidence(mission_id, observed_at);
 `;
 
 /** Columns added after v1, applied with ALTER TABLE when an older database is opened (idempotent). */
@@ -751,6 +786,9 @@ export const ADDED_COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: "fleet_state", column: "on_a_call_by", ddl: "ALTER TABLE fleet_state ADD COLUMN on_a_call_by TEXT" },
   // v14: the workspace directive a goal owner's answer came in (origin 'workspace').
   { table: "mailbox_messages", column: "directive_id", ddl: "ALTER TABLE mailbox_messages ADD COLUMN directive_id TEXT" },
+  // v15: AFK autopilot metadata on fleet_state.
+  { table: "fleet_state", column: "afk_since_ts", ddl: "ALTER TABLE fleet_state ADD COLUMN afk_since_ts INTEGER" },
+  { table: "fleet_state", column: "afk_remote_mission_id", ddl: "ALTER TABLE fleet_state ADD COLUMN afk_remote_mission_id TEXT" },
 ];
 
 /** Indexes over added columns; created after the migration so older databases get them too. */

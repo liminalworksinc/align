@@ -21,7 +21,7 @@
 // .bat, the npm install form) is refused with WIN32_SCRIPT_REFUSAL, because Align never starts programs through
 // cmd.exe (B9). Folders are walked in PATH order and in each one the .exe is looked for before the scripts, the order
 // Windows' default PATHEXT gives.
-import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions, type StdioOptions } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { SpawnDeps, SpawnLaunchOptions } from "../engine/dispatch.ts";
@@ -241,4 +241,166 @@ export function realSpawnDeps(
     },
     lanes: { git: nodeGit, ports: nodePorts, platform, now: () => Date.now(), env },
   };
+}
+
+// ---- Governed interactive, background, and attach launch helpers (PR 2) --------------------------------------------
+
+export interface LaunchSpawnDeps {
+  platform?: NodeJS.Platform;
+  fsx?: SpawnFs;
+  spawnFn?: SpawnFn;
+  probe?: UnitProbe;
+  underSystemd?: boolean;
+}
+
+export interface InteractiveLaunchOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  stdio?: StdioOptions;
+}
+
+export interface InteractiveLaunchResult {
+  ok: boolean;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  note: string;
+}
+
+export interface BackgroundLaunchOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  input?: string;
+  output?: string | null;
+  onExit?: (code: number | null) => void;
+}
+
+export interface BackgroundLaunchResult {
+  ok: boolean;
+  pid: number | null;
+  handle: string | null;
+  note: string;
+}
+
+export interface AttachSessionOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  stdio?: StdioOptions;
+}
+
+/**
+ * Pure argv builder for attaching to a running/resumable harness session.
+ * Rejects empty ids, control characters, or ids starting with "-" to prevent option injection.
+ */
+export function attachArgv(harness: "claude-code" | "codex", targetId: string): { bin: "claude" | "codex"; args: string[] } {
+  const id = String(targetId ?? "").trim();
+  if (!id || id.startsWith("-") || /[\u0000-\u001f\u007f-\u009f]/.test(id)) {
+    throw new Error("Attach target id must be non-empty, contain no control characters, and not start with '-'.");
+  }
+  if (harness === "claude-code") {
+    return { bin: "claude", args: ["attach", id] };
+  }
+  return { bin: "codex", args: ["resume", id] };
+}
+
+/**
+ * Start a governed harness interactively in the user's terminal (`shell: false`, Windows `.cmd`/`.bat` refusal
+ * preserved through `resolveHarness`). Never rejects.
+ */
+export function launchInteractive(
+  bin: "claude" | "codex",
+  args: readonly string[],
+  o: InteractiveLaunchOptions,
+  deps: LaunchSpawnDeps = {},
+): Promise<InteractiveLaunchResult> {
+  const platform = deps.platform ?? process.platform;
+  const found = resolveHarness(bin, o.env, platform, deps.fsx);
+  if ("refused" in found) {
+    return Promise.resolve({ ok: false, code: null, signal: null, note: found.refused });
+  }
+  const spawnFn = deps.spawnFn ?? nodeSpawn;
+  return new Promise((resolve) => {
+    let settled = false;
+    const settle = (r: InteractiveLaunchResult): void => {
+      if (settled) return;
+      settled = true;
+      resolve(r);
+    };
+    let child: ChildProcess;
+    try {
+      child = spawnFn(found.file, [...args], {
+        cwd: o.cwd,
+        env: o.env,
+        shell: false,
+        stdio: o.stdio ?? "inherit",
+      });
+    } catch (err) {
+      settle({ ok: false, code: null, signal: null, note: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    child.once("error", (err) => settle({ ok: false, code: null, signal: null, note: err.message }));
+    child.once("exit", (code, signal) => {
+      settle({
+        ok: code === 0,
+        code: code ?? null,
+        signal: signal ?? null,
+        note: code === 0 ? "exited" : signal ? `stopped by ${signal}` : `exited with code ${code ?? "unknown"}`,
+      });
+    });
+  });
+}
+
+/**
+ * Start a governed harness in the background (`shell: false`, Windows `.cmd`/`.bat` refusal preserved through
+ * `resolveHarness`, Linux `systemd-run --user --scope` preserved when running in a user systemd unit). Never rejects.
+ */
+export async function launchBackground(
+  bin: "claude" | "codex",
+  args: readonly string[],
+  o: BackgroundLaunchOptions,
+  deps: LaunchSpawnDeps = {},
+): Promise<BackgroundLaunchResult> {
+  const platform = deps.platform ?? process.platform;
+  const found = resolveHarness(bin, o.env, platform, deps.fsx);
+  if ("refused" in found) {
+    return { ok: false, pid: null, handle: null, note: found.refused };
+  }
+  const systemd = platform === "linux" && (deps.underSystemd ?? runsInUserUnit(o.env, deps.probe));
+  const run = workerArgv(found.file, args, systemd ? resolveSystemdRun(o.env, deps.fsx) : null);
+  const started = await launchDetached(
+    run.file,
+    run.args,
+    {
+      cwd: o.cwd,
+      input: o.input ?? "",
+      env: o.env,
+      output: o.output ?? null,
+      onExit: o.onExit,
+    },
+    deps.spawnFn,
+  );
+  return {
+    ok: started.ok,
+    pid: started.pid,
+    handle: started.pid != null ? `pid:${started.pid}` : null,
+    note: started.note,
+  };
+}
+
+/**
+ * Attach the user's terminal to a background/resumable Claude Code (`claude attach <id>`) or Codex
+ * (`codex resume <id>`) session using `resolveHarness` and `shell: false`.
+ */
+export async function attachSession(
+  harness: "claude-code" | "codex",
+  targetId: string,
+  o: AttachSessionOptions,
+  deps: LaunchSpawnDeps = {},
+): Promise<InteractiveLaunchResult> {
+  let argv: { bin: "claude" | "codex"; args: string[] };
+  try {
+    argv = attachArgv(harness, targetId);
+  } catch (err) {
+    return { ok: false, code: null, signal: null, note: err instanceof Error ? err.message : String(err) };
+  }
+  return launchInteractive(argv.bin, argv.args, o, deps);
 }

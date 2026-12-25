@@ -94,6 +94,15 @@ export const HELP = `align ${VERSION}: Align local agent
                                archive missions; pass lets agents on a gated mission work without asking for a while
   align handoff [<mission id>|<folder>] [--branch <name>] [--format md|json] [--refresh] [--copy]
                                print the handoff of this folder's mission (or the one named), to paste into another coding app
+  align go <fix|ui|review|remote|<recipe>> [pr|task] [--harness claude|codex] [--goal <ref>] [--mission <id>]
+                               start a governed Claude Code or Codex session from a built-in or repo recipe
+                               (--dry-run prints the command without starting it; --json prints JSON)
+  align launch --harness claude|codex [--recipe <name>] [--mode design-only|draft-only|gated] [--tier fast|standard|frontier]
+               [--effort low|medium|high|xhigh|max] [--budget-usd <n>] [--exec-mode interactive|bg|tmux|remote|headless]
+               [--lane <name> | --no-lane] [--with chrome-devtools] [--from-pr <n>] [--verify "<cmd>"] [--dry-run] [--json]
+                               start a coding app with Align mode, model tier, budget and isolation flags
+  align attach [<launch-or-mission-id>] [--harness claude|codex] [--dry-run] [--json]
+                               attach your terminal to a running background session launched by Align
   align lane create|list|land|drop
                                a folder, branch, ports and files of its own for each agent working side by side
   align brief [--window 2h|24h|7d|30d] [--group-by project|workstream|repo|harness] [--json]

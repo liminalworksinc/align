@@ -23,7 +23,7 @@ export interface McIo {
 
 export const MC_COMMANDS: ReadonlySet<string> = new Set([
   "audit", "clean", "mission", "handoff", "focus", "mode", "boundary", "fleet", "approve-action", "deny-action", "lane", "watch", "remote",
-  "top", "open", "update",
+  "top", "open", "update", "launch", "go", "attach",
 ]);
 
 /** The options that select the External Action Ledger view of `align sent` (D23). */
@@ -182,6 +182,18 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       case "open": {
         const { openCommand } = await import("./ui-cli.ts");
         return await openCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t), ...(opts.workspaceHome ? { workspaceHome: opts.workspaceHome } : {}) });
+      }
+      case "launch": {
+        const { launchCommand } = await import("./launch-cli.ts");
+        return await launchCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t), ...(opts.workspaceHome ? { workspaceHome: opts.workspaceHome } : {}) });
+      }
+      case "go": {
+        const { goCommand } = await import("./launch-cli.ts");
+        return await goCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t), ...(opts.workspaceHome ? { workspaceHome: opts.workspaceHome } : {}) });
+      }
+      case "attach": {
+        const { attachCommand } = await import("./launch-cli.ts");
+        return await attachCommand(argv, env, { out: (t) => io.out(t), err: (t) => io.err(t), ...(opts.workspaceHome ? { workspaceHome: opts.workspaceHome } : {}) });
       }
       case "mode":
       case "boundary":
