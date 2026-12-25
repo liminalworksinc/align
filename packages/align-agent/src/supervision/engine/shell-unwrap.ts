@@ -2410,6 +2410,7 @@ function programAt(words: string[], raws: string[] | null = null): number {
         break;
       }
       if (spec.stop?.has(t)) return -1;
+      if (name === "command" && /^-[A-Za-z]+$/.test(t) && /[vV]/.test(t)) return -1;
       // env -S "a b c" splits its value into words: those are the command.
       const split = name === "env" ? /^(?:-S|--split-string=?)(.*)$/s.exec(t) : null;
       if (split) {
@@ -2421,14 +2422,20 @@ function programAt(words: string[], raws: string[] | null = null): number {
       }
       if (t.startsWith("-") && t.length > 1) {
         const eq = t.indexOf("=");
-        if (t.startsWith("--") && eq > 0) {
-          i++;
+        if (t.startsWith("--")) {
+          i += eq < 0 && spec.values.has(t) ? 2 : 1;
           continue;
         }
-        // In a group of short options (`sudo -iu root`), the last one may take the next word.
-        const last = /^-[A-Za-z]+$/.test(t) ? `-${t[t.length - 1]}` : t;
-        if (spec.values.has(t) || spec.values.has(last)) i += 2;
-        else i++;
+        // Scan a short cluster left-to-right so an attached value (`sudo -uuser`, `xargs -IfooP`) consumes the rest of
+        // the cluster rather than letting a later letter skip the wrapped command.
+        let tookNext = false;
+        for (let k = 1; k < t.length; k++) {
+          if (spec.values.has(`-${t[k]}`)) {
+            if (k === t.length - 1) tookNext = true;
+            break;
+          }
+        }
+        i += tookNext ? 2 : 1;
         continue;
       }
       if (positionals > 0 && DURATION.test(t)) {

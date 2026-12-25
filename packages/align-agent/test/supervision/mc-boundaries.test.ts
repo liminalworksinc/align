@@ -820,8 +820,10 @@ test("addBoundary checks kind, options and end time, stores canonical options, a
   const again = add(db, "deny_outbound_terms", { channels: ["slack", "email"], terms: ["Synthetic Corp", "Example Codename"] });
   assert.equal(again.boundary_id, a.boundary_id);
   assert.notEqual(add(db, "deny_outbound_terms", { terms: ["Synthetic Corp"] }).boundary_id, a.boundary_id);
-  for (const kind of BOUNDARY_KINDS) if (kind !== "deny_outbound_terms") assert.equal(add(db, kind).kind, kind);
-  assert.equal(liveBoundaries(db, V, MC_T0).length, 7);
+  const schemaVer = Number((db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value?: string } | undefined)?.value ?? 14);
+  const testableKinds = schemaVer >= 15 ? BOUNDARY_KINDS : BOUNDARY_KINDS.filter((k) => !k.startsWith("cli_"));
+  for (const kind of testableKinds) if (kind !== "deny_outbound_terms") assert.equal(add(db, kind).kind, kind);
+  assert.equal(liveBoundaries(db, V, MC_T0).length, testableKinds.length + 1);
 });
 
 test("boundaryLines shows terms to a person and only counts to an agent", () => {

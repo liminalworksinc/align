@@ -15,6 +15,7 @@ import { gitCommonDirFor, gitDirFor, resolveRepo } from "../workstream.ts";
 import { BRACKET_GLOB, bracketKeptAsWritten, CD_PROGRAMS, cdStep, pipeFilter, copyDirStack, type DirStack, gateReadings, newDirStack, PATH_MAX, gateText, looksWindowsLine, LOOP_WORDS_MAX, loopWords, programSplit, programWords, shellWriteInfo, substitutionTexts, type GateReading, type ShellRedirect } from "./commands.ts";
 import type { ModeName, RemoteKind, ScopeLevel } from "./confirm.ts";
 import { DEFAULT_PROTECTED_BRANCHES, DEFAULT_RM_ALLOW, TOO_LONG_SEGMENT, destructiveShell, rmLong, type DestructiveHit } from "./destructive.ts";
+import { analyzeCliCommand, type CliGuardContext, type CliGuardHit } from "./cli-guards.ts";
 import type { ToolItem } from "./normalize.ts";
 import { GIT_DIFFS } from "./shell-actions.ts";
 import { gitHelp, normalizeToolName, READ_VERBS, type OutboundCall } from "./outbound.ts";
@@ -2539,6 +2540,7 @@ function capabilitiesRun(items: readonly ToolItem[], outbound: readonly Outbound
           out.add("destructive");
           for (const h of hits) placeDestructive(h, ctx);
         }
+        if (cliLockHit(text, dctx)) out.add("destructive");
         break;
       }
       case "mcp": {
@@ -2922,6 +2924,25 @@ export function strictHandoffText(mode: ModeName): string {
  */
 export function agentLaunched(text: string): string | null {
   return typeof text === "string" && text ? executorLaunched(text) : null;
+}
+
+/**
+ * First CLI hook-bypass or permission-escalation hit in a shell command line (`cli_hook_bypass` or
+ * `cli_permission_escalation`), or null. Blocked under any active non-unrestricted scope mode even without a separate
+ * permanent boundary row.
+ */
+export function cliLockHit(text: string, ctx: CliGuardContext = {}): CliGuardHit | null {
+  if (typeof text !== "string" || !text) return null;
+  for (const h of analyzeCliCommand(text, ctx)) {
+    if (h.kind === "cli_hook_bypass" || h.kind === "cli_permission_escalation") return h;
+  }
+  return null;
+}
+
+/** The deny text when an active scope mode blocks a CLI hook-bypass or permission-escalation invocation. */
+export function cliLockDenyText(row: Pick<ModeRow, "scope" | "mode">, hit: CliGuardHit): string {
+  const what = hit.kind === "cli_hook_bypass" ? "bypassing Align hooks" : "escalating CLI permissions";
+  return `Align: ${SCOPE_WORDS[row.scope]} is set to ${MODE_WORDS[row.mode]}, so ${what} via ${hit.cli} (${hit.detail}) is not allowed under an active lock. Ask the person to run it themselves or loosen the lock.`;
 }
 
 /** The deny text for a shell command that starts another coding agent from a session under strictLocalRow. */

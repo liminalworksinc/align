@@ -26,6 +26,7 @@ import { MISSION_ID } from "./missions.ts";
 import { takeApproval, findApprovedForRetry, holdRefusal, openPendingAction, type CheckResult } from "./actions.ts";
 import { bindConfirmation, confirmationCovers, RELAX_FRESH_MS, type Actor, type HumanActor, type ProofVerifier, type RemoteKind } from "./confirm.ts";
 import { DEFAULT_PROTECTED_BRANCHES, DEFAULT_RM_ALLOW, TOO_LONG_SEGMENT, destructiveShell, type DestructiveHit, type DestructiveRule } from "./destructive.ts";
+import { analyzeCliCommand, CLI_BOUNDARY_KINDS, type CliBoundaryKind, type CliGuardHit } from "./cli-guards.ts";
 import type { ToolItem } from "./normalize.ts";
 import { enqueueNotification } from "./notify.ts";
 import { commitMessageSources, OUTBOUND_TEXT_MAX, payloadSha256, type OutboundCall, type OutboundChannel, type ToolCallView } from "./outbound.ts";
@@ -39,7 +40,8 @@ import { platformAdapter, type PlatformAdapter } from "../platform/os.ts";
 // ---- Types (plans/pr3.md:187-204, adapted to PLAN) -----------------------------------------------------------------
 
 export type BoundaryKind = "require_approval_external_send" | "require_approval_public_push" | "deny_outbound_terms"
-  | "deny_em_dash_external" | "deny_secrets_and_local_paths" | "deny_destructive_shell";
+  | "deny_em_dash_external" | "deny_secrets_and_local_paths" | "deny_destructive_shell"
+  | CliBoundaryKind;
 export type Enforcement = "block" | "approve" | "observe";
 /**
  * Where the em dash check looks. Default: external_send, commit and pr. `docs` (edits of documentation files: .md,
@@ -121,7 +123,9 @@ export interface GuardSession {
 export const BOUNDARY_KINDS: readonly BoundaryKind[] = Object.freeze([
   "require_approval_external_send", "require_approval_public_push", "deny_outbound_terms",
   "deny_em_dash_external", "deny_secrets_and_local_paths", "deny_destructive_shell",
+  ...CLI_BOUNDARY_KINDS,
 ]);
+const CLI_BOUNDARY_KIND_SET: ReadonlySet<string> = new Set<string>(CLI_BOUNDARY_KINDS);
 const KINDS: ReadonlySet<string> = new Set<string>(BOUNDARY_KINDS);
 const ENFORCEMENTS: ReadonlySet<string> = new Set<Enforcement>(["block", "approve", "observe"]);
 const ACTORS: ReadonlySet<string> = new Set<Actor>(["human_cli", "human_ui", "human_remote", "agent_mcp", "agent_cli", "auto_policy"]);
@@ -159,6 +163,10 @@ const KIND_LABELS: Readonly<Record<BoundaryKind, string>> = {
   deny_em_dash_external: "No em dashes in outbound text",
   deny_secrets_and_local_paths: "Keep secrets and local paths out of outbound text",
   deny_destructive_shell: "Block destructive commands",
+  cli_hook_bypass: "Block CLI hook-bypass flags",
+  cli_permission_escalation: "Block CLI permission-escalation flags",
+  cli_cloud_escape: "Block CLI cloud-offloading flags",
+  cli_capability_escalation: "Block CLI capability-escalation flags",
 };
 const ENFORCEMENT_LABELS: Readonly<Record<Enforcement, string>> = { block: "blocks", approve: "asks the person", observe: "only watches" };
 const SURFACE_NOUNS: Readonly<Record<EmDashSurface, string>> = { external_send: "outbound text", commit: "commit message", pr: "pull request text", docs: "documentation edit" };
@@ -187,6 +195,7 @@ const DESTRUCTIVE_LABELS: Readonly<Record<DestructiveRule, string>> = {
   git_checkout_discard_all: "it discards every uncommitted change",
   find_delete_root: "it deletes files with find from a top folder",
   sqlite_drop_table: "it drops a database table",
+  cli_audit_destroy: "it destroys local agent transcripts, credentials or trust records",
 };
 
 /**
@@ -216,6 +225,8 @@ export const WINDOWS_HELD_TEXT =
 /** recordBlocked's label for each check a block hit can come from. */
 const BLOCK_LABELS: Readonly<Record<string, string>> = {
   destructive: "destructive", secrets: "secret", local_paths: "local_path", terms: "term", em_dash: "em_dash", overflow: "too_large",
+  cli_hook_bypass: "cli_hook_bypass", cli_permission_escalation: "cli_permission_escalation",
+  cli_cloud_escape: "cli_cloud_escape", cli_capability_escalation: "cli_capability_escalation",
 };
 const COULD_NOT_HOLD = "Align could not hold this call for the person's approval, so it was not run. Try again; if it keeps failing, ask the person.";
 const OVERFLOW_DENY = "Align could not check every command in this call; split it into smaller calls.";
@@ -319,6 +330,10 @@ function strictConfig(kind: BoundaryKind, config: BoundaryConfig | null | undefi
     deny_em_dash_external: ["surfaces", "channels", "repos", "missions"],
     deny_secrets_and_local_paths: ["soft_secrets", "channels", "repos", "missions"],
     deny_destructive_shell: ["protected_branches", "rm_allow", "repos", "missions"],
+    cli_hook_bypass: ["repos", "missions"],
+    cli_permission_escalation: ["repos", "missions"],
+    cli_cloud_escape: ["repos", "missions"],
+    cli_capability_escalation: ["repos", "missions"],
   };
   for (const [key, value] of Object.entries(c)) {
     if (value === undefined) continue;
@@ -703,7 +718,7 @@ interface Found {
 }
 
 /** A shell command as a holdable call, so an `approve` boundary on a command or a commit message can be approved once. */
-function commandCall(cmd: string, cwd: string | null, operation: "destructive_command" | "git_commit", summary: string, texts: string[]): OutboundCall {
+function commandCall(cmd: string, cwd: string | null, operation: "destructive_command" | "git_commit" | "cli_guard_command", summary: string, texts: string[]): OutboundCall {
   const args = { command: cmd, cwd: cwd ?? null };
   const base = { channel: "other" as const, operation, server: null, tool: "shell", args };
   return {
@@ -1180,6 +1195,43 @@ export function checkBoundaries(
   }
   if (blocked()) return finish();
 
+  // 1b. CLI guard boundaries (hook bypass, permission escalation, cloud escape, capability escalation).
+  const cliRows = live.filter((r) => CLI_BOUNDARY_KIND_SET.has(r.kind));
+  if (cliRows.length && commands.length) {
+    const cliHitsByCmd = new Map<string, readonly CliGuardHit[]>();
+    const cliHitsFor = (cmd: string): readonly CliGuardHit[] => {
+      let cached = cliHitsByCmd.get(cmd);
+      if (!cached) {
+        cached = analyzeCliCommand(cmd, { cwd: input.cwd, repo_root: session.repo_root, home: pathCtx().home, platform });
+        cliHitsByCmd.set(cmd, cached);
+      }
+      return cached;
+    };
+    for (const row of cliRows) {
+      if (!fits({ ...row, config: { ...row.config, repos: undefined } }, null)) continue;
+      for (const cmd of commands) {
+        const hits = cliHitsFor(cmd).filter((h) => h.kind === row.kind);
+        if (!hits.length) continue;
+        const call = commandCall(cmd, input.cwd, "cli_guard_command", cmd, []);
+        for (const h of hits) {
+          const dir = h.cwd ?? input.cwd;
+          const places: HitPlaces = dir === null ? { dirs: [], targets: [], unknown: true } : { dirs: [dir], targets: [], unknown: false };
+          if (!fits(row, null, null, places)) continue;
+          const what = `invoking ${h.cli} with ${oneLine(maskUser(h.detail), TARGET_SHOWN_MAX)}`;
+          add(
+            row,
+            row.enforcement,
+            call,
+            row.kind,
+            what,
+            `Align blocked this command because ${what} matches the ${row.kind} boundary. Ask the person to run it themselves if it is really needed.`,
+          );
+        }
+      }
+    }
+  }
+  if (blocked()) return finish();
+
   const withDocs = live.some((r) => r.kind === "deny_em_dash_external" && (r.config.surfaces ?? []).includes("docs"));
   const units = textUnits(input, calls, commands, withDocs);
   // Each unit is scanned once, whatever number of rows read it; the budget bounds the whole tool call.
@@ -1364,7 +1416,7 @@ export function checkBoundaries(
     const ops = need.map((h) => h.call.operation);
     const what = ops.some((o) => o === "unchecked_call")
       ? "call"
-      : ops.every((o) => o === "docs_edit") ? "edit" : ops.every((o) => o === "destructive_command" || o === "git_commit" || o === "docs_edit") ? "command" : "send";
+      : ops.every((o) => o === "docs_edit") ? "edit" : ops.every((o) => o === "destructive_command" || o === "git_commit" || o === "cli_guard_command" || o === "docs_edit") ? "command" : "send";
     return { decision: "deny", hits, outbound: calls, action_id: ids[0], reason: heldSendText(ids, what, platform) };
   }
 
