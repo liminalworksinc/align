@@ -20,6 +20,14 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ensurePrivateDir, writeJsonAtomic } from "../../shared/fsx.ts";
+import type { Db } from "../db/open.ts";
+import {
+  confirmationCovers,
+  newestBoundConfirmationWithPrefix,
+  relaxWhat,
+  type ProofVerifier,
+  type RelaxRequest,
+} from "../engine/confirm.ts";
 import { layout } from "../paths.ts";
 import { isPrivateDirStat, isPrivateFileStat } from "../platform/private-file.ts";
 
@@ -42,6 +50,16 @@ export interface SlackConfig {
    * the settings.
    */
   proof_id: string | null;
+  /**
+   * Opt-in flag allowing an allowlisted Slack user to escalate a stuck local background worker into Remote Control
+   * (OFF by default). Turning it on requires a signed human confirmation (`remote_escalate_proof_id`); outbound
+   * sends are still never approved via remote escalation.
+   */
+  allow_remote_escalate?: boolean;
+  /**
+   * The id ("hc_" + 16 hex) of the person's signed confirmation enabling `allow_remote_escalate`, verified on read.
+   */
+  remote_escalate_proof_id?: string | null;
 }
 
 export const APP_TOKEN = /^xapp-[A-Za-z0-9-]{10,300}$/;
@@ -81,6 +99,70 @@ export function slackSetupSha256(cfg: Pick<SlackConfig, "team_id" | "channel_id"
   return sha256(["align-slack-setup-v1", cfg.team_id, cfg.channel_id, approvers.join(","), sha256(cfg.app_token), sha256(cfg.bot_token)].join("\n"));
 }
 
+/** Prefix for `human_confirmations.bound_to` when confirming opt-in Slack Remote Control escalation. */
+export const REMOTE_ESCALATE_BINDING_PREFIX = "remote_escalate:";
+
+/** Binding key for an `allow_remote_escalate` confirmation (distinct from `remote_setup:<channel>`). */
+export function remoteEscalateBinding(channel_id: string): string {
+  return `${REMOTE_ESCALATE_BINDING_PREFIX}${channel_id}`;
+}
+
+/**
+ * The SHA-256 signed when a human opts in to `allow_remote_escalate`: covers workspace, channel, and sorted
+ * allowlisted Slack users so tampering with approvers invalidates escalation authorization.
+ */
+export function remoteEscalateSha256(cfg: Pick<SlackConfig, "team_id" | "channel_id" | "allowed_user_ids">): string {
+  const approvers = [...new Set(cfg.allowed_user_ids)].sort();
+  return sha256(["align-remote-escalate-v1", cfg.team_id, cfg.channel_id, approvers.join(","), "allow_remote_escalate=true"].join("\n"));
+}
+
+/** The confirmation request shown when enabling `allow_remote_escalate` locally via Touch ID or Ed25519 TTY key. */
+export function remoteEscalateRequest(cfg: Pick<SlackConfig, "team_id" | "channel_id" | "allowed_user_ids">): RelaxRequest {
+  const who = [...new Set(cfg.allowed_user_ids)].sort();
+  return {
+    kind: "cli_override",
+    what: relaxWhat("cli_override", {
+      command: SLACK_SETUP_COMMAND,
+      target: remoteEscalateBinding(cfg.channel_id),
+      sha256: remoteEscalateSha256(cfg),
+    }),
+    statement: `Allow Remote Control escalation from Slack workspace ${cfg.team_id} (channel ${cfg.channel_id})? `
+      + `${who.length === 1 ? "This Slack user" : "These Slack users"} can then start Remote Control on a stuck mission from Slack: ${who.join(", ")}. `
+      + "Mission Control locks stay active and outbound sends still require approval on your computer.",
+  };
+}
+
+/** True when `allow_remote_escalate` is set on the config object (OFF by default). */
+export function isRemoteEscalateEnabled(cfg: Pick<SlackConfig, "allow_remote_escalate"> | null | undefined): boolean {
+  return cfg?.allow_remote_escalate === true;
+}
+
+/**
+ * Verify on read (PLAN B10 rule 5): `allow_remote_escalate` takes effect only when the config is enabled, the flag
+ * is true, and `remote_escalate_proof_id` is the newest bound confirmation under `remote_escalate:` whose signature
+ * verifies for this workspace, channel, and approver list. Never throws.
+ */
+export function remoteEscalateConfirmed(
+  db: Db,
+  verifier: ProofVerifier | null,
+  cfg: SlackConfig | null | undefined,
+): boolean {
+  if (!verifier || !cfg || !cfg.enabled || cfg.allow_remote_escalate !== true || !cfg.remote_escalate_proof_id) return false;
+  try {
+    if (!db.isOpen) return false;
+    const newest = newestBoundConfirmationWithPrefix(db, "cli_override", REMOTE_ESCALATE_BINDING_PREFIX);
+    if (newest !== cfg.remote_escalate_proof_id) return false;
+    const expectedTarget = remoteEscalateBinding(cfg.channel_id);
+    const expectedSha = remoteEscalateSha256(cfg);
+    return confirmationCovers(db, verifier, cfg.remote_escalate_proof_id, "cli_override", (w) => {
+      const o = w as { command?: unknown; target?: unknown; sha256?: unknown };
+      return o.command === SLACK_SETUP_COMMAND && o.target === expectedTarget && o.sha256 === expectedSha;
+    });
+  } catch {
+    return false;
+  }
+}
+
 /** `<home>/remote`: created with mode 0700 by writeSlackConfig. The path is paths.ts `layout(home).remote`. */
 export function remoteDir(home: string): string {
   return layout(home).remote;
@@ -91,12 +173,15 @@ export function slackConfigFile(home: string): string {
   return path.join(remoteDir(home), "slack.json");
 }
 
-const KEYS: ReadonlySet<string> = new Set(["v", "enabled", "app_token", "bot_token", "team_id", "channel_id", "allowed_user_ids", "created_at", "proof_id"]);
+const KEYS: ReadonlySet<string> = new Set([
+  "v", "enabled", "app_token", "bot_token", "team_id", "channel_id", "allowed_user_ids", "created_at", "proof_id",
+  "allow_remote_escalate", "remote_escalate_proof_id",
+]);
 
 /**
  * Exactly the SlackConfig shape: every field present and well formed, no other field, no repeated approver. Only
- * `proof_id` may be left out (it then reads as null): a file with no proof is still a settings file, one align-d
- * does not use.
+ * `proof_id`, `allow_remote_escalate`, and `remote_escalate_proof_id` may be left out (`proof_id` reads as null;
+ * `allow_remote_escalate` defaults to off).
  */
 export function validSlackConfig(v: unknown): v is SlackConfig {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
@@ -109,6 +194,14 @@ export function validSlackConfig(v: unknown): v is SlackConfig {
   if (typeof c.channel_id !== "string" || !CHANNEL_ID.test(c.channel_id)) return false;
   if (typeof c.created_at !== "number" || !Number.isSafeInteger(c.created_at) || c.created_at < 0) return false;
   if (c.proof_id !== undefined && c.proof_id !== null && !(typeof c.proof_id === "string" && PROOF_ID.test(c.proof_id))) return false;
+  if (c.allow_remote_escalate !== undefined && typeof c.allow_remote_escalate !== "boolean") return false;
+  if (
+    c.remote_escalate_proof_id !== undefined &&
+    c.remote_escalate_proof_id !== null &&
+    !(typeof c.remote_escalate_proof_id === "string" && PROOF_ID.test(c.remote_escalate_proof_id))
+  ) {
+    return false;
+  }
   const users = c.allowed_user_ids;
   if (!Array.isArray(users) || users.length > SLACK_APPROVERS_MAX) return false;
   if (!users.every((u) => typeof u === "string" && USER_ID.test(u))) return false;
@@ -197,5 +290,18 @@ export function writeSlackConfig(home: string, cfg: SlackConfig): void {
   if (st && !st.isDirectory()) throw new Error("Align will not write the Slack settings: the remote folder of its home is not a folder.");
   ensurePrivateDir(dir);
   const { v, enabled, app_token, bot_token, team_id, channel_id, allowed_user_ids, created_at } = cfg;
-  writeJsonAtomic(slackConfigFile(home), { v, enabled, app_token, bot_token, team_id, channel_id, allowed_user_ids: [...allowed_user_ids], created_at, proof_id: cfg.proof_id ?? null }, 0o600);
+  const payload: SlackConfig = {
+    v,
+    enabled,
+    app_token,
+    bot_token,
+    team_id,
+    channel_id,
+    allowed_user_ids: [...allowed_user_ids],
+    created_at,
+    proof_id: cfg.proof_id ?? null,
+    ...(cfg.allow_remote_escalate !== undefined ? { allow_remote_escalate: cfg.allow_remote_escalate } : {}),
+    ...(cfg.remote_escalate_proof_id !== undefined ? { remote_escalate_proof_id: cfg.remote_escalate_proof_id } : {}),
+  };
+  writeJsonAtomic(slackConfigFile(home), payload, 0o600);
 }

@@ -638,6 +638,65 @@ export function pruneFailovers(db: Db, before: number): number {
   return Number(stmt(db, "DELETE FROM failovers WHERE MAX(created_at, COALESCE(decided_at, 0)) < ?").run(Math.floor(before)).changes);
 }
 
+/** Input passed to a Baton relay runner when a usage/rate-limit failover switches harnesses. */
+export interface BatonFailoverInput {
+  readonly mission_id: string;
+  readonly harness: string;
+  readonly task: string;
+  readonly from_harness: string;
+  readonly from_session_id: string | null;
+}
+
+/** Result returned by a Baton relay runner back into `decideFailover`. */
+export interface BatonFailoverOutcome {
+  readonly ok: boolean;
+  readonly note: string;
+  readonly session_id: string | null;
+  readonly launch_id?: string | null;
+}
+
+/** Adapter port connecting `engine/failover.ts` to the Baton relay engine without importing subprocess modules here. */
+export type BatonFailoverRunner = (db: Db, input: BatonFailoverInput, now: number) => Promise<BatonFailoverOutcome>;
+
+/**
+ * Wrap a Baton relay runner as a `FailoverDispatch` for `decideFailover`. Keeps `engine/failover.ts` pure (no
+ * subprocess imports) while ensuring a usage or rate-limit failover hands the mission and lane cleanly to the next
+ * harness with its verified handoff packet.
+ */
+export function batonFailoverDispatch(runner: BatonFailoverRunner): FailoverDispatch {
+  return async (db, req, now) => {
+    const out = await runner(
+      db,
+      {
+        mission_id: req.mission_id,
+        harness: req.harness,
+        task: req.task,
+        from_harness: req.from_harness,
+        from_session_id: req.from_session_id ?? null,
+      },
+      now,
+    );
+    return {
+      ok: Boolean(out?.ok),
+      note: sentence(out?.note, NOTE_MAX) || (out?.ok ? `Passed baton to ${harnessLabel(req.harness)}.` : `Could not pass baton to ${harnessLabel(req.harness)}.`),
+      session_id: out?.session_id ?? null,
+    };
+  };
+}
+
+/**
+ * Decide a prompted failover using the Baton relay path (`batonFailoverDispatch`).
+ */
+export async function relayFailover(
+  db: Db,
+  failover_id: string,
+  d: FailoverDecision,
+  runner: BatonFailoverRunner,
+  now: number,
+): Promise<FailoverRow> {
+  return decideFailover(db, failover_id, d, batonFailoverDispatch(runner), now);
+}
+
 // ---- notices --------------------------------------------------------------------------------------------------------
 
 /**

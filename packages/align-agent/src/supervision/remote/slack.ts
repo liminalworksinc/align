@@ -23,6 +23,7 @@
 // every string, so "<!channel>", "<@U...>" and "<url|text>" inside a title are shown as written and never acted on.
 //
 // This transport decides nothing. The allowlist, the token and the effect of a press are remote/decisions.ts.
+import { validateRemoteControlUrl } from "../engine/remote-control.ts";
 import { clipText } from "../engine/watches.ts";
 import { CHANNEL_ID, USER_ID, readSlackConfig, slackSetupSha256, type SlackConfig } from "./config.ts";
 import { TOKEN_SHAPE } from "./tokens.ts";
@@ -121,12 +122,35 @@ function escapeText(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+/** Build a safe tap-to-open Remote Control link actions block, or null if the URL fails strict origin validation. */
+function remoteControlLinkBlock(url: string | null | undefined, allowedEndpoints?: readonly string[]): Record<string, unknown> | null {
+  if (!url) return null;
+  const validated = validateRemoteControlUrl(url, { allowedEndpoints });
+  // Only HTTPS links can be opened as safe Slack URL buttons.
+  if (!validated.ok || validated.protocol !== "https:") return null;
+  return {
+    type: "actions",
+    block_id: "remote_control_link",
+    elements: [
+      {
+        type: "button",
+        text: plain("Open in Remote Control"),
+        url: validated.url,
+      },
+    ],
+  };
+}
+
 /**
  * The Slack message of a card: a header (title, at most 150 characters), one section (the summary and the check
  * labels, at most 3,000), and one row of buttons (label at most 75). Every text object is plain_text. Each button's
- * action_id is its button id and its value is the card's token; the row's block_id is the card's action id. Pure.
+ * action_id is its button id and its value is the card's token; the row's block_id is the card's action id. When a
+ * live pre-armed `remote_url` is attached and passes strict origin validation, a safe tap-to-open URL button block is
+ * appended (untrusted URLs are silently dropped). Pure.
  */
-export function cardBlocks(card: RemoteActionCard): { text: string; blocks: unknown[] } {
+export function cardBlocks(
+  card: RemoteActionCard & { remote_url?: string | null; allowed_remote_endpoints?: readonly string[] },
+): { text: string; blocks: unknown[] } {
   const title = cap(oneLine(card.title), HEADER_MAX) || "Align";
   const checks = (Array.isArray(card.checks) ? card.checks : []).map(oneLine).filter(Boolean);
   const body = cap([String(card.summary ?? "").trim(), checks.length ? `Checks: ${checks.join(", ")}` : ""].filter(Boolean).join("\n"), SECTION_MAX);
@@ -146,6 +170,8 @@ export function cardBlocks(card: RemoteActionCard): { text: string; blocks: unkn
       })),
     });
   }
+  const linkBlock = remoteControlLinkBlock(card.remote_url, card.allowed_remote_endpoints);
+  if (linkBlock) blocks.push(linkBlock);
   return { text: escapeText(title), blocks };
 }
 
@@ -473,11 +499,18 @@ export function slackTransport(cfg: SlackConfig, deps: SlackDeps): RemoteTranspo
       next = null;
       state = "off";
     },
-    async sendAlert(title, body, _severity): Promise<{ ok: boolean; ref?: string }> {
+    async sendAlert(
+      title,
+      body,
+      _severity,
+      opts?: { remote_url?: string | null; allowed_remote_endpoints?: readonly string[] },
+    ): Promise<{ ok: boolean; ref?: string }> {
       const head = cap(oneLine(title), HEADER_MAX) || "Align";
       const rest = cap(String(body ?? "").trim(), SECTION_MAX);
       const blocks: unknown[] = [{ type: "header", text: plain(head) }];
       if (rest) blocks.push({ type: "section", text: plain(rest) });
+      const linkBlock = remoteControlLinkBlock(opts?.remote_url, opts?.allowed_remote_endpoints);
+      if (linkBlock) blocks.push(linkBlock);
       return post(escapeText(head), blocks);
     },
     async sendApprovalCard(card): Promise<{ ok: boolean; ref?: string }> {

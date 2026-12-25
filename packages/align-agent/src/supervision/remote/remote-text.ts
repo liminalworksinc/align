@@ -6,13 +6,17 @@
 //
 // Everything here is pure text building: no database, no file, no network. The token a card carries is given by the
 // caller (remote/tokens.ts mintToken) and is placed only in `approval_token`.
+import { createHash } from "node:crypto";
 import { type ActionRow, CHANNEL_LABELS, type CheckResult, sendScreenOf } from "../engine/actions.ts";
 import type { RelaxAction } from "../engine/relax.ts";
 import { stopWords, type FailoverRow } from "../engine/failover.ts";
 import { harnessLabel } from "../engine/mailbox.ts";
+import { MISSION_ID } from "../engine/missions.ts";
 import type { CardSpec, NotificationRow } from "../engine/notify.ts";
+import { validateRemoteControlUrl } from "../engine/remote-control.ts";
 import { maskUser, scrubForRemote, stripUnsafeText } from "../engine/text-checks.ts";
 import { clipText } from "../engine/watches.ts";
+import { canonicalJson } from "../v3/canonical.ts";
 import type { RemoteActionCard, RemoteButton } from "./transport.ts";
 
 /** A card's title, at most (Slack shows 150 in a header; the notification queue stores 120). */
@@ -49,6 +53,10 @@ export const CHANGED_REFRESHED_TEXT = "What this card asked about changed after 
 export const PASS_GRANTED_TEXT = "Mission Pass granted.";
 export const PASS_DENIED_TEXT = "Denied. No Mission Pass was granted.";
 export const NOT_APPLIED_TEXT = "Align could not apply that. Nothing changed.";
+export const REMOTE_ESCALATE_DISABLED_TEXT = "Remote Control escalation from Slack is off. Enable it locally with align remote allow-escalate on.";
+export const REMOTE_ESCALATE_STARTED_TEXT = "Remote Control started for this mission. Outbound send approvals still stay on your computer.";
+export const REMOTE_ESCALATE_DISMISSED_TEXT = "Dismissed. Remote Control was not started.";
+export const REMOTE_ESCALATE_FAILED_TEXT = "Align could not start Remote Control for this mission. Nothing changed.";
 /** The steer the holding session gets after a remote approval. */
 export const approvedSteerText = (action_id: string): string => `The send you were holding (${action_id}) was approved. Retry the same call now; it is allowed once.`;
 export const PAUSE_REASON = "Paused from Slack";
@@ -338,5 +346,98 @@ export function alertText(title: string, body: string): { title: string; body: s
   return {
     title: scrubForRemote(title ?? "", CARD_TITLE_MAX).replace(/\s+/g, " ").trim() || "Align",
     body: scrubForRemote(body ?? "", ALERT_BODY_MAX).trim(),
+  };
+}
+
+// ---- Remote Control link & opt-in stuck escalation cards (PR 3) -----------------------------------------------------
+
+const REMOTE_ESCALATE_ID = /^remote_escalate:(ms_[a-f0-9]{16})$/;
+
+/** The action id of an opt-in Slack Remote Control escalation card for a mission. */
+export function remoteEscalateActionId(mission_id: string): string {
+  if (!MISSION_ID.test(mission_id)) throw new TypeError("remoteEscalateActionId requires a valid mission id.");
+  return `remote_escalate:${mission_id}`;
+}
+
+/** Parse a Remote Control escalation action id, or null when it is not one. */
+export function remoteEscalateActionOf(action_id: string): { kind: "remote_escalate"; mission_id: string } | null {
+  const m = REMOTE_ESCALATE_ID.exec(String(action_id ?? ""));
+  return m ? { kind: "remote_escalate", mission_id: m[1] } : null;
+}
+
+/** Payload hash bound into the single-use HMAC token of a Remote Control escalation button. */
+export function remoteEscalatePayloadSha256(mission_id: string, harness: string | null = null): string {
+  return createHash("sha256")
+    .update(canonicalJson({ v: 1, kind: "remote_escalate", mission_id, harness: harness ?? null }))
+    .digest("hex");
+}
+
+/**
+ * Validate a candidate Remote Control URL for display on a Slack card. Returns the normalized URL only when it passes
+ * strict origin validation (`https://claude.ai/...`, `https://chatgpt.com/...`, or an explicitly configured Codex
+ * endpoint), else null.
+ */
+export function remoteControlLinkOf(url: string | null | undefined, allowedEndpoints?: readonly string[]): string | null {
+  if (!url) return null;
+  const res = validateRemoteControlUrl(url, { allowedEndpoints });
+  return res.ok ? res.url : null;
+}
+
+/** A remote card that may also carry a strictly validated pre-armed Remote Control link for tap-to-open display. */
+export interface RemoteStuckCard extends RemoteActionCard {
+  remote_url?: string;
+}
+
+/**
+ * Build a Slack card for a stuck or needs-input mission:
+ * - When a live pre-armed Remote Control URL is present (and passes strict origin validation), attaches a safe
+ *   tap-to-open link (`remote_url`). Untrusted URLs are silently dropped.
+ * - When no pre-armed URL exists and opt-in `allow_remote_escalate` is enabled with a minted single-use token, offers
+ *   "Start Remote Control", "Dismiss", and "Pause mission" (never offering outbound-send approval).
+ * Pure.
+ */
+export function stuckRemoteCard(input: {
+  mission_id: string;
+  mission_title?: string | null;
+  reason: string;
+  token?: string | null;
+  remote_url?: string | null;
+  allow_remote_escalate?: boolean;
+  allowed_endpoints?: readonly string[];
+}): RemoteStuckCard {
+  const mission = scrubForRemote(input.mission_title ?? "", CARD_LINE_MAX).replace(/\s+/g, " ").trim();
+  const reason = scrubForRemote(input.reason ?? "", CARD_LINE_MAX).replace(/\s+/g, " ").trim() || "Session needs your input.";
+  const validUrl = remoteControlLinkOf(input.remote_url, input.allowed_endpoints);
+  const lines: string[] = [];
+  if (mission) lines.push(line("Mission", mission));
+  lines.push(line("Status", reason));
+
+  const actionId = remoteEscalateActionId(input.mission_id);
+  const buttons: { id: RemoteButton; label: string }[] = [];
+  if (validUrl) {
+    lines.push("Remote Control is pre-armed for this mission. Tap Open in Remote Control below. Outbound sends still require approval on your computer.");
+    if (input.token) buttons.push({ id: "pause", label: "Pause mission" });
+  } else if (input.allow_remote_escalate === true && input.token) {
+    lines.push("Start Remote Control to steer this mission from your phone, or pause it. Outbound sends still require approval on your computer.");
+    buttons.push(
+      { id: "approve", label: "Start Remote Control" },
+      { id: "deny", label: "Dismiss" },
+      { id: "pause", label: "Pause mission" },
+    );
+  } else {
+    lines.push("Check this mission on your computer (`align open` or `align attach`).");
+    if (input.token) buttons.push({ id: "pause", label: "Pause mission" });
+  }
+
+  return {
+    action_id: actionId,
+    mission_id: input.mission_id,
+    severity: "high",
+    title: clipText("Mission needs your input", CARD_TITLE_MAX),
+    summary: lines.join("\n"),
+    checks: [],
+    approval_token: input.token ?? "",
+    buttons,
+    ...(validUrl ? { remote_url: validUrl } : {}),
   };
 }

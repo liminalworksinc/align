@@ -108,14 +108,111 @@ export function callStartedBy(db: Db): Actor | null {
 }
 
 /**
- * Whether the call changes how notices are delivered (engine/notify.ts): only a call a person turned on does. The
- * hold exists because the person may be sharing their screen, and only the person knows that. `align fleet call on`
- * is open to agents because pausing sessions only tightens; a call an agent's shell started therefore pauses
- * sessions and holds or drops no notice. A call with no recorded starter holds none either.
+ * Whether the call (or a human-started AFK latch) changes how notices are delivered (engine/notify.ts): only a call
+ * or AFK mode a person turned on does. The hold exists because the person may be sharing their screen or away from
+ * their desk, and only the person knows that. `align fleet call on` is open to agents because pausing sessions only
+ * tightens; a call or AFK entry an agent's shell started therefore holds or drops no notice. A row with no recorded
+ * starter holds none either.
  */
-export function callHoldsAlerts(db: Db): boolean {
+export function callHoldsAlerts(db: Db, now?: number): boolean {
   const by = callStartedBy(db);
-  return by !== null && PERSON_ACTORS.has(by);
+  if (by !== null && PERSON_ACTORS.has(by)) return true;
+  return afkHoldsAlerts(db, now);
+}
+
+// ---- AFK fleet state (Schema 15 fleet_state.afk_since_ts / afk_remote_mission_id) -----------------------------------
+
+export const AFK_BY_META_KEY = "afk_started_by";
+export const AFK_UNTIL_META_KEY = "afk_until_ts";
+
+export interface AfkFleetState {
+  readonly active: boolean;
+  readonly since: number | null;
+  readonly remote_mission_id: string | null;
+  readonly started_by: Actor | null;
+  readonly until: number | null;
+  /** True only when AFK is active, not past `until`, and was turned on by a person. */
+  readonly holds_alerts: boolean;
+}
+
+function readMetaValue(db: Db, key: string): string | null {
+  try {
+    const r = stmt(db, "SELECT value FROM meta WHERE key = ?").get(key) as { value: string } | undefined;
+    return typeof r?.value === "string" ? r.value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read AFK autopilot state from `fleet_state` (Schema 15 columns `afk_since_ts` and `afk_remote_mission_id`) plus the
+ * starter actor and optional end time in `meta`. Tolerant on older read-only ledgers lacking the v15 columns.
+ */
+export function readAfk(db: Db, now?: number): AfkFleetState {
+  let since: number | null = null;
+  let remote_mission_id: string | null = null;
+  try {
+    const r = stmt(db, "SELECT afk_since_ts, afk_remote_mission_id FROM fleet_state WHERE id = 1").get() as
+      | { afk_since_ts: number | null; afk_remote_mission_id: string | null }
+      | undefined;
+    if (r) {
+      since = r.afk_since_ts == null ? null : Number(r.afk_since_ts);
+      remote_mission_id = typeof r.afk_remote_mission_id === "string" && r.afk_remote_mission_id ? r.afk_remote_mission_id : null;
+    }
+  } catch {
+    return { active: false, since: null, remote_mission_id: null, started_by: null, until: null, holds_alerts: false };
+  }
+  const active = since !== null && Number.isFinite(since);
+  if (!active) {
+    return { active: false, since: null, remote_mission_id: null, started_by: null, until: null, holds_alerts: false };
+  }
+  const byRaw = readMetaValue(db, AFK_BY_META_KEY);
+  const started_by = byRaw ? (byRaw as Actor) : null;
+  const untilRaw = readMetaValue(db, AFK_UNTIL_META_KEY);
+  const untilNum = untilRaw !== null ? Number(untilRaw) : Number.NaN;
+  const until = Number.isFinite(untilNum) ? untilNum : null;
+  const expired = now !== undefined && until !== null && until <= now;
+  const holds_alerts = !expired && started_by !== null && PERSON_ACTORS.has(started_by);
+  return { active: true, since, remote_mission_id, started_by, until, holds_alerts };
+}
+
+/** True only while AFK is active, unexpired (when `now` is given), and was started by a person (mirrors `callHoldsAlerts`). */
+export function afkHoldsAlerts(db: Db, now?: number): boolean {
+  return readAfk(db, now).holds_alerts;
+}
+
+/**
+ * Sole writer of `fleet_state.afk_since_ts` and `fleet_state.afk_remote_mission_id` (Schema 15).
+ * Never touches `on_a_call`, `on_a_call_since`, `on_a_call_by`, or `paused_by_call_json`, preserving existing
+ * On a Call pause/resume semantics.
+ */
+export function writeAfkState(
+  db: Db,
+  state: { since: number | null; remote_mission_id: string | null; by: Actor | null; until: number | null },
+  now: number,
+): AfkFleetState {
+  tx(db, () => {
+    stmt(db, "INSERT INTO fleet_state (id, on_a_call, updated_at) VALUES (1, 0, ?) ON CONFLICT(id) DO NOTHING").run(now);
+    stmt(db, "UPDATE fleet_state SET afk_since_ts = ?, afk_remote_mission_id = ?, updated_at = ? WHERE id = 1").run(
+      state.since,
+      state.since === null ? null : state.remote_mission_id,
+      now,
+    );
+    if (state.since !== null && state.by) {
+      stmt(db, "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(AFK_BY_META_KEY, state.by);
+    } else {
+      stmt(db, "DELETE FROM meta WHERE key = ?").run(AFK_BY_META_KEY);
+    }
+    if (state.since !== null && state.until !== null && Number.isFinite(state.until)) {
+      stmt(db, "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(
+        AFK_UNTIL_META_KEY,
+        String(Math.floor(state.until)),
+      );
+    } else {
+      stmt(db, "DELETE FROM meta WHERE key = ?").run(AFK_UNTIL_META_KEY);
+    }
+  });
+  return readAfk(db, now);
 }
 
 /** The notice queued once when an agent's shell turns a call on: the person did not start it and may not know. */
