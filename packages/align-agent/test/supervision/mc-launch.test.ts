@@ -216,6 +216,9 @@ test("symlinked .align/recipes.json is ignored safely", { skip: process.platform
 test("workspace launch policy snapshot reads direct and workspace-keyed files and enforces stricter defaults", () => {
   const alignHome = tmpDir("align-ws-policy-");
   writeJson(path.join(alignHome, "hot", "launch-policy.json"), {
+    v: 1,
+    updated_at: "2026-12-25T15:00:00Z",
+    default_workspace: "ws_team_a",
     workspaces: {
       ws_team_a: {
         default_tier: "standard",

@@ -700,7 +700,7 @@ export function listAvailableRecipes(
 
 // ---- Optional workspace launch policy snapshot (`<ALIGN_HOME>/hot/launch-policy.json`) -----------------------------
 
-const POLICY_KEYS = new Set([
+const POLICY_SETTING_KEYS = new Set([
   "default_tier",
   "max_effort_without_approval",
   "allow_cloud_sessions",
@@ -708,8 +708,6 @@ const POLICY_KEYS = new Set([
   "allow_remote_plugins",
   "allowed_mcp_names",
   "default_session_budget_usd",
-  "updated_at",
-  "updated_by",
 ]);
 
 const ALLOW_WARN_BLOCK = new Set(["allow", "warn", "block"]);
@@ -720,7 +718,7 @@ const SAFE_MCP_NAME = /^[A-Za-z0-9._:/@-]{1,80}$/;
 export function validateLaunchPolicy(raw: unknown): WorkspaceLaunchPolicy | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
-  const hasPolicyKey = Object.keys(o).some((k) => POLICY_KEYS.has(k));
+  const hasPolicyKey = Object.keys(o).some((k) => POLICY_SETTING_KEYS.has(k));
   if (!hasPolicyKey) return null;
 
   let default_tier: LaunchTier | null | undefined;
@@ -824,9 +822,20 @@ function strictestPolicy(policies: readonly WorkspaceLaunchPolicy[]): WorkspaceL
   });
 }
 
+function parseWorkspacePolicyEntry(entry: unknown): WorkspaceLaunchPolicy | null {
+  const direct = validateLaunchPolicy(entry);
+  if (direct) return direct;
+  if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+    const nested = (entry as Record<string, unknown>).policy;
+    if (nested && typeof nested === "object") return validateLaunchPolicy(nested);
+  }
+  return null;
+}
+
 /**
  * Read the optional local workspace launch policy snapshot from `<alignHome>/hot/launch-policy.json`.
- * Supports direct policy JSON, `{ workspaces: { "<wsId>": <policy> } }`, or `{ "<wsId>": <policy> }`.
+ * Supports `{ v: 1, updated_at, default_workspace, workspaces: { "<wsId>": <policy> } }`,
+ * `{ workspaces: { "<wsId>": <policy> } }`, `{ "<wsId>": <policy> }`, or a direct policy object.
  * When `workspaceId` is omitted and multiple workspace policies exist, returns their strictest intersection.
  */
 export function readWorkspaceLaunchPolicySnapshot(alignHome: string, workspaceId?: string | null): WorkspaceLaunchPolicy | null {
@@ -841,24 +850,32 @@ export function readWorkspaceLaunchPolicySnapshot(alignHome: string, workspaceId
     return null;
   }
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) return null;
+  const obj = doc as Record<string, unknown>;
+
+  if (obj.workspaces && typeof obj.workspaces === "object" && !Array.isArray(obj.workspaces)) {
+    const map = obj.workspaces as Record<string, unknown>;
+    if (workspaceId) {
+      return Object.hasOwn(map, workspaceId) ? parseWorkspacePolicyEntry(map[workspaceId]) : null;
+    }
+    const all: WorkspaceLaunchPolicy[] = [];
+    for (const v of Object.values(map)) {
+      const p = parseWorkspacePolicyEntry(v);
+      if (p) all.push(p);
+    }
+    return strictestPolicy(all);
+  }
+
   const direct = validateLaunchPolicy(doc);
   if (direct) return direct;
 
-  const obj = doc as Record<string, unknown>;
-  const map =
-    obj.workspaces && typeof obj.workspaces === "object" && !Array.isArray(obj.workspaces)
-      ? (obj.workspaces as Record<string, unknown>)
-      : obj;
-
-  if (workspaceId && Object.hasOwn(map, workspaceId)) {
-    return validateLaunchPolicy(map[workspaceId]);
+  if (workspaceId) {
+    return Object.hasOwn(obj, workspaceId) ? parseWorkspacePolicyEntry(obj[workspaceId]) : null;
   }
-  if (workspaceId) return null;
 
   const all: WorkspaceLaunchPolicy[] = [];
-  for (const [k, v] of Object.entries(map)) {
-    if (k === "version" || k === "updated_at") continue;
-    const p = validateLaunchPolicy(v);
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "v" || k === "version" || k === "updated_at" || k === "default_workspace") continue;
+    const p = parseWorkspacePolicyEntry(v);
     if (p) all.push(p);
   }
   return strictestPolicy(all);
