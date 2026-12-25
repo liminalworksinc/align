@@ -85,6 +85,8 @@ jobs:
         run: node scripts/test-transfer-routes.mjs
       - name: Agent question tests
         run: node --test --test-reporter=tap scripts/test-questions.mjs
+      - name: Workspace launch policy tests
+        run: node --test --test-reporter=tap scripts/test-launch-policy.mjs
       - name: Live relay schema tests
         run: node --test --test-reporter=tap scripts/test-v3-live-relay-schema.mjs
       - name: Migration upgrade drill

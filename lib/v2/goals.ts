@@ -17,6 +17,7 @@ import { feedAllocation } from "./allocation";
 import { workspaceSteering } from "./steering";
 import { supersedeReallocations } from "./reallocations";
 import { closeGoalQuestions, closeRemovedLimitQuestions, workspaceAsksOwners } from "./questions-store";
+import { hasLaunchPolicySchema, storedLaunchPolicy } from "./launch-policy";
 import { cleanName, optStr, str, type Body } from "./validate";
 import { isBlankText } from "./text-core.mts";
 import { DEPENDS_ON_MAX } from "./change-words.mts";
@@ -238,7 +239,14 @@ export function goalsFeed(pp: PolicyPrincipal, device = false) {
   const goals = visibleGoals(pp).map((g) => ({ ...serializeGoal(pp, g), allocation: shares.get(g.id) ?? null }));
   const steering = workspaceSteering(pp.wsId);
   const due = device ? readableDueExpectations(pp).map(({ goal_id, measure_id, measure_text, due_on }) => ({ goal_id, measure_id, measure_text, due_on })) : [];
-  const feed = { goals, steering, questions: workspaceAsksOwners(pp.wsId) ? ("on" as const) : ("off" as const), ...(due.length ? { due_expectations: due } : {}) };
+  const launchPolicy = hasLaunchPolicySchema() ? storedLaunchPolicy(pp.wsId) : undefined;
+  const feed = {
+    goals,
+    steering,
+    questions: workspaceAsksOwners(pp.wsId) ? ("on" as const) : ("off" as const),
+    ...(due.length ? { due_expectations: due } : {}),
+    ...(launchPolicy !== undefined ? { launch_policy: launchPolicy } : {}),
+  };
   const version = sha256hex(JSON.stringify(feed)).slice(0, 16);
   return { version, ...feed };
 }

@@ -61,6 +61,7 @@ const ROUTES = {
   [`${WS}/goal-registry/route.ts`]: { GET: reads },
   [`${WS}/grants/route.ts`]: { POST: transfer("activity_names", "lib/v2/data-sharing.ts") }, // permission only, no content
   [`${WS}/goals/route.ts`]: { GET: reads, POST: person },
+  [`${WS}/launch-policy/route.ts`]: { GET: reads, PUT: person },
   [`${SESSION}/analysis/route.ts`]: { GET: transfer("finding", SHARING), POST: grantedWrite("finding", SHARING), DELETE: narrows },
   [`${SESSION}/budget/route.ts`]: { GET: reads },
   [`${SESSION}/epochs/route.ts`]: { POST: metadata },

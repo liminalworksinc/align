@@ -34,7 +34,19 @@ import {
 } from "./api.ts";
 import { LEGACY_OUTBOX_SQL, bumpGap, nowIso, tx } from "./db.ts";
 import { endEpochs, ensureSession, epochFor, getSession, recordRootTurn } from "./ledger.ts";
-import { addNotice, addShareNotice, catchUpOtherBuilds, getShare, renderDue, renderHot, snapshot, stopOutlivesShare } from "./hot.ts";
+import {
+  addNotice,
+  addShareNotice,
+  catchUpOtherBuilds,
+  getShare,
+  normalizeWorkspaceLaunchPolicy,
+  readWorkspaceLaunchPolicy,
+  renderDue,
+  renderHot,
+  snapshot,
+  stopOutlivesShare,
+  writeWorkspaceLaunchPolicies,
+} from "./hot.ts";
 import { clean, otherWorkspaceWords, outOfReachWords, requestShortId, whoCanShareOn } from "./shared/envelope.ts";
 import { refreshSessionBudgets } from "./budgets.ts";
 import { collectStamps, uploadStamps } from "./stamps.ts";
@@ -50,7 +62,7 @@ import { computeUnsharedDigest, uploadSteering } from "./allocation.ts";
 import { layout, listSpool, localId } from "./shared/layout.ts";
 import { readJson, writeJsonAtomic } from "./shared/fsx.ts";
 import { STOP_HOLDS_NO_SHARE, type ShareFacts } from "./shared/ended.ts";
-import type { GoalSnapshot, InjectedState, SpoolRecord } from "./shared/types.ts";
+import type { GoalSnapshot, InjectedState, MeFile, SpoolRecord, WorkspaceLaunchPolicy } from "./shared/types.ts";
 
 // ---------- spool ----------
 export function ingestSpool(ctx: Ctx): number {
@@ -888,7 +900,19 @@ export function outboxDepth(ctx: Ctx): number {
   return (ctx.db.prepare("SELECT (SELECT COUNT(*) FROM outbox) + (SELECT COUNT(*) FROM sharing_outbox) AS n").get() as { n: number }).n;
 }
 
-export { localId, getSession };
+export { localId, getSession, readWorkspaceLaunchPolicy };
+
+/** Persist synced workspace launch policies from cached workspace feeds into `<ALIGN_HOME>/hot/launch-policy.json` (0600). */
+export function syncLaunchPolicies(ctx: Ctx, me: MeFile | null): void {
+  const policies: Record<string, WorkspaceLaunchPolicy> = {};
+  for (const w of me?.workspaces || []) {
+    const feed = loadFeed(ctx.home, w.id);
+    if (!feed || feed.launch_policy === undefined || feed.launch_policy === null) continue;
+    const norm = normalizeWorkspaceLaunchPolicy(feed.launch_policy);
+    if (norm) policies[w.id] = norm;
+  }
+  writeWorkspaceLaunchPolicies(ctx.home, policies, me?.default_workspace ?? null);
+}
 
 // ---------- one pass ----------
 export interface SyncResult {
@@ -984,6 +1008,7 @@ export async function syncOnce(ctx: Ctx, opts: { tailBudgetMs: number; refreshFe
     guard();
     for (const w of me?.workspaces || []) refresh.add(w.id);
     for (const ws of refresh) await refreshFeed(ctx, ws).catch(() => undefined);
+    syncLaunchPolicies(ctx, me);
     // Asks between teams (a 304 when nothing changed): read by `align asks`, `align team` and the envelope.
     for (const ws of refresh) await fetchAsks(ctx, ws).catch(() => false);
     guard();

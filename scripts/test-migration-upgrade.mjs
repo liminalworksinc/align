@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Disposable schema 36 -> 37 -> 38 -> 39 -> 40 -> 41 -> 42 -> 43, then the local default (45), with a WAL-aware backup before each step and a cold restore from each.
+// Disposable schema 36 -> 37 -> 38 -> 39 -> 40 -> 41 -> 42 -> 43, then the local default (46), with a WAL-aware backup before each step and a cold restore from each.
 // No server, account, or hosted volume. Each step is the production migrate() under an explicit ALIGN_SCHEMA_MAX.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -20,7 +20,7 @@ const MID_40 = 40; // the hosted ceiling (fly.toml)
 const MID_41 = 41;
 const MID_42 = 42;
 const TARGET = 43;
-const LATEST = 45; // the local default
+const LATEST = 46; // the local default
 const RELAY_TABLES = ["v3_relay_requests", "v3_relay_sessions", "v3_standing_rules", "v3_transfer_grants"];
 const LIVE_TABLES = ["v3_approval_key_requests", "v3_approval_keys", "v3_delivery_grants", "v3_handoffs", "v3_person_rules",
   "v3_relay_accounts", "v3_relay_decisions", "v3_relay_seq"];
@@ -298,7 +298,7 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40 -> 41 -> 42: additive, r
     verifyUpgrade(TARGET);
     closeAppDb();
 
-    // Restore the backup taken before 37: schema 36 again; local mode default (ALIGN_SCHEMA_MAX and ALIGN_V3_RELAY unset) upgrades 36 -> 45 directly.
+    // Restore the backup taken before 37: schema 36 again; local mode default (ALIGN_SCHEMA_MAX and ALIGN_V3_RELAY unset) upgrades 36 -> 46 directly.
     // Migration 44 turns off every choice an agent could have made for a person, and keeps everything else.
     const restored36 = await restore(backup36, join(dir, "restored36"), SOURCE);
     const cold36 = new DatabaseSync(restored36, { readOnly: true });
@@ -328,6 +328,7 @@ test("populated v36 upgrades 36 -> 37 -> 38 -> 39 -> 40 -> 41 -> 42: additive, r
     assert.deepEqual(snapshot(localDefaultDb, new Set([...SINCE_39, ...M44_CLEARED, "v2_transfer_grants", M45_ALTERED])),
       beforeUnchanged.filter(([name]) => !M44_REMOVED.has(name) && !M44_CLEARED.has(name) && name !== M45_ALTERED));
     assert.deepEqual(query(localDefaultDb, "SELECT * FROM v2_pods"), [{ ...JSON.parse(beforeAll.find(([name]) => name === M45_ALTERED)[1][0]), archived_at: null }]);
+    assert.deepEqual(query(localDefaultDb, "SELECT id, launch_policy_json FROM v2_workspaces"), [{ id: "ws_upgrade", launch_policy_json: null }]);
     assert.deepEqual(query(localDefaultDb, "SELECT name FROM sqlite_schema WHERE name GLOB 'v2_decision_dispatch_*' OR name = 'v2_model_send_windows'"), []);
     assert.deepEqual(query(localDefaultDb, "SELECT * FROM v2_device_result_consent"), []);
     assert.deepEqual(query(localDefaultDb, "SELECT enabled, revision FROM v2_device_excerpt_consent"), [{ enabled: 0, revision: 4 }]);

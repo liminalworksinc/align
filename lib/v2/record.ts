@@ -405,6 +405,7 @@ export function recordTeller(pp: PolicyPrincipal) {
     "workspace.agent_questions_off": "stopped agents from asking goal owners questions",
     "workspace.handoff_invites_enabled": "let members invite people to pick up a session",
     "workspace.handoff_invites_disabled": "stopped members from inviting people to pick up a session",
+    "workspace.launch_policy_updated": "updated the workspace launch policy",
     "data_sharing.decision_service_changed": "changed the address of the decision service",
     "data_sharing.model_check_blocked": "turned model checks off for this workspace",
     "data_sharing.model_check_unblocked": "allowed model checks in this workspace again",

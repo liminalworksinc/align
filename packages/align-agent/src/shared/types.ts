@@ -327,6 +327,23 @@ export interface Latch {
 /** Why a share ended so that nothing from the web can lift its latches any more. */
 export type EndedWhy = "device_signed_out" | "access_lost" | "sharing_ended";
 
+export type LaunchTier = "fast" | "standard" | "frontier";
+export type LaunchEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export type CloudSessionPolicy = "allow" | "warn" | "block";
+export type BinaryCapabilityPolicy = "allow" | "block";
+
+export interface WorkspaceLaunchPolicy {
+  default_tier: LaunchTier | null;
+  max_effort_without_approval: LaunchEffort | null;
+  allow_cloud_sessions: CloudSessionPolicy;
+  allow_live_chrome: BinaryCapabilityPolicy;
+  allow_remote_plugins: BinaryCapabilityPolicy;
+  allowed_mcp_names: string[] | null;
+  default_session_budget_usd: number | null;
+  updated_at: string | null;
+  updated_by: string | null;
+}
+
 export interface FeedFile {
   workspace_id: string;
   workspace_name: string;
@@ -341,6 +358,8 @@ export interface FeedFile {
   steering?: "off" | "on";
   /** Agents may ask goal owners in this workspace (absent from older servers, which means off). */
   questions?: "off" | "on";
+  /** Optional workspace launch policy synced from schema >= 46 servers (null when unset; absent on older servers). */
+  launch_policy?: WorkspaceLaunchPolicy | null;
 }
 
 /** An ask as `GET /api/v2/workspaces/:ws/asks` returns it (AskView, PORT-003), without the `can` flags. */

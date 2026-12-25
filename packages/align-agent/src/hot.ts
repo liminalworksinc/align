@@ -7,14 +7,30 @@ import { loadCredentials, signedIn } from "./api.ts";
 import { kvGet, kvSet, nowIso, tx } from "./db.ts";
 import { getSession } from "./ledger.ts";
 import { layout } from "./shared/layout.ts";
-import { removeFile, writeJsonAtomic } from "./shared/fsx.ts";
+import { oneWriter, readJson, removeFile, writeJsonAtomic } from "./shared/fsx.ts";
 import { contextGoals, snapshot } from "./shared/goaltree.ts";
 import { clean } from "./shared/envelope.ts";
-import { readJson } from "./shared/fsx.ts";
 import { storedText, type ReleaseReaches, type ShareFacts, type ShareNow } from "./shared/ended.ts";
 import { isShareStateNotice, noticeKind } from "./shared/notices.ts";
 import { NEWEST_BUILD, selfBuild, WRITER_GEN, type BuildMark } from "./build.ts";
-import type { EndedWhy, GoalSnapshot, HoldLatch, HotRequest, HotState, Latch, Limit, MeFile, RequestState, ShareState } from "./shared/types.ts";
+import type { Paths } from "./paths.ts";
+import type {
+  BinaryCapabilityPolicy,
+  CloudSessionPolicy,
+  EndedWhy,
+  GoalSnapshot,
+  HoldLatch,
+  HotRequest,
+  HotState,
+  Latch,
+  LaunchEffort,
+  LaunchTier,
+  Limit,
+  MeFile,
+  RequestState,
+  ShareState,
+  WorkspaceLaunchPolicy,
+} from "./shared/types.ts";
 import type { EpochOrigin } from "./shared/epoch-origin.ts";
 
 export { snapshot };
@@ -593,7 +609,7 @@ export function catchUpOtherBuilds(ctx: Ctx, full = false): number {
   const scanStart = Date.now();
   let files: string[] = [];
   try {
-    files = fs.readdirSync(dir).filter((f) => f.endsWith(".json"));
+    files = fs.readdirSync(dir).filter((f) => f.endsWith(".json") && f !== LAUNCH_POLICY_FILE_NAME);
   } catch {
     /* no hot files yet */
   }
@@ -616,4 +632,171 @@ export function catchUpOtherBuilds(ctx: Ctx, full = false): number {
   for (const lid of lids) if (renderHot(ctx, lid)) n++;
   ctx.log(`another Align build wrote to this machine's Align data: ${n} session(s) re-rendered from the state now`);
   return n;
+}
+
+// ---------- workspace launch policy snapshot (<ALIGN_HOME>/hot/launch-policy.json, mode 0600) ----------
+
+export const LAUNCH_POLICY_FILE_NAME = "launch-policy.json";
+
+const LP_TIERS = new Set<LaunchTier>(["fast", "standard", "frontier"]);
+const LP_EFFORTS = new Set<LaunchEffort>(["low", "medium", "high", "xhigh", "max"]);
+const LP_CLOUD = new Set<CloudSessionPolicy>(["allow", "warn", "block"]);
+const LP_BINARY = new Set<BinaryCapabilityPolicy>(["allow", "block"]);
+const LP_MCP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const LP_CONTROL_RE = /\p{Cc}/u;
+
+export interface LaunchPolicyHotFile {
+  v: 1;
+  updated_at: string;
+  default_workspace: string | null;
+  workspaces: Record<string, WorkspaceLaunchPolicy>;
+}
+
+/** Validate and normalize a synced or cached workspace launch policy; returns null if absent or invalid. */
+export function normalizeWorkspaceLaunchPolicy(raw: unknown): WorkspaceLaunchPolicy | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const default_tier = r.default_tier === null || r.default_tier === undefined
+    ? null
+    : typeof r.default_tier === "string" && LP_TIERS.has(r.default_tier as LaunchTier)
+      ? (r.default_tier as LaunchTier)
+      : undefined;
+  const max_effort_without_approval = r.max_effort_without_approval === null || r.max_effort_without_approval === undefined
+    ? null
+    : typeof r.max_effort_without_approval === "string" && LP_EFFORTS.has(r.max_effort_without_approval as LaunchEffort)
+      ? (r.max_effort_without_approval as LaunchEffort)
+      : undefined;
+  const allow_cloud_sessions = typeof r.allow_cloud_sessions === "string" && LP_CLOUD.has(r.allow_cloud_sessions as CloudSessionPolicy)
+    ? (r.allow_cloud_sessions as CloudSessionPolicy)
+    : undefined;
+  const allow_live_chrome = typeof r.allow_live_chrome === "string" && LP_BINARY.has(r.allow_live_chrome as BinaryCapabilityPolicy)
+    ? (r.allow_live_chrome as BinaryCapabilityPolicy)
+    : undefined;
+  const allow_remote_plugins = typeof r.allow_remote_plugins === "string" && LP_BINARY.has(r.allow_remote_plugins as BinaryCapabilityPolicy)
+    ? (r.allow_remote_plugins as BinaryCapabilityPolicy)
+    : undefined;
+  if (
+    default_tier === undefined ||
+    max_effort_without_approval === undefined ||
+    allow_cloud_sessions === undefined ||
+    allow_live_chrome === undefined ||
+    allow_remote_plugins === undefined
+  ) {
+    return null;
+  }
+  let allowed_mcp_names: string[] | null = null;
+  if (r.allowed_mcp_names !== null && r.allowed_mcp_names !== undefined) {
+    if (!Array.isArray(r.allowed_mcp_names) || r.allowed_mcp_names.length > 50) return null;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of r.allowed_mcp_names) {
+      if (typeof item !== "string" || LP_CONTROL_RE.test(item) || item.includes("..") || !LP_MCP_NAME_RE.test(item)) return null;
+      if (!seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+    allowed_mcp_names = out;
+  }
+  let default_session_budget_usd: number | null = null;
+  if (r.default_session_budget_usd !== null && r.default_session_budget_usd !== undefined) {
+    if (
+      typeof r.default_session_budget_usd !== "number" ||
+      !Number.isFinite(r.default_session_budget_usd) ||
+      r.default_session_budget_usd < 0.01 ||
+      r.default_session_budget_usd > 10_000
+    ) {
+      return null;
+    }
+    default_session_budget_usd = r.default_session_budget_usd;
+  }
+  const updated_at = typeof r.updated_at === "string" && !LP_CONTROL_RE.test(r.updated_at) ? r.updated_at : null;
+  const updated_by = typeof r.updated_by === "string" && !LP_CONTROL_RE.test(r.updated_by) ? r.updated_by : null;
+  return {
+    default_tier,
+    max_effort_without_approval,
+    allow_cloud_sessions,
+    allow_live_chrome,
+    allow_remote_plugins,
+    allowed_mcp_names,
+    default_session_budget_usd,
+    updated_at,
+    updated_by,
+  };
+}
+
+/** Atomically persist synced workspace launch policies to `<ALIGN_HOME>/hot/launch-policy.json` (mode 0600). */
+export function writeWorkspaceLaunchPolicies(
+  alignHome: string,
+  workspaces: Record<string, WorkspaceLaunchPolicy>,
+  defaultWorkspace: string | null = null,
+): void {
+  const file = layout.launchPolicy(alignHome);
+  const cleanMap: Record<string, WorkspaceLaunchPolicy> = {};
+  for (const [wsId, raw] of Object.entries(workspaces)) {
+    if (!wsId || LP_CONTROL_RE.test(wsId)) continue;
+    const norm = normalizeWorkspaceLaunchPolicy(raw);
+    if (norm) cleanMap[wsId] = norm;
+  }
+  oneWriter(file, () => {
+    const prev = readJson<LaunchPolicyHotFile>(file);
+    const hasAny = Object.keys(cleanMap).length > 0;
+    if (!hasAny && !prev && !fs.existsSync(file)) return;
+    const next: LaunchPolicyHotFile = {
+      v: 1,
+      updated_at: nowIso(),
+      default_workspace: defaultWorkspace ?? null,
+      workspaces: cleanMap,
+    };
+    if (
+      prev &&
+      prev.v === 1 &&
+      prev.default_workspace === next.default_workspace &&
+      JSON.stringify(prev.workspaces) === JSON.stringify(next.workspaces)
+    ) {
+      return;
+    }
+    writeJsonAtomic(file, next, 0o600);
+  });
+}
+
+/**
+ * Offline read-only helper for `align launch` and `align doctor`: reads `<ALIGN_HOME>/hot/launch-policy.json`
+ * without any network call and returns the normalized policy for `workspaceId` (or the default/sole synced workspace
+ * when omitted), or null when unset/unavailable.
+ */
+export function readWorkspaceLaunchPolicy(
+  paths: Pick<Paths, "alignHome"> | string,
+  workspaceId?: string | null,
+): WorkspaceLaunchPolicy | null {
+  const alignHome = typeof paths === "string" ? paths : paths.alignHome;
+  const raw = readJson<unknown>(layout.launchPolicy(alignHome));
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const map =
+    obj.workspaces && typeof obj.workspaces === "object" && !Array.isArray(obj.workspaces)
+      ? (obj.workspaces as Record<string, unknown>)
+      : null;
+  if (!map) return null;
+  const keys = Object.keys(map);
+  if (keys.length === 0) return null;
+  if (workspaceId) {
+    return normalizeWorkspaceLaunchPolicy(map[workspaceId]);
+  }
+  const fileDefault = typeof obj.default_workspace === "string" ? obj.default_workspace : null;
+  if (fileDefault && Object.hasOwn(map, fileDefault)) {
+    return normalizeWorkspaceLaunchPolicy(map[fileDefault]);
+  }
+  const meDefault = readJson<MeFile>(layout.me(alignHome))?.default_workspace ?? null;
+  if (meDefault && Object.hasOwn(map, meDefault)) {
+    return normalizeWorkspaceLaunchPolicy(map[meDefault]);
+  }
+  const cfgDefault = readJson<{ default_workspace?: string | null }>(layout.config(alignHome))?.default_workspace ?? null;
+  if (cfgDefault && Object.hasOwn(map, cfgDefault)) {
+    return normalizeWorkspaceLaunchPolicy(map[cfgDefault]);
+  }
+  if (keys.length === 1) {
+    return normalizeWorkspaceLaunchPolicy(map[keys[0]]);
+  }
+  return null;
 }
