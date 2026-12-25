@@ -104,7 +104,7 @@ cd ~/.align-app
 npm run quickstart    # instala dependências, inicia o Align e abre o link de login preenchido
 ```
 
-Na primeira execução, o Align exibe a prévia pública interativa em `/` (sem precisar de login), cria uma conta **Local owner** (`owner@align.localhost`) e imprime um link único de login no terminal (também salvo em `data/v2/sign-in.txt`). Abra o link para criar um workspace ou explorar o workspace de exemplo **Northstar** já incluído. Deixe o app rodando.
+Na primeira execução, o Align exibe a prévia pública interativa em `/` (sem precisar de login), cria uma conta **Local owner** (`owner@align.localhost`) e imprime um link único de login no terminal (também salvo em `data/v2/sign-in.txt`). Abra o link, crie um workspace e defina a primeira meta dele. Deixe o app rodando.
 
 **3. Conecte seus agentes de código em um segundo terminal.**
 
@@ -113,13 +113,13 @@ align login --server http://127.0.0.1:3100   # aprove o código em /app/device
 align install                                # instala hooks para os harnesses detectados (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 ```
 
-**4. Compartilhe as novas sessões de uma pasta com uma meta.** Só as sessões compartilhadas recebem atualizações do plano, pausas e paradas. Os nomes aqui são do workspace de exemplo; use os seus.
+**4. Compartilhe as novas sessões de uma pasta com uma meta.** Só as sessões compartilhadas recebem atualizações do plano, pausas e paradas. Coloque os nomes do seu workspace e da sua meta.
 
 ```sh
 cd ~/your-project
 align goals                                  # as metas que você pode escolher
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # mostra o que será enviado
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # ativa
+align share --dir --workspace "<workspace>" --goal "<goal title>"         # mostra o que será enviado
+align share --dir --workspace "<workspace>" --goal "<goal title>" --yes   # ativa
 ```
 
 Agora inicie uma nova sessão do Claude Code ou do Codex nessa pasta: ela começa com a meta, suas medidas e seus limites. No Codex, abra antes `/hooks` e confie nos hooks do Align. Para compartilhar só a sessão em que você está, digite `::align share` nela. `align unshare --dir` remove a regra da pasta.

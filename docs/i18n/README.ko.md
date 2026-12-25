@@ -104,7 +104,7 @@ cd ~/.align-app
 npm run quickstart    # 의존성 설치, Align 실행, 로그인 링크 자동 열기
 ```
 
-최초 실행 시 Align은 로그인 없이 체험할 수 있는 인터랙티브 공개 미리보기를 `/`에서 제공하고, **Local owner** 계정(`owner@align.localhost`)을 생성해 터미널에 일회성 로그인 링크를 출력합니다(`data/v2/sign-in.txt`에도 저장됨). 링크를 열어 새 워크스페이스를 만들거나 기본 내장된 **Northstar** 샘플 워크스페이스를 둘러볼 수 있습니다. 앱은 계속 실행해 두세요.
+최초 실행 시 Align은 로그인 없이 체험할 수 있는 인터랙티브 공개 미리보기를 `/`에서 제공하고, **Local owner** 계정(`owner@align.localhost`)을 생성해 터미널에 일회성 로그인 링크를 출력합니다(`data/v2/sign-in.txt`에도 저장됨). 링크를 열어 워크스페이스를 만들고 첫 목표를 정하세요. 앱은 계속 실행해 두세요.
 
 **3. 두 번째 터미널에서 코딩 에이전트를 연결합니다.**
 
@@ -113,13 +113,13 @@ align login --server http://127.0.0.1:3100   # /app/device에서 코드 승인
 align install                                # 감지된 하네스용 훅 설치 (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
 ```
 
-**4. 폴더의 새 세션을 목표로 공유합니다.** 공유된 세션만 계획 업데이트, 보류, 중지를 받습니다. 여기의 이름은 샘플 워크스페이스의 것이니 자신의 이름으로 바꾸세요.
+**4. 폴더의 새 세션을 목표로 공유합니다.** 공유된 세션만 계획 업데이트, 보류, 중지를 받습니다. 자신의 워크스페이스와 목표 이름을 넣으세요.
 
 ```sh
 cd ~/your-project
 align goals                                  # 선택할 수 있는 목표
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # 전송될 내용을 표시
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # 활성화
+align share --dir --workspace "<workspace>" --goal "<goal title>"         # 전송될 내용을 표시
+align share --dir --workspace "<workspace>" --goal "<goal title>" --yes   # 활성화
 ```
 
 이제 그 폴더에서 새 Claude Code 또는 Codex 세션을 시작하면 목표와 측정 지표, 제한이 함께 열립니다. Codex에서는 먼저 `/hooks`를 열어 Align 훅을 신뢰하세요. 지금 있는 세션만 공유하려면 그 안에서 `::align share`를 입력하세요. `align unshare --dir`은 폴더 규칙을 제거합니다.

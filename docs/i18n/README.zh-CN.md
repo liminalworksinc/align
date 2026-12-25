@@ -104,7 +104,7 @@ cd ~/.align-app
 npm run quickstart    # 自动安装依赖、启动 Align 并打开预填登录链接
 ```
 
-首次启动时，Align 会在 `/` 提供免登录可交互的公开预览，同时创建一个 **Local owner** 账号（`owner@align.localhost`），并在终端打印一次性登录链接（同时保存在 `data/v2/sign-in.txt`）。打开该链接即可创建工作区，或先体验内置的 **Northstar** 示例工作区。请让应用保持运行。
+首次启动时，Align 会在 `/` 提供免登录可交互的公开预览，同时创建一个 **Local owner** 账号（`owner@align.localhost`），并在终端打印一次性登录链接（同时保存在 `data/v2/sign-in.txt`）。打开该链接，创建工作区并设定第一个目标。请让应用保持运行。
 
 **3. 在第二个终端中连接你的编码 Agent。**
 
@@ -113,13 +113,13 @@ align login --server http://127.0.0.1:3100   # 在 /app/device 页面确认设�
 align install                                # 为检测到的客户端安装 hooks（Claude Code、Codex、Antigravity、Cursor、Gemini CLI）
 ```
 
-**4. 把一个文件夹中的新会话共享到某个目标。** 只有共享的会话才会收到计划更新、暂停和停止。这里的名称来自示例工作区，请换成你自己的。
+**4. 把一个文件夹中的新会话共享到某个目标。** 只有共享的会话才会收到计划更新、暂停和停止。请填入你自己的工作区和目标名称。
 
 ```sh
 cd ~/your-project
 align goals                                  # 可选择的目标
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # 显示将要发送的内容
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # 正式开启
+align share --dir --workspace "<workspace>" --goal "<goal title>"         # 显示将要发送的内容
+align share --dir --workspace "<workspace>" --goal "<goal title>" --yes   # 正式开启
 ```
 
 现在在该文件夹中启动新的 Claude Code 或 Codex 会话：会话一开始就带有目标、衡量指标与限制。在 Codex 中，请先打开 `/hooks` 并信任 Align 的 Hooks。如果只想共享当前会话，请在其中输入 `::align share`。`align unshare --dir` 会移除文件夹规则。

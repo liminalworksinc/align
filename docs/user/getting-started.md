@@ -24,7 +24,7 @@ npm run quickstart
 
 It installs and builds the web app when needed, starts it and opens the sign-in link. For work on Align itself, `npm run dev` (after `npm ci`) runs the development server.
 
-On startup, the server serves the public landing page and interactive Northstar preview at `/` (zero login required), prints a one-time sign-in link in its terminal, and writes it to `data/v2/sign-in.txt`. On the page, press **Sign in** (the link fills in the code), and create a workspace or the built-in Northstar sample workspace on `/app`. Verify readiness with `curl -sf http://127.0.0.1:3100/app/sign-in >/dev/null`. The link works for 5 minutes. For a fresh one while the server is running, run `npm run sign-in-link`: the new link appears in the server's terminal and in `data/v2/sign-in.txt`. Delete `data/` to reset local state.
+On startup, the server serves the public landing page and interactive Northstar preview at `/` (zero login required), prints a one-time sign-in link in its terminal, and writes it to `data/v2/sign-in.txt`. On the page, press **Sign in** (the link fills in the code), name your workspace on `/app` and set its first goal. The page then shows the one command that connects a coding agent. Verify readiness with `curl -sf http://127.0.0.1:3100/app/sign-in >/dev/null`. The link works for 5 minutes. For a fresh one while the server is running, run `npm run sign-in-link`: the new link appears in the server's terminal and in `data/v2/sign-in.txt`. Delete `data/` to reset local state.
 
 For hosted mode deployments (`HOSTED=1`), set `ALIGN_HOSTS`, `ALIGN_PUBLIC_ORIGIN`, `ALIGN_SECRET`, `BETTER_AUTH_SECRET`, `ALIGN_DATA_DIR` (outside the app directory), and a sign-in provider (email API or Google/GitHub OAuth). See [HOSTING.md](../HOSTING.md) for the container image, the volume, and the backup, restore and rollback steps.
 
@@ -57,7 +57,7 @@ align share --dir --workspace "<workspace>" --goal "<goal title>"
 
 Every new session started in that folder is then shared from its start, in each coding app you connected except OpenCode, and opens with the goal, its measures and its limits. After 0.5.0, a git worktree of the repository counts as the folder too, wherever it is on your computer. In Codex, first open `/hooks` and trust the Align hooks. `::align unshare` typed in a session stops sharing that one: nothing more is sent. What was sent before, at least the app, this computer's name, the times and the goal, stays on the server until you run `align delete-history <session>`. `align unshare --dir` ends the folder's rule. To share one session that already ran, use `align share --latest --workspace "<workspace>" --goal "<goal title>"`.
 
-When someone approves and launches a change to that goal, each shared session gets it with its next message, as one line that names the new version and what changed. The README's [Quick Start](../../README.md#quick-start) shows it with the sample workspace.
+When someone approves and launches a change to that goal, each shared session gets it with its next message, as one line that names the new version and what changed. The README's [Quick Start](../../README.md#quick-start) shows it step by step.
 
 A goal's limits are given to the agent as context. Align does not block a tool call because it breaks a goal limit. What blocks tools is a stop, a goal hold, a local pause, or a local block rule you add.
 

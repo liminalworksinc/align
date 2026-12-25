@@ -104,7 +104,7 @@ cd ~/.align-app
 npm run quickstart    # 自動安裝相依套件、啟動 Align 並開啟預填登入連結
 ```
 
-首次啟動時，Align 會在 `/` 提供免登入互動式公開預覽，建立一個 **Local owner** 帳號（`owner@align.localhost`），並在終端機印出一次性登入連結（同時寫入 `data/v2/sign-in.txt`）。開啟該連結即可建立新工作區，或直接探索內建的 **Northstar** 範例工作區。請讓應用程式保持執行。
+首次啟動時，Align 會在 `/` 提供免登入互動式公開預覽，建立一個 **Local owner** 帳號（`owner@align.localhost`），並在終端機印出一次性登入連結（同時寫入 `data/v2/sign-in.txt`）。開啟該連結，建立工作區並設定第一個目標。請讓應用程式保持執行。
 
 **3. 在第二個終端機中連接你的程式設計 Agent。**
 
@@ -113,13 +113,13 @@ align login --server http://127.0.0.1:3100   # 前往 /app/device 核准裝置�
 align install                                # 為偵測到的開發工具安裝 hooks（Claude Code、Codex、Antigravity、Cursor、Gemini CLI）
 ```
 
-**4. 把一個資料夾中的新工作階段共享到某個目標。** 只有共享的工作階段才會收到計畫更新、暫停和停止。這裡的名稱來自範例工作區，請換成你自己的。
+**4. 把一個資料夾中的新工作階段共享到某個目標。** 只有共享的工作階段才會收到計畫更新、暫停和停止。請填入你自己的工作區和目標名稱。
 
 ```sh
 cd ~/your-project
 align goals                                  # 可選擇的目標
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # 顯示將要傳送的內容
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # 正式開啟
+align share --dir --workspace "<workspace>" --goal "<goal title>"         # 顯示將要傳送的內容
+align share --dir --workspace "<workspace>" --goal "<goal title>" --yes   # 正式開啟
 ```
 
 現在在該資料夾中啟動新的 Claude Code 或 Codex 工作階段：一開始就會帶入目標、衡量指標與限制。在 Codex 中，請先開啟 `/hooks` 並信任 Align 的 Hooks。如果只想共享目前的工作階段，請在其中輸入 `::align share`。`align unshare --dir` 會移除資料夾規則。

@@ -104,7 +104,7 @@ cd ~/.align-app
 npm run quickstart    # 依存関係をインストールして Align を起動し、入力済みサインインリンクを開きます
 ```
 
-初回起動時、Align はログイン不要のインタラクティブな公開プレビューを `/` で配信し、**Local owner** アカウント（`owner@align.localhost`）を作成してワンタイムサインイン用リンクをターミナルに出力します（`data/v2/sign-in.txt` にも保存されます）。リンクを開くとワークスペースを作成できるほか、組み込みの **Northstar** サンプルワークスペースも試せます。アプリは起動したままにしてください。
+初回起動時、Align はログイン不要のインタラクティブな公開プレビューを `/` で配信し、**Local owner** アカウント（`owner@align.localhost`）を作成してワンタイムサインイン用リンクをターミナルに出力します（`data/v2/sign-in.txt` にも保存されます）。リンクを開き、ワークスペースを作成して最初の目標を設定してください。アプリは起動したままにしてください。
 
 **3. 別のターミナルで、コーディングエージェントを接続します。**
 
@@ -113,13 +113,13 @@ align login --server http://127.0.0.1:3100   # /app/device でコードを承認
 align install                                # 検出されたハーネス用のフックを導入（Claude Code、Codex、Antigravity、Cursor、Gemini CLI）
 ```
 
-**4. フォルダー内の新しいセッションを目標に共有します。** 計画の更新、保留、停止が届くのは共有したセッションだけです。ここの名前はサンプルワークスペースのものなので、自分のものに置き換えてください。
+**4. フォルダー内の新しいセッションを目標に共有します。** 計画の更新、保留、停止が届くのは共有したセッションだけです。自分のワークスペースと目標の名前を入れてください。
 
 ```sh
 cd ~/your-project
 align goals                                  # 選択できる目標
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"         # 送信される内容を表示
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes   # 有効化
+align share --dir --workspace "<workspace>" --goal "<goal title>"         # 送信される内容を表示
+align share --dir --workspace "<workspace>" --goal "<goal title>" --yes   # 有効化
 ```
 
 そのフォルダーで Claude Code または Codex の新しいセッションを開始すると、目標とその指標、制限が最初に読み込まれます。Codex では先に `/hooks` を開き、Align のフックを信頼してください。今いるセッションだけを共有するには、その中で `::align share` と入力します。`align unshare --dir` でフォルダーのルールを削除します。

@@ -105,7 +105,7 @@ cd ~/.align-app
 npm run quickstart
 ```
 
-On first start, Align serves the interactive public preview at `/` (zero login required), creates a **Local owner** account (`owner@align.localhost`), and prints a one-time sign-in link in your terminal (also saved to `data/v2/sign-in.txt`). Open it, press **Sign in**, then **Create the Northstar sample**: the next steps use it. Leave the app running. Next time, start it from any folder with `align start`.
+On first start, Align serves the interactive public preview at `/` (zero login required), creates a **Local owner** account (`owner@align.localhost`), and prints a one-time sign-in link in your terminal (also saved to `data/v2/sign-in.txt`). Open it, press **Sign in**, create a workspace and set its first goal: the next steps use them. Leave the app running. Next time, start it from any folder with `align start`.
 
 **3. Connect your coding agents, in a second terminal.**
 
@@ -116,23 +116,23 @@ align install
 
 `align login` links to a page where you approve this computer; on a Mac the page opens by itself. `align install` adds Align to the coding apps on this computer: Claude Code, Codex, Antigravity, Cursor and Gemini CLI.
 
-**4. Share a folder's new sessions toward a goal.** Only shared sessions get plan updates, holds, and stops. The names here are from the sample workspace; use your own.
+**4. Share a folder's new sessions toward a goal.** Only shared sessions get plan updates, holds, and stops. Put in the names of your workspace and goal.
 
 ```sh
 cd ~/your-project
 align goals
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"
+align share --dir --workspace "<workspace>" --goal "<goal title>"
 ```
 
 `align goals` lists the goals you can choose. `align share` prints what will be sent, then asks whether to share the folder: answer `y`. After 0.5.0 it also asks, separately, whether to record commits. To share it without the questions, for example in a script, use this instead:
 
 ```sh
-align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes
+align share --dir --workspace "<workspace>" --goal "<goal title>" --yes
 ```
 
 Now start a new Claude Code or Codex session in that folder or, after 0.5.0, in a git worktree of its repository: it opens with the goal, its measures and its limits. In Codex, first open `/hooks` and trust the Align hooks. To share only the session you are in, type `::align share` in it. `align unshare --dir` removes the folder rule.
 
-**5. Change the plan while the agent works.** Leave that session open and type one message in it. In the browser, open **Northstar (sample)**, where a change to "Pass the security review" waits for you. Press **Review**, **Approve and launch**, **Review this decision**, then **Confirm: Approve and launch**. Back in the session, type anything, for example "What changed in my goal?" Align adds this to your message, and the agent can answer from it:
+**5. Change the plan while the agent works.** Leave that session open and type one message in it. In the browser, open your goal, add a measure to it and press **Save version 2**. Back in the session, type anything, for example "What changed in my goal?" Align adds a line like this to your message, and the agent can answer from it:
 
 ```text
 [Align] Goal "Pass the security review" is now v2 (active). Added measure: "Pen test window booked" (target: end of April). The rest of the goal is unchanged. No added authority.

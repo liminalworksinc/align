@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FreshTag } from "../../../_ui/ds";
+import { FirstSteps } from "../../../_ui/first-steps";
 import { freshSentence, useFresh } from "../../../_ui/fresh";
 import { useLiveReload } from "../../../_ui/live";
 import { Btn, Card, Loading, Note, Pill, ReadErr, sentence, Shell, useApi } from "../../../_ui/kit";
@@ -13,13 +14,15 @@ import type { Me } from "../../../_ui/server";
 import type { Goal, WsDetail } from "../../../_ui/types";
 import { GoalListReviewCard } from "./goal-list-review";
 import { NextStep } from "../share-step";
+import { ConnectStep } from "./connect-step";
 import { NewGoal } from "./new-goal";
 
 const STATUS_TONE = { active: "violet", achieved: "green", dropped: "neutral" } as const;
 
 export default function Goals({ me, ws }: { me: Me; ws: string }) {
-  // ?first=1: arrived from an empty workspace's "Set the first goal". The form is the point: its Goal field takes focus
-  // and the empty line above it, which the person has just been told, is left out.
+  // ?first=1: arrived from creating a first workspace, or from an empty workspace's "Set the first goal". The page is
+  // then steps 2 and 3 of the setup and nothing else: the form, whose Goal field takes focus, then the command that
+  // connects an agent. The list and the notes box are left out until that is done.
   const params = useSearchParams();
   const first = params.get("first") === "1";
   const detail = useApi<WsDetail>(`/api/v2/workspaces/${ws}`);
@@ -40,16 +43,26 @@ export default function Goals({ me, ws }: { me: Me; ws: string }) {
     if (created) done.current?.focus();
   }, [created]);
   const canCreate = detail.data && detail.data.role !== "viewer";
+  // Step 3 is in the address (&goal=), so a reload, or coming back from the terminal, does not lose it.
+  const setupGoal = !first || !canCreate ? null : created?.first ? created : (goals?.find((g) => g.id === params.get("goal")) ?? null);
+  const step = setupGoal ? 3 : first && canCreate && !created && goals?.length === 0 ? 2 : null;
+  const reading = first && !detail.error && !feed.error && !(detail.data && feed.data);
 
+  if (reading || setupGoal)
+    return (
+      <Shell me={me} ws={ws} tab="Goals">
+        {setupGoal ? <ConnectStep ws={ws} goal={setupGoal} /> : <Loading />}
+      </Shell>
+    );
   return (
     <Shell me={me} ws={ws} tab="Goals">
-      <h1 className={`${PAGE_H1} mb-5`}>Goals</h1>
+      {step && <FirstSteps at={step} />}
+      <h1 className={`${PAGE_H1} mb-5`}>{step === 2 ? "Set your first goal" : "Goals"}</h1>
       <ReadErr read={{ ...(detail.error ? detail : feed.error ? feed : holds), reload: () => (detail.reload(), feed.reload(), holds.reload()) }}>
         {!detail.error && !feed.error && holds.error && `Align could not read which goals are on hold. ${sentence(holds.error)}`}
       </ReadErr>
       {detail.data?.can_review_goals && !first && !!feed.data?.goals.length && <GoalListReviewCard ws={ws} openOnArrival={params.get("review") === "1"} />}
-      {/* Arriving from "Set the first goal" with no goals: no empty list card above the form. */}
-      {!(first && feed.data?.goals.length === 0) && (
+      {!step && (
       <Card>
         {feed.loading && <Loading />}
         {feed.data?.goals.length === 0 && !first && <Note>No goals you can see yet.</Note>}
@@ -129,16 +142,18 @@ export default function Goals({ me, ws }: { me: Me; ws: string }) {
           detail={detail.data!}
           goals={feed.data?.goals}
           focus={first || again}
+          first={step === 2}
           onTeams={detail.reload}
           onCreated={(g) => {
             setCreated(g);
+            if (first && g.first) window.history.replaceState(null, "", `?first=1&goal=${g.id}`);
             setAgain(false);
             feed.reload();
           }}
         />
       )}
       {/* A second way in, after the form rather than above it (founder ruling, PR 68 pass 1 item 19). */}
-      {canCreate && <NotesSuggest ws={ws} onDone={feed.reload} />}
+      {canCreate && !step && <NotesSuggest ws={ws} onDone={feed.reload} />}
     </Shell>
   );
 }
