@@ -1218,12 +1218,14 @@ test("Gaps #7 & #9: remote launch refuses preflight blockers and win32, captures
       }
 
       if (process.platform !== "win32") {
-        assert.equal(received.length, 1);
+        assert.equal(received.length, 2);
         assert.equal(received[0].path, "/remote-control/register");
         assert.equal(received[0].body.url, "https://claude.ai/code/session_synthetic_42");
         assert.equal(received[0].body.harness, "claude-code");
         assert.ok(typeof received[0].body.launch_id === "string");
         assert.ok(typeof received[0].body.ttl_ms === "number" && received[0].body.ttl_ms > 0);
+        assert.equal(received[1].path, "/remote-control/revoke");
+        assert.equal(received[1].body.launch_id, received[0].body.launch_id);
       }
     } finally {
       if (process.platform !== "win32") {
