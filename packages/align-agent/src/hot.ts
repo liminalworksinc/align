@@ -653,9 +653,20 @@ export interface LaunchPolicyHotFile {
 }
 
 /** Validate and normalize a synced or cached workspace launch policy; returns null if absent or invalid. */
+const LP_POLICY_KEYS = [
+  "default_tier",
+  "max_effort_without_approval",
+  "allow_cloud_sessions",
+  "allow_live_chrome",
+  "allow_remote_plugins",
+  "allowed_mcp_names",
+  "default_session_budget_usd",
+] as const;
+
 export function normalizeWorkspaceLaunchPolicy(raw: unknown): WorkspaceLaunchPolicy | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
+  if (!LP_POLICY_KEYS.some((k) => Object.hasOwn(r, k))) return null;
   const default_tier = r.default_tier === null || r.default_tier === undefined
     ? null
     : typeof r.default_tier === "string" && LP_TIERS.has(r.default_tier as LaunchTier)
@@ -666,15 +677,21 @@ export function normalizeWorkspaceLaunchPolicy(raw: unknown): WorkspaceLaunchPol
     : typeof r.max_effort_without_approval === "string" && LP_EFFORTS.has(r.max_effort_without_approval as LaunchEffort)
       ? (r.max_effort_without_approval as LaunchEffort)
       : undefined;
-  const allow_cloud_sessions = typeof r.allow_cloud_sessions === "string" && LP_CLOUD.has(r.allow_cloud_sessions as CloudSessionPolicy)
-    ? (r.allow_cloud_sessions as CloudSessionPolicy)
-    : undefined;
-  const allow_live_chrome = typeof r.allow_live_chrome === "string" && LP_BINARY.has(r.allow_live_chrome as BinaryCapabilityPolicy)
-    ? (r.allow_live_chrome as BinaryCapabilityPolicy)
-    : undefined;
-  const allow_remote_plugins = typeof r.allow_remote_plugins === "string" && LP_BINARY.has(r.allow_remote_plugins as BinaryCapabilityPolicy)
-    ? (r.allow_remote_plugins as BinaryCapabilityPolicy)
-    : undefined;
+  const allow_cloud_sessions = r.allow_cloud_sessions === undefined
+    ? "allow"
+    : typeof r.allow_cloud_sessions === "string" && LP_CLOUD.has(r.allow_cloud_sessions as CloudSessionPolicy)
+      ? (r.allow_cloud_sessions as CloudSessionPolicy)
+      : undefined;
+  const allow_live_chrome = r.allow_live_chrome === undefined
+    ? "allow"
+    : typeof r.allow_live_chrome === "string" && LP_BINARY.has(r.allow_live_chrome as BinaryCapabilityPolicy)
+      ? (r.allow_live_chrome as BinaryCapabilityPolicy)
+      : undefined;
+  const allow_remote_plugins = r.allow_remote_plugins === undefined
+    ? "allow"
+    : typeof r.allow_remote_plugins === "string" && LP_BINARY.has(r.allow_remote_plugins as BinaryCapabilityPolicy)
+      ? (r.allow_remote_plugins as BinaryCapabilityPolicy)
+      : undefined;
   if (
     default_tier === undefined ||
     max_effort_without_approval === undefined ||
@@ -760,10 +777,70 @@ export function writeWorkspaceLaunchPolicies(
   });
 }
 
+const LP_TIER_RANK: Readonly<Record<LaunchTier, number>> = { fast: 0, standard: 1, frontier: 2 };
+const LP_EFFORT_RANK: Readonly<Record<LaunchEffort, number>> = { low: 0, medium: 1, high: 2, xhigh: 3, max: 4 };
+const LP_CLOUD_RANK: Readonly<Record<CloudSessionPolicy, number>> = { allow: 0, warn: 1, block: 2 };
+
+/** Compute the strictest intersection across synced workspace launch policies (matching supervision/engine/recipes.ts). */
+function strictestWorkspaceLaunchPolicy(policies: readonly WorkspaceLaunchPolicy[]): WorkspaceLaunchPolicy | null {
+  if (!policies.length) return null;
+  if (policies.length === 1) return policies[0];
+  let default_tier: LaunchTier | null = null;
+  let max_effort_without_approval: LaunchEffort | null = null;
+  let allow_cloud_sessions: CloudSessionPolicy = "allow";
+  let allow_live_chrome: BinaryCapabilityPolicy = "allow";
+  let allow_remote_plugins: BinaryCapabilityPolicy = "allow";
+  let allowed_mcp_names: string[] | null = null;
+  let default_session_budget_usd: number | null = null;
+
+  for (const p of policies) {
+    if (p.default_tier && (!default_tier || LP_TIER_RANK[p.default_tier] < LP_TIER_RANK[default_tier])) {
+      default_tier = p.default_tier;
+    }
+    if (
+      p.max_effort_without_approval &&
+      (!max_effort_without_approval || LP_EFFORT_RANK[p.max_effort_without_approval] < LP_EFFORT_RANK[max_effort_without_approval])
+    ) {
+      max_effort_without_approval = p.max_effort_without_approval;
+    }
+    if (LP_CLOUD_RANK[p.allow_cloud_sessions] > LP_CLOUD_RANK[allow_cloud_sessions]) {
+      allow_cloud_sessions = p.allow_cloud_sessions;
+    }
+    if (p.allow_live_chrome === "block") allow_live_chrome = "block";
+    if (p.allow_remote_plugins === "block") allow_remote_plugins = "block";
+    if (Array.isArray(p.allowed_mcp_names)) {
+      if (allowed_mcp_names === null) {
+        allowed_mcp_names = [...p.allowed_mcp_names];
+      } else {
+        const set = new Set(p.allowed_mcp_names);
+        allowed_mcp_names = allowed_mcp_names.filter((n) => set.has(n));
+      }
+    }
+    if (
+      typeof p.default_session_budget_usd === "number" &&
+      (default_session_budget_usd === null || p.default_session_budget_usd < default_session_budget_usd)
+    ) {
+      default_session_budget_usd = p.default_session_budget_usd;
+    }
+  }
+
+  return {
+    default_tier,
+    max_effort_without_approval,
+    allow_cloud_sessions,
+    allow_live_chrome,
+    allow_remote_plugins,
+    allowed_mcp_names,
+    default_session_budget_usd,
+    updated_at: null,
+    updated_by: null,
+  };
+}
+
 /**
  * Offline read-only helper for `align launch` and `align doctor`: reads `<ALIGN_HOME>/hot/launch-policy.json`
- * without any network call and returns the normalized policy for `workspaceId` (or the default/sole synced workspace
- * when omitted), or null when unset/unavailable.
+ * without any network call and returns the normalized policy for `workspaceId`, or the strictest intersection across
+ * all synced workspaces when `workspaceId` is omitted (matching `supervision/engine/recipes.ts`).
  */
 export function readWorkspaceLaunchPolicy(
   paths: Pick<Paths, "alignHome"> | string,
@@ -777,26 +854,18 @@ export function readWorkspaceLaunchPolicy(
     obj.workspaces && typeof obj.workspaces === "object" && !Array.isArray(obj.workspaces)
       ? (obj.workspaces as Record<string, unknown>)
       : null;
-  if (!map) return null;
-  const keys = Object.keys(map);
-  if (keys.length === 0) return null;
-  if (workspaceId) {
-    return normalizeWorkspaceLaunchPolicy(map[workspaceId]);
+  if (map) {
+    if (workspaceId) {
+      return Object.hasOwn(map, workspaceId) ? normalizeWorkspaceLaunchPolicy(map[workspaceId]) : null;
+    }
+    const all: WorkspaceLaunchPolicy[] = [];
+    for (const v of Object.values(map)) {
+      const p = normalizeWorkspaceLaunchPolicy(v);
+      if (p) all.push(p);
+    }
+    return strictestWorkspaceLaunchPolicy(all);
   }
-  const fileDefault = typeof obj.default_workspace === "string" ? obj.default_workspace : null;
-  if (fileDefault && Object.hasOwn(map, fileDefault)) {
-    return normalizeWorkspaceLaunchPolicy(map[fileDefault]);
-  }
-  const meDefault = readJson<MeFile>(layout.me(alignHome))?.default_workspace ?? null;
-  if (meDefault && Object.hasOwn(map, meDefault)) {
-    return normalizeWorkspaceLaunchPolicy(map[meDefault]);
-  }
-  const cfgDefault = readJson<{ default_workspace?: string | null }>(layout.config(alignHome))?.default_workspace ?? null;
-  if (cfgDefault && Object.hasOwn(map, cfgDefault)) {
-    return normalizeWorkspaceLaunchPolicy(map[cfgDefault]);
-  }
-  if (keys.length === 1) {
-    return normalizeWorkspaceLaunchPolicy(map[keys[0]]);
-  }
+  const direct = normalizeWorkspaceLaunchPolicy(obj);
+  if (direct) return workspaceId ? null : direct;
   return null;
 }

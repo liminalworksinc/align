@@ -134,13 +134,17 @@ function validateSessionBudgetUsd(v: unknown): number | null {
   return v;
 }
 
-/** Strictly validate a PUT launch policy body: rejects unknown keys, invalid enums, out-of-range numbers, and control chars. */
+/** Strictly validate a PUT launch policy body: rejects empty objects, unknown keys, invalid enums, out-of-range numbers, and control chars. */
 export function validateLaunchPolicyInput(b: unknown): WorkspaceLaunchPolicyInput {
   if (!b || typeof b !== "object" || Array.isArray(b)) {
     throw badRequest("Send a JSON object");
   }
   const body = b as Body;
-  for (const key of Object.keys(body)) {
+  const keys = Object.keys(body);
+  if (keys.length === 0) {
+    throw badRequest("Send a non-empty JSON object");
+  }
+  for (const key of keys) {
     if (!MUTABLE_KEYS.has(key)) {
       throw badRequest(`Unknown launch policy field "${key}"`);
     }

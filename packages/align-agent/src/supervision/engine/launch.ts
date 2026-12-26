@@ -11,12 +11,15 @@
 //     never be interpreted as a CLI flag.
 //   - Workspace launch policies are applied via `applyWorkspaceLaunchPolicy` before argv generation.
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { stmt, tx } from "../db/open.ts";
 import { MISSION_ID, normalizeHarness } from "./missions.ts";
 import {
   applyWorkspaceLaunchPolicy,
+  extractMcpServerNames,
+  formatWorkspaceLaunchPolicySummary,
   LAUNCH_EFFORTS,
   LAUNCH_EXEC_MODES,
   LAUNCH_MODES,
@@ -124,6 +127,8 @@ export interface LaunchOptions {
   readonly exec_mode?: LaunchExecMode;
   readonly with_devtools?: boolean;
   readonly mcp_config_path?: string | null;
+  readonly custom_mcp?: Record<string, unknown> | null;
+  readonly mcp_server_names?: readonly string[] | null;
   readonly chrome?: boolean;
   readonly cloud?: boolean;
   readonly from_pr?: string | number | null;
@@ -147,6 +152,7 @@ export interface LaunchSpec {
   readonly stdin_input: string | null;
   readonly warnings: readonly string[];
   readonly policy_digest: string;
+  readonly active_policy_summary: string | null;
   readonly effective: {
     readonly mode: LaunchMode;
     readonly tier: LaunchTier;
@@ -189,6 +195,86 @@ function validatePathOption(label: string, p: string, requireAbsolute = false): 
     throw new LaunchError("invalid_option", `Invalid ${label}: must be an absolute path.`);
   }
   return trimmed;
+}
+
+const MCP_CONFIG_MAX_BYTES = 65_536;
+
+function validateMcpConfigOption(p: string): string {
+  const trimmed = p.trim();
+  if (!trimmed || trimmed.startsWith("-")) {
+    throw new LaunchError("invalid_option", 'Invalid mcp_config_path: value must not be empty or start with "-".');
+  }
+  if (trimmed.startsWith("{")) {
+    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(trimmed)) {
+      throw new LaunchError("invalid_option", "Invalid mcp_config_path: inline JSON must not contain control characters.");
+    }
+    return trimmed;
+  }
+  if (hasControlChars(trimmed)) {
+    throw new LaunchError("invalid_option", "Invalid mcp_config_path: path must not contain control characters.");
+  }
+  return trimmed;
+}
+
+/**
+ * Inspect server names defined in an explicit `--mcp-config <file-or-json>` argument.
+ * Refuses symlinks, oversized files, unreadable paths, or invalid JSON so `allowed_mcp_names` fails closed.
+ */
+export function inspectMcpConfigServers(
+  mcpConfig: string,
+): { readonly ok: true; readonly names: readonly string[] } | { readonly ok: false; readonly reason: string } {
+  const trimmed = mcpConfig.trim();
+  if (trimmed.startsWith("{")) {
+    let doc: unknown;
+    try {
+      doc = JSON.parse(trimmed);
+    } catch {
+      return { ok: false, reason: "inline JSON is not valid" };
+    }
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+      return { ok: false, reason: "inline JSON must be an object" };
+    }
+    return { ok: true, names: extractMcpServerNames(doc) };
+  }
+
+  let fd: number | null = null;
+  try {
+    const st = fs.lstatSync(trimmed, { throwIfNoEntry: false });
+    if (!st) return { ok: false, reason: "file does not exist" };
+    if (st.isSymbolicLink() || !st.isFile()) return { ok: false, reason: "path must be a regular non-symlink file" };
+    if (st.size > MCP_CONFIG_MAX_BYTES) return { ok: false, reason: "file exceeds maximum allowed size" };
+    const c = fs.constants;
+    const flags = c.O_RDONLY | (process.platform === "win32" ? 0 : (c.O_NOFOLLOW ?? 0) | (c.O_NONBLOCK ?? 0));
+    fd = fs.openSync(trimmed, flags);
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile() || fst.size > MCP_CONFIG_MAX_BYTES || fst.ino !== st.ino || fst.dev !== st.dev) {
+      return { ok: false, reason: "file changed or is not a regular file" };
+    }
+    const buf = Buffer.alloc(MCP_CONFIG_MAX_BYTES + 1);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (n > MCP_CONFIG_MAX_BYTES) return { ok: false, reason: "file exceeds maximum allowed size" };
+    const text = buf.subarray(0, n).toString("utf8").replace(/^\uFEFF/, "");
+    let doc: unknown;
+    try {
+      doc = JSON.parse(text);
+    } catch {
+      return { ok: false, reason: "file is not valid JSON" };
+    }
+    if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+      return { ok: false, reason: "file must contain a JSON object" };
+    }
+    return { ok: true, names: extractMcpServerNames(doc) };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* already closed */
+      }
+    }
+  }
 }
 
 function validateFromPr(raw: string | number): string {
@@ -324,7 +410,54 @@ export function buildLaunchSpec(opts: LaunchOptions): LaunchSpec {
   const fallback_model = opts.model ? null : tierModels.fallback;
 
   const laneCwd = opts.lane_cwd ? validatePathOption("lane_cwd", opts.lane_cwd, true) : null;
-  const mcpConfigPath = opts.mcp_config_path ? validatePathOption("mcp_config_path", opts.mcp_config_path, false) : null;
+  const mcpConfigPath = opts.mcp_config_path ? validateMcpConfigOption(opts.mcp_config_path) : null;
+
+  if (opts.custom_mcp) {
+    const customNames = extractMcpServerNames(opts.custom_mcp);
+    if (customNames.includes("align-supervise")) {
+      throw new LaunchError("invalid_option", 'Recipe custom_mcp cannot redefine the reserved "align-supervise" MCP server.');
+    }
+  }
+
+  // Enforce workspace_policy.allowed_mcp_names (including empty `[]`) against custom_mcp, generated MCP server lists,
+  // and explicit user `--mcp-config <file-or-json>` arguments (failing closed if an explicit config cannot be parsed).
+  if (Array.isArray(opts.workspace_policy?.allowed_mcp_names)) {
+    const allowed = new Set(opts.workspace_policy.allowed_mcp_names);
+    if (opts.custom_mcp) {
+      const customNames = extractMcpServerNames(opts.custom_mcp);
+      const disallowedCustom = customNames.filter((n) => !allowed.has(n));
+      if (disallowedCustom.length) {
+        throw new LaunchError(
+          "policy_blocked",
+          `Workspace launch policy does not allow custom MCP server(s): ${disallowedCustom.join(", ")}.`,
+        );
+      }
+    }
+    if (opts.mcp_server_names && opts.mcp_server_names.length > 0) {
+      const disallowedListed = opts.mcp_server_names.filter((n) => !allowed.has(n));
+      if (disallowedListed.length) {
+        throw new LaunchError(
+          "policy_blocked",
+          `Workspace launch policy does not allow MCP server(s): ${disallowedListed.join(", ")}.`,
+        );
+      }
+    } else if (mcpConfigPath) {
+      const inspected = inspectMcpConfigServers(mcpConfigPath);
+      if (!inspected.ok) {
+        throw new LaunchError(
+          "policy_blocked",
+          `Workspace launch policy restricts MCP servers (allowed_mcp_names), and --mcp-config could not be verified: ${inspected.reason}.`,
+        );
+      }
+      const disallowedConfig = inspected.names.filter((n) => !allowed.has(n));
+      if (disallowedConfig.length) {
+        throw new LaunchError(
+          "policy_blocked",
+          `Workspace launch policy does not allow MCP server(s) in --mcp-config: ${disallowedConfig.join(", ")}.`,
+        );
+      }
+    }
+  }
   const fromPr = opts.from_pr !== undefined && opts.from_pr !== null && String(opts.from_pr).trim() !== "" ? validateFromPr(opts.from_pr) : null;
 
   let sessionId: string | null = null;
@@ -495,6 +628,8 @@ export function buildLaunchSpec(opts: LaunchOptions): LaunchSpec {
   if (opts.lane_port !== undefined && opts.lane_port !== null) env.ALIGN_LANE_PORT = String(opts.lane_port);
   if (sessionId) env.ALIGN_LAUNCH_SESSION_ID = sessionId;
 
+  const active_policy_summary = formatWorkspaceLaunchPolicySummary(opts.workspace_policy);
+
   return {
     harness,
     bin: caps.bin,
@@ -504,6 +639,7 @@ export function buildLaunchSpec(opts: LaunchOptions): LaunchSpec {
     stdin_input,
     warnings: Object.freeze(warnings),
     policy_digest,
+    active_policy_summary,
     effective: {
       mode,
       tier,

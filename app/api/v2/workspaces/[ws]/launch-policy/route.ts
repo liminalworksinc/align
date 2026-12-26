@@ -1,3 +1,4 @@
+import { badRequest } from "@/lib/v2/errors";
 import { eitherAuth, idParam, readJson, requireRecentSignIn, route, webWrite } from "@/lib/v2/http";
 import { getLaunchPolicy, updateLaunchPolicy } from "@/lib/v2/launch-policy";
 import { ID_RE } from "@/lib/v2/validate";
@@ -16,5 +17,13 @@ export const PUT = route<{ ws: string }>(async (req, { ws }) => {
   const pp = enter(p, idParam(ws, ID_RE));
   need(pp, "workspace.manage");
   requireRecentSignIn(p, "change the workspace launch policy");
-  return updateLaunchPolicy(pp, await readJson(req, 16 * 1024));
+  const contentType = (req.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  if (contentType !== "application/json") {
+    throw badRequest("Send launch policy updates as application/json");
+  }
+  const body = await readJson(req, 16 * 1024);
+  if (Object.keys(body).length === 0) {
+    throw badRequest("Send a non-empty JSON object to update the launch policy");
+  }
+  return updateLaunchPolicy(pp, body);
 });
