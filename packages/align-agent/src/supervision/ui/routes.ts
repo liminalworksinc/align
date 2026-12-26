@@ -201,7 +201,7 @@ export function createUiRuntime(o: UiRuntimeOptions): UiRuntime {
 }
 
 interface RemoteUrlSource {
-  lookup?: (missionId: string, launchId?: string | null) => string | null;
+  lookup?: (missionId: string, launchId?: string | null, now?: number) => string | null;
   getByLaunch?: (launchId: string, now?: number) => { url: string } | null;
   getByMission?: (missionId: string, now?: number) => { url: string } | null;
 }
@@ -217,7 +217,7 @@ export function uiState(ctx: DaemonContext, now: number): UiStateV1 {
   const remoteUrlFor = remoteUrls
     ? (missionId: string, launchId?: string | null): string | null => {
         if (typeof remoteUrls.lookup === "function") {
-          return remoteUrls.lookup(missionId, launchId);
+          return remoteUrls.lookup(missionId, launchId, now);
         }
         if (launchId && typeof remoteUrls.getByLaunch === "function") {
           const byLaunch = remoteUrls.getByLaunch(launchId, now);
@@ -557,7 +557,7 @@ async function serve(req: http.IncomingMessage, res: http.ServerResponse, route:
         changed(rt);
         const n = r.paused.length;
         // A person's call (from their terminal) keeps holding alerts when this one joins it (fleet.ts callOn).
-        const held = callHoldsAlerts(ctx.db);
+        const held = callHoldsAlerts(ctx.db, now);
         const logs = r.paused.filter((id) => {
           const s = ctx.db.prepare("SELECT session_id, harness, capture_tier FROM sessions WHERE session_id = ?").get(id) as unknown as LiveSession;
           return !pauseStops(rt.workspace, s);

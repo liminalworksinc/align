@@ -555,6 +555,46 @@ function postRemoteControlRegister(
   });
 }
 
+function revokeRemoteControlUrl(
+  socketPath: string,
+  payload: { launch_id?: string | null; mission_id?: string | null },
+  platform: NodeJS.Platform,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    try {
+      if (platform !== "win32" && !isPrivateSocket(socketPath)) {
+        resolve(false);
+        return;
+      }
+      const data = Buffer.from(JSON.stringify(payload), "utf8");
+      const req = http.request(
+        {
+          ...requestOptions(socketPath, { platform }),
+          method: "POST",
+          path: "/remote-control/revoke",
+          headers: {
+            "content-type": "application/json",
+            "content-length": data.length,
+          },
+          timeout: 2_000,
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve((res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300));
+        },
+      );
+      req.on("timeout", () => {
+        req.destroy();
+        resolve(false);
+      });
+      req.on("error", () => resolve(false));
+      req.end(data);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
 const REMOTE_OUTPUT_CAP = 32_768;
 
 /**
@@ -1491,6 +1531,9 @@ async function runLaunchPipeline(
       });
       if (res.output) inspectChunk(res.output);
       if (remoteState.registerPromise) await remoteState.registerPromise;
+      if (remoteState.registered && !deps.registerRemoteUrl) {
+        await revokeRemoteControlUrl(layout(supervisionHome).socket, { launch_id: launchRow.launch_id, mission_id: missionId }, platform);
+      }
       markLaunchEnded(db!, launchRow.launch_id, (deps.now ?? Date.now)());
       if (asJson) {
         out(
