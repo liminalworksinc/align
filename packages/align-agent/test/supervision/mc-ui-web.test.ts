@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import vm from "node:vm";
 import { startDaemon, type DaemonOptions } from "../../src/supervision/daemon.ts";
 import { readFleet } from "../../src/supervision/engine/fleet.ts";
 import { isLaunchFilePath, LAUNCH_DIR, NOT_A_LAUNCH_FILE_TEXT, openerFor } from "../../src/supervision/platform/opener.ts";
@@ -167,6 +168,10 @@ test("the page is self-contained: under 150 KB, no inline handlers, no outside U
   // It keeps the code out of the address bar and the token in memory only.
   assert.match(POPOVER_SCRIPT, /history\.replaceState\(null, "", "\/ui"\)/);
   assert.doesNotMatch(POPOVER_SCRIPT, /localStorage|sessionStorage|document\.cookie|indexedDB/);
+  // Governed launch, Remote Control, AFK delta, and Visual Proof Card controls stay inside the strict CSP bundle.
+  for (const snippet of ["Open in Remote Control", "align lane land ", "align relay ", "align back", "claude-devtools"]) {
+    assert.ok(POPOVER_SCRIPT.includes(snippet), `missing popover control: ${snippet}`);
+  }
 });
 
 test("the page maps each mission action to its /ui route: Lock to design only posts design_only to /mode; a terminal-only action has no route", () => {
@@ -527,4 +532,275 @@ test("align-d's close fails a confirmation still waiting, then closes the listen
   confirm.release();
   await sleep(20);
   assert.equal(p.status, "failed");
+});
+
+test("popover DOM renders AFK delta + Copy align back, live Remote Control anchor, Visual Proof Card Copy buttons, and align relay on all active missions", async () => {
+  class Node {
+    tagName: string;
+    className = "";
+    type = "";
+    href = "";
+    target = "";
+    rel = "";
+    src = "";
+    alt = "";
+    tabIndex = 0;
+    parentNode: Node | null = null;
+    childNodes: Node[] = [];
+    attrs = new Map<string, string>();
+    listeners = new Map<string, (() => void)[]>();
+    private own = "";
+    constructor(tag: string) {
+      this.tagName = tag.toUpperCase();
+    }
+    get textContent(): string {
+      return this.childNodes.length ? this.childNodes.map((c) => c.textContent).join("") : this.own;
+    }
+    set textContent(v: string) {
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = [];
+      this.own = String(v);
+    }
+    appendChild(c: Node): Node {
+      c.parentNode = this;
+      this.childNodes.push(c);
+      return c;
+    }
+    replaceChildren(...cs: Node[]): void {
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = [];
+      this.own = "";
+      for (const c of cs) this.appendChild(c);
+    }
+    setAttribute(k: string, v: unknown): void {
+      this.attrs.set(k, String(v));
+    }
+    getAttribute(k: string): string | null {
+      return this.attrs.get(k) ?? null;
+    }
+    addEventListener(type: string, fn: () => void): void {
+      this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+    }
+    contains(n: Node | null): boolean {
+      for (let x = n; x; x = x.parentNode) if (x === this) return true;
+      return false;
+    }
+    focus(): void {
+      /* noop */
+    }
+    click(): void {
+      for (const fn of this.listeners.get("click") ?? []) fn();
+    }
+    all(): Node[] {
+      return [this, ...this.childNodes.flatMap((c) => c.all())];
+    }
+  }
+
+  const app = new Node("main");
+  const live = new Node("p");
+  const copied: string[] = [];
+  const NOW = Date.UTC(2026, 11, 1, 15, 0, 0);
+  const state = {
+    v: 1,
+    generated_at: NOW,
+    offline: false,
+    host: { platform: "macos", confirm: "touch_id", version: "0.6.0", service: { guardrails: true, steering: true, wake: true } },
+    warnings: [],
+    badge: { total: 0, sends: 0, questions: 0, alerts: 0 },
+    fleet: {
+      on_a_call: false,
+      since: null,
+      paused_by_call: 0,
+      afk_since_ts: NOW - 600_000,
+      afk_until_ts: NOW + 1_800_000,
+      afk_remote_mission_id: "ms_00000000000000a1",
+      afk_delta: {
+        verified_lanes: 1,
+        ui_screenshots: 1,
+        held_actions: 0,
+        attention_sessions: 0,
+        spend_usd: 1.25,
+        unpriced_requests: 0,
+        summary: "Since AFK: 1 ready to land, 1 UI screenshot, 0 held sends, 0 needing attention, USD 1.25 spend.",
+      },
+    },
+    claude_devtools_installed: true,
+    needs_call: [],
+    more_needs_call: 0,
+    missions: [
+      {
+        id: "ms_00000000000000a1",
+        title: "ui-mission",
+        task: "Polish cards",
+        goals: [],
+        repo: "~/src/app",
+        branch: "lane/ui-1",
+        status: "active",
+        now: { word: "working", at: NOW - 60_000 },
+        harnesses: [{ harness: "claude-code", label: "Claude Code", model: "Sonnet", live: true }],
+        verification: { state: "check_passed", check: "npm test", at: NOW - 30_000, tally: null, passed: true },
+        pr: null,
+        spend_today_usd: 1.25,
+        unpriced_today: false,
+        mode: null,
+        pass_until: null,
+        live_sessions: 1,
+        paused_sessions: 0,
+        paused: [],
+        log_only: null,
+        remote_url: "https://claude.ai/code/session_syn_dom_1",
+        latest_session_id: "ses_dom_1",
+        launches: [
+          {
+            launch_id: "lnch_0123456789abcdef",
+            lane_id: "ln_ui-1",
+            harness: "claude-code",
+            label: "Claude Code",
+            recipe: "ui",
+            exec_mode: "remote",
+            bg_handle: null,
+            active: true,
+            created_at: NOW - 300_000,
+            attach_command: null,
+            remote_url: "https://claude.ai/code/session_syn_dom_1",
+          },
+        ],
+        ui_evidence: [
+          {
+            lane_id: "ln_ui-1",
+            lane_name: "ui-1",
+            route: "/app/inbox",
+            console_errors: 0,
+            network_5xx: 0,
+            stale: false,
+            observed_at: NOW - 20_000,
+            screenshot_url: null,
+            summary: "Observed 0 console errors and 0 5xx responses.",
+            diff_stat: "2 files changed on lane/ui-1 vs main",
+          },
+        ],
+        attention: [],
+        actions: [{ id: "handoff", label: "Handoff notes", relaxing: false, command: null }],
+      },
+      {
+        id: "ms_00000000000000b2",
+        title: "unlaunched-mission",
+        task: "Refactor worker",
+        goals: [],
+        repo: "~/src/worker",
+        branch: "main",
+        status: "active",
+        now: { word: "working", at: NOW - 60_000 },
+        harnesses: [{ harness: "codex", label: "Codex", model: null, live: true }],
+        verification: { state: "idle", check: null, at: null, tally: null },
+        pr: null,
+        spend_today_usd: null,
+        unpriced_today: false,
+        mode: null,
+        pass_until: null,
+        live_sessions: 1,
+        paused_sessions: 0,
+        paused: [],
+        log_only: null,
+        attention: [],
+        actions: [{ id: "handoff", label: "Handoff notes", relaxing: false, command: null }],
+      },
+    ],
+    more_missions: 0,
+    receipts: [],
+    resources: null,
+    first_steps: [],
+    plan_url: null,
+  };
+
+  const sandbox: Record<string, unknown> = {
+    document: {
+      activeElement: null,
+      getElementById: (id: string) => (id === "app" ? app : id === "live" ? live : null),
+      createElement: (tag: string) => new Node(tag),
+      createTextNode: (t: string) => {
+        const n = new Node("#text");
+        n.textContent = t;
+        return n;
+      },
+    },
+    location: { hash: "#c=0123456789abcdef0123456789abcdef" },
+    history: { replaceState: () => {} },
+    navigator: { clipboard: { writeText: async (text: string) => void copied.push(text) } },
+    fetch: async (url: string) => {
+      if (url === "/ui/session") {
+        const body = { token: "a".repeat(64) };
+        return { status: 200, json: async () => body, text: async () => JSON.stringify(body), headers: new Headers() };
+      }
+      if (url === "/ui/state") {
+        return { status: 200, json: async () => state, text: async () => JSON.stringify(state), headers: new Headers() };
+      }
+      return { status: 404, json: async () => ({}), text: async () => "{}", headers: new Headers() };
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    Date,
+    Intl,
+    Math,
+    JSON,
+    Array,
+    Object,
+    Map,
+    Set,
+    String,
+    Number,
+    RegExp,
+    Uint8Array,
+    btoa,
+    console,
+  };
+  sandbox.window = { ...sandbox, addEventListener: () => {} };
+  vm.runInNewContext(POPOVER_SCRIPT, sandbox);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const nodes = app.all();
+  const fullText = app.textContent;
+
+  // 1. AFK banner surfaces executive delta summary + Copy button for `align back`.
+  assert.match(fullText, /Since AFK: 1 ready to land, 1 UI screenshot/);
+  const afkCopy = nodes.find((n) => n.tagName === "BUTTON" && n.getAttribute("data-key") === "copy:afk:back");
+  assert.ok(afkCopy, "AFK banner Copy button for align back");
+  afkCopy!.click();
+
+  // 2. Clickable "Open in Remote Control" anchor with target="_blank" and rel="noopener noreferrer".
+  const anchors = nodes.filter((n) => n.tagName === "A" && n.textContent === "Open in Remote Control");
+  assert.equal(anchors.length, 1);
+  assert.equal(anchors[0].href, "https://claude.ai/code/session_syn_dom_1");
+  assert.equal(anchors[0].target, "_blank");
+  assert.equal(anchors[0].rel, "noopener noreferrer");
+
+  // 3. Visual Proof Card shows diff_stat and Copy buttons for land, relay, back, and claude-devtools.
+  assert.match(fullText, /Diff: 2 files changed on lane\/ui-1 vs main/);
+  assert.match(fullText, /Inspect in claude-devtools \(project ~\/src\/app, session ses_dom_1\):/);
+  for (const key of [
+    "copy:proof:land:ms_00000000000000a1:ln_ui-1",
+    "copy:proof:relay:ms_00000000000000a1:ln_ui-1",
+    "copy:proof:back:ms_00000000000000a1:ln_ui-1",
+    "copy:devtools:proof:ms_00000000000000a1:ln_ui-1",
+  ]) {
+    const btn = nodes.find((n) => n.tagName === "BUTTON" && n.getAttribute("data-key") === key);
+    assert.ok(btn, `missing proof card copy button ${key}`);
+    btn!.click();
+  }
+
+  // 4. Active mission with NO launches still gets an align relay Copy button (flipping codex -> claude).
+  const unlaunchedRelay = nodes.find((n) => n.tagName === "BUTTON" && n.getAttribute("data-key") === "copy:relay:ms_00000000000000b2");
+  assert.ok(unlaunchedRelay, "active mission without launches has Copy relay button");
+  unlaunchedRelay!.click();
+  await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(copied, [
+    "align back",
+    "align lane land ui-1",
+    "align relay ms_00000000000000a1 --to codex",
+    "align back",
+    "claude-devtools",
+    "align relay ms_00000000000000b2 --to claude",
+  ]);
 });

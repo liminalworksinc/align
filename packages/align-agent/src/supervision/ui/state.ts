@@ -21,6 +21,7 @@
 import { ledgerFaultOf, ledgerFaultText, metDamage, tolerant } from "../db/ledger-fault.ts";
 import { hasTable, openDbReadOnly, stmt, type Db } from "../db/open.ts";
 import { getAction, LIST_ACTIONS_MAX, listActions, RESULT_LOOKBACK_MS, resultAt, sendScreenOf, type ActionRow } from "../engine/actions.ts";
+import { computeAfkDelta } from "../engine/afk.ts";
 import type { ProofVerifier } from "../engine/confirm.ts";
 import { detectClaudeDevtools, isSafeLaneId } from "../engine/devtools.ts";
 import { failoverCard, getFailover } from "../engine/failover.ts";
@@ -30,11 +31,13 @@ import { PENDING_TTL_MS } from "../engine/mc-thresholds.ts";
 import { MISSION_LIVE_WINDOW_MS } from "../engine/missions.ts";
 import { dbProofVerifier, modeStatus } from "../engine/modes.ts";
 import { needsYou, needsYouCounts, type NeedsYou, type WaitingQuestion } from "../engine/needs-you.ts";
+import { validateRemoteControlUrl } from "../engine/remote-control.ts";
 import { latestResourcesSnapshot } from "../engine/resources.ts";
 import { activityFor, besideText, checkoutsText, STUCK_WINDOW_MS, verificationFor } from "../engine/status.ts";
 import { formatUiEvidenceSummary, hasCodeEditAfterEvidence, listMissionUiEvidence } from "../engine/ui-evidence.ts";
 import { missionWhere, prCiFor } from "../engine/updates.ts";
 import { clipText } from "../engine/watches.ts";
+import { knownWorkstreamId } from "../engine/workstream-name.ts";
 import { approvalCard, sendLabel } from "../remote/remote-text.ts";
 import { displayModel } from "../spend/tiers.ts";
 import { DAY } from "../time.ts";
@@ -42,6 +45,16 @@ import { commandText, ownCommand, type ConfirmMode } from "./confirm.ts";
 import { hooksMissingText, listed, pauseStops, type HookedApps, type SessionGoal, type UiWorkspace } from "./workspace.ts";
 
 // ---- The contract ---------------------------------------------------------------------------------------------------
+
+export interface UiAfkDelta {
+  verified_lanes: number;
+  ui_screenshots: number;
+  held_actions: number;
+  attention_sessions: number;
+  spend_usd: number;
+  unpriced_requests: number;
+  summary: string;
+}
 
 export interface UiStateV1 {
   v: 1;
@@ -62,10 +75,14 @@ export interface UiStateV1 {
     on_a_call: boolean;
     since: number | null;
     paused_by_call: number;
-    /** v15: epoch ms when AFK autopilot started; omitted when not AFK. */
+    /** v15: epoch ms when AFK autopilot started; omitted when not AFK or when expired. */
     afk_since_ts?: number | null;
+    /** v15: optional epoch ms when the AFK window ends; omitted when unset or not AFK. */
+    afk_until_ts?: number | null;
     /** v15: optional mission id armed for Remote Control while AFK; omitted when unset. */
     afk_remote_mission_id?: string | null;
+    /** Concise executive delta summary since `afk_since_ts`; omitted when not AFK. */
+    afk_delta?: UiAfkDelta;
   };
   /** True when `claude-devtools` was detected locally (read-only PATH/app check). */
   claude_devtools_installed?: boolean;
@@ -173,11 +190,15 @@ export interface UiMissionLaunch {
   created_at: number;
   /** Terminal attach command for an active background/tmux launch, or null. */
   attach_command: string | null;
+  /** Validated in-memory Remote Control URL for an active launch (never persisted to SQLite); omitted when absent. */
+  remote_url?: string | null;
 }
 
 /** Passive UI check summary for a mission's lane (Schema 15 `lane_ui_evidence` table). Never exposes local file paths. */
 export interface UiMissionEvidence {
   lane_id: string;
+  /** Short lane name for `align lane land <name>`, derived from `lane_id`. */
+  lane_name?: string;
   route: string | null;
   console_errors: number;
   network_5xx: number;
@@ -187,6 +208,8 @@ export interface UiMissionEvidence {
   screenshot_url: string | null;
   /** Honest observed summary (never claims UI is bug-free). */
   summary: string;
+  /** Concise read-only lane edit/diff summary from ledger records when available; omitted when none. */
+  diff_stat?: string | null;
 }
 
 export interface UiMission {
@@ -218,6 +241,10 @@ export interface UiMission {
   launches?: UiMissionLaunch[];
   /** Latest passive UI evidence for this mission's lane(s) (from Schema 15 `lane_ui_evidence`); omitted when none. */
   ui_evidence?: UiMissionEvidence[];
+  /** Validated in-memory Remote Control URL for this mission (never persisted to SQLite); omitted when absent. */
+  remote_url?: string | null;
+  /** Newest recorded session id on this mission (for read-only inspection hints); omitted when none. */
+  latest_session_id?: string | null;
   attention: string[];
   actions: UiAction[];
 }
@@ -269,9 +296,14 @@ export interface UiStateInput {
   workspace?: UiWorkspace | null;
   /** Pre-computed read-only check for local `claude-devtools` installation. */
   claudeDevtoolsInstalled?: boolean;
-  /** Optional process environment for read-only `claude-devtools` detection when `claudeDevtoolsInstalled` is omitted. */
+  /** Optional process environment for read-only `claude-devtools` detection and configured Codex remote endpoints. */
   env?: NodeJS.ProcessEnv;
+  /** Optional in-memory Remote Control URL lookup (re-validated via `validateRemoteControlUrl` before exposure). */
+  remoteUrlFor?: (missionId: string, launchId?: string | null) => string | null;
 }
+
+/** Alias matching the daemon/UI Remote Control interface contract. */
+export type BuildUiStateOptions = UiStateInput;
 
 export const UI_STATE_MAX_BYTES = 64 * 1024;
 /** How long cachedUiState serves one build. */
@@ -315,6 +347,8 @@ const UI_EVIDENCE_PER_MISSION_MAX = 4;
 
 interface SchemaCaps {
   readonly launches: boolean;
+  readonly lanes: boolean;
+  readonly meta: boolean;
   readonly uiEvidence: boolean;
   readonly afkSince: boolean;
   readonly afkRemote: boolean;
@@ -339,6 +373,8 @@ function schemaCaps(db: Db): SchemaCaps {
     }
     caps = {
       launches: hasTable(db, "launches"),
+      lanes: hasTable(db, "lanes"),
+      meta: hasTable(db, "meta"),
       uiEvidence: hasTable(db, "lane_ui_evidence"),
       afkSince,
       afkRemote,
@@ -348,21 +384,70 @@ function schemaCaps(db: Db): SchemaCaps {
   return caps;
 }
 
-function readAfkState(db: Db): { afk_since_ts: number | null; afk_remote_mission_id: string | null } {
+function readAfkState(db: Db, now: number): { afk_since_ts: number | null; afk_until_ts: number | null; afk_remote_mission_id: string | null } {
   const caps = schemaCaps(db);
-  if (!caps.afkSince) return { afk_since_ts: null, afk_remote_mission_id: null };
+  if (!caps.afkSince) return { afk_since_ts: null, afk_until_ts: null, afk_remote_mission_id: null };
   const sql = caps.afkRemote
     ? "SELECT afk_since_ts, afk_remote_mission_id FROM fleet_state WHERE id = 1"
     : "SELECT afk_since_ts FROM fleet_state WHERE id = 1";
   const r = tolerant(db, () => stmt(db, sql).get() as { afk_since_ts?: number | null; afk_remote_mission_id?: string | null } | undefined, undefined);
   const since = r?.afk_since_ts != null && Number.isFinite(Number(r.afk_since_ts)) ? Number(r.afk_since_ts) : null;
+  if (since === null) return { afk_since_ts: null, afk_until_ts: null, afk_remote_mission_id: null };
+  let until: number | null = null;
+  if (caps.meta) {
+    const uRow = tolerant(db, () => stmt(db, "SELECT value FROM meta WHERE key = ?").get("afk_until_ts") as { value?: string } | undefined, undefined);
+    const uNum = uRow?.value != null ? Number(uRow.value) : Number.NaN;
+    if (Number.isFinite(uNum)) until = uNum;
+  }
+  if (until !== null && until <= now) {
+    return { afk_since_ts: null, afk_until_ts: null, afk_remote_mission_id: null };
+  }
   const remote = typeof r?.afk_remote_mission_id === "string" && r.afk_remote_mission_id.trim() ? r.afk_remote_mission_id.trim() : null;
-  return { afk_since_ts: since, afk_remote_mission_id: remote };
+  return { afk_since_ts: since, afk_until_ts: until, afk_remote_mission_id: remote };
+}
+
+function buildAfkDelta(db: Db, c: Clean, since: number, now: number): UiAfkDelta | null {
+  const d = tolerant(db, () => computeAfkDelta(db, since, now, c.home ?? ""), null);
+  if (!d) return null;
+  const verified_lanes = d.verified_lanes.length;
+  const ui_screenshots = d.ui_evidence_lanes.length;
+  const held_actions = d.held_outbound_actions.length;
+  const attention_sessions = d.attention_sessions.length;
+  const spend_usd = usd(Math.max(0, d.spend.total_micros));
+  const unpriced_requests = d.spend.unpriced_count;
+  const parts = [
+    `${verified_lanes} ready to land`,
+    `${ui_screenshots} UI ${ui_screenshots === 1 ? "screenshot" : "screenshots"}`,
+    `${held_actions} held ${held_actions === 1 ? "send" : "sends"}`,
+    `${attention_sessions} needing attention`,
+    `USD ${spend_usd.toFixed(2)} spend${unpriced_requests > 0 ? ` (+${unpriced_requests} unpriced)` : ""}`,
+  ];
+  return {
+    verified_lanes,
+    ui_screenshots,
+    held_actions,
+    attention_sessions,
+    spend_usd,
+    unpriced_requests,
+    summary: line(c, `Since AFK: ${parts.join(", ")}.`, UI_DETAIL_MAX),
+  };
+}
+
+function safeRemoteUrl(raw: unknown, harness?: string | null, env?: NodeJS.ProcessEnv): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const v = validateRemoteControlUrl(raw, { ...(harness ? { harness } : {}), ...(env ? { env } : {}) });
+  return v.ok ? v.url : null;
 }
 
 const VALID_EXEC_MODES: ReadonlySet<string> = new Set(["interactive", "bg", "tmux", "remote", "headless"]);
 
-function missionLaunches(db: Db, c: Clean, mission_id: string): UiMissionLaunch[] {
+function missionLaunches(
+  db: Db,
+  c: Clean,
+  mission_id: string,
+  remoteUrlFor?: (missionId: string, launchId?: string | null) => string | null,
+  env?: NodeJS.ProcessEnv,
+): UiMissionLaunch[] {
   if (!schemaCaps(db).launches) return [];
   const rows = tolerant(
     db,
@@ -393,6 +478,9 @@ function missionLaunches(db: Db, c: Clean, mission_id: string): UiMissionLaunch[
     const active = r.ended_at == null;
     const bg_handle = r.bg_handle ? orNull(line(c, r.bg_handle, 80)) : null;
     const attachable = active && (exec_mode === "bg" || exec_mode === "tmux" || bg_handle !== null);
+    const remote_url = active && remoteUrlFor
+      ? safeRemoteUrl(tolerant(null, () => remoteUrlFor(mission_id, launch_id), null), r.harness, env)
+      : null;
     out.push({
       launch_id,
       lane_id: r.lane_id ? orNull(line(c, r.lane_id, 64)) : null,
@@ -404,9 +492,51 @@ function missionLaunches(db: Db, c: Clean, mission_id: string): UiMissionLaunch[
       active,
       created_at: Number(r.created_at) || 0,
       attach_command: attachable ? commandText(["attach", launch_id]) : null,
+      ...(remote_url ? { remote_url } : {}),
     });
   }
   return out;
+}
+
+function laneDiffStat(db: Db, c: Clean, laneId: string): { lane_name: string; diff_stat: string | null } {
+  const lane_name = laneId.replace(/^ln_/, "").split(".")[0] || laneId;
+  if (!schemaCaps(db).lanes) return { lane_name, diff_stat: null };
+  const lane = tolerant(
+    db,
+    () =>
+      stmt(db, "SELECT worktree_path, git_branch, base_branch, created_at FROM lanes WHERE lane_id = ?").get(laneId) as
+        | { worktree_path: string; git_branch: string; base_branch: string; created_at: number }
+        | undefined,
+    undefined,
+  );
+  if (!lane) return { lane_name, diff_stat: null };
+  const ws = tolerant(db, () => knownWorkstreamId(db, lane.worktree_path, lane.git_branch), null);
+  if (!ws) return { lane_name, diff_stat: null };
+  const since = Number.isFinite(Number(lane.created_at)) ? Number(lane.created_at) : 0;
+  // Indexed by ev_ws_kind_ts (workstream_id, kind, ts): read-only ledger stat, never runs git hooks.
+  const stats = tolerant(
+    db,
+    () =>
+      stmt(
+        db,
+        "SELECT COUNT(DISTINCT target) AS files, COUNT(*) AS edits FROM exec_events WHERE workstream_id = ? AND kind = 'file_edit' AND ts >= ? AND status IN ('ok','unconfirmed')",
+      ).get(ws, since) as { files: number | null; edits: number | null } | undefined,
+    undefined,
+  );
+  const files = Number(stats?.files) || 0;
+  const edits = Number(stats?.edits) || 0;
+  const branch = line(c, lane.git_branch, 60);
+  const base = line(c, lane.base_branch, 60);
+  const branchPart = branch && base ? ` on ${branch} vs ${base}` : branch ? ` on ${branch}` : "";
+  if (files > 0) {
+    const fLabel = `${files} ${files === 1 ? "file" : "files"} changed`;
+    const eLabel = edits > files ? ` (${edits} edits)` : "";
+    return { lane_name, diff_stat: orNull(line(c, `${fLabel}${eLabel}${branchPart}`, UI_DETAIL_MAX)) };
+  }
+  if (branchPart) {
+    return { lane_name, diff_stat: orNull(line(c, `0 files changed${branchPart}`, UI_DETAIL_MAX)) };
+  }
+  return { lane_name, diff_stat: null };
 }
 
 function missionUiEvidence(db: Db, c: Clean, mission_id: string): UiMissionEvidence[] {
@@ -418,8 +548,10 @@ function missionUiEvidence(db: Db, c: Clean, mission_id: string): UiMissionEvide
     const stale = r.stale === 1 || tolerant(db, () => hasCodeEditAfterEvidence(db, r), false);
     const hasScreenshot = typeof r.screenshot_path === "string" && r.screenshot_path.length > 0;
     const summary = line(c, formatUiEvidenceSummary({ ...r, stale: stale ? 1 : 0 }), UI_DETAIL_MAX);
+    const { lane_name, diff_stat } = laneDiffStat(db, c, r.lane_id);
     out.push({
       lane_id: r.lane_id,
+      lane_name,
       route: r.route ? orNull(line(c, r.route, 120)) : null,
       console_errors: r.console_errors,
       network_5xx: r.network_5xx,
@@ -427,6 +559,7 @@ function missionUiEvidence(db: Db, c: Clean, mission_id: string): UiMissionEvide
       stale,
       screenshot_url: hasScreenshot ? `/ui/evidence/${r.lane_id}` : null,
       summary,
+      ...(diff_stat ? { diff_stat } : {}),
     });
   }
   return out;
@@ -686,7 +819,18 @@ function missionGoals(c: Clean, workspace: UiWorkspace | null | undefined, sessi
     .map((g) => ({ title: line(c, g.title, UI_TITLE_MAX), version: g.version, newer: g.version === g.current ? null : g.current, url: g.url }));
 }
 
-function buildMission(db: Db, c: Clean, verifier: ProofVerifier, m: MissionDbRow, now: number, dayStart: number, waits: readonly Waits[], workspace: UiWorkspace | null | undefined): UiMission {
+function buildMission(
+  db: Db,
+  c: Clean,
+  verifier: ProofVerifier,
+  m: MissionDbRow,
+  now: number,
+  dayStart: number,
+  waits: readonly Waits[],
+  workspace: UiWorkspace | null | undefined,
+  remoteUrlFor?: (missionId: string, launchId?: string | null) => string | null,
+  env?: NodeJS.ProcessEnv,
+): UiMission {
   const id = m.mission_id;
   const sessions = tolerant(db, () => stmt(db,
     `SELECT session_id, harness, capture_tier, model, status, pause_origin, paused_by, last_active_at, session_goal
@@ -796,8 +940,13 @@ function buildMission(db: Db, c: Clean, verifier: ProofVerifier, m: MissionDbRow
   }
   if (failover) actions.push({ id: "failover", label: "Choose where it goes on", relaxing: false, command: commandText(["mission", "failover", id]) });
 
-  const launches = missionLaunches(db, c, id);
+  const launches = missionLaunches(db, c, id, remoteUrlFor, env);
   const ui_evidence = missionUiEvidence(db, c, id);
+  const directRemote = remoteUrlFor
+    ? safeRemoteUrl(tolerant(null, () => remoteUrlFor(id, null), null), null, env)
+    : null;
+  const remote_url = directRemote ?? launches.find((l) => l.active && l.remote_url)?.remote_url ?? null;
+  const latest_session_id = sessions[0] ? orNull(line(c, sessions[0].session_id, 64)) : null;
 
   return {
     id,
@@ -821,6 +970,8 @@ function buildMission(db: Db, c: Clean, verifier: ProofVerifier, m: MissionDbRow
     log_only: logOnlyText(unstopped, live),
     ...(launches.length ? { launches } : {}),
     ...(ui_evidence.length ? { ui_evidence } : {}),
+    ...(remote_url ? { remote_url } : {}),
+    ...(latest_session_id ? { latest_session_id } : {}),
     attention: attention.slice(0, UI_ATTENTION_MAX),
     actions,
   };
@@ -942,7 +1093,8 @@ export function buildUiState(db: Db, input: UiStateInput): UiStateV1 {
   const verifier = input.verifier ?? dbProofVerifier(db);
   const titles = new Map<string, string | null>();
   const fleet = tolerant(db, () => readFleet(db), { on_a_call: false, since: null, paused: [] });
-  const afk = readAfkState(db);
+  const afk = readAfkState(db, now);
+  const afk_delta = afk.afk_since_ts !== null ? buildAfkDelta(db, c, afk.afk_since_ts, now) : null;
   const claude_devtools_installed =
     input.claudeDevtoolsInstalled !== undefined
       ? input.claudeDevtoolsInstalled === true
@@ -955,7 +1107,9 @@ export function buildUiState(db: Db, input: UiStateInput): UiStateV1 {
   for (const q of waiting.questions) wait(q.mission_id, { what: q.kind === "failover" ? "failover" : "question", at: q.at });
   for (const w of waiting.sends) wait(w.mission_id, { what: "send", at: w.at });
   const ms = tolerant(db, () => missionRows(db, now, waits), { rows: [] as MissionDbRow[], total: 0 });
-  const missions = ms.rows.map((m) => buildMission(db, c, verifier, m, now, input.dayStart, waits.get(m.mission_id) ?? [], input.workspace));
+  const missions = ms.rows.map((m) =>
+    buildMission(db, c, verifier, m, now, input.dayStart, waits.get(m.mission_id) ?? [], input.workspace, input.remoteUrlFor, input.env),
+  );
   for (const m of missions) titles.set(m.id, m.title);
   const calls = needsCall(db, c, waiting, titles);
   const warnings: string[] = [];
@@ -989,7 +1143,9 @@ export function buildUiState(db: Db, input: UiStateInput): UiStateV1 {
       since: fleet.since,
       paused_by_call: fleet.paused.length,
       ...(afk.afk_since_ts !== null ? { afk_since_ts: afk.afk_since_ts } : {}),
-      ...(afk.afk_remote_mission_id !== null ? { afk_remote_mission_id: line(c, afk.afk_remote_mission_id, 40) } : {}),
+      ...(afk.afk_since_ts !== null && afk.afk_until_ts !== null ? { afk_until_ts: afk.afk_until_ts } : {}),
+      ...(afk.afk_since_ts !== null && afk.afk_remote_mission_id !== null ? { afk_remote_mission_id: line(c, afk.afk_remote_mission_id, 40) } : {}),
+      ...(afk_delta ? { afk_delta } : {}),
     },
     claude_devtools_installed,
     needs_call: calls.rows,

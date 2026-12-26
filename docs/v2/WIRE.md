@@ -1,6 +1,6 @@
 # Goal sessions wire contract (local agent ⇄ hosted server)
 
-Status: v2.4, schema 45 (owners can archive a team; schema 44: sharing choices made before a person had to make them in the browser are cleared, and transfer grants; schema 43: agent questions to goal owners, LIM-2505, proposed, off by default; schema 42: product events keep their workspace and actor; schema 41: stamps; schema 40: only owners may send handoff invites to people outside the workspace unless an owner allows members; schema 39: multi-harness support across 6 coding harnesses, multi-algorithm approval keys, zero-bytes-at-rest `/app/h/<token>` handoff invites). Previous milestones: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2); v2.2, 2026-10-22 (goal tree fields; in-flight activity); v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves.
+Status: v2.4, schema 46 (optional workspace launch policies; schema 45: owners can archive a team; schema 44: sharing choices made before a person had to make them in the browser are cleared, and transfer grants; schema 43: agent questions to goal owners, LIM-2505, proposed, off by default; schema 42: product events keep their workspace and actor; schema 41: stamps; schema 40: only owners may send handoff invites to people outside the workspace unless an owner allows members; schema 39: multi-harness support across 6 coding harnesses, multi-algorithm approval keys, zero-bytes-at-rest `/app/h/<token>` handoff invites). Previous milestones: v2.3, 2026-10-31 (allocation: target shares, steering, reallocations; main #29 on v2); v2.2, 2026-10-22 (goal tree fields; in-flight activity); v2.1: directive SSE stream removed; cursor polling only. Source of truth for both halves.
 Always on (no flag): `/` (public landing preview) and every `/app*` and `/api/v2/*` path are served in Mode L and when hosted (the routes for teammate requests, `/api/v2/v3/*` and `/app/h/<token>`, require `ALIGN_V3_RELAY=1`, on by default in Mode L and opt-in when hosted).
 
 ## Conventions
@@ -98,6 +98,45 @@ versioned and hashed with the goal (in the hash only when non-empty), set by the
 change request (`changes.limits`), and read by whoever reads the goal. A limit's `id` stays while the limit is kept, so
 an agent can tell an added or removed limit from an unchanged one. A limit names no person: who confirmed it is the
 version's author.
+
+Workspace launch policy (schema 46, additive): on schema 46 or later, `GET /api/v2/workspaces/:ws/goals` also carries
+`"launch_policy": WorkspaceLaunchPolicy | null` (the workspace's stored launch policy when configured, or `null` when
+unset). It is hashed into the feed's `version` ETag so `align sync` detects policy updates and caches the policy locally
+at `<ALIGN_HOME>/hot/launch-policy.json`. On databases below schema 46, `launch_policy` is omitted from the response.
+
+## Workspace launch policy (schema 46)
+Optional advisory launch defaults and guardrails stored per workspace (`v2_workspaces.launch_policy_json`) and synced
+read-only to paired devices for Align-launched sessions (`align go` / `align launch`) and local hooks; they cannot stop
+coding sessions started outside Align.
+
+`WorkspaceLaunchPolicy = { "default_tier": "fast"|"standard"|"frontier"|null, "max_effort_without_approval":
+"low"|"medium"|"high"|"xhigh"|"max"|null, "allow_cloud_sessions": "allow"|"warn"|"block", "allow_live_chrome":
+"allow"|"block", "allow_remote_plugins": "allow"|"block", "allowed_mcp_names": [string]|null,
+"default_session_budget_usd": number|null, "updated_at": "<ISO>"|null, "updated_by": "<u_...>"|null }`.
+
+Defaults when unset: `default_tier: null`, `max_effort_without_approval: null`, `allow_cloud_sessions: "allow"`,
+`allow_live_chrome: "allow"`, `allow_remote_plugins: "allow"`, `allowed_mcp_names: null`,
+`default_session_budget_usd: null`, `updated_at: null`, `updated_by: null`.
+
+`GET /api/v2/workspaces/:ws/launch-policy` (Bearer device token granted the workspace, or browser cookie for any
+workspace member; `Cache-Control: private, no-store`)
+→ `200 { ...WorkspaceLaunchPolicy, "available": true }` on schema 46 or later (404 if not a member or device not
+granted the workspace).
+On schema 45 or earlier: returns `200` with the default fields and `"available": false`.
+
+`PUT /api/v2/workspaces/:ws/launch-policy` (browser cookie write only via same-origin check; requires
+`Content-Type: application/json`; rejects Bearer device tokens and MCP tokens with `403 bearer_not_allowed`; requires
+workspace owner `workspace.manage`, re-checked inside the write transaction, and a fresh sign-in from the last 15
+minutes, else `403 reauth_required`)
+→ req non-empty JSON object (≤ 16 KiB) containing any subset of the seven mutable policy fields (`default_tier`,
+  `max_effort_without_approval`, `allow_cloud_sessions`, `allow_live_chrome`, `allow_remote_plugins`,
+  `allowed_mcp_names`, `default_session_budget_usd`). Missing/empty body, non-JSON content type, unknown keys,
+  prototype-pollution keys, control characters, invalid enum values, `allowed_mcp_names` with more than 50 entries or
+  names outside `/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/` (or containing `..`), and non-finite `default_session_budget_usd`
+  values outside `0.01..10000` return `400 bad_request`.
+→ `200 { ...saved, "available": true }` (persists `v2_workspaces.launch_policy_json` and records audit action
+  `workspace.launch_policy_updated`).
+On schema 45 or earlier: returns `503 { "error": "launch_policy_schema_unavailable", "message": "Launch policy is not available on this server yet." }`.
 
 ## Shared sessions
 `session_key = base64url(HMAC-SHA256(device_secret, ws + "\0" + harness + "\0" + native_session_id))` (43 chars).
@@ -739,7 +778,7 @@ route is 404 (`OPEN_AUTH_PATHS`, `lib/v2/auth.ts`); a display name is changed wi
 
 Sessions last 7 days from last use and never more than `ALIGN_SESSION_MAX_DAYS` (30) after sign-in. A sign-in from
 the last 15 minutes is needed (else `403 reauth_required`) to approve a device or an MCP app, for an owner to change a
-role, remove another member, invite an owner, let members invite people from outside, delete a workspace or restore a deleted one, to delete one's account, to
+role, remove another member, invite an owner, let members invite people from outside, change the workspace launch policy, delete a workspace or restore a deleted one, to delete one's account, to
 add or delete a passkey, to link a provider and to sign out everywhere. Account deletion also deletes the person's
 passkeys and their dismissal of the passkey prompt.
 

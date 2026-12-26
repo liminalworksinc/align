@@ -918,7 +918,7 @@ async function windowsUi(t: test.TestContext, o: { slack?: boolean; platform?: N
     db.close();
   });
   const port = (server.address() as net.AddressInfo).port;
-  return { db, home, rt: ctx.ui as UiRuntime, call: (method: string, p: string, body?: unknown) => request(port, method, p, body) };
+  return { db, home, ctx, rt: ctx.ui as UiRuntime, call: (method: string, p: string, body?: unknown) => request(port, method, p, body) };
 }
 
 test("stopUi (the first step of align-d's close): a waiting confirmation fails at once and every later /ui request is 503", async (t) => {
@@ -999,4 +999,23 @@ test("the MCP tool, resource and prompt listings are byte-equal with /ui on and 
       }
     }
   }
+});
+
+test("GET /ui/state reads ctx.remoteUrls.lookup contract, validates URLs, and rejects untrusted origins", async (t) => {
+  const w = await windowsUi(t, { platform: "darwin", confirm: fakeConfirm({ mode: "terminal" }) });
+  const id = String(seedMission(w.db, { title: "remote-contract-mission" }).mission_id);
+  const badId = String(seedMission(w.db, { title: "remote-untrusted-mission" }).mission_id);
+  (w.ctx as { remoteUrls?: { lookup(missionId: string, launchId?: string | null): string | null } }).remoteUrls = {
+    lookup(missionId) {
+      if (missionId === id) return "https://claude.ai/code/session_syn_contract";
+      if (missionId === badId) return "https://evil.example.test/phish";
+      return null;
+    },
+  };
+  const r = await w.call("GET", "/ui/state");
+  assert.equal(r.status, 200, r.text);
+  const mGood = r.json.missions.find((x: any) => x.id === id);
+  const mBad = r.json.missions.find((x: any) => x.id === badId);
+  assert.equal(mGood?.remote_url, "https://claude.ai/code/session_syn_contract");
+  assert.equal(mBad?.remote_url, undefined);
 });

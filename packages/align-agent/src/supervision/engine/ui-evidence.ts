@@ -13,6 +13,7 @@
 // evidence; NEVER claims "UI verified bug-free".
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
 import { hasTable, stmt, tx } from "../db/open.ts";
@@ -292,23 +293,105 @@ export function saveLaneScreenshotBytes(
   return { path: destReal, mime: magic.mime, ext: magic.ext };
 }
 
+export interface CopyLaneScreenshotOptions {
+  /** Base working directory for resolving relative source paths. */
+  cwd?: string | null;
+  /** Target platform for case-sensitivity and file permission locking. */
+  platform?: NodeJS.Platform;
+  /** Explicit allowlist of root directories that `sourcePath` must resolve inside. */
+  allowedRoots?: readonly string[];
+  /** Lane worktree path included in default allowed roots when `allowedRoots` is omitted. */
+  worktreePath?: string | null;
+  /** Mission repository root included in default allowed roots when `allowedRoots` is omitted. */
+  repoRoot?: string | null;
+}
+
 /**
- * Validate a local screenshot file (regular file, not symlink, <= 5 MiB, PNG/JPEG/WebP magic bytes) and copy it safely
- * to `<home>/evidence/<lane_id>.<ext>` with mode 0600.
+ * Default allowed source directories for lane screenshots when `allowedRoots` is omitted:
+ * the lane's worktree path, mission repo root, `os.tmpdir()` (plus `/tmp` on macOS), and `<home>/runtime/<lane_id>/`.
+ */
+export function defaultScreenshotAllowedRoots(
+  home: string,
+  laneId: string,
+  opts: { worktreePath?: string | null; repoRoot?: string | null; platform?: NodeJS.Platform } = {},
+): string[] {
+  const roots: string[] = [];
+  const add = (p: string | null | undefined) => {
+    if (typeof p === "string" && p.trim() && !p.includes("\0")) roots.push(path.resolve(p));
+  };
+  add(opts.worktreePath);
+  add(opts.repoRoot);
+  add(os.tmpdir());
+  if ((opts.platform ?? process.platform) === "darwin") add("/tmp");
+  if (typeof home === "string" && home.trim() && !home.includes("\0") && isSafeLaneId(laneId)) {
+    add(path.join(path.resolve(home), "runtime", laneId));
+  }
+  return [...new Set(roots)];
+}
+
+/**
+ * Resolve `sourcePath` without following a final symlink and verify its canonical realpath stays strictly inside
+ * at least one existing directory in `allowedRoots`. Returns the verified canonical file path, or null on refusal.
+ */
+function resolveConfinedScreenshotSource(
+  resolved: string,
+  allowedRoots: readonly string[],
+  platform: NodeJS.Platform,
+): string | null {
+  if (!Array.isArray(allowedRoots) || allowedRoots.length === 0) return null;
+  const lst = fs.lstatSync(resolved, { throwIfNoEntry: false });
+  if (!lst || !lst.isFile() || lst.isSymbolicLink()) return null;
+  let sourceReal: string;
+  try {
+    sourceReal = fs.realpathSync(resolved);
+  } catch {
+    return null;
+  }
+  for (const rawRoot of allowedRoots) {
+    if (typeof rawRoot !== "string" || !rawRoot.trim() || rawRoot.includes("\0")) continue;
+    let rootReal: string;
+    try {
+      const rst = fs.statSync(rawRoot);
+      if (!rst.isDirectory()) continue;
+      rootReal = fs.realpathSync(rawRoot);
+    } catch {
+      continue;
+    }
+    if (isContained(rootReal, sourceReal, platform)) {
+      return sourceReal;
+    }
+  }
+  return null;
+}
+
+/**
+ * Validate a local screenshot file (regular file, not symlink, confined to allowed roots, <= 5 MiB, PNG/JPEG/WebP
+ * magic bytes) and copy it safely to `<home>/evidence/<lane_id>.<ext>` with mode 0600.
  */
 export function copyLaneScreenshot(
   home: string,
   laneId: string,
   sourcePath: string,
-  opts: { cwd?: string | null; platform?: NodeJS.Platform } = {},
+  opts: CopyLaneScreenshotOptions = {},
 ): { path: string; mime: EvidenceMime; ext: EvidenceExt } | null {
   assertSafeLaneId(laneId);
   if (typeof sourcePath !== "string" || !sourcePath.trim() || sourcePath.includes("\0")) return null;
+  const platform = opts.platform ?? process.platform;
   const trimmed = sourcePath.trim().replace(/^file:\/\//, "");
   const resolved = path.isAbsolute(trimmed) ? trimmed : opts.cwd ? path.resolve(opts.cwd, trimmed) : path.resolve(trimmed);
-  const bytes = readRegularBounded(resolved, MAX_SCREENSHOT_BYTES);
+  const allowedRoots =
+    opts.allowedRoots !== undefined
+      ? opts.allowedRoots
+      : defaultScreenshotAllowedRoots(home, laneId, {
+          worktreePath: opts.worktreePath,
+          repoRoot: opts.repoRoot,
+          platform,
+        });
+  const confined = resolveConfinedScreenshotSource(resolved, allowedRoots, platform);
+  if (!confined) return null;
+  const bytes = readRegularBounded(confined, MAX_SCREENSHOT_BYTES);
   if (!bytes) return null;
-  return saveLaneScreenshotBytes(home, laneId, bytes, opts.platform ?? process.platform);
+  return saveLaneScreenshotBytes(home, laneId, bytes, platform);
 }
 
 /**
@@ -788,28 +871,66 @@ export function markLaneUiEvidenceStale(db: Db, laneId: string): boolean {
 
 // ---- Lane resolution for passive hook / ingest wiring ---------------------------------------------------------------
 
+function missionRepoRoot(db: Db, missionId: string | null): string | null {
+  if (!missionId || !hasTable(db, "missions")) return null;
+  const row = stmt(db, "SELECT repo_root FROM missions WHERE mission_id = ?").get(missionId) as { repo_root: string | null } | undefined;
+  return typeof row?.repo_root === "string" && row.repo_root ? row.repo_root : null;
+}
+
+function lanePathsById(db: Db, laneId: string): { worktree_path: string | null; repo_root: string | null } {
+  if (!isSafeLaneId(laneId) || !hasTable(db, "lanes")) return { worktree_path: null, repo_root: null };
+  const row = stmt(db, "SELECT worktree_path, repo_root FROM lanes WHERE lane_id = ?").get(laneId) as
+    | { worktree_path: string | null; repo_root: string | null }
+    | undefined;
+  return {
+    worktree_path: typeof row?.worktree_path === "string" && row.worktree_path ? row.worktree_path : null,
+    repo_root: typeof row?.repo_root === "string" && row.repo_root ? row.repo_root : null,
+  };
+}
+
 function resolveLaneForSession(
   db: Db,
   ctx: { session_id: string; mission_id?: string | null; cwd?: string | null; repo_root?: string | null; target?: string | null },
-): { lane_id: string; mission_id: string | null } | null {
+): { lane_id: string; mission_id: string | null; worktree_path: string | null; repo_root: string | null } | null {
   // 1. Target path inside a live lane worktree (most specific for file edits).
   if (ctx.target && path.isAbsolute(ctx.target)) {
     const byTarget = laneForPath(db, ctx.target, process.platform);
-    if (byTarget) return { lane_id: byTarget.lane_id, mission_id: byTarget.mission_id };
+    if (byTarget) {
+      return {
+        lane_id: byTarget.lane_id,
+        mission_id: byTarget.mission_id,
+        worktree_path: byTarget.worktree_path,
+        repo_root: byTarget.repo_root || missionRepoRoot(db, byTarget.mission_id),
+      };
+    }
   }
   // 2. Session cwd or repo_root inside a live lane worktree.
   for (const p of [ctx.cwd, ctx.repo_root]) {
     if (typeof p === "string" && p) {
       const byPath = laneForPath(db, p, process.platform);
-      if (byPath) return { lane_id: byPath.lane_id, mission_id: byPath.mission_id };
+      if (byPath) {
+        return {
+          lane_id: byPath.lane_id,
+          mission_id: byPath.mission_id,
+          worktree_path: byPath.worktree_path,
+          repo_root: byPath.repo_root || missionRepoRoot(db, byPath.mission_id),
+        };
+      }
     }
   }
   // 3. Live lane owned by this session.
   const owned = stmt(
     db,
-    "SELECT lane_id, mission_id FROM lanes WHERE owner_session_id = ? AND status IN ('active','verified') ORDER BY updated_at DESC LIMIT 1",
-  ).get(ctx.session_id) as { lane_id: string; mission_id: string } | undefined;
-  if (owned) return owned;
+    "SELECT lane_id, mission_id, worktree_path, repo_root FROM lanes WHERE owner_session_id = ? AND status IN ('active','verified') ORDER BY updated_at DESC LIMIT 1",
+  ).get(ctx.session_id) as { lane_id: string; mission_id: string; worktree_path: string | null; repo_root: string | null } | undefined;
+  if (owned) {
+    return {
+      lane_id: owned.lane_id,
+      mission_id: owned.mission_id,
+      worktree_path: owned.worktree_path ?? null,
+      repo_root: owned.repo_root || missionRepoRoot(db, owned.mission_id),
+    };
+  }
 
   // 4. Launch row linking this session to a lane.
   if (tableFlags(db).launches) {
@@ -817,7 +938,15 @@ function resolveLaneForSession(
       db,
       "SELECT lane_id, mission_id FROM launches WHERE session_id = ? AND lane_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
     ).get(ctx.session_id) as { lane_id: string; mission_id: string | null } | undefined;
-    if (launched && isSafeLaneId(launched.lane_id)) return launched;
+    if (launched && isSafeLaneId(launched.lane_id)) {
+      const paths = lanePathsById(db, launched.lane_id);
+      return {
+        lane_id: launched.lane_id,
+        mission_id: launched.mission_id,
+        worktree_path: paths.worktree_path,
+        repo_root: paths.repo_root || missionRepoRoot(db, launched.mission_id),
+      };
+    }
   }
   return null;
 }
@@ -880,7 +1009,11 @@ export function captureDevtoolsPostToolUse(
       let savedPath: string | null = null;
       if (home) {
         if (parsed.file_path) {
-          const copied = copyLaneScreenshot(home, lane.lane_id, parsed.file_path, { cwd: input.cwd ?? input.repo_root });
+          const copied = copyLaneScreenshot(home, lane.lane_id, parsed.file_path, {
+            cwd: input.cwd ?? lane.worktree_path ?? input.repo_root,
+            worktreePath: lane.worktree_path,
+            repoRoot: lane.repo_root ?? input.repo_root,
+          });
           savedPath = copied?.path ?? null;
         } else if (parsed.inline_bytes) {
           const saved = saveLaneScreenshotBytes(home, lane.lane_id, parsed.inline_bytes);
