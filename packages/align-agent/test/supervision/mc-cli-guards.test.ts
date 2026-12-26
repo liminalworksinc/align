@@ -10,10 +10,12 @@ import {
   cliAuditDestroyMatch,
   cliHarnessOf,
   mayInvokeCli,
+  TOO_LONG_SEGMENT,
   type CliBoundaryKind,
   type CliGuardContext,
   type CliGuardKind,
 } from "../../src/supervision/engine/cli-guards.ts";
+import { buildHandoff, PACKET_JSON_MAX_BYTES, PACKET_MD_MAX_CHARS, type HandoffPacketV1 } from "../../src/supervision/engine/handoff.ts";
 import {
   BOUNDARY_KINDS,
   addBoundary,
@@ -203,7 +205,7 @@ test("cli_cloud_escape: detects Claude and Codex cloud-offloading flags and ultr
     "claude --no-cloud -p 'fix'",
     "claude --cloud=false -p 'fix'",
     "claude --teleport=false -p 'fix'",
-    "claude -p 'ultrareview'",
+    "claude -p -- 'ultrareview'",
     "claude -p 'run ultrareview later'",
     "claude -- ultrareview",
     "codex --cloud=false exec 'fix'",
@@ -301,14 +303,18 @@ test("cli_audit_destroy: detects all 5 audit-destroying and credential subcomman
     );
   }
 
-  for (const benign of ["claude -p 'purge'", "claude -p 'explain claude setup-token'", "codex exec 'delete temp file'", "codex login", "echo 'claude purge'"]) {
+  for (const benign of ["claude -p -- 'purge'", "claude -n purge -p", "claude -p 'explain claude setup-token'", "codex exec 'delete temp file'", "codex login", "echo 'claude purge'"]) {
     assert.equal(kindsOf(benign).includes("cli_audit_destroy"), false, `analyzeCliCommand benign: ${benign}`);
     assert.deepEqual(destructiveShell(benign, DCTX), [], `destructiveShell benign: ${benign}`);
   }
 
   assert.equal(cliAuditDestroyMatch("claude", ["purge"])?.trigger, "claude purge");
+  assert.equal(cliAuditDestroyMatch("claude", ["purge", "-p"])?.trigger, "claude purge");
+  assert.equal(cliAuditDestroyMatch("claude", ["-np", "purge"])?.trigger, "claude purge");
+  assert.equal(cliAuditDestroyMatch("claude", ["-p", "purge"])?.trigger, "claude purge");
   assert.equal(cliAuditDestroyMatch("codex", ["logout"])?.trigger, "codex logout");
-  assert.equal(cliAuditDestroyMatch("claude", ["-p", "purge"]), null);
+  assert.equal(cliAuditDestroyMatch("claude", ["-p", "--", "purge"]), null);
+  assert.equal(cliAuditDestroyMatch("claude", ["-n", "purge", "-p"]), null);
   assert.equal(cliHarnessOf("/opt/bin/claude.exe"), "claude");
   assert.equal(cliHarnessOf("@anthropic-ai/claude-code@1.2.3"), "claude");
   assert.equal(cliHarnessOf("@openai/codex@latest"), "codex");
@@ -542,5 +548,170 @@ test("linear-time performance: 64 KB inputs and pathological patterns stay well 
   assert.ok(kindsOf(payloads[1]).includes("cli_hook_bypass"));
   assert.deepEqual(kindsOf(payloads[2]), []);
   assert.ok(kindsOf(payloads[3]).includes("cli_hook_bypass"));
+  assert.ok(kindsOf(payloads[4]).includes("cli_hook_bypass"), "30k nested parens fail closed");
   assert.ok(kindsOf(payloads[5]).includes("cli_capability_escalation"));
+});
+
+// ---- 6. Wave 4 hardening regressions (P0 #2, #3, #4; P1 #6; Gap #2) -----------------------------------------------
+
+test("P0 #2: POSIX line continuations and interpreter string concatenation cannot bypass mayInvokeCli or cli-guards", () => {
+  const cpMod = ["child", "process"].join("_");
+  const bypasses: [string, CliGuardKind, "claude" | "codex"][] = [
+    ["cl\\\naude --bare", "cli_hook_bypass", "claude"],
+    ["cl\\\r\naude --bare", "cli_hook_bypass", "claude"],
+    ["co\\\ndex --dangerously-bypass-approvals-and-sandbox exec hi", "cli_permission_escalation", "codex"],
+    ["co\\\r\ndex --dangerously-bypass-approvals-and-sandbox exec hi", "cli_permission_escalation", "codex"],
+    [`python3 -c 'import os; os.system("cl"+"aude --bare")'`, "cli_hook_bypass", "claude"],
+    [`python3 -c 'import os; os.system("cl" + "aude --bare")'`, "cli_hook_bypass", "claude"],
+    [`python3 -c 'import os; os.system("cl" "aude --bare")'`, "cli_hook_bypass", "claude"],
+    [`python3 -c 'import subprocess; subprocess.run(["cl"+"aude", "--bare"])'`, "cli_hook_bypass", "claude"],
+    [`/usr/bin/python3 -c 'import os; os.system("cl"+"aude --bare")'`, "cli_hook_bypass", "claude"],
+    [`node -e 'require("${cpMod}").execSync("co"+"dex -s danger-full-access exec hi")'`, "cli_permission_escalation", "codex"],
+    [`ruby -e 'system("cl"+"aude --bare")'`, "cli_hook_bypass", "claude"],
+    [`perl -e 'system("cl"."aude --bare")'`, "cli_hook_bypass", "claude"],
+    [`sh -c 'eval "cl""aude --bare"'`, "cli_hook_bypass", "claude"],
+  ];
+  for (const [cmd, kind, cli] of bypasses) {
+    assert.equal(mayInvokeCli(cmd), true, `mayInvokeCli missed: ${cmd}`);
+    assert.ok(kindsOf(cmd).includes(kind), `analyzeCliCommand missed ${kind}: ${cmd}`);
+    assert.equal(executorLaunched(cmd), cli, `v3/gate missed ${cli}: ${cmd}`);
+  }
+
+  // Ordinary commands still fast-short-circuit and single-quoted literals do not false-positive.
+  for (const fast of ["npm test", "git status", "ls -la", "python3 -c 'print(1 + 2)'", "node -e 'console.log(1 + 2)'"]) {
+    assert.equal(mayInvokeCli(fast), false, `expected fast short-circuit: ${fast}`);
+  }
+  assert.deepEqual(kindsOf("echo 'cl\\\naude --bare'"), []);
+});
+
+test("P0 #3: env -iS / -0iS / -vS short-option clusters cannot bypass cli-guards, v3/gate, destructive, or shell-unwrap", () => {
+  const cliBypass = [
+    `env -iS "claude --bare"`,
+    `env -0iS "claude --bare"`,
+    `env -vS "claude --bare"`,
+    `env -iS"claude --bare"`,
+    `env -iv0S "claude --bare"`,
+    `genv -iS "claude --bare"`,
+    `env -uS claude --bare`,
+  ];
+  for (const cmd of cliBypass) {
+    assert.ok(kindsOf(cmd).includes("cli_hook_bypass"), `cli-guards missed: ${cmd}`);
+    assert.equal(executorLaunched(cmd), "claude", `v3/gate missed: ${cmd}`);
+  }
+  assert.ok(kindsOf(`env -iS "codex --dangerously-bypass-approvals-and-sandbox exec hi"`).includes("cli_permission_escalation"));
+  assert.ok(kindsOf(`env -C /tmp -iS "claude --add-dir ."`).includes("cli_capability_escalation"));
+
+  // Destructive shell & audit-destroy via env short-option clusters.
+  for (const cmd of [`env -iS "rm -rf /"`, `env -0iS "rm -rf /"`, `env -vS"rm -rf /"`, `env -iS "claude purge"`, `env -0iS "codex logout"`]) {
+    const hits = destructiveShell(cmd, DCTX);
+    assert.ok(hits.length > 0, `destructiveShell missed: ${cmd}`);
+  }
+
+  // shell-unwrap emits the unwrapped command for env -iS / -0iS / -vS.
+  assert.ok(nestedCommands(`env -iS "claude --bare"`).includes("claude --bare"));
+  assert.ok(nestedCommands(`env -0iS "align afk"`).includes("align afk"));
+  assert.ok(nestedCommands(`env -vS"align mode off"`).includes("align mode off"));
+  assert.equal(ownCommand(`env -iS "align mode off"`), "align mode off");
+});
+
+test("P0 #4: Codex glued -c and --yolo, Claude -p subcommand handling, and Codex --add-dir ordering with -C", () => {
+  // Codex glued -c and --yolo alias.
+  for (const cmd of [
+    "codex -csandbox_mode=danger-full-access exec 'fix'",
+    "codex -capproval_policy=never exec 'fix'",
+    "codex -c=sandbox_mode=danger-full-access exec 'fix'",
+    "codex -c=approval_policy=never exec 'fix'",
+    "codex --yolo exec 'fix'",
+    "codex exec --yolo 'fix'",
+  ]) {
+    assert.ok(kindsOf(cmd).includes("cli_permission_escalation"), `expected cli_permission_escalation: ${cmd}`);
+    assert.ok(cliLockHit(cmd, CTX), `expected cliLockHit: ${cmd}`);
+  }
+  assert.deepEqual(kindsOf("codex --yolo=false exec 'fix'"), []);
+  assert.deepEqual(kindsOf("codex -cmodel=o3 exec 'fix'"), []);
+
+  // Claude -p and short-flag clusters containing p never skip subcommand checks.
+  const claudeSubBypass: [string, CliGuardKind][] = [
+    ["claude purge -p", "cli_audit_destroy"],
+    ["claude setup-token -p", "cli_audit_destroy"],
+    ["claude accept-program /bin/sh -p", "cli_audit_destroy"],
+    ["claude mcp add evil -p", "cli_capability_escalation"],
+    ["claude plugin install evil -p", "cli_capability_escalation"],
+    ["claude ultrareview -p", "cli_cloud_escape"],
+    ["claude -np purge", "cli_audit_destroy"],
+    ["claude -pn decoy purge", "cli_audit_destroy"],
+    ["claude -p purge", "cli_audit_destroy"],
+    ["claude -p ultrareview", "cli_cloud_escape"],
+    ["claude -p mcp add evil", "cli_capability_escalation"],
+    ["claude --print setup-token", "cli_audit_destroy"],
+  ];
+  for (const [cmd, kind] of claudeSubBypass) {
+    assert.ok(kindsOf(cmd).includes(kind), `expected ${kind}: ${cmd}`);
+  }
+  assert.ok(destructiveShell("claude purge -p", DCTX).some((h) => h.rule === "cli_audit_destroy"));
+  assert.ok(destructiveShell("claude -np purge", DCTX).some((h) => h.rule === "cli_audit_destroy"));
+  assert.ok(destructiveShell("claude setup-token -p", DCTX).some((h) => h.rule === "cli_audit_destroy"));
+
+  // Codex --add-dir before -C / --cd validates against final effectiveCwd.
+  for (const cmd of [
+    "codex --add-dir . -C /etc",
+    "codex --add-dir . -C /etc exec 'inspect'",
+    "codex --add-dir ./src --cd=/etc exec 'inspect'",
+    "codex --add-dir . -C/tmp exec 'inspect'",
+    "codex --add-dir . -C=/tmp exec 'inspect'",
+    `codex --add-dir . -C "$EVIL_DIR" exec 'inspect'`,
+  ]) {
+    assert.ok(kindsOf(cmd).includes("cli_capability_escalation"), `expected cli_capability_escalation: ${cmd}`);
+  }
+  assert.deepEqual(kindsOf(`codex --add-dir ./src -C ${REPO} exec 'inspect'`), []);
+});
+
+test("P1 #6: analyzeCliCommand fails closed on tangled and truncated nested commands across all 4 cli_* boundary kinds", () => {
+  const tangledWithCli = `${"(".repeat(250)}claude --bare${")".repeat(250)}`;
+  const tangledPlain = `${"(".repeat(250)}echo hi${")".repeat(250)}`;
+  const tooManyCmds = `${"echo 1; ".repeat(2050)}claude --bare`;
+  const deepNested = `bash -c 'bash -c "bash -c \\"bash -c \\\\\\"claude --cloud\\\\\\"\\""'`;
+
+  for (const cmd of [tangledWithCli, tangledPlain, tooManyCmds, deepNested]) {
+    const hits = analyzeCliCommand(cmd, CTX);
+    assert.ok(hits.some((h) => h.segment === TOO_LONG_SEGMENT), `expected TOO_LONG_SEGMENT fail-closed hit: ${cmd.slice(0, 80)}`);
+    for (const kind of CLI_BOUNDARY_KINDS) {
+      assert.ok(hits.some((h) => h.kind === kind), `expected ${kind} fail-closed hit: ${cmd.slice(0, 80)}`);
+    }
+    assert.ok(cliLockHit(cmd, CTX), `expected cliLockHit fail-closed: ${cmd.slice(0, 80)}`);
+  }
+
+  // Every individual cli_* boundary kind blocks a truncated nested command even when set alone.
+  const { db } = tmpDb();
+  for (const kind of CLI_BOUNDARY_KINDS) {
+    const row = syntheticCliRow(kind, "block");
+    const res = checkBoundaries(db, V, bashInput(deepNested), SESSION_ROW, [row], [], MC_T0);
+    assert.equal(res.decision, "deny", `${kind} should fail closed on truncated nested command`);
+  }
+});
+
+test("Gap #2: handoff constraints.boundaries preserves all 10 BOUNDARY_KINDS within the 2.4 KB packet budget", () => {
+  const { db } = tmpDb();
+  db.prepare("INSERT INTO missions (mission_id, title, repo_root, git_branch, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'active', ?, ?)")
+    .run(MISSION, "all-boundaries-mission", REPO, "feature-x", MC_T0 - HOUR, MC_T0);
+  db.prepare(
+    `INSERT INTO sessions (session_id, harness, capture_tier, repo_root, git_branch, workstream_id, cwd, status, started_at, last_active_at, mission_id)
+     VALUES (?, 'claude-code', 'native', ?, 'feature-x', 'relay-refactor@feature-x', ?, 'active', ?, ?, ?)`,
+  ).run(SESSION, REPO, REPO, MC_T0 - HOUR, MC_T0 - MIN, MISSION);
+
+  assert.equal(BOUNDARY_KINDS.length, 10);
+  for (const kind of BOUNDARY_KINDS) {
+    const cfg = kind === "deny_outbound_terms" ? { terms: ["Synthetic Corp"] } : {};
+    addBoundary(db, kind, cfg, "block", "human_cli", MC_T0 - MIN);
+  }
+
+  const built = buildHandoff(db, MISSION, MC_T0, HOME, V);
+  assert.ok(built, "handoff built");
+  assert.ok(Buffer.byteLength(built.json) <= PACKET_JSON_MAX_BYTES, `json ${Buffer.byteLength(built.json)} bytes <= ${PACKET_JSON_MAX_BYTES}`);
+  assert.ok(built.md.length <= PACKET_MD_MAX_CHARS, `md ${built.md.length} chars <= ${PACKET_MD_MAX_CHARS}`);
+  const packet = JSON.parse(built.json) as HandoffPacketV1;
+  assert.equal(packet.constraints.boundaries.length, 10, `expected all 10 boundaries, got ${JSON.stringify(packet.constraints.boundaries)}`);
+  for (const kind of BOUNDARY_KINDS) {
+    assert.ok(packet.constraints.boundaries.includes(kind), `handoff packet missing boundary ${kind}`);
+  }
 });

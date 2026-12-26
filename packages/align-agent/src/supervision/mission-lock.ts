@@ -165,6 +165,7 @@ export function missionCallFromBody(body: string | Record<string, unknown>): Mis
 type Normalize = typeof import("./engine/normalize.ts");
 type Outbound = typeof import("./engine/outbound.ts");
 type Destructive = typeof import("./engine/destructive.ts");
+type CliGuards = typeof import("./engine/cli-guards.ts");
 type Modes = typeof import("./engine/mode-rules.ts");
 type Guard = typeof import("./engine/guard-text.ts");
 type Fleet = typeof import("./engine/network-heavy.ts");
@@ -175,6 +176,7 @@ interface Cores {
   normalize: Normalize;
   outbound: Outbound;
   destructive: Destructive;
+  cliGuards: CliGuards;
   modes: Modes;
   guard: Guard;
   fleet: Fleet;
@@ -184,21 +186,21 @@ interface Cores {
 
 /** The engine modules the check loads, relative to this file. */
 export const CORE_SPECIFIERS: readonly string[] = Object.freeze([
-  "./engine/normalize.ts", "./engine/outbound.ts", "./engine/destructive.ts", "./engine/mode-rules.ts", "./engine/guard-text.ts",
+  "./engine/normalize.ts", "./engine/outbound.ts", "./engine/destructive.ts", "./engine/cli-guards.ts", "./engine/mode-rules.ts", "./engine/guard-text.ts",
   "./engine/network-heavy.ts", "./workstream.ts", "../adapters/shared/hook-wire.ts",
 ]);
 
 async function loadCores(load?: CoreLoader): Promise<Cores> {
   if (load) {
-    const [normalize, outbound, destructive, modes, guard, fleet, workstream, wire] = await Promise.all(CORE_SPECIFIERS.map((s) => load(s)));
-    return { normalize, outbound, destructive, modes, guard, fleet, workstream, wire } as Cores;
+    const [normalize, outbound, destructive, cliGuards, modes, guard, fleet, workstream, wire] = await Promise.all(CORE_SPECIFIERS.map((s) => load(s)));
+    return { normalize, outbound, destructive, cliGuards, modes, guard, fleet, workstream, wire } as Cores;
   }
   // Literal specifiers, so the build rewrites them to the .js files it emits.
-  const [normalize, outbound, destructive, modes, guard, fleet, workstream, wire] = await Promise.all([
-    import("./engine/normalize.ts"), import("./engine/outbound.ts"), import("./engine/destructive.ts"), import("./engine/mode-rules.ts"),
+  const [normalize, outbound, destructive, cliGuards, modes, guard, fleet, workstream, wire] = await Promise.all([
+    import("./engine/normalize.ts"), import("./engine/outbound.ts"), import("./engine/destructive.ts"), import("./engine/cli-guards.ts"), import("./engine/mode-rules.ts"),
     import("./engine/guard-text.ts"), import("./engine/network-heavy.ts"), import("./workstream.ts"), import("../adapters/shared/hook-wire.ts"),
   ]);
-  return { normalize, outbound, destructive, modes, guard, fleet, workstream, wire };
+  return { normalize, outbound, destructive, cliGuards, modes, guard, fleet, workstream, wire };
 }
 
 /**
@@ -358,6 +360,15 @@ function decide(k: Cores, mirror: LockMirrorV1, home: string, harness: string, c
         cwd, repo_root: repo.repo_root, home: userHome, protectedBranches, rmAllow: b.rm_allow ?? k.destructive.DEFAULT_RM_ALLOW, branch: repo.git_branch, platform,
       });
       if (hits.length) return FALLBACK_TEXT;
+    }
+  }
+  const cliKindSet = new Set<string>(k.cliGuards.CLI_BOUNDARY_KINDS);
+  const activeCliKinds = new Set<string>(boundaries.map((b) => b.kind).filter((kind) => cliKindSet.has(kind)));
+  if (activeCliKinds.size && shellTexts.length) {
+    const cliCtx = { cwd, repo_root: repo.repo_root, home: userHome, platform };
+    for (const text of shellTexts) {
+      const hits = k.cliGuards.analyzeCliCommand(text, cliCtx);
+      if (hits.some((h) => activeCliKinds.has(h.kind))) return FALLBACK_TEXT;
     }
   }
   // Scope modes that cover this session or where it works.

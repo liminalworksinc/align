@@ -896,3 +896,90 @@ test("gate and hook unwrap Antigravity nested toolCall PreToolUse payloads", asy
   assert.equal(safe.code, 0);
   assert.equal(safe.stdout.trim(), "{}");
 });
+
+test("Wave 4: human-only governed launch/autopilot commands, env -iS clusters, and line continuations are stopped by v3/gate", () => {
+  const humanOnly: [string, string][] = [
+    ["align remote allow-escalate on", "align remote allow-escalate on"],
+    ["align remote allow-escalate --allow-software-key on", "align remote allow-escalate on"],
+    ["align remote allow-escalate on --allow-software-key --json", "align remote allow-escalate on"],
+    ["align remote --json allow-escalate on", "align remote allow-escalate on"],
+    ["align remote allow-escalate -allow-software-key -- on", "align remote allow-escalate on"],
+    ["align afk", "align afk"],
+    ["align afk --until 2h --arm-remote ms_0000aaaa0000bbbb", "align afk"],
+    ["align back", "align back"],
+    ["align back --json", "align back"],
+    ["align relay", "align relay"],
+    ["align relay ms_0000aaaa0000bbbb --to codex", "align relay"],
+    ["align go remote", "align go remote"],
+    ["align go --harness claude remote", "align go remote"],
+    ["align go --recipe remote", "align go remote"],
+    ["align go --recipe=remote", "align go remote"],
+    ["align launch --remote-control", "align launch --remote-control"],
+    ["align launch -remote-control", "align launch --remote-control"],
+    ["align launch --exec-mode remote", "align launch --exec-mode remote"],
+    ["align launch --exec-mode=remote", "align launch --exec-mode remote"],
+    ["align launch -exec-mode remote", "align launch --exec-mode remote"],
+    ["align launch --chrome", "align launch --chrome"],
+    ["align launch -chrome", "align launch --chrome"],
+    ["align launch --cloud", "align launch --cloud"],
+    ["align launch --trust-recipe custom", "align launch --trust-recipe"],
+    ["align launch --trust-recipe=custom", "align launch --trust-recipe"],
+    ["align launch --recipe remote", "align launch --remote-control"],
+    ["align go fix --chrome", "align launch --chrome"],
+    ["align go fix --cloud", "align launch --cloud"],
+    ["align go fix --remote-control", "align launch --remote-control"],
+    ["align go fix --exec-mode remote", "align launch --exec-mode remote"],
+    ["align go fix --trust-recipe custom", "align launch --trust-recipe"],
+    // Pseudo-terminal + env-unsetting bypasses from audit #650 P0 #1.
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align afk", "align afk"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align back", "align back"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align relay ms_0000aaaa0000bbbb --to codex", "align relay"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align remote allow-escalate on", "align remote allow-escalate on"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align go remote", "align go remote"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align launch --chrome", "align launch --chrome"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align launch --cloud", "align launch --cloud"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align launch --remote-control", "align launch --remote-control"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align launch --trust-recipe custom", "align launch --trust-recipe"],
+    // env -iS / -0iS / -vS short-option clusters.
+    [`env -iS "align afk"`, "align afk"],
+    [`env -0iS "align back"`, "align back"],
+    [`env -vS"align relay"`, "align relay"],
+    [`env -iS "align remote allow-escalate --allow-software-key on"`, "align remote allow-escalate on"],
+    [`align 2>/dev/null afk`, "align afk"],
+  ];
+  for (const [cmd, want] of humanOnly) {
+    assert.equal(ownCommand(cmd), want, cmd);
+    for (const state of ["on", "off"] as const) {
+      const home = alignHome(state);
+      assert.match(gateReason(shell(cmd), home) ?? "", /is for the person at this computer to run/, `${state}: ${cmd}`);
+    }
+  }
+
+  // Tightening / read-only / dry-run safe forms still pass.
+  for (const ok of [
+    "align remote allow-escalate off",
+    "align remote allow-escalate status",
+    "align remote allow-escalate",
+    "align launch --dry-run --json",
+    "align launch --exec-mode bg --name remote 'fix bug'",
+    "align launch -- --chrome",
+    "align go fix --dry-run",
+    "align go fix 'investigate remote bug'",
+  ]) {
+    assert.equal(ownCommand(ok), null, ok);
+  }
+
+  // env -iS / -0iS / -vS and POSIX line continuations on executor launches.
+  for (const [cmd, exec] of [
+    [`env -iS "claude --bare"`, "claude"],
+    [`env -0iS "claude --bare"`, "claude"],
+    [`env -vS"claude --bare"`, "claude"],
+    [`env -iS "codex exec hi"`, "codex"],
+    [`env -uS claude --bare`, "claude"],
+    ["cl\\\naude --bare", "claude"],
+    ["co\\\r\ndex exec hi", "codex"],
+    [`python3 -c 'import os; os.system("cl"+"aude --bare")'`, "claude"],
+  ] as const) {
+    assert.equal(executorLaunched(cmd), exec, cmd);
+  }
+});
