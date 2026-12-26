@@ -51,6 +51,13 @@ export function positionalWords(args: readonly string[], valued: readonly string
   return pos;
 }
 
+/** The options `align launch` and `align go` take that consume the next word as a value (launch-cli.ts). */
+const LAUNCH_VALUE_OPTS: readonly string[] = Object.freeze([
+  "harness", "recipe", "goal", "mission", "lane", "mode", "tier", "model", "effort",
+  "budget-usd", "exec-mode", "with", "from-pr", "verify", "port", "name", "remote-name",
+  "mcp-config", "workspace", "trust-recipe",
+]);
+
 /**
  * The Mission Control commands that loosen a lock, as the words after `align`. `fleet quiet-hours` (PR 5) is the range
  * form only: quiet hours keep notices off the person's screen; `off` shows more (the CLI still asks for a person for
@@ -63,11 +70,51 @@ export function positionalWords(args: readonly string[], valued: readonly string
  * own GitHub account: an outbound send an agent must not make in their name. Printing an update or a receipt without
  * --post-pr is not in the list. `clean --caches` and `clean --archive-to` (PR 6) delete folders, or pack and then
  * remove them, after the person approves the printed list; `clean --preview` only reads and is not in the list.
+ * `remote allow-escalate on`, `afk`, `back`, `relay`, `go remote`, and `launch` with `--remote-control`,
+ * `--exec-mode remote`, `--chrome`, `--cloud`, or `--trust-recipe` are human-only governed launch and autopilot commands.
  */
 export const LOCK_OWN = ["approve-action", "mission pass", "mission enable", "mission check", "mission failover --auto on", "mode off", "mode unrestricted", "boundary remove",
-  "fleet call off", "fleet resume-all", "fleet quiet-hours", "remote slack setup", "watch add --auto-heal", "lane land --unverified", "lane drop --force",
-  "update --post-pr", "audit --post-pr", "clean --caches", "clean --archive-to"] as const;
+  "fleet call off", "fleet resume-all", "fleet quiet-hours", "remote slack setup", "remote allow-escalate on", "watch add --auto-heal", "lane land --unverified", "lane drop --force",
+  "update --post-pr", "audit --post-pr", "clean --caches", "clean --archive-to",
+  "afk", "back", "relay", "go remote", "launch --remote-control", "launch --exec-mode remote", "launch --chrome", "launch --cloud", "launch --trust-recipe"] as const;
 export type LockOwn = (typeof LOCK_OWN)[number];
+
+/** Match restricted human-only forms of `align launch` and `align go` (any flag spelling or order, stopping flags at `--`). */
+function launchOwn(cmd: "launch" | "go", sub: readonly string[]): LockOwn | null {
+  const pos: string[] = [];
+  let hit: LockOwn | null = null;
+  let recipeVal: string | null = null;
+  for (let i = 0; i < sub.length; i++) {
+    const a = sub[i];
+    if (a === "--") {
+      pos.push(...sub.slice(i + 1));
+      break;
+    }
+    if (!a.startsWith("-") || a === "-") {
+      pos.push(a);
+      continue;
+    }
+    const eq = a.indexOf("=");
+    const name = (eq > 0 ? a.slice(0, eq) : a).replace(/^--?/, "");
+    const inline = eq > 0 ? a.slice(eq + 1) : undefined;
+    if (name === "remote-control") hit ??= "launch --remote-control";
+    else if (name === "chrome") hit ??= "launch --chrome";
+    else if (name === "cloud") hit ??= "launch --cloud";
+    else if (name === "trust-recipe") hit ??= "launch --trust-recipe";
+    else if (name === "exec-mode") {
+      const val = inline ?? sub[i + 1] ?? "";
+      if (val.trim().toLowerCase() === "remote") hit ??= "launch --exec-mode remote";
+    } else if (name === "recipe") {
+      const val = inline ?? sub[i + 1] ?? "";
+      recipeVal = val.trim().toLowerCase();
+    }
+    if (eq < 0 && LAUNCH_VALUE_OPTS.includes(name)) i++;
+  }
+  if (cmd === "go" && (pos[0]?.toLowerCase() === "remote" || recipeVal === "remote")) return "go remote";
+  if (hit) return hit;
+  if (recipeVal === "remote") return "launch --remote-control";
+  return null;
+}
 
 /**
  * The Mission Control command these `align` arguments (the words after `align`) run that loosens a lock, or null. The
@@ -125,8 +172,21 @@ export function lockOwnCommand(args: readonly string[]): LockOwn | null {
       // The range form, however it is spaced (`22:00-07:00`, `22:00 - 07:00`); `off` and a bare `quiet-hours` are not.
       if (a1 === "quiet-hours" && pos.length > 2 && pos.slice(2).join("") !== "off") return "fleet quiet-hours";
       return null;
-    case "remote":
-      return a1 === "slack" && pos.slice(2).includes("setup") ? "remote slack setup" : null;
+    case "remote": {
+      const rpos = sub.filter((a) => !a.startsWith("-"));
+      if (rpos[0] === "slack" && rpos.slice(1).includes("setup")) return "remote slack setup";
+      if ((rpos[0] === "allow-escalate" || rpos[0] === "allow_escalate") && rpos.slice(1).includes("on")) return "remote allow-escalate on";
+      return null;
+    }
+    case "afk":
+      return "afk";
+    case "back":
+      return "back";
+    case "relay":
+      return "relay";
+    case "go":
+    case "launch":
+      return launchOwn(args[at] as "launch" | "go", sub);
     case "watch": {
       const first = sub[0] ?? "";
       if (first !== "add" && !(first.startsWith("-") && first !== "-")) return null;

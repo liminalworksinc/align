@@ -55,7 +55,7 @@ export interface HandoffPacketV1 {
     scope_mode: string | null;
     mission_pass_until: string | null;
     on_a_call: boolean | null;
-    /** permanent_boundaries kinds, max 6 */
+    /** permanent_boundaries kinds, max 12 */
     boundaries: string[];
     /** live lanes (active or verified), max 3 */
     lanes: { name: string; leases: string[]; port: string | null }[];
@@ -463,7 +463,7 @@ function constraintsFor(db: Db, m: { mission_id: string; repo_root: string | nul
     scope = token((strict.length ? strict : held.has("unrestricted") ? ["unrestricted"] : []).join("_and_")) || null;
   }
   const onCall = c ? c.on_a_call : null;
-  const boundaries = (c?.boundaries ?? []).slice(0, 6).map((k) => token(k)).filter(Boolean);
+  const boundaries = (c?.boundaries ?? []).slice(0, 12).map((k) => token(k)).filter(Boolean);
   const passUntil = c?.pass_until ?? null;
   const lanes = tolerant(() =>
     (stmt(db, "SELECT lane_id, leased_globs_json, port_start, port_end FROM lanes WHERE mission_id = ? AND status IN ('active','verified') ORDER BY created_at DESC LIMIT 3").all(m.mission_id) as

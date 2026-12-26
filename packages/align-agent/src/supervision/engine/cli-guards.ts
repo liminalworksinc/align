@@ -7,7 +7,7 @@
 // strictly bounded so 64 KB command lines stay well inside the hook latency budget.
 import path from "node:path";
 import { CD_PROGRAMS, cdStep, gateReadings, newDirStack, shellLeadEnd, substitutionTexts } from "./commands.ts";
-import { braceExpand, nestedCommandsInfo, tooTangled } from "./shell-unwrap.ts";
+import { braceExpand, envSplitOption, nestedCommandsInfo, shellJoin, tooTangled } from "./shell-unwrap.ts";
 import { gnuBase } from "./tree-writers.ts";
 
 // ---- Types ---------------------------------------------------------------------------------------------------------
@@ -56,22 +56,35 @@ const MAX_CDS = 64;
 const SEGMENT_MAX = 300;
 const TRIGGER_MAX = 120;
 
+/**
+ * Segment marker used when a command is too tangled, too long, or too deeply nested to inspect in full
+ * (matching `engine/destructive.ts` `TOO_LONG_SEGMENT`, fail closed).
+ */
+export const TOO_LONG_SEGMENT = "command too long to check";
+
 // ---- Fast pre-check ------------------------------------------------------------------------------------------------
+
+const INTERPRETER_HINT = /(?:^|[\s;|&({`'"/\\])(?:python[\d.]*|pypy[\d.]*|py|node|deno|bun|ruby|perl|php|sh|bash|zsh|dash|ksh|mksh|ash|eval)(?:\.exe)?(?=[\s;|&)'"]|$)/i;
 
 /**
  * Cheap linear pre-check: returns false when the command text cannot possibly invoke `claude` or `codex`,
  * skipping shell splitting and nested-command unwrapping on ordinary commands (`npm test`, `git status`, `ls`).
+ * Strips POSIX line continuations (`\\\r?\n`) first and resists interpreter string-concatenation tricks.
  */
 export function mayInvokeCli(cmd: string): boolean {
   if (typeof cmd !== "string" || !cmd) return false;
   if (/claude|codex/i.test(cmd)) return true;
-  if (!cmd.includes("\\") && !cmd.includes("'") && !cmd.includes('"') && !cmd.includes("{") && !cmd.includes("`")) return false;
-  if (/claude|codex/i.test(cmd.replace(/[\\'"]+/g, ""))) return true;
-  if (cmd.includes("$'") || (cmd.includes("{") && (cmd.includes(",") || cmd.includes(".."))) || cmd.includes("`")) return true;
+  const hasLineCont = cmd.includes("\\\n") || cmd.includes("\\\r\n");
+  const joined = hasLineCont ? cmd.replace(/\\\r?\n/g, "") : cmd;
+  if (hasLineCont && /claude|codex/i.test(joined)) return true;
+  if (!joined.includes("\\") && !joined.includes("'") && !joined.includes('"') && !joined.includes("{") && !joined.includes("`")) return false;
+  if (/claude|codex/i.test(joined.replace(/[\\'"]+/g, ""))) return true;
+  if (INTERPRETER_HINT.test(joined) && /claude|codex/i.test(joined.replace(/[\\'"+.,\s()]+/g, ""))) return true;
+  if (joined.includes("$'") || (joined.includes("{") && (joined.includes(",") || joined.includes(".."))) || joined.includes("`")) return true;
   return false;
 }
 
-const NESTED_HINT = /(?:^|[\s;|&({`'"])(?:sh|bash|zsh|dash|fish|ksh|mksh|ash|rbash|yash|posh|eval|source|\.|script|unbuffer|expect|tmux|screen|python[\d.]*|pypy[\d.]*|py|node|deno|bun|perl|ruby|php|osascript|awk|gawk|mawk|nawk|tclsh|wish|powershell|pwsh|cmd|ssh|wsl|busybox|find|watch|let|declare|typeset|local|export|readonly|printf|echo|git|hub)(?:\.exe)?(?=[\s;|&)'"]|$)/i;
+const NESTED_HINT = /(?:^|[\s;|&({`'"/\\])(?:sh|bash|zsh|dash|fish|ksh|mksh|ash|rbash|yash|posh|eval|source|\.|script|unbuffer|expect|tmux|screen|python[\d.]*|pypy[\d.]*|py|node|deno|bun|perl|ruby|php|osascript|awk|gawk|mawk|nawk|tclsh|wish|powershell|pwsh|cmd|ssh|wsl|busybox|find|watch|let|declare|typeset|local|export|readonly|printf|echo|git|hub)(?:\.exe)?(?=[\s;|&)'"]|$)/i;
 
 /** Whether `cmd` may contain a wrapper, interpreter, heredoc, pipe, backtick, or unquoted brace list needing `nestedCommandsInfo`. */
 function mayNeedNestedUnwrap(cmd: string): boolean {
@@ -242,10 +255,12 @@ function resolveTokens(input: readonly string[]): ResolvedCli | null {
       if (t.length < 2 || t[0] !== "-") break;
       if (spec.stop?.has(t)) return null;
       if (name === "command" && /^-[A-Za-z]+$/.test(t) && /[vV]/.test(t)) return null;
-      if (name === "env" && (t === "-S" || t.startsWith("-S") || t === "--split-string" || t.startsWith("--split-string="))) {
-        const val = t === "-S" || t === "--split-string" ? (words[i + 1] ?? "") : t.startsWith("-S") ? t.slice(2) : t.slice(t.indexOf("=") + 1);
-        const after = words.slice(t === "-S" || t === "--split-string" ? i + 2 : i + 1);
-        return { name: "env", rawProgram: "env", args: [], chdirs, splitShell: [val, ...after].join(" ") };
+      const split = name === "env" || name === "genv" ? envSplitOption(t) : null;
+      if (split) {
+        const val = split.inline !== null ? split.inline : (words[i + 1] ?? "");
+        const after = words.slice(split.inline !== null ? i + 1 : i + 2);
+        const splitShell = after.length ? `${val} ${shellJoin(after)}` : val;
+        return { name: "env", rawProgram: "env", args: [], chdirs, splitShell };
       }
       if (t.startsWith("--")) {
         const eq = t.indexOf("=");
@@ -425,16 +440,10 @@ interface RawHit {
 function inspectClaude(args: readonly string[], segCwd: string | null, scope: ScopeSpec, cdMoved: boolean): RawHit[] {
   const hits: RawHit[] = [];
   const positionals: string[] = [];
-  let hasPrint = false;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--") break;
-
-    if (a === "-p" || a === "--print" || (/^-[a-zA-Z]+$/.test(a) && a.includes("p"))) {
-      hasPrint = true;
-      continue;
-    }
 
     // 1. cli_hook_bypass
     if (isFlagOn(a, "--bare")) {
@@ -561,13 +570,24 @@ function inspectClaude(args: readonly string[], segCwd: string | null, scope: Sc
     }
 
     if (a.startsWith("-")) {
-      if (!a.includes("=") && CLAUDE_VALUE_OPTS.has(a)) i++;
+      if (a.startsWith("--")) {
+        if (!a.includes("=") && CLAUDE_VALUE_OPTS.has(a)) i++;
+      } else if (a.length > 1) {
+        // Scan short flag clusters left-to-right so `-np` consumes `p` as `-n`'s value (leaving `purge` positional),
+        // while `-pn name` consumes `name` as `-n`'s value.
+        for (let k = 1; k < a.length; k++) {
+          if (CLAUDE_VALUE_OPTS.has(`-${a[k]}`)) {
+            if (k === a.length - 1) i++;
+            break;
+          }
+        }
+      }
       continue;
     }
     positionals.push(a);
   }
 
-  if (!hasPrint && positionals.length > 0) {
+  if (positionals.length > 0) {
     const sub0 = positionals[0].toLowerCase();
     const sub1 = positionals[1]?.toLowerCase() ?? "";
     if (sub0 === "ultrareview") {
@@ -599,6 +619,7 @@ const CODEX_SUBCOMMANDS = set("exec", "review", "login", "logout", "delete", "mc
 function inspectCodex(args: readonly string[], segCwd: string | null, scope: ScopeSpec, cdMovedIn: boolean): RawHit[] {
   const hits: RawHit[] = [];
   const positionals: string[] = [];
+  const addDirs: string[] = [];
   let effectiveCwd = segCwd;
   let cdMoved = cdMovedIn;
   const win = scope.win || isWinPath(segCwd);
@@ -609,9 +630,16 @@ function inspectCodex(args: readonly string[], segCwd: string | null, scope: Sco
     const a = args[i];
     if (a === "--") break;
 
-    // Track -C / --cd for subsequent --add-dir resolution.
-    if (a === "-C" || a === "--cd" || a.startsWith("--cd=") || (a.startsWith("-C") && a.length > 2)) {
-      const val = a === "-C" || a === "--cd" ? (args[++i] ?? "") : a.startsWith("--cd=") ? a.slice("--cd=".length) : a.slice(2);
+    // Track all -C / --cd flags to compute the final effectiveCwd before validating --add-dir paths.
+    if (a === "-C" || a === "--cd" || a.startsWith("--cd=") || a.startsWith("-C=") || (a.startsWith("-C") && a.length > 2)) {
+      const val =
+        a === "-C" || a === "--cd"
+          ? (args[++i] ?? "")
+          : a.startsWith("--cd=")
+            ? a.slice("--cd=".length)
+            : a.startsWith("-C=")
+              ? a.slice(3)
+              : a.slice(2);
       effectiveCwd = resolveDir(val, effectiveCwd, scope.ctx.home ?? null, api, win, fold);
       cdMoved = true;
       continue;
@@ -628,6 +656,10 @@ function inspectCodex(args: readonly string[], segCwd: string | null, scope: Sco
       hits.push({ kind: "cli_permission_escalation", cli: "codex", trigger: "--dangerously-bypass-approvals-and-sandbox", detail: "--dangerously-bypass-approvals-and-sandbox" });
       continue;
     }
+    if (isFlagOn(a, "--yolo")) {
+      hits.push({ kind: "cli_permission_escalation", cli: "codex", trigger: "--yolo", detail: "--yolo (alias for --dangerously-bypass-approvals-and-sandbox)" });
+      continue;
+    }
     if (a === "-s" || a === "--sandbox" || a.startsWith("--sandbox=") || a.startsWith("-s=") || (a.startsWith("-s") && a.length > 2)) {
       const val = a === "-s" || a === "--sandbox" ? (args[++i] ?? "") : a.startsWith("--sandbox=") ? a.slice("--sandbox=".length) : a.startsWith("-s=") ? a.slice(3) : a.slice(2);
       if (val.trim().toLowerCase() === "danger-full-access") {
@@ -642,8 +674,15 @@ function inspectCodex(args: readonly string[], segCwd: string | null, scope: Sco
       }
       continue;
     }
-    if (a === "-c" || a === "--config" || a.startsWith("--config=") || a.startsWith("-c=")) {
-      const val = a === "-c" || a === "--config" ? (args[++i] ?? "") : a.startsWith("--config=") ? a.slice("--config=".length) : a.slice(3);
+    if (a === "-c" || a === "--config" || a.startsWith("--config=") || a.startsWith("-c=") || (a.startsWith("-c") && a.length > 2)) {
+      const val =
+        a === "-c" || a === "--config"
+          ? (args[++i] ?? "")
+          : a.startsWith("--config=")
+            ? a.slice("--config=".length)
+            : a.startsWith("-c=")
+              ? a.slice(3)
+              : a.slice(2);
       if (/^[ \t]*sandbox_mode[ \t]*=[ \t]*["']?danger-full-access["']?[ \t]*$/i.test(val)) {
         hits.push({ kind: "cli_permission_escalation", cli: "codex", trigger: "-c sandbox_mode=danger-full-access", detail: "-c sandbox_mode=danger-full-access" });
       } else if (/^[ \t]*approval_policy[ \t]*=[ \t]*["']?never["']?[ \t]*$/i.test(val)) {
@@ -664,22 +703,11 @@ function inspectCodex(args: readonly string[], segCwd: string | null, scope: Sco
       continue;
     }
     if (a === "--add-dir" || a.startsWith("--add-dir=")) {
-      const dirs: string[] = [];
       if (a === "--add-dir") {
-        dirs.push(args[++i] ?? "");
-        while (looksLikeExtraDirArg(args[i + 1], CODEX_SUBCOMMANDS)) dirs.push(args[++i]);
+        addDirs.push(args[++i] ?? "");
+        while (looksLikeExtraDirArg(args[i + 1], CODEX_SUBCOMMANDS)) addDirs.push(args[++i]);
       } else {
-        dirs.push(a.slice("--add-dir=".length));
-      }
-      for (const d of dirs) {
-        if (isOutsideScope(d, effectiveCwd, scope, cdMoved)) {
-          hits.push({
-            kind: "cli_capability_escalation",
-            cli: "codex",
-            trigger: clip(`--add-dir ${d}`, TRIGGER_MAX),
-            detail: `--add-dir outside workspace (${clip(d || "<empty>", 80)})`,
-          });
-        }
+        addDirs.push(a.slice("--add-dir=".length));
       }
       continue;
     }
@@ -689,6 +717,18 @@ function inspectCodex(args: readonly string[], segCwd: string | null, scope: Sco
       continue;
     }
     positionals.push(a);
+  }
+
+  // Validate all collected --add-dir paths against the final effectiveCwd from all -C / --cd flags.
+  for (const d of addDirs) {
+    if (isOutsideScope(d, effectiveCwd, scope, cdMoved)) {
+      hits.push({
+        kind: "cli_capability_escalation",
+        cli: "codex",
+        trigger: clip(`--add-dir ${d}`, TRIGGER_MAX),
+        detail: `--add-dir outside workspace (${clip(d || "<empty>", 80)})`,
+      });
+    }
   }
 
   if (positionals.length > 0) {
@@ -730,8 +770,18 @@ export function cliAuditDestroyMatch(progWord: string, args: readonly string[]):
  * Pure, linear-time, never throws. Returns hits in order found, deduplicated by `(kind, cli, trigger)`.
  */
 export function analyzeCliCommand(cmd: string, ctx: CliGuardContext = {}): CliGuardHit[] {
-  if (typeof cmd !== "string" || !cmd.trim() || !mayInvokeCli(cmd)) return [];
-  if (tooTangled(cmd)) return [];
+  if (typeof cmd !== "string" || !cmd.trim()) return [];
+  const tooLongHits = (): CliGuardHit[] =>
+    CLI_BOUNDARY_KINDS.map((kind) => ({
+      kind,
+      cli: "claude" as const,
+      trigger: TOO_LONG_SEGMENT,
+      detail: "command is too long or too deeply nested to check",
+      segment: TOO_LONG_SEGMENT,
+      cwd: null,
+    }));
+  if (tooTangled(cmd)) return tooLongHits();
+  if (!mayInvokeCli(cmd)) return [];
 
   const cleanCtx: CliGuardContext = {
     cwd: typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : null,
@@ -763,8 +813,16 @@ export function analyzeCliCommand(cmd: string, ctx: CliGuardContext = {}): CliGu
     hits.push({ ...h, segment: clip(seg.trim(), SEGMENT_MAX), cwd });
   };
 
+  const addTooLong = (): void => {
+    for (const h of tooLongHits()) addHit(h, TOO_LONG_SEGMENT, null);
+  };
+
   const scanText = (raw: string, startCwd: string | null, depth: number, cdMovedStart: boolean, trackPlaces = false): void => {
-    if (hits.length >= MAX_HITS || depth > MAX_DEPTH || textCount >= MAX_TEXTS) return;
+    if (hits.length >= MAX_HITS) return;
+    if (depth > MAX_DEPTH || textCount >= MAX_TEXTS) {
+      addTooLong();
+      return;
+    }
     const trimmed = raw.trim();
     const visitKey = `${trimmed}\0${startCwd ?? ""}\0${cdMovedStart ? 1 : 0}`;
     if (!trimmed || seenTexts.has(visitKey) || !mayInvokeCli(trimmed)) return;
@@ -772,7 +830,9 @@ export function analyzeCliCommand(cmd: string, ctx: CliGuardContext = {}): CliGu
     textCount++;
     if (trackPlaces) notePlace(startCwd, cdMovedStart);
 
-    const text = trimmed.length > MAX_TEXT ? `${trimmed.slice(0, HALF_TEXT)}\n${trimmed.slice(-HALF_TEXT)}` : trimmed;
+    if (trimmed.length > MAX_TEXT) addTooLong();
+    const bounded = trimmed.length > MAX_TEXT ? `${trimmed.slice(0, HALF_TEXT)}\n${trimmed.slice(-HALF_TEXT)}` : trimmed;
+    const text = bounded.includes("\\\r\n") ? bounded.replace(/\\\r\n/g, "\\\n") : bounded;
     const cdpath = /CDPATH/.test(text);
 
     for (const reading of gateReadings(text, true)) {
@@ -835,6 +895,7 @@ export function analyzeCliCommand(cmd: string, ctx: CliGuardContext = {}): CliGu
     // Inspect command substitutions (`$(...)`, backticks, bash 5.3 `${ ...; }`).
     if (text.includes("$(") || text.includes("`") || text.includes("${")) {
       const subs = substitutionTexts(text, { quotedBodies: false });
+      if (subs.truncated) addTooLong();
       const subPlaces = trackPlaces && places.length ? [...places] : [{ cwd: startCwd, moved: cdMovedStart }];
       for (const inner of subs.texts) {
         for (const p of subPlaces) {
@@ -850,6 +911,7 @@ export function analyzeCliCommand(cmd: string, ctx: CliGuardContext = {}): CliGu
     scanText(cmd, startCwd, 0, false, true);
     if (mayNeedNestedUnwrap(cmd)) {
       const nested = nestedCommandsInfo(cmd);
+      if (nested.truncated) addTooLong();
       const allPlaces = places.length ? places : [{ cwd: startCwd, moved: false }];
       for (const inner of nested.texts) {
         for (const p of allPlaces) {
@@ -860,7 +922,8 @@ export function analyzeCliCommand(cmd: string, ctx: CliGuardContext = {}): CliGu
       }
     }
   } catch {
-    // Keep any hits already found; never throw on hook hot paths.
+    // Keep any hits already found and fail closed; never throw on hook hot paths.
+    addTooLong();
   }
   return hits;
 }

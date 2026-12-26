@@ -20,7 +20,7 @@ import os from "node:os";
 import path from "node:path";
 import { dropRedirects, redirectWords, scanHeredocs, shellLeadEnd } from "../engine/commands.ts";
 import { lockOwnCommand, PACKAGE_RUNNERS, packageRunnerAt, runnerScriptAt } from "../engine/own-args.ts";
-import { backtickText, caseOp, caseWord, decodeShellEscapes, dollarQuoteEnd, expansionEnd, funsubAt, funsubText, nestedCommands, newCaseTrack, WORD_BREAK, type CaseTrack } from "../engine/shell-unwrap.ts";
+import { backtickText, caseOp, caseWord, decodeShellEscapes, dollarQuoteEnd, envSplitOption, expansionEnd, funsubAt, funsubText, nestedCommands, newCaseTrack, WORD_BREAK, type CaseTrack } from "../engine/shell-unwrap.ts";
 
 /** Added to the MCP server's instructions while v3 is on, so "have a review model review, fix or build" maps to the tools. */
 export const V3_INSTRUCTIONS = " To have the configured review model review, fix or build something in the repository you are working in, call align_review " +
@@ -137,8 +137,10 @@ export function simpleCommands(command: string): string[][] {
     }
     if (quote === "\"") {
       if (c === "\"") quote = null;
-      else if (c === "\\" && i + 1 < command.length) { if (command[++i] !== "\n") word += command[i]; } // a backslash-newline joins the lines
-      else word += c;
+      else if (c === "\\" && i + 1 < command.length) {
+        if (command[i + 1] === "\r" && command[i + 2] === "\n") i += 2; // a CRLF backslash-newline joins the lines
+        else if (command[++i] !== "\n") word += command[i]; // a backslash-newline joins the lines
+      } else word += c;
       continue;
     }
     if (c === "(" && outer.length) { endCommand(); outer.at(-1)!.depth++; continue; }
@@ -158,7 +160,10 @@ export function simpleCommands(command: string): string[][] {
     // other white space (a carriage return, a form feed) is inside a word: bash's blanks are only space and tab.
     if (c === "#" && !started && !word && !afterSubstitution && !/[^\S \t\n]/.test(command[i - 1] ?? "")) { while (i + 1 < command.length && command[i + 1] !== "\n") i++; continue; }
     if (c === "'" || c === "\"") { quote = c; started = true; }
-    else if (c === "\\" && i + 1 < command.length) { if (command[++i] !== "\n") { word += command[i]; started = true; } } // a backslash-newline joins the lines
+    else if (c === "\\" && i + 1 < command.length) {
+      if (command[i + 1] === "\r" && command[i + 2] === "\n") i += 2; // a CRLF backslash-newline joins the lines
+      else if (command[++i] !== "\n") { word += command[i]; started = true; } // a backslash-newline joins the lines
+    }
     else if ((c === "&" || c === "|") && /[<>]$/.test(word) && /[<>]/.test(command[i - 1] ?? "") && command[i - 2] !== "\\") word += c;
     // `&>` and `&>>` are a redirection after a word too: `align&>/dev/null mode off` is `align mode off &>/dev/null`
     // in bash and zsh (F1-6). The word before ends; the redirection is a word of its own.
@@ -220,12 +225,18 @@ function programAt(tokens: string[]): number {
     }
     if (!WRAPPERS.has(name)) return i;
     i++;
+    let envSplits = 0;
     while (i < tokens.length) { // the wrapper's own arguments
       const token = tokens[i];
       if (token === "--") { i++; break; }
       if (name === "command" && (token === "-v" || token === "-V" || (/^-[A-Za-z]+$/.test(token) && /[vV]/.test(token)))) return -1;
-      const split = name === "env" ? /^(?:-S|--split-string=?)(.*)$/s.exec(token) : null;
-      if (split) { tokens.splice(i, split[1] ? 1 : 2, ...(simpleCommands(split[1] || (tokens[i + 1] ?? ""))[0] ?? [])); continue; }
+      const split = name === "env" && envSplits < 8 ? envSplitOption(token) : null;
+      if (split) {
+        envSplits++;
+        const payload = split.inline !== null ? split.inline : (tokens[i + 1] ?? "");
+        tokens.splice(i, split.inline !== null ? 1 : 2, ...(simpleCommands(payload)[0] ?? []));
+        continue;
+      }
       if (token.startsWith("--")) {
         if (!token.includes("=") && WRAPPER_VALUES[name]?.has(token)) i += 2;
         else i++;
@@ -360,9 +371,10 @@ function missionOwn(args: readonly string[]): string | null {
  * receive, and what other people wrote about their requests, which a session shared with another workspace would
  * pass on. A session reads requests with the align_inbox tool, which knows where the session is shared.
  * Applies to both top-level commands (`align on`, `align sent --show`, `align inbox --json`) and legacy `align v3 ...`,
- * and to the Mission Control commands that loosen a lock (`align approve-action`, `align mission pass`, `align mode
- * off`, `align fleet resume-all` and the rest of own-args.ts LOCK_OWN). The command is read as typed and inside every wrapper
- * nestedCommands sees through.
+ * and to the Mission Control and governed-launch human-only commands (`align approve-action`, `align mission pass`,
+ * `align mode off`, `align fleet resume-all`, `align remote allow-escalate on`, `align afk`, `align back`, `align relay`,
+ * `align go remote`, `align launch --remote-control|--exec-mode remote|--chrome|--cloud|--trust-recipe`, and the rest of
+ * own-args.ts LOCK_OWN). The command is read as typed and inside every wrapper nestedCommands sees through.
  */
 export function ownCommand(command: string): string | null {
   for (const found of programs(command)) {
@@ -374,12 +386,13 @@ export function ownCommand(command: string): string | null {
     if (script >= 0) { program = "align"; args = args.slice(script + 1); }
     if (program === "align-agent") program = "align";
     if (program !== "align") continue;
-    const legacy = args[0] === "v3";
-    const sub = legacy ? args[1] : args[0];
-    const rest = legacy ? args.slice(2) : args.slice(1);
+    const cleanArgs = dropRedirects([...args]);
+    const legacy = cleanArgs[0] === "v3";
+    const sub = legacy ? cleanArgs[1] : cleanArgs[0];
+    const rest = legacy ? cleanArgs.slice(2) : cleanArgs.slice(1);
     const prefix = legacy ? "align v3" : "align";
     if (sub !== undefined && OWN_COMMANDS.has(sub)) return `${prefix} ${sub}`;
-    const mission = legacy ? null : missionOwn(args);
+    const mission = legacy ? null : missionOwn(cleanArgs);
     if (mission) return mission;
     // `drafts <person> off`, plain `off` and a plain `sent`/`receipt` take nothing new, so they pass.
     if (sub === "off" && rest.includes("--forget-keys")) return `${prefix} off --forget-keys`;
@@ -391,7 +404,7 @@ export function ownCommand(command: string): string | null {
     // Top-level `align requests --json` is the separate workspace-directives command, not the list of teammate requests.
     if (sub === "inbox" || (legacy && sub === "requests")) {
       if (rest.includes("--json")) return `${prefix} ${sub} --json`;
-      if (dropRedirects([...rest]).some(arg => !arg.startsWith("-"))) return `${prefix} ${sub} <id>`;
+      if (rest.some(arg => !arg.startsWith("-"))) return `${prefix} ${sub} <id>`;
     }
   }
   return null;

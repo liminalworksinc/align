@@ -200,6 +200,108 @@ test("lockTamperReason and approvalsTamperReason: a home path spelled with doubl
   assert.equal(approvalsTamperReason({ kind: "shell", target: "Remove-Item C:/Users/synthetic//.align-local/approvals/pin.json" }, wctx), APPROVALS_TAMPER_TEXT);
 });
 
+test("Wave 4: remote allow-escalate on, afk, back, relay, go remote, and restricted launch flags are human-only across mission-guard and v3/gate", () => {
+  for (const entry of [
+    "remote allow-escalate on",
+    "afk",
+    "back",
+    "relay",
+    "go remote",
+    "launch --remote-control",
+    "launch --exec-mode remote",
+    "launch --chrome",
+    "launch --cloud",
+    "launch --trust-recipe",
+  ] as const) {
+    assert.ok((LOCK_OWN as readonly string[]).includes(entry), `LOCK_OWN missing ${entry}`);
+  }
+
+  for (const [args, want] of [
+    [["remote", "allow-escalate", "on"], "remote allow-escalate on"],
+    [["remote", "allow-escalate", "--allow-software-key", "on"], "remote allow-escalate on"],
+    [["remote", "allow-escalate", "on", "--allow-software-key", "--json"], "remote allow-escalate on"],
+    [["remote", "-allow-software-key", "allow-escalate", "on"], "remote allow-escalate on"],
+    [["afk"], "afk"],
+    [["afk", "--until", "2h"], "afk"],
+    [["back"], "back"],
+    [["back", "--json"], "back"],
+    [["relay"], "relay"],
+    [["relay", "ms_0000aaaa0000bbbb", "--to", "codex"], "relay"],
+    [["go", "remote"], "go remote"],
+    [["go", "--harness", "claude", "remote"], "go remote"],
+    [["go", "--recipe", "remote"], "go remote"],
+    [["go", "--recipe=remote"], "go remote"],
+    [["go", "--", "remote"], "go remote"],
+    [["launch", "--remote-control"], "launch --remote-control"],
+    [["launch", "-remote-control"], "launch --remote-control"],
+    [["launch", "--exec-mode", "remote"], "launch --exec-mode remote"],
+    [["launch", "--exec-mode=remote"], "launch --exec-mode remote"],
+    [["launch", "-exec-mode", "remote"], "launch --exec-mode remote"],
+    [["launch", "--chrome"], "launch --chrome"],
+    [["launch", "-chrome"], "launch --chrome"],
+    [["launch", "--cloud"], "launch --cloud"],
+    [["launch", "--trust-recipe", "custom"], "launch --trust-recipe"],
+    [["launch", "--trust-recipe=custom"], "launch --trust-recipe"],
+    [["launch", "-trust-recipe", "custom"], "launch --trust-recipe"],
+    [["launch", "--recipe", "remote"], "launch --remote-control"],
+    [["go", "fix", "--chrome"], "launch --chrome"],
+    [["go", "fix", "--cloud"], "launch --cloud"],
+    [["go", "fix", "--remote-control"], "launch --remote-control"],
+    [["go", "fix", "--exec-mode", "remote"], "launch --exec-mode remote"],
+    [["go", "fix", "--trust-recipe", "custom"], "launch --trust-recipe"],
+  ] as const) {
+    assert.equal(lockOwnCommand(args), want, args.join(" "));
+  }
+
+  for (const args of [
+    ["remote", "allow-escalate", "off"],
+    ["remote", "allow-escalate", "status"],
+    ["remote", "allow-escalate"],
+    ["go", "fix"],
+    ["go", "fix", "remote bug"],
+    ["launch", "--dry-run", "--json"],
+    ["launch", "--exec-mode", "bg", "--name", "remote"],
+    ["launch", "--", "--chrome"],
+  ]) {
+    assert.equal(lockOwnCommand(args), null, args.join(" "));
+  }
+
+  const wrapped: [string, string][] = [
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align afk", "align afk"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align back", "align back"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align relay ms_0000aaaa0000bbbb --to codex", "align relay"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align remote allow-escalate on", "align remote allow-escalate on"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align go remote", "align go remote"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align launch --remote-control", "align launch --remote-control"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align launch --exec-mode remote", "align launch --exec-mode remote"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align launch --chrome", "align launch --chrome"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align launch --cloud", "align launch --cloud"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align launch --trust-recipe custom", "align launch --trust-recipe"],
+    [`env -iS "align afk"`, "align afk"],
+    [`env -0iS "align remote allow-escalate --allow-software-key on"`, "align remote allow-escalate on"],
+    [`env -vS"align go remote"`, "align go remote"],
+    [`bash -lc "align launch --trust-recipe custom"`, "align launch --trust-recipe"],
+  ];
+  for (const [cmd, label] of wrapped) {
+    assert.equal(missionOwnCommand(cmd), label, `missionOwnCommand: ${cmd}`);
+    assert.equal(ownCommand(cmd), label, `v3 ownCommand: ${cmd}`);
+  }
+
+  const { db, home } = tmpDb();
+  addBoundary(db, "deny_destructive_shell", {}, "block", "human_cli", T);
+  let n = 0;
+  for (const [cmd, label] of wrapped) {
+    const session = `ses_synthetic_w4_own_${++n}`;
+    const out = handleHook(db, home, bashCall(cmd, { session, call: `call_synthetic_w4_own_${n}` }), T + n, true, null, false, true, true);
+    assert.equal(out.exit_code, 2, cmd);
+    assert.equal(JSON.parse(out.stdout).hookSpecificOutput.permissionDecisionReason, ownCommandText(label), cmd);
+    assert.deepEqual(recorded(db, session), [{ status: "denied", error_summary: "own command" }], cmd);
+  }
+  for (const ok of ["align remote allow-escalate off", "align remote allow-escalate status", "align launch --dry-run --json", "align go fix --dry-run"]) {
+    assert.equal(handleHook(db, home, bashCall(ok, { session: `ses_synthetic_w4_ok_${++n}` }), T + n, true, null, false, true, true).exit_code, 0, ok);
+  }
+});
+
 test("lockTamperReason: any program naming the supervision home or a service file, except ls, stat, du, wc, file and align", () => {
   const hits = [
     `sqlite3 ${HOME}/align.db "UPDATE scope_modes SET active=0"`,
