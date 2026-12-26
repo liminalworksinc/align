@@ -7,10 +7,13 @@
 // Matches `mc-cli.ts` `McIo` conventions (supports either `{ out, err }` or `{ io }` in deps), supports `--dry-run`
 // and `--json` across every command, enforces human-only terminal checks and signed confirmation where required,
 // refuses Windows confirmation flows honestly until a Windows approval key ships, and writes zero em dashes.
+import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { openDb, openDbReadOnly, type Db } from "./db/open.ts";
+import { isPrivateSocket, requestOptions } from "./endpoint.ts";
 import {
   bindConfirmation,
   confirmCli,
@@ -26,6 +29,7 @@ import {
 } from "./engine/confirm.ts";
 import {
   AfkError,
+  enqueueAfkRemoteNotice,
   enterAfk,
   exitAfk,
   formatAfkDelta,
@@ -33,9 +37,19 @@ import {
   type EnterAfkResult,
   type ExitAfkResult,
 } from "./engine/afk.ts";
-import { markLaunchEnded, updateLaunch } from "./engine/launch.ts";
+import {
+  buildLaunchSpec,
+  LaunchError,
+  markLaunchEnded,
+  newLaunchId,
+  recordLaunch,
+  updateLaunch,
+  type LaunchSpec,
+} from "./engine/launch.ts";
+import { listLanes } from "./engine/lanes.ts";
 import { harnessLabel } from "./engine/mailbox.ts";
 import { getMission, MISSION_ID, missionForFolder, normalizeHarness } from "./engine/missions.ts";
+import { dbProofVerifier, effectiveRows, liveModes } from "./engine/modes.ts";
 import {
   LAUNCH_EFFORTS,
   LAUNCH_EXEC_MODES,
@@ -44,18 +58,27 @@ import {
   readWorkspaceLaunchPolicySnapshot,
   type LaunchEffort,
   type LaunchExecMode,
+  type LaunchHarness,
   type LaunchMode,
   type LaunchTier,
   type WorkspaceLaunchPolicy,
 } from "./engine/recipes.ts";
 import { RelayError, relayMissionBaton, type RelayBatonResult } from "./engine/relay.ts";
-import { preflightRemoteControl } from "./engine/remote-control.ts";
+import {
+  DEFAULT_REMOTE_URL_TTL_MS,
+  extractRemoteControlUrl,
+  formatRemoteControlSummary,
+  preflightRemoteControl,
+  validateRemoteControlUrl,
+  type ValidatedRemoteUrl,
+} from "./engine/remote-control.ts";
 import type { McIo } from "./mc-cli.ts";
 import { McStop, personPresentIn, requirePersonFor } from "./mc-person.ts";
 import { ensureHome, layout } from "./paths.ts";
 import {
   launchBackground,
   launchInteractive,
+  resolveHarness,
   type BackgroundLaunchOptions,
   type BackgroundLaunchResult,
   type InteractiveLaunchOptions,
@@ -72,6 +95,30 @@ import {
   writeSlackConfig,
   type SlackConfig,
 } from "./remote/config.ts";
+
+export interface RemoteSpawnOptions {
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly harness: LaunchHarness;
+  /** "interactive" forwards output and waits for exit; "detached" resolves as soon as a validated URL is captured. */
+  readonly mode: "interactive" | "detached";
+  readonly allowedEndpoints?: readonly string[];
+  readonly captureTimeoutMs?: number;
+  readonly onChunk?: (text: string, stream: "stdout" | "stderr") => void;
+  readonly onUrl?: (validated: ValidatedRemoteUrl) => Promise<void> | void;
+}
+
+export interface RemoteSpawnResult {
+  readonly ok: boolean;
+  readonly url: string | null;
+  readonly harness: LaunchHarness;
+  readonly pid: number | null;
+  readonly handle: string | null;
+  readonly code: number | null;
+  /** True when the remote child process has already exited (interactive exit or early crash). */
+  readonly ended?: boolean;
+  readonly note: string;
+}
 
 export interface RelayAfkCliDeps {
   readonly io?: McIo;
@@ -92,6 +139,10 @@ export interface RelayAfkCliDeps {
   readonly spawn?: boolean;
   readonly runInteractive?: (bin: "claude" | "codex", args: readonly string[], o: InteractiveLaunchOptions) => Promise<InteractiveLaunchResult>;
   readonly runBackground?: (bin: "claude" | "codex", args: readonly string[], o: BackgroundLaunchOptions) => Promise<BackgroundLaunchResult>;
+  /** Launch a governed Remote Control session and capture its validated URL strictly in RAM. */
+  readonly runRemote?: (bin: "claude" | "codex", args: readonly string[], o: RemoteSpawnOptions) => Promise<RemoteSpawnResult>;
+  /** POST JSON to align-d's private socket (default daemonPostJson). */
+  readonly postDaemon?: (socket: string, route: string, payload: Record<string, unknown>) => Promise<{ status: number; body: unknown }>;
 }
 
 export const RELAY_USAGE = `usage: align relay [<mission-id>] --to claude|codex [--mode design_only|draft_only|gated]
@@ -205,6 +256,357 @@ function handleStop(io: McIo, err: unknown, help: string): number {
   return err.code;
 }
 
+const REMOTE_CAPTURE_BUF_MAX = 64 * 1024;
+const REMOTE_DETACHED_CAPTURE_TIMEOUT_MS = 15_000;
+
+/** POST a JSON body to align-d's private socket (or named pipe on Windows). */
+export async function daemonPostJson(
+  socket: string,
+  route: string,
+  payload: Record<string, unknown>,
+  timeoutMs = 5_000,
+): Promise<{ status: number; body: unknown }> {
+  if (!isPrivateSocket(socket)) throw new Error("No private socket.");
+  const data = JSON.stringify(payload);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        ...requestOptions(socket),
+        method: "POST",
+        path: route,
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(data),
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+      (res) => {
+        let raw = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          raw += chunk;
+          if (raw.length > 64 * 1024) res.destroy(new Error("Response too large."));
+        });
+        res.on("error", reject);
+        res.on("aborted", () => reject(new Error("Response aborted.")));
+        res.on("end", () => {
+          let body: unknown = null;
+          try {
+            body = raw ? JSON.parse(raw) : null;
+          } catch {
+            body = null;
+          }
+          resolve({ status: res.statusCode ?? 0, body });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end(data);
+  });
+}
+
+/**
+ * Spawn a governed Remote Control session (`shell: false`, via `resolveHarness`) and capture its first strictly
+ * validated Remote Control URL in a bounded in-memory buffer without ever writing the URL to disk.
+ */
+export function launchRemoteControl(
+  bin: "claude" | "codex",
+  args: readonly string[],
+  o: RemoteSpawnOptions,
+  deps: LaunchSpawnDeps = {},
+): Promise<RemoteSpawnResult> {
+  const platform = deps.platform ?? process.platform;
+  const found = resolveHarness(bin, o.env, platform, deps.fsx);
+  if ("refused" in found) {
+    return Promise.resolve({
+      ok: false,
+      url: null,
+      harness: o.harness,
+      pid: null,
+      handle: null,
+      code: null,
+      ended: true,
+      note: found.refused,
+    });
+  }
+  const spawnFn = deps.spawnFn ?? nodeSpawn;
+  return new Promise((resolve) => {
+    let settled = false;
+    let captured: ValidatedRemoteUrl | null = null;
+    let onUrlPromise: Promise<void> = Promise.resolve();
+    let ring = "";
+    let timer: NodeJS.Timeout | null = null;
+    const clearTimer = (): void => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const settle = (res: RemoteSpawnResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      resolve(res);
+    };
+
+    let child: ChildProcess;
+    try {
+      child = spawnFn(found.file, [...args], {
+        cwd: o.cwd,
+        env: o.env,
+        shell: false,
+        detached: o.mode === "detached",
+        windowsHide: true,
+        stdio: [o.mode === "interactive" ? "inherit" : "ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      settle({
+        ok: false,
+        url: null,
+        harness: o.harness,
+        pid: null,
+        handle: null,
+        code: null,
+        ended: true,
+        note: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+
+    const handleChunk = (raw: Buffer | string, stream: "stdout" | "stderr"): void => {
+      const text = typeof raw === "string" ? raw : raw.toString("utf8");
+      if (o.mode === "interactive") {
+        if (o.onChunk) o.onChunk(text, stream);
+        else (stream === "stdout" ? process.stdout : process.stderr).write(text);
+      }
+      if (captured) return;
+      ring = `${ring}${text}`;
+      if (ring.length > REMOTE_CAPTURE_BUF_MAX) {
+        ring = ring.slice(-REMOTE_CAPTURE_BUF_MAX);
+      }
+      const hit = extractRemoteControlUrl(ring, {
+        harness: o.harness,
+        allowedEndpoints: o.allowedEndpoints,
+        env: o.env,
+      });
+      if (!hit) return;
+      captured = hit;
+      ring = "";
+      if (o.onUrl) {
+        onUrlPromise = Promise.resolve(o.onUrl(hit)).catch(() => undefined);
+      }
+      if (o.mode === "detached") {
+        clearTimer();
+        void onUrlPromise.finally(() => {
+          (child.stdout as { unref?: () => void } | null)?.unref?.();
+          (child.stderr as { unref?: () => void } | null)?.unref?.();
+          child.unref();
+          settle({
+            ok: true,
+            url: hit.url,
+            harness: hit.harness,
+            pid: child.pid ?? null,
+            handle: child.pid != null ? `pid:${child.pid}` : null,
+            code: null,
+            ended: false,
+            note: "started",
+          });
+        });
+      }
+    };
+
+    child.stdout?.on("data", (d) => handleChunk(d, "stdout"));
+    child.stderr?.on("data", (d) => handleChunk(d, "stderr"));
+
+    if (o.mode === "detached") {
+      timer = setTimeout(() => {
+        if (settled) return;
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          /* already gone */
+        }
+        settle({
+          ok: false,
+          url: null,
+          harness: o.harness,
+          pid: child.pid ?? null,
+          handle: null,
+          code: null,
+          ended: true,
+          note: "Timed out waiting for a validated Remote Control URL.",
+        });
+      }, o.captureTimeoutMs ?? REMOTE_DETACHED_CAPTURE_TIMEOUT_MS);
+      timer.unref?.();
+    }
+
+    child.once("error", (err) => {
+      settle({
+        ok: false,
+        url: null,
+        harness: o.harness,
+        pid: null,
+        handle: null,
+        code: null,
+        ended: true,
+        note: err.message,
+      });
+    });
+
+    child.once("exit", (code, signal) => {
+      if (settled) return;
+      void onUrlPromise.finally(() => {
+        const ok = o.mode === "interactive" ? code === 0 : Boolean(captured);
+        const note =
+          ok
+            ? "exited"
+            : signal
+              ? `stopped by ${signal}`
+              : o.mode === "detached"
+                ? `Remote Control exited before emitting a session URL (code ${code ?? "unknown"}).`
+                : `exited with code ${code ?? "unknown"}`;
+        settle({
+          ok,
+          url: captured?.url ?? null,
+          harness: captured?.harness ?? o.harness,
+          pid: child.pid ?? null,
+          handle: child.pid != null ? `pid:${child.pid}` : null,
+          code: code ?? null,
+          ended: true,
+          note,
+        });
+      });
+    });
+  });
+}
+
+function strictestMissionLockMode(db: Db, verifier: ProofVerifier, mission_id: string, repo_root: string | null, now: number): LaunchMode {
+  const rows = effectiveRows(
+    liveModes(db, verifier, { session_id: null, mission_id, workstream_id: null, repo_root }, now),
+    () => true,
+  );
+  if (rows.some((r) => r.mode === "design_only")) return "design_only";
+  return "draft_only";
+}
+
+function defaultRemoteHarnessForMission(db: Db, mission_id: string): LaunchHarness {
+  const liveLane = listLanes(db, { live_only: true }).find((l) => l.mission_id === mission_id);
+  const laneHarness = normalizeHarness(liveLane?.owner_harness ?? null);
+  if (laneHarness === "claude-code" || laneHarness === "codex") return laneHarness;
+  const latest = db
+    .prepare("SELECT harness FROM sessions WHERE mission_id = ? ORDER BY last_active_at DESC LIMIT 1")
+    .get(mission_id) as { harness?: string } | undefined;
+  const sessionHarness = normalizeHarness(latest?.harness ?? null);
+  if (sessionHarness === "claude-code" || sessionHarness === "codex") return sessionHarness;
+  return "claude-code";
+}
+
+/**
+ * Start a governed Remote Control session for a stuck mission (used by `workers/watchdog.ts` `realMissionControlPorts`
+ * when opt-in `allow_remote_escalate` is confirmed and an allowlisted Slack user clicks "Start Remote Control").
+ * Never approves outbound sends, preserves stricter human locks, and refuses Windows honestly.
+ */
+export async function escalateMissionRemoteControl(req: {
+  db: Db;
+  home: string;
+  mission_id: string;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  now: number;
+  verifier?: ProofVerifier;
+  allowedEndpoints?: readonly string[];
+  workspaceHome?: string;
+  workspacePolicy?: WorkspaceLaunchPolicy | null;
+  spawnDeps?: LaunchSpawnDeps;
+  runRemote?: (bin: "claude" | "codex", args: readonly string[], o: RemoteSpawnOptions) => Promise<RemoteSpawnResult>;
+}): Promise<{ ok: boolean; url?: string | null; harness?: string | null; launch_id?: string | null; note?: string }> {
+  if (req.platform === "win32") {
+    return {
+      ok: false,
+      note: "Remote Control escalation requires a local approval key, which Align does not have for Windows yet.",
+    };
+  }
+  const mission = getMission(req.db, req.mission_id);
+  if (!mission || mission.status === "archived") {
+    return { ok: false, note: `Mission ${req.mission_id} is not active.` };
+  }
+  const harness = defaultRemoteHarnessForMission(req.db, mission.mission_id);
+  const pre = preflightRemoteControl(harness, req.env, { platform: req.platform, allowedEndpoints: req.allowedEndpoints });
+  if (!pre.ok || pre.blockers.length > 0) {
+    return { ok: false, note: pre.blockers[0] ?? "Remote Control preflight failed." };
+  }
+  const lane = listLanes(req.db, { live_only: true }).find((l) => l.mission_id === mission.mission_id) ?? null;
+  const verifier = req.verifier ?? dbProofVerifier(req.db);
+  const mode = strictestMissionLockMode(req.db, verifier, mission.mission_id, mission.repo_root, req.now);
+  const wsHome = req.workspaceHome ?? path.join(req.env.HOME ?? os.homedir(), ".align");
+  const workspacePolicy = resolveWorkspacePolicy(req.env, req.home, wsHome, req.workspacePolicy);
+  const cwd = lane?.worktree_path ?? mission.repo_root ?? req.home;
+
+  let spec: LaunchSpec;
+  try {
+    spec = buildLaunchSpec({
+      harness,
+      recipe: "remote",
+      mission_id: mission.mission_id,
+      lane_cwd: cwd,
+      lane_port: lane?.port_start ?? null,
+      mode,
+      exec_mode: "remote",
+      remote_name: mission.mission_id,
+      name: mission.mission_id,
+      workspace_policy: workspacePolicy,
+      actor: "human_cli",
+      base_env: req.env,
+    });
+  } catch (e) {
+    return { ok: false, note: e instanceof LaunchError ? e.message : "Could not build Remote Control launch spec." };
+  }
+
+  const launchId = newLaunchId();
+  recordLaunch(
+    req.db,
+    {
+      launch_id: launchId,
+      mission_id: mission.mission_id,
+      lane_id: lane?.lane_id ?? null,
+      harness: spec.harness,
+      recipe: "remote",
+      exec_mode: "remote",
+      launched_by: "human_cli",
+      policy_digest: spec.policy_digest,
+    },
+    req.now,
+  );
+
+  const runner = req.runRemote ?? ((b, a, o) => launchRemoteControl(b, a, o, req.spawnDeps));
+  const started = await runner(spec.bin, spec.args, {
+    cwd: spec.cwd ?? cwd,
+    env: spec.env,
+    harness: spec.harness,
+    mode: "detached",
+    allowedEndpoints: req.allowedEndpoints,
+  });
+  if (!started.ok || !started.url) {
+    markLaunchEnded(req.db, launchId, req.now);
+    return { ok: false, launch_id: launchId, harness: spec.harness, note: started.note };
+  }
+  const validated = validateRemoteControlUrl(started.url, {
+    harness: spec.harness,
+    allowedEndpoints: req.allowedEndpoints,
+    env: req.env,
+  });
+  if (!validated.ok) {
+    markLaunchEnded(req.db, launchId, req.now);
+    return { ok: false, launch_id: launchId, harness: spec.harness, note: validated.reason };
+  }
+  const expiresAt = Math.floor(req.now + DEFAULT_REMOTE_URL_TTL_MS);
+  updateLaunch(req.db, launchId, {
+    remote_url_expires_at: expiresAt,
+    ...(started.handle ? { bg_handle: started.handle } : {}),
+  });
+  return { ok: true, url: validated.url, harness: validated.harness, launch_id: launchId };
+}
+
 // ---- `align relay` --------------------------------------------------------------------------------------------------
 
 const RELAY_ONE = new Set(["to", "mission", "mode", "exec-mode", "tier", "model", "effort", "budget-usd", "lane", "name", "note"]);
@@ -299,6 +701,15 @@ export async function relayCommand(argv: readonly string[], env: NodeJS.ProcessE
     if (!dryRun || execMode === "remote") {
       requirePersonFor("align relay", env, deps.personPresent);
     }
+    if (execMode === "remote") {
+      if (platform === "win32") {
+        throw new McStop("Remote Control relay requires a local approval key, which Align does not have for Windows yet.", 1);
+      }
+      const pre = preflightRemoteControl(normTo, env, { platform });
+      if (!pre.ok || pre.blockers.length > 0) {
+        throw new McStop(pre.blockers[0] ?? "Remote Control preflight failed.", 1);
+      }
+    }
 
     const dbPath = layout(supHome).db;
     if (dryRun) {
@@ -358,6 +769,8 @@ export async function relayCommand(argv: readonly string[], env: NodeJS.ProcessE
 
     let pid: number | null = null;
     let handle: string | null = null;
+    let remoteMeta: { url: string; expires_at: number; registered: boolean } | null = null;
+    const warnings = [...res.warnings];
     if (!dryRun && deps.spawn !== false) {
       const runCwd = res.spec.cwd ?? cwd;
       const isBgLike = res.spec.effective.exec_mode === "bg" || res.spec.effective.exec_mode === "headless";
@@ -384,6 +797,67 @@ export async function relayCommand(argv: readonly string[], env: NodeJS.ProcessE
         pid = started.pid;
         handle = started.handle;
         if (res.launch_id && handle) updateLaunch(db, res.launch_id, { bg_handle: handle });
+      } else if (res.spec.effective.exec_mode === "remote") {
+        const postDaemon = deps.postDaemon ?? daemonPostJson;
+        const socketPath = layout(supHome).socket;
+        const registerCaptured = async (rawUrl: string): Promise<void> => {
+          if (remoteMeta) return;
+          const validated = validateRemoteControlUrl(rawUrl, { harness: res.to_harness, env });
+          if (!validated.ok) return;
+          const at = (deps.now ?? Date.now)();
+          const expiresAt = Math.floor(at + DEFAULT_REMOTE_URL_TTL_MS);
+          if (res.launch_id) updateLaunch(db!, res.launch_id, { remote_url_expires_at: expiresAt });
+          let registered = false;
+          try {
+            const resp = await postDaemon(socketPath, "/remote-control/register", {
+              ...(res.launch_id ? { launch_id: res.launch_id } : {}),
+              mission_id: res.mission_id,
+              ...(res.session_id ? { session_id: res.session_id } : {}),
+              url: validated.url,
+              harness: validated.harness,
+              ttl_ms: DEFAULT_REMOTE_URL_TTL_MS,
+            });
+            registered = resp.status >= 200 && resp.status < 300;
+          } catch {
+            registered = false;
+          }
+          remoteMeta = { url: validated.url, expires_at: expiresAt, registered };
+          if (!asJson) {
+            io.out(`${formatRemoteControlSummary({ harness: validated.harness, url: validated.url, expires_at: expiresAt, mission_id: res.mission_id })}\n`);
+          }
+        };
+        const remoteRunner = deps.runRemote ?? ((b, a, o) => launchRemoteControl(b, a, o, deps.spawnDeps));
+        const started = await remoteRunner(res.spec.bin, res.spec.args, {
+          cwd: runCwd,
+          env: res.spec.env,
+          harness: res.to_harness,
+          mode: "interactive",
+          onUrl: async (validated) => {
+            await registerCaptured(validated.url);
+          },
+        });
+        pid = started.pid;
+        handle = started.handle;
+        if (started.url && !remoteMeta) {
+          await registerCaptured(started.url);
+        }
+        if (res.launch_id && handle) updateLaunch(db, res.launch_id, { bg_handle: handle });
+        if (!started.ok || started.ended === true) {
+          if (res.launch_id) {
+            markLaunchEnded(db, res.launch_id, (deps.now ?? Date.now)());
+            if (remoteMeta) {
+              await postDaemon(socketPath, "/remote-control/revoke", { launch_id: res.launch_id }).catch(() => undefined);
+            }
+          }
+        }
+        if (!started.ok) {
+          if (asJson) {
+            io.out(`${JSON.stringify({ ...res, ok: false, code: started.code }, null, 2)}\n`);
+          } else {
+            io.err(`align: ${res.to_harness} failed: ${started.note}\n`);
+          }
+          return started.code && started.code > 0 ? started.code : 1;
+        }
       } else {
         const interactiveRunner = deps.runInteractive ?? ((b, a, o) => launchInteractive(b, a, o, deps.spawnDeps));
         const started = await interactiveRunner(res.spec.bin, res.spec.args, { cwd: runCwd, env: res.spec.env });
@@ -422,14 +896,15 @@ export async function relayCommand(argv: readonly string[], env: NodeJS.ProcessE
             policy_digest: res.spec.policy_digest,
             pid,
             handle,
-            warnings: res.warnings,
+            ...(remoteMeta ? { remote_control: remoteMeta } : {}),
+            warnings,
           },
           null,
           2,
         )}\n`,
       );
     } else {
-      io.out(formatRelaySummary(res, { pid, handle }));
+      io.out(formatRelaySummary({ ...res, warnings }, { pid, handle }));
     }
     return 0;
   } catch (e) {
@@ -472,7 +947,9 @@ export async function afkCommand(argv: readonly string[], env: NodeJS.ProcessEnv
   const io = ioOf(deps);
   const now = (deps.now ?? Date.now)();
   const platform = deps.platform ?? process.platform;
+  const cwd = realCwd(deps.cwd);
   const supHome = supervisionHomeOf(env);
+  const wsHome = deps.workspaceHome ?? path.join(env.HOME ?? os.homedir(), ".align");
 
   let db: Db | null = null;
   let ownVerifier: ClosableProofVerifier | null = null;
@@ -506,8 +983,16 @@ export async function afkCommand(argv: readonly string[], env: NodeJS.ProcessEnv
 
     const preflightWarnings: string[] = [];
     if (armRemote) {
+      if (platform === "win32") {
+        throw new McStop(
+          "Arming Remote Control during AFK requires a local approval key, which Align does not have for Windows yet.",
+          1,
+        );
+      }
       const pre = preflightRemoteControl(harnessRaw, env, { platform });
-      if (!pre.ok) throw new McStop(pre.blockers[0] ?? "Unsupported harness for Remote Control.", 1);
+      if (!pre.ok || pre.blockers.length > 0) {
+        throw new McStop(pre.blockers[0] ?? "Unsupported harness for Remote Control.", 1);
+      }
       for (const w of pre.warnings) preflightWarnings.push(w);
     }
 
@@ -539,6 +1024,42 @@ export async function afkCommand(argv: readonly string[], env: NodeJS.ProcessEnv
     ownVerifier = deps.verifier ? null : v3ProofVerifier(supHome, deps.now ? { now: deps.now } : {});
     const verifier = deps.verifier ?? ownVerifier!;
 
+    // Validate Remote Control launch spec against workspace policy before mutating AFK state so a refusal leaves nothing partial.
+    let remoteSpec: LaunchSpec | null = null;
+    let remoteLaneId: string | null = null;
+    let remoteMissionTitle: string | null = null;
+    if (armRemote) {
+      const targetMission = getMission(db, armRemote);
+      if (!targetMission) throw new McStop(`Mission ${armRemote} was not found.`, 1);
+      remoteMissionTitle = targetMission.title;
+      const liveLane = listLanes(db, { live_only: true }).find((l) => l.mission_id === armRemote) ?? null;
+      remoteLaneId = liveLane?.lane_id ?? null;
+      const mode = strictestMissionLockMode(db, verifier, armRemote, targetMission.repo_root, now);
+      const workspacePolicy = resolveWorkspacePolicy(env, supHome, wsHome, deps.workspacePolicy);
+      try {
+        remoteSpec = buildLaunchSpec({
+          harness: harnessRaw,
+          recipe: "remote",
+          mission_id: armRemote,
+          lane_cwd: liveLane?.worktree_path ?? targetMission.repo_root ?? cwd,
+          lane_port: liveLane?.port_start ?? null,
+          mode,
+          exec_mode: "remote",
+          remote_name: armRemote,
+          name: armRemote,
+          workspace_policy: workspacePolicy,
+          actor: "human_cli",
+          base_env: env,
+        });
+      } catch (e) {
+        if (e instanceof LaunchError) throw new McStop(e.message, 1);
+        throw e;
+      }
+      for (const w of remoteSpec.warnings) {
+        if (!preflightWarnings.includes(w)) preflightWarnings.push(w);
+      }
+    }
+
     let res: EnterAfkResult;
     try {
       res = enterAfk(db, {
@@ -556,10 +1077,117 @@ export async function afkCommand(argv: readonly string[], env: NodeJS.ProcessEnv
       throw e;
     }
 
+    let remoteControl: {
+      launch_id: string;
+      harness: LaunchHarness;
+      url: string;
+      expires_at: number;
+      registered: boolean;
+      slack_queued: boolean;
+      pid: number | null;
+      handle: string | null;
+    } | null = null;
+
+    if (!dryRun && armRemote && remoteSpec) {
+      const launchId = newLaunchId();
+      recordLaunch(
+        db,
+        {
+          launch_id: launchId,
+          mission_id: armRemote,
+          lane_id: remoteLaneId,
+          harness: remoteSpec.harness,
+          recipe: "remote",
+          exec_mode: "remote",
+          launched_by: "human_cli",
+          policy_digest: remoteSpec.policy_digest,
+        },
+        now,
+      );
+      const remoteRunner = deps.runRemote ?? ((b, a, o) => launchRemoteControl(b, a, o, deps.spawnDeps));
+      const started = await remoteRunner(remoteSpec.bin, remoteSpec.args, {
+        cwd: remoteSpec.cwd ?? cwd,
+        env: remoteSpec.env,
+        harness: remoteSpec.harness,
+        mode: "detached",
+      });
+      if (!started.ok || !started.url) {
+        markLaunchEnded(db, launchId, (deps.now ?? Date.now)());
+        throw new McStop(`Failed to arm Remote Control for ${armRemote}: ${started.note}`, 1);
+      }
+      const validated = validateRemoteControlUrl(started.url, { harness: remoteSpec.harness, env });
+      if (!validated.ok) {
+        markLaunchEnded(db, launchId, (deps.now ?? Date.now)());
+        throw new McStop(`Refused untrusted Remote Control URL: ${validated.reason}`, 1);
+      }
+      const at = (deps.now ?? Date.now)();
+      const expiresAt = Math.floor(at + DEFAULT_REMOTE_URL_TTL_MS);
+      // Persist ONLY the expiry timestamp in SQLite; active URL lives strictly in align-d RAM.
+      updateLaunch(db, launchId, {
+        remote_url_expires_at: expiresAt,
+        ...(started.handle ? { bg_handle: started.handle } : {}),
+      });
+      const postDaemon = deps.postDaemon ?? daemonPostJson;
+      let registered = false;
+      try {
+        const resp = await postDaemon(layout(supHome).socket, "/remote-control/register", {
+          launch_id: launchId,
+          mission_id: armRemote,
+          url: validated.url,
+          harness: validated.harness,
+          ttl_ms: DEFAULT_REMOTE_URL_TTL_MS,
+        });
+        registered = resp.status >= 200 && resp.status < 300;
+      } catch {
+        registered = false;
+      }
+      if (!registered) {
+        preflightWarnings.push(
+          "Align's background service did not accept Remote Control registration; start it with `align supervise up` so Slack and `align open` receive the live link.",
+        );
+      }
+      const queued = enqueueAfkRemoteNotice(
+        db,
+        { mission_id: armRemote, mission_title: remoteMissionTitle, harness: validated.harness },
+        at,
+      );
+      remoteControl = {
+        launch_id: launchId,
+        harness: validated.harness,
+        url: validated.url,
+        expires_at: expiresAt,
+        registered,
+        slack_queued: queued.queued.length > 0,
+        pid: started.pid,
+        handle: started.handle,
+      };
+    }
+
     if (asJson) {
-      io.out(`${JSON.stringify({ ok: true, ...res, warnings: preflightWarnings }, null, 2)}\n`);
+      io.out(
+        `${JSON.stringify(
+          {
+            ok: true,
+            ...res,
+            ...(remoteControl ? { remote_control: remoteControl } : {}),
+            warnings: preflightWarnings,
+          },
+          null,
+          2,
+        )}\n`,
+      );
     } else {
       io.out(formatAfkEnterSummary(res, preflightWarnings));
+      if (remoteControl) {
+        io.out(
+          `${formatRemoteControlSummary({
+            harness: remoteControl.harness,
+            url: remoteControl.url,
+            expires_at: remoteControl.expires_at,
+            mission_id: armRemote,
+          })}\n`,
+        );
+      }
     }
     return 0;
   } catch (e) {
@@ -765,6 +1393,9 @@ export async function remoteEscalateCommand(argv: readonly string[], env: NodeJS
     }
     if (!read.cfg.enabled) {
       throw new McStop("Slack is currently turned off.", 1, "Run `align remote slack setup` first.");
+    }
+    if (!read.cfg.proof_id) {
+      throw new McStop("Slack setup is not confirmed with your approval key.", 1, "Run `align remote slack setup` first.");
     }
     if (!read.cfg.allowed_user_ids.length) {
       throw new McStop("No Slack approvers are configured.", 1, "Run `align remote slack setup --allow <user-id>` first.");

@@ -108,16 +108,24 @@ export function remoteEscalateBinding(channel_id: string): string {
 }
 
 /**
- * The SHA-256 signed when a human opts in to `allow_remote_escalate`: covers workspace, channel, and sorted
- * allowlisted Slack users so tampering with approvers invalidates escalation authorization.
+ * The SHA-256 signed when a human opts in to `allow_remote_escalate`: covers workspace, channel, sorted allowlisted
+ * Slack users, and the active Slack setup `proof_id` so tampering with approvers or running a fresh `slack setup`
+ * invalidates any previous escalation authorization.
  */
-export function remoteEscalateSha256(cfg: Pick<SlackConfig, "team_id" | "channel_id" | "allowed_user_ids">): string {
+export function remoteEscalateSha256(cfg: Pick<SlackConfig, "team_id" | "channel_id" | "allowed_user_ids" | "proof_id">): string {
   const approvers = [...new Set(cfg.allowed_user_ids)].sort();
-  return sha256(["align-remote-escalate-v1", cfg.team_id, cfg.channel_id, approvers.join(","), "allow_remote_escalate=true"].join("\n"));
+  return sha256([
+    "align-remote-escalate-v2",
+    cfg.team_id,
+    cfg.channel_id,
+    approvers.join(","),
+    cfg.proof_id ?? "",
+    "allow_remote_escalate=true",
+  ].join("\n"));
 }
 
 /** The confirmation request shown when enabling `allow_remote_escalate` locally via Touch ID or Ed25519 TTY key. */
-export function remoteEscalateRequest(cfg: Pick<SlackConfig, "team_id" | "channel_id" | "allowed_user_ids">): RelaxRequest {
+export function remoteEscalateRequest(cfg: Pick<SlackConfig, "team_id" | "channel_id" | "allowed_user_ids" | "proof_id">): RelaxRequest {
   const who = [...new Set(cfg.allowed_user_ids)].sort();
   return {
     kind: "cli_override",
@@ -138,16 +146,17 @@ export function isRemoteEscalateEnabled(cfg: Pick<SlackConfig, "allow_remote_esc
 }
 
 /**
- * Verify on read (PLAN B10 rule 5): `allow_remote_escalate` takes effect only when the config is enabled, the flag
- * is true, and `remote_escalate_proof_id` is the newest bound confirmation under `remote_escalate:` whose signature
- * verifies for this workspace, channel, and approver list. Never throws.
+ * Verify on read (PLAN B10 rule 5): `allow_remote_escalate` takes effect only when the config is enabled, has an
+ * active setup `proof_id`, the flag is true, and `remote_escalate_proof_id` is the newest bound confirmation under
+ * `remote_escalate:` whose signature verifies for this workspace, channel, approver list, and setup `proof_id`.
+ * Never throws.
  */
 export function remoteEscalateConfirmed(
   db: Db,
   verifier: ProofVerifier | null,
   cfg: SlackConfig | null | undefined,
 ): boolean {
-  if (!verifier || !cfg || !cfg.enabled || cfg.allow_remote_escalate !== true || !cfg.remote_escalate_proof_id) return false;
+  if (!verifier || !cfg || !cfg.enabled || !cfg.proof_id || cfg.allow_remote_escalate !== true || !cfg.remote_escalate_proof_id) return false;
   try {
     if (!db.isOpen) return false;
     const newest = newestBoundConfirmationWithPrefix(db, "cli_override", REMOTE_ESCALATE_BINDING_PREFIX);

@@ -41,7 +41,9 @@ import {
   CLI_PUSH_WAIT_MS, FAILOVER_SERVICE_DOWN_TEXT, HOLD_CHANGED_TEXT, MISSION_USAGE, NOTHING_TO_SWITCH_TEXT, UNKNOWN_MISSION, failoverAutoRequest, failoverAutoSha256, missionCommand,
   type MissionDeps,
 } from "../../src/supervision/mission-cli.ts";
-import { SLACK_APPROVERS_MAX, SLACK_SETUP_UNCONFIRMED_TEXT, readSlackConfig, remoteDir, slackConfigFile, slackSetupSha256, writeSlackConfig } from "../../src/supervision/remote/config.ts";
+import { isRemoteEscalateEnabled, REMOTE_ESCALATE_BINDING_PREFIX, remoteEscalateConfirmed, SLACK_APPROVERS_MAX, SLACK_SETUP_UNCONFIRMED_TEXT, readSlackConfig, remoteDir, slackConfigFile, slackSetupSha256, writeSlackConfig } from "../../src/supervision/remote/config.ts";
+import { remoteEscalateCommand } from "../../src/supervision/relay-afk-cli.ts";
+import { getLaunch, listLaunches } from "../../src/supervision/engine/launch.ts";
 import {
   APP_TOKEN_REFUSED_TEXT, BOT_TOKEN_REFUSED_TEXT, NO_PROMPT_TEXT, REMOTE_USAGE, SERVICE_DOWN_TEXT, SETUP_DONE_TEXT, SLACK_APP_STEPS, SLACK_UNREACHABLE_TEXT,
   daemonHealth, remoteCommand, setupRequest, type RemoteCliDeps, type SlackSetup,
@@ -1348,4 +1350,169 @@ test("the README and help state each known limit a person meets: headless worker
   // R2-43: while a lock is set, a Hold change is refused from a session's shell, and the README names what is not.
   assert.match(watches, /while a lock is set the service refuses that command from a session's shell before any approval window opens\./);
   assert.match(cannot, /\*\*Approving a window you did not start\.\*\*[^\n]*changing a Hold to a switch, cancelling a watch you set or a lease, resuming a session the budget breaker paused[^\n]*`align lane create --verify` is not refused/);
+});
+
+test("P1 #5: align remote slack off and fresh slack setup revoke remote_escalate proofs, clear flags, and bind escalation to active setup proof_id", async (t) => {
+  const l = lab(t);
+  const verifier = fakeVerifier();
+  const r1 = rig();
+  const setup1 = await asTerminal(() => remote(l, SETUP, { ...r1.deps, verifier }));
+  assert.equal(setup1.code, 0, setup1.err);
+  const cfg1 = readSlackConfig(l.sup);
+  assert.equal(cfg1.state, "ok");
+  assert.ok(cfg1.state === "ok" && cfg1.cfg.proof_id);
+
+  // Opt in to remote_escalate via signed confirmation.
+  const escOut = { out: "", err: "" };
+  const escCode = await asTerminal(() =>
+    remoteEscalateCommand(["on", "--json"], l.env, {
+      out: (s) => void (escOut.out += s),
+      err: (s) => void (escOut.err += s),
+      now: () => NOW + MIN,
+      clock: () => NOW + MIN,
+      personPresent: true,
+      platform: "darwin",
+      approvalPort: fakeApprovalPort({ now: () => NOW + MIN }),
+      verifier,
+    }),
+  );
+  assert.equal(escCode, 0, escOut.err);
+  const withEsc = readSlackConfig(l.sup);
+  assert.equal(withEsc.state, "ok");
+  assert.ok(withEsc.state === "ok" && withEsc.cfg.allow_remote_escalate === true && withEsc.cfg.remote_escalate_proof_id);
+  const savedConfirmed = withEsc.cfg;
+
+  {
+    const db = openDb(path.join(l.sup, "align.db"));
+    try {
+      assert.equal(remoteEscalateConfirmed(db, verifier, savedConfirmed), true);
+    } finally {
+      db.close();
+    }
+  }
+
+  // `align remote slack off` clears allow_remote_escalate / remote_escalate_proof_id AND revokes remote_escalate: proofs.
+  const off = await remote(l, ["slack", "off"], { personPresent: false });
+  assert.equal(off.code, 0, off.err);
+  const afterOff = readSlackConfig(l.sup);
+  assert.equal(afterOff.state, "ok");
+  if (afterOff.state === "ok") {
+    assert.equal(isRemoteEscalateEnabled(afterOff.cfg), false);
+    assert.equal(afterOff.cfg.remote_escalate_proof_id, undefined);
+  }
+  {
+    const db = openDb(path.join(l.sup, "align.db"));
+    try {
+      const activeEsc = db
+        .prepare("SELECT confirmation_id FROM human_confirmations WHERE bound_to LIKE ?")
+        .all(`${REMOTE_ESCALATE_BINDING_PREFIX}%`);
+      assert.deepEqual(activeEsc, [], "all remote_escalate: proofs are revoked on slack off");
+      // Restoring the old slack.json back onto disk must STILL fail remoteEscalateConfirmed.
+      writeSlackConfig(l.sup, savedConfirmed);
+      assert.equal(remoteEscalateConfirmed(db, verifier, savedConfirmed), false);
+    } finally {
+      db.close();
+    }
+  }
+
+  // Re-setup Slack + re-enable allow_remote_escalate, then run a fresh slack setup: fresh setup revokes prior
+  // remote_escalate proofs, clears the flags, and produces a new proof_id that invalidates any spliced old proof.
+  const r2 = rig({ port: fakeApprovalPort({ now: () => NOW + 2 * MIN }) });
+  assert.equal((await asTerminal(() => remote(l, SETUP, { ...r2.deps, verifier, now: () => NOW + 2 * MIN }))).code, 0);
+  assert.equal(
+    await asTerminal(() =>
+      remoteEscalateCommand(["on"], l.env, {
+        out: () => {},
+        err: () => {},
+        now: () => NOW + 3 * MIN,
+        clock: () => NOW + 3 * MIN,
+        personPresent: true,
+        platform: "darwin",
+        approvalPort: fakeApprovalPort({ now: () => NOW + 3 * MIN }),
+        verifier,
+      }),
+    ),
+    0,
+  );
+  const esc2 = readSlackConfig(l.sup);
+  assert.equal(esc2.state, "ok");
+  assert.ok(esc2.state === "ok" && esc2.cfg.remote_escalate_proof_id);
+  const oldEscProofId = esc2.cfg.remote_escalate_proof_id;
+
+  const r3 = rig({ port: fakeApprovalPort({ now: () => NOW + 4 * MIN }) });
+  assert.equal((await asTerminal(() => remote(l, SETUP, { ...r3.deps, verifier, now: () => NOW + 4 * MIN }))).code, 0);
+  const afterResetup = readSlackConfig(l.sup);
+  assert.equal(afterResetup.state, "ok");
+  assert.ok(afterResetup.state === "ok");
+  assert.equal(afterResetup.cfg.allow_remote_escalate, undefined);
+  assert.equal(afterResetup.cfg.remote_escalate_proof_id, undefined);
+  assert.notEqual(afterResetup.cfg.proof_id, esc2.cfg.proof_id);
+
+  const db = openDb(path.join(l.sup, "align.db"));
+  try {
+    const activeEsc = db
+      .prepare("SELECT confirmation_id FROM human_confirmations WHERE bound_to LIKE ?")
+      .all(`${REMOTE_ESCALATE_BINDING_PREFIX}%`);
+    assert.deepEqual(activeEsc, [], "fresh slack setup revokes earlier remote_escalate: proofs");
+    // Even splicing old remote_escalate_proof_id onto the new config fails because sha256 binds proof_id.
+    const spliced = { ...afterResetup.cfg, allow_remote_escalate: true, remote_escalate_proof_id: oldEscProofId };
+    assert.equal(remoteEscalateConfirmed(db, verifier, spliced), false);
+  } finally {
+    db.close();
+  }
+});
+
+test("Gap #14: align mission failover executes atomic Baton lane handoff when the mission owns a live align lane", async (t) => {
+  const s = stopped(t, { codex: null });
+  const wt = path.join(s.l.root, "worktrees", "baton-lane");
+  fs.mkdirSync(wt, { recursive: true });
+  {
+    const d = s.db();
+    d.prepare(
+      `INSERT INTO lanes (lane_id, mission_id, repo_root, worktree_path, git_branch, base_branch, port_start, port_end, leased_globs_json, owner_session_id, owner_harness, status, created_at, updated_at)
+       VALUES ('ln_failover-a', ?, ?, ?, 'lane/failover-a', 'main', 24200, 24209, '["src/failover/**"]', 'cc-synthetic-1', 'claude-code', 'active', ?, ?)`,
+    ).run(s.id, path.join(s.l.home, "relay-refactor"), wt, NOW - HOUR, NOW - MIN);
+    d.close();
+  }
+
+  let spawnedHarness: string | null = null;
+  let spawnedCwd: string | null = null;
+  let spawnedPrompt = "";
+  const r = await s.run([s.id, "--to", "codex"], {
+    personPresent: true,
+    serviceHealth: async () => ({ ok: true, wake: { relay: true } }),
+    batonSpawn: async (res) => {
+      spawnedHarness = res.to_harness;
+      spawnedCwd = res.spec.cwd;
+      spawnedPrompt = res.spec.args[res.spec.args.length - 1] ?? "";
+      return { ok: true, handle: "pid:55111" };
+    },
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Passed baton to Codex in lane ln_failover-a/);
+  assert.equal(spawnedHarness, "codex");
+  assert.equal(spawnedCwd, wt);
+  assert.match(spawnedPrompt, /\[Align handoff\]/);
+
+  const d = s.db();
+  try {
+    const outSes = d.prepare("SELECT status, handoff_sha FROM sessions WHERE session_id = 'cc-synthetic-1'").get() as {
+      status: string;
+      handoff_sha: string | null;
+    };
+    assert.equal(outSes.status, "paused");
+    assert.ok(outSes.handoff_sha && outSes.handoff_sha.length === 64);
+    const lane = d.prepare("SELECT owner_harness, owner_session_id, worktree_path FROM lanes WHERE lane_id = 'ln_failover-a'").get() as {
+      owner_harness: string;
+      owner_session_id: string | null;
+      worktree_path: string;
+    };
+    assert.deepEqual({ ...lane }, { owner_harness: "codex", owner_session_id: null, worktree_path: wt });
+    const launches = listLaunches(d, { mission_id: s.id });
+    assert.equal(launches.length, 1);
+    assert.equal(getLaunch(d, launches[0].launch_id)?.recipe, "relay");
+  } finally {
+    d.close();
+  }
+  assertNoShimRun();
 });

@@ -282,24 +282,16 @@ export function relayMissionBaton(db: Db, opts: RelayBatonOptions, deps: RelayBa
       "Baton relay can only be started by a human (human_cli or human_ui) or an approved failover, never directly by an agent.",
     );
   }
-  if (isFailoverActor && opts.failover_id) {
-    const fo = getFailover(db, opts.failover_id);
-    if (!fo || fo.mission_id !== opts.mission_id || fo.status === "held") {
-      throw new RelayError("unauthorized_actor", "Failover approval could not be verified for this mission.");
-    }
+  const execMode: LaunchExecMode = opts.exec_mode ?? "bg";
+  if (!(LAUNCH_EXEC_MODES as readonly string[]).includes(execMode)) {
+    throw new RelayError("invalid_option", `Invalid exec_mode "${String(execMode)}". Use interactive, bg, tmux, remote, or headless.`);
   }
-
+  if (execMode === "remote" && !isHuman) {
+    throw new RelayError("human_only", "Remote Control relay can only be started by a human (human_cli or human_ui).");
+  }
   if (typeof opts.mission_id !== "string" || !MISSION_ID.test(opts.mission_id)) {
     throw new RelayError("unknown_mission", `Invalid mission id "${String(opts.mission_id ?? "").slice(0, 40)}".`);
   }
-  const mission = getMission(db, opts.mission_id);
-  if (!mission) {
-    throw new RelayError("unknown_mission", `Mission ${opts.mission_id} was not found.`);
-  }
-  if (mission.status === "archived") {
-    throw new RelayError("archived_mission", `Mission ${opts.mission_id} is archived and cannot be relayed.`);
-  }
-
   const normTo = normalizeHarness(opts.to);
   if (normTo !== "claude-code" && normTo !== "codex") {
     throw new RelayError(
@@ -308,17 +300,36 @@ export function relayMissionBaton(db: Db, opts: RelayBatonOptions, deps: RelayBa
     );
   }
   const toHarness: LaunchHarness = normTo;
+  if (isFailoverActor) {
+    if (typeof opts.failover_id !== "string" || !opts.failover_id.trim()) {
+      throw new RelayError(
+        "unauthorized_actor",
+        "Failover baton relay requires a non-empty failover_id with an approved switch decision.",
+      );
+    }
+    const fo = getFailover(db, opts.failover_id.trim());
+    if (
+      !fo ||
+      fo.mission_id !== opts.mission_id ||
+      fo.status !== "dispatched" ||
+      fo.decided_at === null ||
+      (fo.to_harness !== null && normalizeHarness(fo.to_harness) !== toHarness)
+    ) {
+      throw new RelayError("unauthorized_actor", "Failover approval could not be verified for this mission.");
+    }
+  }
+
+  const mission = getMission(db, opts.mission_id);
+  if (!mission) {
+    throw new RelayError("unknown_mission", `Mission ${opts.mission_id} was not found.`);
+  }
+  if (mission.status === "archived") {
+    throw new RelayError("archived_mission", `Mission ${opts.mission_id} is archived and cannot be relayed.`);
+  }
 
   const requestedMode: LaunchMode = opts.mode ?? "draft_only";
   if (!(LAUNCH_MODES as readonly string[]).includes(requestedMode)) {
     throw new RelayError("invalid_option", `Invalid relay mode "${String(requestedMode)}". Use design_only, draft_only, or gated.`);
-  }
-  const execMode: LaunchExecMode = opts.exec_mode ?? "bg";
-  if (!(LAUNCH_EXEC_MODES as readonly string[]).includes(execMode)) {
-    throw new RelayError("invalid_option", `Invalid exec_mode "${String(execMode)}". Use interactive, bg, tmux, remote, or headless.`);
-  }
-  if (execMode === "remote" && !isHuman) {
-    throw new RelayError("human_only", "Remote Control relay can only be started by a human (human_cli or human_ui).");
   }
   if (opts.tier !== undefined && !(LAUNCH_TIERS as readonly string[]).includes(opts.tier)) {
     throw new RelayError("invalid_option", `Invalid tier "${String(opts.tier)}".`);
@@ -525,12 +536,20 @@ export interface FailoverBatonDeps extends RelayBatonDeps {
 export function createFailoverBatonDispatch(deps: FailoverBatonDeps = {}): FailoverDispatch {
   return batonFailoverDispatch(async (db, input, now) => {
     try {
+      const matched = stmt(
+        db,
+        `SELECT failover_id FROM failovers
+         WHERE mission_id = ? AND status = 'dispatched' AND decided_at = ?
+           AND (? IS NULL OR session_id = ?)
+         ORDER BY created_at DESC, failover_id DESC LIMIT 1`,
+      ).get(input.mission_id, now, input.from_session_id ?? null, input.from_session_id ?? null) as { failover_id: string } | undefined;
       const res = relayMissionBaton(
         db,
         {
           mission_id: input.mission_id,
           to: input.harness,
           actor: "failover_approved",
+          failover_id: matched?.failover_id ?? null,
           from_harness: input.from_harness,
           from_session_id: input.from_session_id,
           mode: deps.mode ?? "draft_only",

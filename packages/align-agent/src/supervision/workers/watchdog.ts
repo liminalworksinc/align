@@ -49,6 +49,7 @@
 // align-d starts this worker from daemon.ts (startMissionControl) when Mission Control is on.
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { stmt, tx, type Db } from "../db/open.ts";
 import { getAction, listActions, setApprovalToken } from "../engine/actions.ts";
@@ -59,14 +60,21 @@ import {
   AUTO_FAILOVER_UNCONFIRMED_TEXT, autoFailoverConfirmed, autoFailoverDue, decideFailover, failoverNotice, failoverPayloadSha256, firstHealthy, getFailover, ladderFor, openFailover, pickTarget, resetText, setFailoverTarget,
   type FailoverReason, type FailoverRow,
 } from "../engine/failover.ts";
+import { listLanes } from "../engine/lanes.ts";
+import { markLaunchEnded, newLaunchId, updateLaunch } from "../engine/launch.ts";
 import { harnessLabel, steer, type MessageRow } from "../engine/mailbox.ts";
 import { AUTO_HEAL_MAX_PER_SHA, AUTO_HEAL_MAX_TOTAL, PENDING_TTL_MS, REMOTE_TOKEN_TTL_MS, RESOURCES_INTERVAL_MS, TEMP_BURN_USD_PER_DAY } from "../engine/mc-thresholds.ts";
-import { MISSION_ID, getMission, missionForSession, missionSessions } from "../engine/missions.ts";
+import { LIVE_STATUSES, MISSION_ID, getMission, missionForSession, missionSessions, normalizeHarness } from "../engine/missions.ts";
 import {
   deliverTerminalRows, deliveryContext, enqueueNotification, markFailed, markSent, markSuppressed, nextQueued, notifyPortFor, planDelivery,
   type DeliveryContext, type NotificationRow, type NotifyChannel, type NotifyInput, type NotifyPort, type NotifySeverity, type QueueCursor,
 } from "../engine/notify.ts";
 import { LEASE_UNKNOWN_START_MS } from "../engine/leases.ts";
+import { createFailoverBatonDispatch, type RelayBatonResult } from "../engine/relay.ts";
+import {
+  CODEX_REMOTE_ENDPOINTS_ENV, validateRemoteControlUrl,
+  type RegisterRemoteUrlInput, type RemoteControlEntry,
+} from "../engine/remote-control.ts";
 import { latestResourcesSnapshot } from "../engine/resources.ts";
 import { redactSecrets, stripUnsafeText } from "../engine/text-checks.ts";
 import { answerWithin, pushMessage, type WakeDeps } from "../engine/wake.ts";
@@ -79,12 +87,13 @@ import { missionEnabled } from "../mission-mode.ts";
 import { GCLOUD_NO_ZONE_NOTE, GCLOUD_SIGN_IN_NOTE, GCLOUD_TIMEOUT_NOTE, gcloudPort, type CloudFailure, type CloudPort, type CloudSpec } from "../platform/gcloud.ts";
 import { GH_PAGES_MAX, ghPort, type GhFailedCheck, type GhFailure, type GithubPort } from "../platform/gh.ts";
 import { win32PathOf } from "../platform/exec.ts";
-import { resolveHarness, type SpawnFs } from "../platform/spawn.ts";
-import { SLACK_SETUP_COMMAND, SLACK_SETUP_UNCONFIRMED_TEXT } from "../remote/config.ts";
+import { launchBackground, resolveHarness, type SpawnFs } from "../platform/spawn.ts";
+import { readSlackConfig, remoteEscalateConfirmed, SLACK_SETUP_COMMAND, SLACK_SETUP_UNCONFIRMED_TEXT } from "../remote/config.ts";
 import { handleDecision, type DecisionDeps } from "../remote/decisions.ts";
 import {
   alertText, approvalCard, APPROVERS_CHANGED_BODY, APPROVERS_CHANGED_TITLE, cardShowsAll, cardSpecOf, checksOf, failoverRemoteCard, missionPassCard, NOT_WAITING_TEXT,
-  relaxActionOf, SETUP_UNCONFIRMED_BODY, SETUP_UNCONFIRMED_TITLE, SLACK_WENT_OFF_BODY, SLACK_WENT_OFF_TITLE, TEST_ACTION_ID, testCard,
+  relaxActionOf, remoteEscalateActionId, remoteEscalateActionOf, remoteEscalatePayloadSha256, SETUP_UNCONFIRMED_BODY, SETUP_UNCONFIRMED_TITLE, SLACK_WENT_OFF_BODY,
+  SLACK_WENT_OFF_TITLE, stuckRemoteCard, TEST_ACTION_ID, testCard,
 } from "../remote/remote-text.ts";
 import { realSlackDeps, slackFactory } from "../remote/slack.ts";
 import { bindMessage, mintToken, newTokenKey, remoteVerifier, retireToken, tokenHash, type RemoteTokenRow, type TokenKey } from "../remote/tokens.ts";
@@ -96,6 +105,13 @@ import { DAY, HOUR, MIN } from "../time.ts";
 import { untrusted } from "../untrusted.ts";
 
 // ---- Contracts ------------------------------------------------------------------------------------------------------
+
+/** Read/write view of align-d's in-memory Remote Control URL registry. */
+export interface RemoteUrlLookup {
+  lookup(missionId: string, launchId?: string | null, now?: number): string | null;
+  register?(input: RegisterRemoteUrlInput, now?: number): RemoteControlEntry;
+  revokeMission?(missionId: string): number;
+}
 
 /** What align-d hands the worker. The timers and the in-flight list belong to the daemon. */
 export interface MissionControlCtx {
@@ -131,6 +147,8 @@ export interface MissionControlCtx {
    * reservations as `delivery`), applied to the push of an automatic CI fix too. Left out: the push runs unchecked.
    */
   push?: PushChecks;
+  /** align-d's strictly in-memory Remote Control URL registry, for tap-to-open Slack links and escalation registration. */
+  remoteUrls?: RemoteUrlLookup | null;
 }
 
 /** Everything the worker reaches outside the ledger. */
@@ -159,6 +177,26 @@ export interface MissionControlPorts {
    * out: there is no remote, and every slack row is suppressed (channel_off).
    */
   remote?: RemoteTransportFactory | null;
+  /**
+   * Starts a governed Remote Control session when opt-in `allow_remote_escalate` is verified and an allowlisted Slack
+   * user presses "Start Remote Control" on a stuck mission card. Never approves outbound sends.
+   */
+  escalateRemote?: (req: {
+    db: Db;
+    home: string;
+    mission_id: string;
+    actor_id: string;
+    transport: RemoteKind;
+    now: number;
+    verifier: ProofVerifier;
+    allowedEndpoints?: readonly string[];
+  }) => Promise<{
+    ok: boolean;
+    url?: string | null;
+    harness?: string | null;
+    launch_id?: string | null;
+    note?: string;
+  }>;
   /** The random source of remote tokens and of the token key (default node:crypto randomBytes). Tests inject it. */
   randomBytes?: (n: number) => Buffer;
 }
@@ -1492,6 +1530,8 @@ interface EscalationScanRow { escalation_id: string; session_id: string; harness
  */
 function scanEscalations(p: Pass): void {
   const { db } = p;
+  const transport = remoteTransport(p.state);
+  const remoteActive = transport !== null && !["error", "off"].includes(transport.status().state);
   scanSince<EscalationScanRow>(
     p, ESCALATION_CURSOR_KEY, ESCALATION_LOOKBACK_MS,
     (from, limit, offset) => stmt(db, "SELECT escalation_id, session_id, harness, kind, created_at FROM escalations WHERE status = 'open' AND kind <> 'owner_question' AND created_at >= ? ORDER BY created_at, escalation_id LIMIT ? OFFSET ?")
@@ -1505,6 +1545,27 @@ function scanEscalations(p: Pass): void {
         body: [missionWords(mission ? getMission(db, mission)?.title : null), "Run `align supervise brief` to read it."].filter(Boolean).join(" "),
         mission_id: mission, cooldown_ms: DAY,
       });
+      if (remoteActive && mission && MISSION_ID.test(mission)) {
+        const actionId = remoteEscalateActionId(mission);
+        queue(p, {
+          dedupe_key: `esc_remote:${e.escalation_id}`,
+          source_type: "attention",
+          severity: "high",
+          title: `${harnessLabel(e.harness)} ${what}`,
+          body: `${harnessLabel(e.harness)} ${what}.`,
+          mission_id: mission,
+          action_id: actionId,
+          channels: ["slack"],
+          cooldown_ms: DAY,
+          card: {
+            action_kind: "watch",
+            action_id: actionId,
+            payload_sha256: remoteEscalatePayloadSha256(mission, null),
+            buttons: [{ id: "pause", label: "Pause mission" }],
+            checks: [],
+          },
+        });
+      }
     },
   );
 }
@@ -1709,14 +1770,31 @@ async function postCard(ctx: MissionControlCtx, ports: MissionControlPorts, stat
 
 type CardOutcome = { state: "sent"; ref: string } | { state: "gone" } | { state: "failed" };
 
+function configuredAllowedRemoteEndpoints(env: NodeJS.ProcessEnv | undefined): string[] {
+  const raw = env?.[CODEX_REMOTE_ENDPOINTS_ENV];
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  return raw.split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+function isRemoteEscalateAuthorized(ctx: MissionControlCtx, ports: MissionControlPorts, state: WatchdogState): boolean {
+  try {
+    const read = readSlackConfig(ctx.home, ports.platform);
+    if (read.state !== "ok") return false;
+    return remoteEscalateConfirmed(ctx.db, decisionVerifier(ctx, ports, state), read.cfg);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Build and post the card for one thing a person can decide, from the ledger as it is now: a held send that still
  * waits (its row then records the token's hash and expiry, actions.ts setApprovalToken), a failover that is still
- * prompted, a Mission Pass request that has not run out, or the test card. "gone" means there is nothing left to
- * decide; "failed" that the transport could not post.
+ * prompted, a Mission Pass request that has not run out, a stuck mission Remote Control card (`remote_escalate:`), or
+ * the test card. "gone" means there is nothing left to decide; "failed" that the transport could not post.
  */
 async function cardFor(
   ctx: MissionControlCtx, ports: MissionControlPorts, state: WatchdogState, transport: RemoteTransportWithStatus, kind: RemoteTokenRow["action_kind"], action_id: string, now: number,
+  sourceRow?: Pick<NotificationRow, "title" | "body">,
 ): Promise<CardOutcome> {
   const db = ctx.db;
   const done = (posted: { ok: true; ref: string } | { ok: false }): CardOutcome => (posted.ok ? { state: "sent", ref: posted.ref } : { state: "failed" });
@@ -1758,6 +1836,39 @@ async function cardFor(
       action_kind: "relax", action_id, payload_sha256: hash, allowed: ["approve", "deny"], build: (token) => missionPassCard(pass, mission.title, token, now),
     }, now));
   }
+  if (kind === "watch") {
+    const esc = remoteEscalateActionOf(action_id);
+    if (!esc) return { state: "gone" };
+    const mission = getMission(db, esc.mission_id);
+    if (!mission || mission.status === "archived") return { state: "gone" };
+    const remoteUrl = ctx.remoteUrls?.lookup(esc.mission_id, null, now) ?? null;
+    const allowedEndpoints = configuredAllowedRemoteEndpoints(ports.env);
+    const allowEscalate = isRemoteEscalateAuthorized(ctx, ports, state);
+    const reason = sourceRow?.body?.trim() || sourceRow?.title?.trim() || "Session needs your input.";
+    const allowedButtons: RemoteButton[] = remoteUrl
+      ? ["pause"]
+      : allowEscalate
+        ? ["approve", "deny", "pause"]
+        : ["pause"];
+    return done(await postCard(ctx, ports, state, transport, {
+      action_kind: "watch",
+      action_id,
+      payload_sha256: remoteEscalatePayloadSha256(esc.mission_id, null),
+      allowed: allowedButtons,
+      build: (token) => {
+        const card = stuckRemoteCard({
+          mission_id: esc.mission_id,
+          mission_title: mission.title,
+          reason,
+          token,
+          remote_url: remoteUrl,
+          allow_remote_escalate: allowEscalate,
+          allowed_endpoints: allowedEndpoints,
+        });
+        return allowedEndpoints.length ? ({ ...card, allowed_remote_endpoints: allowedEndpoints } as RemoteActionCard) : card;
+      },
+    }, now));
+  }
   if (kind === "test") {
     return done(await postCard(ctx, ports, state, transport, { action_kind: "test", action_id: TEST_ACTION_ID, payload_sha256: TEST_PAYLOAD_SHA256, allowed: ["approve"], build: testCard }, now));
   }
@@ -1767,11 +1878,14 @@ async function cardFor(
 /** What handleDecision needs for a press that came in on `transport`. */
 function decisionDeps(ctx: MissionControlCtx, ports: MissionControlPorts, state: WatchdogState, transport: RemoteTransportWithStatus): DecisionDeps {
   const clock = ctx.now ?? Date.now;
+  const verifier = decisionVerifier(ctx, ports, state);
+  const allowedRemoteEndpoints = configuredAllowedRemoteEndpoints(ports.env);
+  const escalatePort = ports.escalateRemote;
   return {
     db: ctx.db,
     home: ctx.home,
     key: tokenKeyOf(ctx, ports, state),
-    verifier: decisionVerifier(ctx, ports, state),
+    verifier,
     allowlist: (kind) => {
       const c = state.remote.config.find((x) => x.kind === kind && x.enabled);
       // Checked again at the press: the setup approval may have been revoked or replaced since the settings were loaded.
@@ -1783,6 +1897,48 @@ function decisionDeps(ctx: MissionControlCtx, ports: MissionControlPorts, state:
     refresh: async (row) => (await cardFor(ctx, ports, state, transport, row.action_kind, row.action_id, clock())).state === "sent",
     push: ctx.push,
     track: ctx.track,
+    allowedRemoteEndpoints,
+    ...(escalatePort
+      ? {
+          escalateRemote: async (req) => {
+            const existing = ctx.remoteUrls?.lookup(req.mission_id, null, req.now) ?? null;
+            if (existing) return { ok: true, url: existing };
+            const res = await escalatePort({
+              ...req,
+              db: ctx.db,
+              home: ctx.home,
+              verifier,
+              allowedEndpoints: allowedRemoteEndpoints,
+            });
+            if (!res?.ok) return res;
+            if (res.url) {
+              const validated = validateRemoteControlUrl(res.url, {
+                harness: res.harness ?? null,
+                allowedEndpoints: allowedRemoteEndpoints,
+                env: ports.env,
+              });
+              if (!validated.ok) return { ok: false, note: validated.reason };
+              if (ctx.remoteUrls?.register) {
+                const launchId = typeof res.launch_id === "string" && res.launch_id ? res.launch_id : newLaunchId();
+                ctx.remoteUrls.register(
+                  {
+                    launch_id: launchId,
+                    mission_id: req.mission_id,
+                    harness: validated.harness,
+                    url: validated.url,
+                    allowedEndpoints: allowedRemoteEndpoints,
+                    env: ports.env,
+                    db: res.launch_id ? ctx.db : null,
+                  },
+                  req.now,
+                );
+              }
+              return { ok: true, url: validated.url, harness: validated.harness, note: res.note };
+            }
+            return { ok: true, url: null, harness: res.harness ?? null, note: res.note };
+          },
+        }
+      : {}),
   };
 }
 
@@ -2010,14 +2166,28 @@ async function sendRemote(ctx: MissionControlCtx, ports: MissionControlPorts, st
   const status = transport.status();
   if (status.state === "error" || status.state === "off") return { kind: "failed", note: status.last_error ?? REMOTE_FAILED_TEXT };
   const card = cardSpecOf(row);
-  if (card && card.buttons.length && card.action_kind !== "watch") {
+  const isRemoteEscalate = card !== null && card.action_kind === "watch" && remoteEscalateActionOf(card.action_id) !== null;
+  if (card && (isRemoteEscalate || (card.buttons.length && card.action_kind !== "watch"))) {
     if (status.state !== "connected") return { kind: "wait" };
-    const posted = await cardFor(ctx, ports, state, transport, card.action_kind, card.action_id, now);
+    const posted = await cardFor(ctx, ports, state, transport, card.action_kind, card.action_id, now, row);
     if (posted.state === "sent") return { kind: "sent", ref: posted.ref };
     return posted.state === "gone" ? { kind: "gone" } : { kind: "failed", note: transport.status().last_error ?? REMOTE_FAILED_TEXT };
   }
   const text = alertText(row.title, row.body);
-  const sent = await transport.sendAlert(text.title, text.body, row.severity);
+  const remoteUrl = row.mission_id ? ctx.remoteUrls?.lookup(row.mission_id, null, now) ?? null : null;
+  const allowedEndpoints = configuredAllowedRemoteEndpoints(ports.env);
+  const sendAlert = transport.sendAlert as (
+    title: string,
+    body: string,
+    severity: NotifySeverity,
+    opts?: { remote_url?: string | null; allowed_remote_endpoints?: readonly string[] },
+  ) => Promise<{ ok: boolean; ref?: string }>;
+  const sent = remoteUrl
+    ? await sendAlert(text.title, text.body, row.severity, {
+        remote_url: remoteUrl,
+        ...(allowedEndpoints.length ? { allowed_remote_endpoints: allowedEndpoints } : {}),
+      })
+    : await transport.sendAlert(text.title, text.body, row.severity);
   return sent.ok ? { kind: "sent", ref: sent.ref ?? null } : { kind: "failed", note: transport.status().last_error ?? REMOTE_FAILED_TEXT };
 }
 
@@ -2399,18 +2569,73 @@ export function startMissionControl(ctx: MissionControlCtx, given: MissionContro
  * harness by: on win32 only `<name>.exe` in an absolute PATH folder counts, and a harness installed only as a .cmd or
  * .bat script is not installed for failover (B9: Align never starts one). `fsx` is a test seam for that lookup.
  */
+const LIVE_SESSION_SQL = `(${LIVE_STATUSES.map((s) => `'${s}'`).join(",")})`;
+
+function shouldUseBatonFailover(db: Db, mission_id: string, harness: string): boolean {
+  const norm = normalizeHarness(harness);
+  if (norm !== "claude-code" && norm !== "codex") return false;
+  if (listLanes(db, { live_only: true }).some((l) => l.mission_id === mission_id)) return true;
+  const liveTarget = stmt(
+    db,
+    `SELECT 1 FROM sessions WHERE mission_id = ? AND harness = ? AND status IN ${LIVE_SESSION_SQL} LIMIT 1`,
+  ).get(mission_id, norm);
+  return !liveTarget;
+}
+
 export function realMissionControlPorts(env: NodeJS.ProcessEnv, home: string, wake: WakeDeps | null, platform: NodeJS.Platform = process.platform, fsx?: SpawnFs): MissionControlPorts {
   const pathVar = wake?.env.PATH ?? env.PATH;
   // The PATH the wake port starts programs with, else align-d's own. win32 spells the name Path as often as PATH.
   const harnessEnv: NodeJS.ProcessEnv = platform === "win32" ? (wake && win32PathOf(wake.env) ? wake.env : env) : { PATH: pathVar };
+  const launchEnv: NodeJS.ProcessEnv = { ...env, ...(wake?.env ?? {}) };
+  const buildFailoverDispatch = (extra: { verifier?: ProofVerifier } & PushChecks = {}): FailoverDispatch => {
+    const legacy = failoverDispatch({ wake, home, ...extra });
+    const startBatonWorker = async (db: Db, res: RelayBatonResult) => {
+      const outputLog = path.join(home, "launches", `${res.launch_id ?? "failover"}.out`);
+      const started = await launchBackground(
+        res.spec.bin,
+        res.spec.args,
+        {
+          cwd: res.spec.cwd ?? home,
+          env: res.spec.env,
+          input: res.spec.stdin_input ?? "",
+          output: outputLog,
+          onExit: () => {
+            try {
+              if (db.isOpen && res.launch_id) markLaunchEnded(db, res.launch_id, Date.now());
+            } catch {
+              /* ledger closed */
+            }
+          },
+        },
+        { platform, fsx },
+      );
+      if (started.ok && res.launch_id && started.handle) {
+        updateLaunch(db, res.launch_id, { bg_handle: started.handle });
+      }
+      return { ok: started.ok, note: started.note, handle: started.handle };
+    };
+    return async (db, input, now) => {
+      if (!shouldUseBatonFailover(db, input.mission_id, input.harness)) {
+        return legacy(db, input, now);
+      }
+      const baton = createFailoverBatonDispatch({
+        home,
+        platform,
+        verifier: extra.verifier,
+        base_env: launchEnv,
+        spawn: (res) => startBatonWorker(db, res),
+      });
+      return baton(db, input, now);
+    };
+  };
   return {
     platform,
     env,
     notify: notifyPortFor(platform, { env }),
     github: ghPort({ env }),
     cloud: gcloudPort({ env, platform }),
-    dispatch: wake ? failoverDispatch({ wake, home }) : null,
-    ...(wake ? { dispatchWith: (deps: { verifier?: ProofVerifier } & PushChecks): FailoverDispatch => failoverDispatch({ wake, home, ...deps }) } : {}),
+    dispatch: wake ? buildFailoverDispatch() : null,
+    ...(wake ? { dispatchWith: (deps: { verifier?: ProofVerifier } & PushChecks): FailoverDispatch => buildFailoverDispatch(deps) } : {}),
     installed: wake
       ? (harness: string): boolean | null => {
         const bin = HARNESS_BIN[harness];
@@ -2419,6 +2644,20 @@ export function realMissionControlPorts(env: NodeJS.ProcessEnv, home: string, wa
       }
       : (): null => null,
     remote: slackFactory(realSlackDeps(), platform),
+    escalateRemote: async (req) => {
+      const { escalateMissionRemoteControl } = await import("../relay-afk-cli.ts");
+      return escalateMissionRemoteControl({
+        db: req.db,
+        home: req.home,
+        mission_id: req.mission_id,
+        env: launchEnv,
+        platform,
+        now: req.now,
+        verifier: req.verifier,
+        allowedEndpoints: req.allowedEndpoints,
+        spawnDeps: { platform, fsx },
+      });
+    },
     randomBytes,
   };
 }

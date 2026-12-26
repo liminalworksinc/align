@@ -41,7 +41,7 @@ import { writeFileAtomic } from "../../shared/fsx.ts";
 import { stmt, tx, type Db } from "../db/open.ts";
 import { layout } from "../paths.ts";
 import { isPrivateFileStat } from "../platform/private-file.ts";
-import { callHoldsAlerts, localMinutes, quietHoursActive, readQuietHours } from "./fleet.ts";
+import { afkHoldsAlerts, callHoldsAlerts, localMinutes, quietHoursActive, readQuietHours } from "./fleet.ts";
 import { needsYou, needsYouCounts } from "./needs-you.ts";
 import { maskUser, pathContext, redactSecrets, replaceEmDashes, stripUnsafeText, type PathContext } from "./text-checks.ts";
 
@@ -433,8 +433,10 @@ export function openAlerts(db: Db, now: number, limit: number): OpenAlert[] {
 
 /** What the drain loop knows at the moment it delivers. */
 export interface DeliveryContext {
-  /** A call the person turned on is on (engine/fleet.ts callHoldsAlerts). A call an agent started holds nothing. */
+  /** A call or active human AFK window holds alerts (engine/fleet.ts callHoldsAlerts). Agent-started latches hold nothing. */
   onCall: boolean;
+  /** Human-started unexpired AFK window is active (engine/fleet.ts afkHoldsAlerts): suppresses low/medium Slack too. */
+  afkHolds?: boolean;
   /** Quiet hours cover the local time now (fleet_state.quiet_hours_json). */
   quietNow: boolean;
   /** Desktop rows of medium and low severity sent in the last hour (desktopSentLastHour). */
@@ -464,7 +466,8 @@ export function desktopSentLastHour(db: Db, now: number): number {
  */
 export function deliveryContext(db: Db, now: number, opts: { remoteConfigured?: boolean; desktopAvailable?: boolean; localMinute?: number } = {}): DeliveryContext {
   return {
-    onCall: callHoldsAlerts(db),
+    onCall: callHoldsAlerts(db, now),
+    afkHolds: afkHoldsAlerts(db, now),
     quietNow: quietHoursActive(readQuietHours(db), opts.localMinute ?? localMinutes(now)),
     desktopSentLastHour: desktopSentLastHour(db, now),
     remoteConfigured: opts.remoteConfigured === true,
@@ -493,10 +496,13 @@ export function planDelivery(
 ): DeliveryPlan {
   if (row.acked_at !== null && row.acked_at !== undefined) return suppress("acked");
   const high = row.severity === "high";
-  const onCall = (): boolean => ctx.onCall ?? callHoldsAlerts(db);
+  const onCall = (): boolean => ctx.onCall ?? callHoldsAlerts(db, now);
+  const afk = (): boolean => ctx.afkHolds ?? afkHoldsAlerts(db, now);
   switch (row.channel) {
     case "slack":
-      return ctx.remoteConfigured === true ? DELIVER : suppress("channel_off");
+      if (ctx.remoteConfigured !== true) return suppress("channel_off");
+      if (!high && afk()) return suppress("on_a_call");
+      return DELIVER;
     case "terminal":
       if (onCall()) return high ? HOLD : suppress("on_a_call");
       return DELIVER;

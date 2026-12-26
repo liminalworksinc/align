@@ -40,7 +40,7 @@ import { parseOptions } from "./mc-cli.ts";
 import { McStop, requirePersonFor } from "./mc-person.ts";
 import { layout } from "./paths.ts";
 import {
-  APP_TOKEN, BOT_TOKEN, CHANNEL_ID, readSlackConfig, SLACK_APPROVERS_MAX, SLACK_SETUP_COMMAND, SLACK_SETUP_UNCONFIRMED_TEXT, slackConfigFile, slackSetupBinding, slackSetupSha256, TEAM_ID, USER_ID, writeSlackConfig,
+  APP_TOKEN, BOT_TOKEN, CHANNEL_ID, readSlackConfig, REMOTE_ESCALATE_BINDING_PREFIX, SLACK_APPROVERS_MAX, SLACK_SETUP_COMMAND, SLACK_SETUP_UNCONFIRMED_TEXT, slackConfigFile, slackSetupBinding, slackSetupSha256, TEAM_ID, USER_ID, writeSlackConfig,
   type SlackConfig,
 } from "./remote/config.ts";
 
@@ -341,8 +341,12 @@ async function setupCommand(r: Run, args: readonly string[]): Promise<number> {
         retire(r, () => revokeConfirmation(db, proof, bound));
         throw err;
       }
-      // This setup replaces every earlier one: an earlier file written back no longer verifies.
-      retire(r, () => revokeBoundConfirmationsWithPrefix(db, "cli_override", `${SLACK_SETUP_COMMAND}:`, proof));
+      // This setup replaces every earlier one and retires any earlier remote_escalate opt-in: an earlier file written
+      // back no longer verifies for either setup or remote escalation.
+      retire(r, () => {
+        revokeBoundConfirmationsWithPrefix(db, "cli_override", `${SLACK_SETUP_COMMAND}:`, proof);
+        revokeBoundConfirmationsWithPrefix(db, "cli_override", REMOTE_ESCALATE_BINDING_PREFIX);
+      });
       r.out(`Slack: set up (team ${team}, channel ${channel}, ${approvers.length} approver${approvers.length === 1 ? "" : "s"})`);
       r.out(SETUP_DONE_TEXT);
       return 0;
@@ -363,7 +367,7 @@ function retire(r: Run, revoke: () => unknown): void {
   }
 }
 
-/** Revoke every setup approval of this home (off and off --forget). Opens the ledger only when it exists. */
+/** Revoke every setup and remote-escalation approval of this home (off and off --forget). Opens the ledger only when it exists. */
 function retireSetupProofs(r: Run): void {
   const file = layout(r.home).db;
   if (!fs.existsSync(file)) return;
@@ -371,6 +375,7 @@ function retireSetupProofs(r: Run): void {
     const db = openDb(file);
     try {
       revokeBoundConfirmationsWithPrefix(db, "cli_override", `${SLACK_SETUP_COMMAND}:`);
+      revokeBoundConfirmationsWithPrefix(db, "cli_override", REMOTE_ESCALATE_BINDING_PREFIX);
     } finally {
       db.close();
     }
@@ -473,13 +478,19 @@ function offCommand(r: Run, args: readonly string[]): number {
   if (read.state === "bad") {
     throw new McStop(`Align is not using Slack: the settings cannot be used. ${plain(read.why, 300)}`, 1, "The file was left as it is. Run `align remote slack off --forget` to delete it.");
   }
+  const cleared: SlackConfig = { ...read.cfg, enabled: false, proof_id: null };
+  delete cleared.allow_remote_escalate;
+  delete cleared.remote_escalate_proof_id;
   if (!read.cfg.enabled) {
-    // The approval is revoked again all the same: a file switched back on by hand must not find one that still counts.
+    // Clear any stale escalation fields and revoke approvals again: a file switched back on by hand must not find one that still counts.
+    if (read.cfg.allow_remote_escalate !== undefined || read.cfg.remote_escalate_proof_id !== undefined) {
+      save(r, cleared);
+    }
     retireSetupProofs(r);
     r.out("Slack is already off.");
     return 0;
   }
-  save(r, { ...read.cfg, enabled: false, proof_id: null });
+  save(r, cleared);
   retireSetupProofs(r);
   r.out("Slack is off. Align stops using it within a minute. Run `align remote slack setup` to turn it on again.");
   return 0;

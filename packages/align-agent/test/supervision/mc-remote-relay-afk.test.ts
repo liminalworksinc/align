@@ -51,6 +51,7 @@ import {
   remoteEscalateBinding,
   remoteEscalateConfirmed,
   remoteEscalateRequest,
+  remoteEscalateSha256,
   writeSlackConfig,
 } from "../../src/supervision/remote/config.ts";
 import { handleDecision, type DecisionDeps } from "../../src/supervision/remote/decisions.ts";
@@ -716,7 +717,7 @@ test("relayMissionBaton preserves stricter human locks, rejects agents, and inte
     async (innerDb, input, now) => {
       const r = relayMissionBaton(
         innerDb,
-        { mission_id: input.mission_id, to: input.harness, actor: "failover_approved", from_session_id: input.from_session_id },
+        { mission_id: input.mission_id, to: input.harness, actor: "failover_approved", failover_id: fo2.failover_id, from_session_id: input.from_session_id },
         { home, now: () => now, newSessionId: () => UUID_2 },
       );
       return { ok: true, note: `Passed baton to Claude Code (${r.launch_id}).`, session_id: r.session_id, launch_id: r.launch_id };
@@ -1079,6 +1080,250 @@ test("CLI commands relayCommand, afkCommand, backCommand, and remoteEscalateComm
   const afterCfg = readSlackConfig(sup, "darwin");
   assert.equal(afterCfg.state, "ok");
   if (afterCfg.state === "ok") assert.equal(isRemoteEscalateEnabled(afterCfg.cfg), false);
+});
+
+test("P2 #10: relayMissionBaton strictly requires an approved dispatched failover_id for failover actors", async () => {
+  const { db, home } = tmpDb();
+  const mission = seedMission(db, { title: "failover-auth-mission", repo_root: "/synthetic/fo-auth" });
+  const otherMission = seedMission(db, { title: "other-mission", repo_root: "/synthetic/other" });
+  const ses = seedSession(db, { session_id: "ses_fo_auth", harness: "claude-code", mission_id: mission.mission_id, status: "active" });
+
+  // Missing or empty failover_id rejected for both failover_approved and human_remote.
+  for (const actor of ["failover_approved", "human_remote"] as const) {
+    assert.throws(
+      () => relayMissionBaton(db, { mission_id: mission.mission_id, to: "codex", actor }, { home, now: () => T }),
+      (err: unknown) => err instanceof RelayError && err.code === "unauthorized_actor",
+    );
+    assert.throws(
+      () => relayMissionBaton(db, { mission_id: mission.mission_id, to: "codex", actor, failover_id: "   " }, { home, now: () => T }),
+      (err: unknown) => err instanceof RelayError && err.code === "unauthorized_actor",
+    );
+  }
+
+  // Prompted (unapproved) failover rejected.
+  const prompted = openFailover(
+    db,
+    { session_id: ses.session_id, mission_id: mission.mission_id, from_harness: "claude-code", reason: "usage_limit", detail: "" },
+    T,
+  )!;
+  setFailoverTarget(db, prompted.failover_id, "codex", T);
+  assert.throws(
+    () =>
+      relayMissionBaton(
+        db,
+        { mission_id: mission.mission_id, to: "codex", actor: "failover_approved", failover_id: prompted.failover_id },
+        { home, now: () => T + SEC },
+      ),
+    (err: unknown) => err instanceof RelayError && err.code === "unauthorized_actor",
+  );
+
+  // Held failover rejected.
+  await decideFailover(db, prompted.failover_id, { decision: "hold", by: "human_cli", via: null }, null, T + 2 * SEC);
+  assert.throws(
+    () =>
+      relayMissionBaton(
+        db,
+        { mission_id: mission.mission_id, to: "codex", actor: "failover_approved", failover_id: prompted.failover_id },
+        { home, now: () => T + 3 * SEC },
+      ),
+    (err: unknown) => err instanceof RelayError && err.code === "unauthorized_actor",
+  );
+
+  // Dispatched failover for another mission or another target harness rejected; exact match succeeds!
+  const foOk = openFailover(
+    db,
+    { session_id: ses.session_id, mission_id: mission.mission_id, from_harness: "claude-code", reason: "overload", detail: "" },
+    T + 40 * MIN,
+  )!;
+  setFailoverTarget(db, foOk.failover_id, "codex", T + 40 * MIN);
+  await decideFailover(
+    db,
+    foOk.failover_id,
+    { decision: "failover", by: "human_cli", via: null, to: "codex" },
+    async () => ({ ok: true, note: "approved", session_id: null }),
+    T + 41 * MIN,
+  );
+  assert.throws(
+    () =>
+      relayMissionBaton(
+        db,
+        { mission_id: otherMission.mission_id, to: "codex", actor: "failover_approved", failover_id: foOk.failover_id },
+        { home, now: () => T + 41 * MIN + SEC },
+      ),
+    (err: unknown) => err instanceof RelayError && err.code === "unauthorized_actor",
+  );
+  assert.throws(
+    () =>
+      relayMissionBaton(
+        db,
+        { mission_id: mission.mission_id, to: "claude", actor: "failover_approved", failover_id: foOk.failover_id },
+        { home, now: () => T + 41 * MIN + SEC },
+      ),
+    (err: unknown) => err instanceof RelayError && err.code === "unauthorized_actor",
+  );
+  const okRes = relayMissionBaton(
+    db,
+    { mission_id: mission.mission_id, to: "codex", actor: "failover_approved", failover_id: foOk.failover_id, dry_run: true },
+    { home, now: () => T + 41 * MIN + SEC },
+  );
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.to_harness, "codex");
+});
+
+test("P1 #5: remoteEscalateSha256 binds active Slack setup proof_id so fresh slack setup invalidates earlier escalation proof", () => {
+  const { db } = tmpDb();
+  const pinned = fakeVerifier();
+  const cfg1 = confirmSlackSetup(db, slackConfig(), T);
+  const req1 = remoteEscalateRequest(cfg1);
+  const payload = JSON.stringify({ v: 1, kind: req1.kind, what: req1.what, device_id: FAKE_DEVICE_ID, decided_at: T + SEC });
+  const escId = recordConfirmation(
+    db,
+    req1,
+    { method: "touch_id", payload, signature: fakeSignature(FAKE_DEVICE_ID, payload), decided_at: T + SEC },
+    "human_cli",
+    null,
+    pinned,
+    T + SEC,
+  );
+  assert.equal(bindConfirmation(db, escId, remoteEscalateBinding(cfg1.channel_id), T + SEC), true);
+  assert.equal(remoteEscalateConfirmed(db, pinned, { ...cfg1, allow_remote_escalate: true, remote_escalate_proof_id: escId }), true);
+
+  // Fresh Slack setup with identical team/channel/approvers generates a new proof_id -> sha256 changes -> old escalation proof rejected!
+  const cfg2 = confirmSlackSetup(db, slackConfig(), T + MIN);
+  assert.notEqual(cfg1.proof_id, cfg2.proof_id);
+  assert.notEqual(remoteEscalateSha256(cfg1), remoteEscalateSha256(cfg2));
+  assert.equal(remoteEscalateConfirmed(db, pinned, { ...cfg2, allow_remote_escalate: true, remote_escalate_proof_id: escId }), false);
+  // Config without proof_id is also rejected.
+  assert.equal(remoteEscalateConfirmed(db, pinned, { ...cfg1, proof_id: null, allow_remote_escalate: true, remote_escalate_proof_id: escId }), false);
+});
+
+test("Gaps #9 & #12: align relay --exec-mode remote and align afk --arm-remote capture/register validated URLs and update launches.remote_url_expires_at", async () => {
+  const root = fs.realpathSync(tmpDir("align-pr3-remote-wire-"));
+  const sup = path.join(root, ".align-local");
+  fs.mkdirSync(sup, { recursive: true, mode: 0o700 });
+  const env: NodeJS.ProcessEnv = { HOME: root, ALIGN_HOME: sup };
+
+  const db = openDb(path.join(sup, "align.db"));
+  const mission = seedMission(db, { title: "remote-wire-mission", repo_root: root });
+  seedSession(db, { session_id: "ses_rw_1", harness: "codex", mission_id: mission.mission_id, status: "active" });
+  db.close();
+
+  const posted: { route: string; payload: Record<string, unknown> }[] = [];
+  const postDaemon = async (_socket: string, route: string, payload: Record<string, unknown>) => {
+    posted.push({ route, payload });
+    return { status: 200, body: { ok: true } };
+  };
+
+  // 1. align relay --exec-mode remote refuses win32 honestly.
+  let winErr = "";
+  assert.equal(
+    await relayCommand([mission.mission_id, "--to", "claude", "--exec-mode", "remote"], env, {
+      io: { out: () => {}, err: (s) => void (winErr += s) },
+      now: () => T,
+      personPresent: true,
+      platform: "win32",
+    }),
+    1,
+  );
+  assert.match(winErr, /Windows/);
+
+  // 2. align relay --exec-mode remote captures URL, registers with align-d, and sets launches.remote_url_expires_at (no URL in SQLite!).
+  let relayOut = "";
+  let relayErr = "";
+  const relayUrl = "https://claude.ai/code/session_relay_remote_synth";
+  const relayCode = await relayCommand([mission.mission_id, "--to", "claude", "--exec-mode", "remote", "--json"], env, {
+    io: { out: (s) => void (relayOut += s), err: (s) => void (relayErr += s) },
+    now: () => T + MIN,
+    personPresent: true,
+    platform: "darwin",
+    postDaemon,
+    runRemote: async (_bin, _args, o) => {
+      await o.onUrl?.({
+        ok: true,
+        url: relayUrl,
+        origin: "https://claude.ai",
+        protocol: "https:",
+        host: "claude.ai",
+        harness: "claude-code",
+      });
+      return { ok: true, url: relayUrl, harness: "claude-code", pid: 40100, handle: "pid:40100", code: 0, ended: false, note: "started" };
+    },
+  });
+  assert.equal(relayCode, 0, relayErr);
+  const relayJson = JSON.parse(relayOut);
+  assert.equal(relayJson.remote_control.url, relayUrl);
+  assert.equal(relayJson.remote_control.registered, true);
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].route, "/remote-control/register");
+  assert.equal(posted[0].payload.url, relayUrl);
+  assert.equal(posted[0].payload.launch_id, relayJson.launch_id);
+
+  // 3. align afk --arm-remote refuses unsupported harness & win32, and on macOS/Linux registers URL & enqueues Slack alert.
+  let badHarnessErr = "";
+  assert.equal(
+    await afkCommand(["--arm-remote", mission.mission_id, "--harness", "cursor"], env, {
+      io: { out: () => {}, err: (s) => void (badHarnessErr += s) },
+      now: () => T + 2 * MIN,
+      personPresent: true,
+      platform: "darwin",
+    }),
+    1,
+  );
+  assert.match(badHarnessErr, /does not support Remote Control/);
+
+  let afkOut = "";
+  let afkErr = "";
+  const afkUrl = "https://claude.ai/code/session_afk_cli_synth";
+  const afkCode = await afkCommand(["--arm-remote", mission.mission_id, "--until", "2h", "--json"], env, {
+    io: { out: (s) => void (afkOut += s), err: (s) => void (afkErr += s) },
+    now: () => T + 3 * MIN,
+    personPresent: true,
+    platform: "darwin",
+    postDaemon,
+    runRemote: async (_bin, _args, o) => ({
+      ok: true,
+      url: afkUrl,
+      harness: o.harness,
+      pid: 40200,
+      handle: "pid:40200",
+      code: null,
+      ended: false,
+      note: "started",
+    }),
+  });
+  assert.equal(afkCode, 0, afkErr);
+  const afkJson = JSON.parse(afkOut);
+  assert.equal(afkJson.remote_control.url, afkUrl);
+  assert.equal(afkJson.remote_control.registered, true);
+  assert.equal(afkJson.remote_control.slack_queued, true);
+  assert.equal(posted.length, 2);
+  assert.equal(posted[1].route, "/remote-control/register");
+  assert.equal(posted[1].payload.url, afkUrl);
+  assert.equal(posted[1].payload.mission_id, mission.mission_id);
+
+  const checkDb = openDb(path.join(sup, "align.db"));
+  try {
+    const relayLaunch = getLaunch(checkDb, relayJson.launch_id)!;
+    assert.ok(relayLaunch.remote_url_expires_at && relayLaunch.remote_url_expires_at > T + MIN);
+    const afkLaunch = getLaunch(checkDb, afkJson.remote_control.launch_id)!;
+    assert.ok(afkLaunch.remote_url_expires_at && afkLaunch.remote_url_expires_at > T + 3 * MIN);
+    const slackNotifs = checkDb
+      .prepare("SELECT channel, severity, mission_id, title, body FROM notifications WHERE dedupe_key LIKE 'afk:remote:%'")
+      .all() as { channel: string; severity: string; mission_id: string; title: string; body: string }[];
+    assert.equal(slackNotifs.length, 1);
+    assert.equal(slackNotifs[0].channel, "slack");
+    assert.equal(slackNotifs[0].severity, "high");
+    assert.equal(slackNotifs[0].mission_id, mission.mission_id);
+    // Strict invariant: NEVER store Remote Control URLs in SQLite!
+    const dump = JSON.stringify({
+      launches: checkDb.prepare("SELECT * FROM launches").all(),
+      notifications: checkDb.prepare("SELECT * FROM notifications").all(),
+    });
+    assert.equal(dump.includes("session_relay_remote_synth"), false);
+    assert.equal(dump.includes("session_afk_cli_synth"), false);
+  } finally {
+    checkDb.close();
+  }
 });
 
 test("PR 3 source modules contain zero em dashes, zero en dashes, and respect module boundaries", () => {

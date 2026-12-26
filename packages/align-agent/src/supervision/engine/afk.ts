@@ -286,6 +286,33 @@ export function enterAfk(db: Db, opts: EnterAfkOptions): EnterAfkResult {
   };
 }
 
+/**
+ * Queue a high-severity Slack notification announcing that AFK Remote Control is armed for `mission_id`.
+ * Never writes any Remote Control URL into SQLite: align-d attaches the validated in-memory link from
+ * `ctx.remoteUrls` when draining the Slack row.
+ */
+export function enqueueAfkRemoteNotice(
+  db: Db,
+  opts: { mission_id: string; mission_title?: string | null; harness: string },
+  now: number,
+): { queued: string[]; suppressed: boolean } {
+  const label = opts.mission_title ? `${cleanLine(opts.mission_title, 80)} (${opts.mission_id})` : opts.mission_id;
+  return enqueueNotification(
+    db,
+    {
+      dedupe_key: `afk:remote:${opts.mission_id}:${Math.floor(now)}`,
+      source_type: "attention",
+      severity: "high",
+      title: "AFK Remote Control armed",
+      body: `Remote Control is ready for ${label} (${harnessLabel(opts.harness)}). Tap Open in Remote Control below. Outbound send approvals stay on your computer.`,
+      mission_id: opts.mission_id,
+      channels: ["slack"],
+      cooldown_ms: 0,
+    },
+    now,
+  );
+}
+
 // ---- Executive Delta & exitAfk (`align back`) ----------------------------------------------------------------------
 
 export interface DeltaVerifiedLane {

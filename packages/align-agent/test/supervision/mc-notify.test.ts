@@ -11,9 +11,10 @@ import path from "node:path";
 import { openPendingAction, type CheckResult } from "../../src/supervision/engine/actions.ts";
 import { resetBreakerMemory } from "../../src/supervision/engine/breakers.ts";
 import {
-  AGENT_CALL_BODY, AGENT_CALL_TITLE, QUIET_HOURS_INVALID_TEXT, QUIET_HOURS_SAME_TEXT, callHoldsAlerts, callOff, callOn, callStartedBy, localMinutes, parseQuietTime, quietHoursActive, quietHoursOf, readFleet,
+  AGENT_CALL_BODY, AGENT_CALL_TITLE, QUIET_HOURS_INVALID_TEXT, QUIET_HOURS_SAME_TEXT, afkHoldsAlerts, callHoldsAlerts, callOff, callOn, callStartedBy, localMinutes, parseQuietTime, quietHoursActive, quietHoursOf, readFleet,
   readQuietHours, setQuietHours,
 } from "../../src/supervision/engine/fleet.ts";
+import { enterAfk } from "../../src/supervision/engine/afk.ts";
 import { ingestEvent, type ExecEventInput } from "../../src/supervision/engine/ingest.ts";
 import { PENDING_TTL_MS } from "../../src/supervision/engine/mc-thresholds.ts";
 import {
@@ -532,4 +533,48 @@ test("rows PR 3 and PR 4 queue plan to deliver unchanged: a held send's desktop 
   assert.equal(rows(db, "status = 'sent'").length, rows(db).length - 1);
   assert.equal(rows(db, "dedupe_key = ?", `ea:${held.action_id}`)[0].card_json, card, "the card is delivered as it was queued");
   assert.deepEqual(r.badge.badge, { ...r.badge.badge, needs_call: 1, high: 1 }, "the held send needs a call; the breaker alert is the high one");
+});
+
+test("P1 #7 & Gap #13: AFK suppresses low/medium Slack alerts while delivering high blockers, and auto-expires at --until without align back", () => {
+  const { db, home } = tmpDb();
+  const afkUntil = NOW + HOUR;
+  enterAfk(db, { actor: "human_cli", home, duration_ms: HOUR, now: NOW, platform: "darwin" });
+
+  // While AFK is active: desktop/terminal low/medium suppressed, high held; Slack low/medium suppressed, high delivered.
+  const activeAt = NOW + 10 * MIN;
+  assert.equal(afkHoldsAlerts(db, activeAt), true);
+  const activeCtx = deliveryContext(db, activeAt, { remoteConfigured: true, localMinute: 12 * 60 });
+  assert.equal(activeCtx.onCall, true);
+  assert.equal(activeCtx.afkHolds, true);
+
+  enqueueNotification(db, notice({ dedupe_key: "afk:low", severity: "low", channels: ["desktop", "terminal", "slack"] }), activeAt);
+  enqueueNotification(db, notice({ dedupe_key: "afk:med", severity: "medium", channels: ["desktop", "terminal", "slack"] }), activeAt);
+  enqueueNotification(db, notice({ dedupe_key: "afk:high", severity: "high", channels: ["desktop", "terminal", "slack"] }), activeAt);
+
+  const during = drain(db, home, activeAt + 1_000, { remoteConfigured: true });
+  assert.deepEqual(during.shown, ["slack:afk:high"]);
+  assert.deepEqual(statusOf(db, "afk:low"), { desktop: "suppressed:on_a_call", terminal: "suppressed:on_a_call", slack: "suppressed:on_a_call" });
+  assert.deepEqual(statusOf(db, "afk:med"), { desktop: "suppressed:on_a_call", terminal: "suppressed:on_a_call", slack: "suppressed:on_a_call" });
+  assert.deepEqual(statusOf(db, "afk:high"), { desktop: "queued", terminal: "queued", slack: "sent" });
+  assert.equal(during.held.length, 2);
+
+  // Direct planDelivery check without pre-built context also respects `now` and AFK Slack suppression.
+  assert.deepEqual(planDelivery(db, { channel: "slack", severity: "low" }, { remoteConfigured: true }, activeAt), { kind: "suppress", reason: "on_a_call" });
+  assert.deepEqual(planDelivery(db, { channel: "slack", severity: "medium" }, { remoteConfigured: true }, activeAt), { kind: "suppress", reason: "on_a_call" });
+  assert.deepEqual(planDelivery(db, { channel: "slack", severity: "high" }, { remoteConfigured: true }, activeAt), { kind: "deliver" });
+
+  // Once --until expires (even without `align back`): desktop, terminal, and Slack ALL resume delivering automatically!
+  const expiredAt = afkUntil;
+  assert.equal(afkHoldsAlerts(db, expiredAt), false);
+  const expiredCtx = deliveryContext(db, expiredAt, { remoteConfigured: true, localMinute: 12 * 60 });
+  assert.equal(expiredCtx.onCall, false);
+  assert.equal(expiredCtx.afkHolds, false);
+  assert.deepEqual(planDelivery(db, { channel: "desktop", severity: "low" }, {}, expiredAt), { kind: "deliver" });
+  assert.deepEqual(planDelivery(db, { channel: "slack", severity: "medium" }, { remoteConfigured: true }, expiredAt), { kind: "deliver" });
+
+  enqueueNotification(db, notice({ dedupe_key: "afk:after-expiry", severity: "medium", channels: ["desktop", "terminal", "slack"] }), expiredAt + 1_000);
+  const after = drain(db, home, expiredAt + 2_000, { remoteConfigured: true });
+  assert.deepEqual(after.shown.sort(), ["desktop:afk:after-expiry", "desktop:afk:high", "slack:afk:after-expiry"]);
+  assert.deepEqual(statusOf(db, "afk:after-expiry"), { desktop: "sent", terminal: "sent", slack: "sent" });
+  assert.deepEqual(statusOf(db, "afk:high"), { desktop: "sent", terminal: "sent", slack: "sent" });
 });
