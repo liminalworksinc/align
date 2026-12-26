@@ -94,13 +94,15 @@ export const HELP = `align ${VERSION}: Align local agent
                                archive missions; pass lets agents on a gated mission work without asking for a while
   align handoff [<mission id>|<folder>] [--branch <name>] [--format md|json] [--refresh] [--copy]
                                print the handoff of this folder's mission (or the one named), to paste into another coding app
-  align go <fix|ui|review|remote|<recipe>> [pr|task] [--harness claude|codex] [--goal <ref>] [--mission <id>]
-                               start a governed Claude Code or Codex session from a built-in or repo recipe
-                               (--dry-run prints the command without starting it; --json prints JSON)
-  align launch --harness claude|codex [--recipe <name>] [--mode design-only|draft-only|gated] [--tier fast|standard|frontier]
-               [--effort low|medium|high|xhigh|max] [--budget-usd <n>] [--exec-mode interactive|bg|tmux|remote|headless]
-               [--lane <name> | --no-lane] [--with chrome-devtools] [--from-pr <n>] [--verify "<cmd>"] [--dry-run] [--json]
-                               start a coding app with Align mode, model tier, budget and isolation flags
+  align go <fix|ui|review|remote|<recipe>> [pr|task] [--list] [--harness claude|codex] [--goal <ref>] [--mission <id>]
+                               start a governed Claude Code or Codex session from a built-in or repo recipe;
+                               --list prints available built-in and repo recipes (--dry-run and --json supported)
+  align launch --harness claude|codex [--recipe <name>] [--list-recipes] [--trust-recipe <name>]
+           [--mode design-only|draft-only|gated] [--tier fast|standard|frontier] [--effort low|medium|high|xhigh|max]
+           [--budget-usd <n>] [--exec-mode interactive|bg|tmux|remote|headless] [--lane <name> | --no-lane]
+           [--with chrome-devtools] [--from-pr <n>] [--verify "<cmd>"] [--dry-run] [--json]
+                               start a coding app with Align mode, model tier, budget and isolation flags;
+                               --list-recipes lists available recipes; --trust-recipe pins a repo recipe digest
   align attach [<launch-or-mission-id>] [--harness claude|codex] [--dry-run] [--json]
                                attach your terminal to a running background session launched by Align
   align relay [<mission-id>] --to claude|codex [--mode design_only|draft_only|gated] [--exec-mode bg|interactive|remote] [--dry-run] [--json]
@@ -227,6 +229,8 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                or destructive commands; anyone may add one. For destructive commands, --protected-branches
                                adds branches to the protected ones and --rm-allow names the only folders rm -rf may clear;
                                for secrets, --soft-secrets sets how a random-looking string is handled
+                               CLI guard kinds: cli_hook_bypass, cli_permission_escalation, cli_cloud_escape,
+                               cli_capability_escalation (block nested harness bypass, permission, cloud, or plugin flags)
                                On Windows a boundary needs --ttl (1h to 30d) and ends then; removing one is refused there,
                                and a send it holds for approval cannot be approved there yet
   align boundary remove <boundary id> [--allow-software-key]
@@ -299,8 +303,11 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                on a cloud VM or a notebook, can only be cancelled by a person, with their approval key
                                Approve only what you started. An agent can run this command too.
   align remote slack setup --channel <id> --allow <user-id>[,<user-id>] [--allow-software-key] | status | test | off [--forget]
+  align remote allow-escalate on|off|status [--allow-software-key] [--dry-run] [--json]
                                get alerts, deny held sends and pause sessions from Slack, using a Slack app you
-                               create, and approve a held command its card shows in full (setup: a
+                               create, approve a held command its card shows in full, or opt in to Slack
+                               escalate-to-Remote-Control cards (allow-escalate, off by default; setup and
+                               allow-escalate on: a
                                person only, with their approval key; it is refused on Windows for now)
                                Approve only what you started. An agent can run this command too.
   align mission failover <mission id> [--to <harness>] | --auto on|off [--allow-software-key]

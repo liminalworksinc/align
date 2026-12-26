@@ -368,12 +368,13 @@ export const POPOVER_SCRIPT = String.raw`
     return node;
   }
 
-  function commandLine(command, key) {
+  function commandLine(command, key, label) {
     const row = el("div", "cmd");
-    const copy = button("Copy", "Copy the command " + command, "", () => {
+    const btnLabel = label || "Copy";
+    const copy = button(btnLabel, "Copy the command " + command, "", () => {
       const done = () => {
         copy.textContent = "Copied";
-        setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+        setTimeout(() => { copy.textContent = btnLabel; }, 1500);
       };
       if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(command).then(done, () => { copy.textContent = "Select it to copy"; });
       else copy.textContent = "Select it to copy";
@@ -528,17 +529,50 @@ export const POPOVER_SCRIPT = String.raw`
 
   function afkBanner(s) {
     if (!s || !s.fleet || typeof s.fleet.afk_since_ts !== "number" || !(s.fleet.afk_since_ts > 0)) return null;
-    const p = el("p", "banner");
+    const box = el("div", "banner");
     const remote = s.fleet.afk_remote_mission_id ? " Remote Control armed for " + s.fleet.afk_remote_mission_id + "." : "";
+    const until = typeof s.fleet.afk_until_ts === "number" && s.fleet.afk_until_ts > 0 ? " Until " + time(s.fleet.afk_until_ts) + "." : "";
+    put(box, el("div", "", "AFK autopilot since " + time(s.fleet.afk_since_ts) + "." + until + remote));
+    if (s.fleet.afk_delta && typeof s.fleet.afk_delta.summary === "string" && s.fleet.afk_delta.summary) {
+      put(box, el("div", "meta", s.fleet.afk_delta.summary));
+    }
+    put(box, put(el("div", "hint"), el("span", "", "Return in your terminal for your delta brief:"), commandLine("align back", "afk:back")));
+    return box;
+  }
+
+  /** Clickable https-only Remote Control link (validated server-side by validateRemoteControlUrl). */
+  function remoteLink(url, key, about) {
+    if (typeof url !== "string" || !/^https:\/\//.test(url)) return null;
+    const a = link("Open in Remote Control", url, key, about || "Open in Remote Control");
+    a.className = "pill on";
+    return a;
+  }
+
+  function relayTarget(m) {
+    const list = Array.isArray(m.launches) ? m.launches : [];
+    const activeLaunch = list.find((l) => l && l.active);
+    const harnesses = Array.isArray(m.harnesses) ? m.harnesses : [];
+    const curHarness = (activeLaunch && activeLaunch.harness) || (harnesses.find((h) => h && h.live) || harnesses[0] || {}).harness || "";
+    return curHarness === "codex" ? "claude" : "codex";
+  }
+
+  function relayCommand(m) {
+    return "align relay " + m.id + " --to " + relayTarget(m);
+  }
+
+  function devtoolsHint(m, keySuffix) {
+    const bits = [];
+    if (m.repo) bits.push("project " + m.repo);
+    if (m.latest_session_id) bits.push("session " + m.latest_session_id);
+    const targetNote = bits.length ? " (" + bits.join(", ") + ")" : "";
     return put(
-      p,
-      el("span", "", "AFK autopilot since " + time(s.fleet.afk_since_ts) + "." + remote + " Run "),
-      el("code", "", "align back"),
-      el("span", "", " in your terminal when you return for your delta brief."),
+      el("div", "hint"),
+      el("span", "", "Inspect in claude-devtools" + targetNote + ":"),
+      commandLine("claude-devtools", "devtools:" + keySuffix),
     );
   }
 
-  function launchBar(m) {
+  function launchBar(m, shownRemote) {
     const list = Array.isArray(m.launches) ? m.launches : [];
     if (!list.length) return null;
     const active = list.filter((l) => l && l.active);
@@ -550,21 +584,28 @@ export const POPOVER_SCRIPT = String.raw`
       put(row, el("span", "pill" + (l.active ? " on" : ""), modeText + ": " + l.label + (l.recipe ? " (" + l.recipe + ")" : "")));
       if (l.bg_handle) put(row, el("span", "muted", "Handle: " + l.bg_handle));
       if (l.lane_id) put(row, el("span", "muted", "Lane: " + l.lane_id));
+      if (l.active && l.remote_url) {
+        const a = remoteLink(l.remote_url, "remote:" + m.id + ":" + l.launch_id, "Open " + m.title + " in Remote Control");
+        if (a) {
+          put(row, a);
+          shownRemote.add(l.remote_url);
+        }
+      }
       put(box, row);
       if (l.attach_command) {
         put(box, put(el("div", "hint"), el("span", "", "Attach in your terminal:"), commandLine(l.attach_command, "attach:" + m.id + ":" + l.launch_id)));
       }
     }
-    const curHarness = shownList[0] ? shownList[0].harness : "";
-    const other = curHarness === "claude-code" ? "codex" : "claude";
-    put(box, put(el("div", "hint"), el("span", "", "Pass baton to " + (other === "codex" ? "Codex" : "Claude Code") + ": "), el("code", "", "align relay " + m.id + " --to " + other)));
     return box;
   }
 
-  function proofCards(m) {
+  function proofCards(m, s) {
     const list = Array.isArray(m.ui_evidence) ? m.ui_evidence : [];
     if (!list.length) return null;
     const wrap = el("div", "");
+    const target = relayTarget(m);
+    const targetName = target === "codex" ? "Codex" : "Claude Code";
+    const relayCmd = relayCommand(m);
     for (const ev of list) {
       if (!ev || typeof ev !== "object") continue;
       const box = el("div", "proof-card");
@@ -577,6 +618,7 @@ export const POPOVER_SCRIPT = String.raw`
       else put(head, el("span", "status good", "Observed clean"));
       put(box, head);
       if (ev.summary) put(box, el("div", "meta", ev.summary));
+      if (ev.diff_stat) put(box, el("div", "meta", "Diff: " + ev.diff_stat));
       if (typeof ev.screenshot_url === "string" && EVIDENCE_URL.test(ev.screenshot_url)) {
         const key = ev.lane_id + ":" + (ev.observed_at || 0);
         const cached = evidenceCache.get(key);
@@ -593,6 +635,18 @@ export const POPOVER_SCRIPT = String.raw`
           loadEvidence(ev.screenshot_url, key);
         }
       }
+      const laneName = (typeof ev.lane_name === "string" && ev.lane_name) ? ev.lane_name : String(ev.lane_id).replace(/^ln_/, "").split(".")[0];
+      const cmds = el("div", "hint");
+      put(
+        cmds,
+        put(el("div", ""), el("span", "", "Land lane:"), commandLine("align lane land " + laneName, "proof:land:" + m.id + ":" + ev.lane_id)),
+        put(el("div", ""), el("span", "", "Pass baton to " + targetName + ":"), commandLine(relayCmd, "proof:relay:" + m.id + ":" + ev.lane_id)),
+        put(el("div", ""), el("span", "", "Executive delta:"), commandLine("align back", "proof:back:" + m.id + ":" + ev.lane_id)),
+      );
+      if (s && s.claude_devtools_installed === true) {
+        put(cmds, devtoolsHint(m, "proof:" + m.id + ":" + ev.lane_id));
+      }
+      put(box, cmds);
       put(wrap, box);
     }
     return wrap;
@@ -749,10 +803,29 @@ export const POPOVER_SCRIPT = String.raw`
         put(li, ul);
       }
       if (m.log_only) put(li, words(el("div", "hint"), m.log_only));
-      put(li, launchBar(m));
-      put(li, proofCards(m));
-      if (s.claude_devtools_installed === true) {
-        put(li, put(el("div", "hint"), el("span", "", "Inspect in "), el("code", "", "claude-devtools")));
+      const shownRemote = new Set();
+      put(li, launchBar(m, shownRemote));
+      if (m.remote_url && !shownRemote.has(m.remote_url)) {
+        const ra = remoteLink(m.remote_url, "remote:" + m.id, "Open " + m.title + " in Remote Control");
+        if (ra) put(li, put(el("div", "hint"), ra));
+      }
+      const proofs = proofCards(m, s);
+      put(li, proofs);
+      if (!proofs) {
+        if (m.status === "active" || m.live_sessions > 0) {
+          const target = relayTarget(m);
+          put(
+            li,
+            put(
+              el("div", "hint"),
+              el("span", "", "Pass baton to " + (target === "codex" ? "Codex" : "Claude Code") + ":"),
+              commandLine(relayCommand(m), "relay:" + m.id, "Copy relay"),
+            ),
+          );
+        }
+        if (s.claude_devtools_installed === true) {
+          put(li, devtoolsHint(m, m.id));
+        }
       }
       put(li, actions("mission", m, m.title));
       put(list, li);

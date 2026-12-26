@@ -45,7 +45,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { StatementSync } from "node:sqlite";
 import type { Db } from "../db/open.ts";
-import { stmt, tx } from "../db/open.ts";
+import { hasTable, stmt, tx } from "../db/open.ts";
 import { PROOF_GATE_FLAG } from "../lock-refusal.ts";
 import { scrubPrefix, truncateBytes } from "../scrub.ts";
 import { redactSecrets } from "./text-checks.ts";
@@ -59,7 +59,7 @@ import { confirmationCovers, type ProofVerifier } from "./confirm.ts";
 import { nestedCommandsInfo } from "./shell-unwrap.ts";
 import { commandText } from "./normalize.ts";
 import { markSourceVerified } from "./handoff.ts";
-import { markVerified, type LaneRow } from "./lanes.ts";
+import { laneForPath, markVerified, type LaneRow } from "./lanes.ts";
 import { openEscalation, steer } from "./mailbox.ts";
 import { PROOF_GATE_IDLE_RESET_MS, PROOF_GATE_MAX_BOUNCES, VERIFY_TAIL_BYTES, VERIFY_TAIL_LINES } from "./mc-thresholds.ts";
 import { configuredGuardVerifier } from "./mission-guard.ts";
@@ -68,6 +68,7 @@ import { archiveExtracts, findDeletes, fixerWrites, INFLATERS, optionWrites, PS_
 import { dbProofVerifier } from "./modes.ts";
 import { enqueueNotification } from "./notify.ts";
 import { followed } from "./places.ts";
+import { evaluateUiEvidence, type UiEvidenceVerdict } from "./ui-evidence.ts";
 export {
   evaluateUiEvidence,
   formatPrUiCheckLine,
@@ -1591,20 +1592,87 @@ function unconfirmedText(cmd: string, n: number, label: string | null = null, ra
   return `${what}${counterText(n)}${cmdBlock(cmd, label)}`;
 }
 
+const UI_CHECK_LABEL = "chrome-devtools UI check";
+
+/**
+ * Evaluate passive DevTools UI evidence for the session's lane or mission (only when a `lane_ui_evidence` row exists).
+ * Normal non-UI missions/lanes have no `lane_ui_evidence` row and return null without affecting existing Proof Gate flow.
+ */
+function uiEvidenceForSession(db: Db, row: GateRow): UiEvidenceVerdict | null {
+  if (!hasTable(db, "lane_ui_evidence")) return null;
+  if (hasTable(db, "lanes")) {
+    if (row.repo_root) {
+      const byPath = laneForPath(db, row.repo_root, process.platform);
+      if (byPath) return evaluateUiEvidence(db, { lane_id: byPath.lane_id });
+    }
+    const owned = stmt(
+      db,
+      "SELECT lane_id FROM lanes WHERE owner_session_id = ? AND status IN ('active','verified') ORDER BY updated_at DESC LIMIT 1",
+    ).get(row.session_id) as { lane_id: string } | undefined;
+    if (owned?.lane_id) return evaluateUiEvidence(db, { lane_id: owned.lane_id });
+  }
+  if (hasTable(db, "launches")) {
+    const launched = stmt(
+      db,
+      "SELECT lane_id FROM launches WHERE session_id = ? AND lane_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+    ).get(row.session_id) as { lane_id: string } | undefined;
+    if (launched?.lane_id) return evaluateUiEvidence(db, { lane_id: launched.lane_id });
+  }
+  if (!row.mission_id) return null;
+  const missionEv = evaluateUiEvidence(db, { mission_id: row.mission_id });
+  if (!missionEv) return null;
+  if (hasTable(db, "lanes")) {
+    const owner = stmt(
+      db,
+      "SELECT owner_session_id FROM lanes WHERE lane_id = ? AND status IN ('active','verified') LIMIT 1",
+    ).get(missionEv.lane_id) as { owner_session_id: string | null } | undefined;
+    if (owner && owner.owner_session_id && owner.owner_session_id !== row.session_id) return null;
+  }
+  return missionEv;
+}
+
+/** Honest one-line UI finding appended to a shell bounce or standalone UI bounce (never claims "UI verified bug-free"). */
+function uiFindingNote(ui: UiEvidenceVerdict): string {
+  if (ui.stale) {
+    return `UI check (${ui.lane_id}) is stale: ${ui.summary}. Run a fresh post-edit chrome-devtools check with 0 console errors and 0 5xx responses.`;
+  }
+  return `UI check (${ui.lane_id}) observed issues: ${ui.summary}. Fix the console errors or 5xx responses and run a fresh post-edit chrome-devtools check.`;
+}
+
+function uiBounceText(ui: UiEvidenceVerdict, attempt: number): string {
+  if (ui.stale) {
+    return `Align: UI evidence for ${ui.lane_id} is stale (${ui.summary}). Run a fresh post-edit chrome-devtools check with 0 console errors and 0 5xx responses before you stop.${counterText(attempt)}`;
+  }
+  return `Align: UI check for ${ui.lane_id} observed issues (${ui.summary}). Fix the console errors or 5xx responses and run a fresh post-edit chrome-devtools check before you stop.${counterText(attempt)}`;
+}
+
+function uiExhaustedQuestion(ui: UiEvidenceVerdict): string {
+  const n = PROOF_GATE_MAX_BOUNCES;
+  if (ui.stale) {
+    return `The session stopped ${n} times with stale UI evidence for ${ui.lane_id} (${ui.summary})`;
+  }
+  return `UI check for ${ui.lane_id} still observed issues after ${n} checks (${ui.summary})`;
+}
+
 /**
  * The escalation question once a stop sequence used its bounces, by what the last stop found: a failing run, no
  * finished run after the last edit (never run, or a run left started), or a run whose result Align could not see.
  */
-function exhaustedQuestion(kind: "missing" | "fail" | "unconfirmed", cmd: string): string {
+function exhaustedQuestion(kind: "missing" | "fail" | "unconfirmed", cmd: string, uiIssue: UiEvidenceVerdict | null = null): string {
   const n = PROOF_GATE_MAX_BOUNCES;
+  let base: string;
   switch (kind) {
     case "fail":
-      return `\`${cmd}\` still fails after ${n} checks`;
+      base = `\`${cmd}\` still fails after ${n} checks`;
+      break;
     case "missing":
-      return `The session stopped ${n} times without a finished run of \`${cmd}\` after its last edit`;
+      base = `The session stopped ${n} times without a finished run of \`${cmd}\` after its last edit`;
+      break;
     case "unconfirmed":
-      return `Align could not confirm a passing run of \`${cmd}\` after ${n} checks`;
+      base = `Align could not confirm a passing run of \`${cmd}\` after ${n} checks`;
+      break;
   }
+  return uiIssue ? `${base}; UI check (${uiIssue.lane_id}): ${uiIssue.summary}` : base;
 }
 
 function setGateState(db: Db, session_id: string, state: ProofGateState | null, now: number): void {
@@ -1682,10 +1750,15 @@ export function proofGate(db: Db, input: ProofGateInput, now: number, verifier?:
     row = { ...row, proof_gate_retries: 0, proof_gate_state: null, proof_gate_at: null };
   }
   const ev = evidenceFor(db, row, now);
+  const ui = uiEvidenceForSession(db, row);
+  const uiIssue = ui !== null && ui.status !== "clean_observed" ? ui : null;
   switch (ev.kind) {
     case "none":
+      if (uiIssue) return tx(db, () => holdUiStop(db, row, uiIssue, now));
+      if (ui !== null && (row.proof_gate_retries || row.proof_gate_state !== null)) resetGate(db, row.session_id);
       return NONE;
     case "pass":
+      if (uiIssue) return tx(db, () => holdUiStop(db, row, uiIssue, now));
       passGate(db, row, ev, now, verifier);
       return { kind: "pass", event_id: ev.event_id, at: ev.at };
     case "pending": {
@@ -1700,7 +1773,7 @@ export function proofGate(db: Db, input: ProofGateInput, now: number, verifier?:
     case "missing":
     case "fail":
     case "unconfirmed":
-      return tx(db, () => holdStop(db, row, ev, now));
+      return tx(db, () => holdStop(db, row, ev, now, uiIssue));
     default: {
       const never: never = ev;
       return never;
@@ -1786,15 +1859,43 @@ function newSequence(db: Db, row: GateRow): boolean {
   return edit !== undefined && idleBefore(db, row.session_id, at, Number(edit.ts));
 }
 
-/** Bounce, pass an unconfirmed stop already bounced once, or give up after the last bounce (proofGate). */
-function holdStop(db: Db, row: GateRow, ev: Extract<GateEvidence, { kind: "missing" | "fail" | "unconfirmed" }>, now: number): GateVerdict {
+/** Bounce or exhaust on stale/failing passive UI evidence for a DevTools lane (proofGate). */
+function holdUiStop(db: Db, row: GateRow, ui: UiEvidenceVerdict, now: number): GateVerdict {
   const retries = Math.max(0, Number(row.proof_gate_retries) || 0);
   const state = row.proof_gate_state;
   if (retries >= PROOF_GATE_MAX_BOUNCES) {
     if (state !== "exhausted") {
       openEscalation(db, {
         session_id: row.session_id, harness: row.harness, workstream_id: row.workstream_id, kind: "clarification",
-        question: exhaustedQuestion(ev.kind, ev.command),
+        question: uiExhaustedQuestion(ui),
+      }, now);
+      setGateState(db, row.session_id, "exhausted", now);
+    }
+    return { kind: "exhausted", command: UI_CHECK_LABEL };
+  }
+  const usedUnconfirmed = state !== null && USED_UNCONFIRMED.has(state);
+  const attempt = Math.min(retries + 1, PROOF_GATE_MAX_BOUNCES) as 1 | 2 | 3;
+  const text = uiBounceText(ui, attempt);
+  const next: ProofGateState = usedUnconfirmed ? "bounced_unconfirmed" : "bounced";
+  stmt(db, "UPDATE sessions SET proof_gate_retries = ?, proof_gate_state = ?, proof_gate_at = ? WHERE session_id = ?").run(attempt, next, now, row.session_id);
+  return { kind: "bounce", text, attempt };
+}
+
+/** Bounce, pass an unconfirmed stop already bounced once, or give up after the last bounce (proofGate). */
+function holdStop(
+  db: Db,
+  row: GateRow,
+  ev: Extract<GateEvidence, { kind: "missing" | "fail" | "unconfirmed" }>,
+  now: number,
+  uiIssue: UiEvidenceVerdict | null = null,
+): GateVerdict {
+  const retries = Math.max(0, Number(row.proof_gate_retries) || 0);
+  const state = row.proof_gate_state;
+  if (retries >= PROOF_GATE_MAX_BOUNCES) {
+    if (state !== "exhausted") {
+      openEscalation(db, {
+        session_id: row.session_id, harness: row.harness, workstream_id: row.workstream_id, kind: "clarification",
+        question: exhaustedQuestion(ev.kind, ev.command, uiIssue),
       }, now);
       setGateState(db, row.session_id, "exhausted", now);
     }
@@ -1802,16 +1903,18 @@ function holdStop(db: Db, row: GateRow, ev: Extract<GateEvidence, { kind: "missi
   }
   const usedUnconfirmed = state !== null && USED_UNCONFIRMED.has(state);
   if (ev.kind === "unconfirmed" && usedUnconfirmed) {
+    if (uiIssue) return holdUiStop(db, row, uiIssue, now);
     // Let through: the sequence ends here, so new work after this stop gets its own bounces (newSequence).
     if (state !== "passed_unconfirmed") setGateState(db, row.session_id, "passed_unconfirmed", now);
     return NONE;
   }
   const attempt = Math.min(retries + 1, PROOF_GATE_MAX_BOUNCES) as 1 | 2 | 3;
   const label = agentCmdLabel(row);
-  const text =
+  const baseText =
     ev.kind === "missing" ? missingText(ev.command, attempt, label)
       : ev.kind === "fail" ? failText(ev.command, ev.tail, ev.at, label, counterText(attempt))
         : unconfirmedText(ev.command, attempt, label, ev.ran_no_tests);
+  const text = uiIssue ? `${baseText}\n${uiFindingNote(uiIssue)}` : baseText;
   const next: ProofGateState = ev.kind === "unconfirmed" || usedUnconfirmed ? "bounced_unconfirmed" : "bounced";
   stmt(db, "UPDATE sessions SET proof_gate_retries = ?, proof_gate_state = ?, proof_gate_at = ? WHERE session_id = ?").run(attempt, next, now, row.session_id);
   return { kind: "bounce", text, attempt };
@@ -1894,9 +1997,18 @@ export function afterVerifyIngest(
     switch (ev.kind) {
       case "pending":
         break;
-      case "pass":
+      case "pass": {
+        const ui = uiEvidenceForSession(db, row);
+        if (ui && ui.status !== "clean_observed") {
+          tx(db, () => {
+            steer(db, { target: { session_id: row.session_id }, mode: "next_turn", message: `Align: ${uiFindingNote(ui)}`, force: true }, now);
+            settlePending(db, row.session_id, used ? "late_fail_u" : "late_fail");
+          });
+          break;
+        }
         passGate(db, row, ev, now, verifier);
         break;
+      }
       case "fail":
         tx(db, () => {
           steer(db, { target: { session_id: row.session_id }, mode: "next_turn", message: failText(ev.command, ev.tail, ev.at, agentCmdLabel(row)), force: true }, now);
@@ -2521,6 +2633,10 @@ export function laneEvidenceDetail(db: Db, lane: LaneRow, verifier: ProofVerifie
   if (ev.kind === "fail") return no("failing");
   if (ev.kind !== "pass" || passStart === null) return no("unverified");
   if (failedFromElsewhere(db, lane.worktree_path, raw, passStart, opts.now)) return no("failing");
+  const ui = evaluateUiEvidence(db, { lane_id: lane.lane_id });
+  if (ui && ui.status !== "clean_observed") {
+    return no(ui.status === "issues_observed" ? "failing" : "unverified");
+  }
   const source = effectiveVerifySource(db, m, verifier);
   if (source !== null && HUMAN_SET_BY.has(source)) return { evidence: "verified", passStart };
   if (source === "repo_file" && typeof opts.base_verify === "string") {
@@ -2597,7 +2713,10 @@ function armProofGateFlag(db: Db, home: string | null = ledgerHome(db)): boolean
  */
 export function syncProofGateFlag(db: Db, home: string): boolean {
   try {
-    const armed = !!stmt(db, "SELECT 1 AS x FROM missions WHERE verify_cmd IS NOT NULL AND TRIM(verify_cmd) <> '' LIMIT 1").get();
+    const armed =
+      !!stmt(db, "SELECT 1 AS x FROM missions WHERE verify_cmd IS NOT NULL AND TRIM(verify_cmd) <> '' LIMIT 1").get() ||
+      (hasTable(db, "lane_ui_evidence") &&
+        !!stmt(db, "SELECT 1 AS x FROM lane_ui_evidence WHERE stale = 1 OR console_errors > 0 OR network_5xx > 0 LIMIT 1").get());
     if (armed) return armProofGateFlag(db, home);
     fs.rmSync(path.join(home, PROOF_GATE_FLAG), { force: true });
     return true;

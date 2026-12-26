@@ -235,7 +235,7 @@ const GOLDEN: Record<string, string[]> = {
     "+----------------------------------------------------------------------------------------------------------------------+",
     "| RESOURCES: Today $5.25 (save about $1.50) | disk 42 GB free | 3.2 GB reclaimable (align clean --preview) | 1 idle VM |",
     "+----------------------------------------------------------------------------------------------------------------------+",
-    "q quit  j/k move  Enter details  h handoff  c call  p pause  a approve  d deny  x dismiss  o open  r refresh  ? help",
+    "q quit  j/k move  Enter details  h handoff  c call  p pause  a/d send  x dismiss  t attach  b relay  o open  ? help",
   ],
   "unicode 120x30": [
     "┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐",
@@ -267,7 +267,7 @@ const GOLDEN: Record<string, string[]> = {
     "├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤",
     "│ RESOURCES: Today $5.25 (save about $1.50) | disk 42 GB free | 3.2 GB reclaimable (align clean --preview) | 1 idle VM │",
     "└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
-    "q quit  j/k move  Enter details  h handoff  c call  p pause  a approve  d deny  x dismiss  o open  r refresh  ? help",
+    "q quit  j/k move  Enter details  h handoff  c call  p pause  a/d send  x dismiss  t attach  b relay  o open  ? help",
   ],
 };
 
@@ -1051,19 +1051,73 @@ test("x dismisses the selected alert, u resumes the selected mission, and P says
   assert.equal(h.out.said(), "OK Dismissed.");
   h.inp.key("j");
   await flush();
-  assert.match(h.out.text(), /h handoff {2}p pause {2}Enter details/);
+  assert.match(h.out.text(), /h handoff {2}p pause {2}b relay {2}Enter details/);
   h.inp.key("P");
   await flush();
   assert.equal(h.out.said(), `.. ${NO_GATE_TEXT}`);
   h.inp.key("j");
   await flush();
-  assert.match(h.out.text(), /h handoff {2}u resume {2}Enter details/);
+  assert.match(h.out.text(), /h handoff {2}u resume {2}b relay {2}Enter details/);
   h.inp.key("u");
   await flush();
   assert.equal(h.out.said(), "OK Resumed 1 session.");
   assert.deepEqual(h.posts, [{ path: "/ui/dismiss", body: { kind: "alert", id: alert.id } }, { path: "/ui/mission/ms_00000000000000b2/resume", body: {} }]);
   h.inp.key("q");
   await h.done;
+});
+
+test("footer shows t attach and b relay at 120 and wide widths, and mission details show active remote_url and diff_stat", () => {
+  const s = sampleState();
+  s.missions[0].remote_url = "https://claude.ai/code/session_syn_remote_1";
+  s.missions[0].launches = [
+    {
+      launch_id: "lnch_active_1",
+      lane_id: "ln_ui-1",
+      harness: "claude-code",
+      label: "Claude Code",
+      recipe: "remote",
+      exec_mode: "remote",
+      bg_handle: null,
+      active: true,
+      created_at: NOW - 60_000,
+      attach_command: null,
+      remote_url: "https://claude.ai/code/session_syn_remote_1",
+    },
+    {
+      launch_id: "lnch_ended_2",
+      lane_id: "ln_ui-2",
+      harness: "codex",
+      label: "Codex",
+      recipe: "remote",
+      exec_mode: "remote",
+      bg_handle: null,
+      active: false,
+      created_at: NOW - 120_000,
+      attach_command: null,
+      remote_url: "https://chatgpt.com/codex/session_ended_hidden",
+    },
+  ];
+  s.missions[0].ui_evidence = [{
+    lane_id: "ln_ui-1",
+    lane_name: "ui-1",
+    route: "/app",
+    console_errors: 0,
+    network_5xx: 0,
+    observed_at: NOW - 30_000,
+    stale: false,
+    screenshot_url: "/ui/evidence/ln_ui-1",
+    summary: "0 console errors, 0 5xx responses observed on /app at 14:29 after last edit",
+    diff_stat: "2 files changed (3 edits) on lane/ui-1 vs main",
+  }];
+
+  const wide = renderFrame(s, frameOpts({ cols: 145, rows: 30 }));
+  assert.match(wide.at(-1) ?? "", /t attach {2}b relay.*r refresh/);
+  assertCleanFrame(wide, 145, "wide 145x30");
+
+  const detail = detailsText({ kind: "mission", item: s.missions[0] }, NOW, true);
+  assert.match(detail, /Remote Control: https:\/\/claude\.ai\/code\/session_syn_remote_1/);
+  assert.equal(detail.includes("session_ended_hidden"), false, "ended launch remote_url is never shown");
+  assert.match(detail, /2 files changed \(3 edits\) on lane\/ui-1 vs main/);
 });
 
 test("h shows the handoff notes, cleaned, and Esc goes back; o opens through openUi", async () => {

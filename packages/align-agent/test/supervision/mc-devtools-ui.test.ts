@@ -277,6 +277,40 @@ test("copyLaneScreenshot enforces magic bytes (PNG/JPEG/WebP), 5 MiB cap, symlin
   assert.equal(copyLaneScreenshot(home, "ln_ui-sym", linkSrc), null);
 });
 
+test("copyLaneScreenshot confines sourcePath to allowedRoots (worktree, repo, tmpdir, runtime/<lane_id>) and blocks symlink escapes", posixOnly, () => {
+  const base = tmpDir("align-dt-roots-");
+  const home = path.join(base, "sup");
+  const wt = path.join(base, "wt");
+  const repo = path.join(base, "repo");
+  const outside = path.join(base, "outside");
+  const runtimeLane = path.join(home, "runtime", "ln_conf");
+  for (const d of [wt, repo, outside, runtimeLane]) fs.mkdirSync(d, { recursive: true });
+
+  const inWt = path.join(wt, "shot.png");
+  const inRepo = path.join(repo, "shot.png");
+  const inRuntime = path.join(runtimeLane, "shot.png");
+  const inOutside = path.join(outside, "secret.png");
+  for (const f of [inWt, inRepo, inRuntime, inOutside]) fs.writeFileSync(f, PNG_BYTES);
+
+  // Explicit allowedRoots accepts inside wt/repo/runtime and refuses outside (even though outside is inside os.tmpdir()).
+  assert.ok(copyLaneScreenshot(home, "ln_conf", inWt, { allowedRoots: [wt] }));
+  assert.equal(copyLaneScreenshot(home, "ln_conf", inOutside, { allowedRoots: [wt] }), null);
+  assert.equal(copyLaneScreenshot(home, "ln_conf", inRepo, { allowedRoots: [wt] }), null);
+  assert.ok(copyLaneScreenshot(home, "ln_conf", inRepo, { allowedRoots: [wt, repo] }));
+  assert.ok(copyLaneScreenshot(home, "ln_conf", inRuntime, { allowedRoots: [runtimeLane] }));
+
+  // Empty allowedRoots fails closed.
+  assert.equal(copyLaneScreenshot(home, "ln_conf", inWt, { allowedRoots: [] }), null);
+
+  // Intermediate directory symlink inside allowed root pointing outside is refused (realpath escape).
+  const dirLink = path.join(wt, "escaped-dir");
+  fs.symlinkSync(outside, dirLink);
+  assert.equal(copyLaneScreenshot(home, "ln_conf", path.join(dirLink, "secret.png"), { allowedRoots: [wt] }), null);
+
+  // Relative traversal out of allowed root is refused.
+  assert.equal(copyLaneScreenshot(home, "ln_conf", path.join("..", "outside", "secret.png"), { cwd: wt, allowedRoots: [wt] }), null);
+});
+
 test("passive PostToolUse wiring records UI evidence, flips stale on code file_edit, and resets cleanly on post-edit recheck", () => {
   const { db, home } = tmpDb();
   const repo = path.join(path.dirname(home), "repo");
@@ -638,7 +672,22 @@ test("web popover renders Visual Proof Cards with authenticated data-URL thumbna
     host: { platform: "darwin", confirm: "terminal", version: "0.5.1-dev", service: { guardrails: true, steering: true, wake: true } },
     warnings: [],
     badge: { needs_call: 0, high: 0 },
-    fleet: { on_a_call: false, since: null, paused_by_call: 0, afk_since_ts: NOW - 15 * MIN, afk_remote_mission_id: "ms_00000000000000a1" },
+    fleet: {
+      on_a_call: false,
+      since: null,
+      paused_by_call: 0,
+      afk_since_ts: NOW - 15 * MIN,
+      afk_remote_mission_id: "ms_00000000000000a1",
+      afk_delta: {
+        verified_lanes: 1,
+        ui_screenshots: 1,
+        held_actions: 0,
+        attention_sessions: 0,
+        spend_usd: 1.2,
+        unpriced_requests: 0,
+        summary: "Since AFK: 1 ready to land, 1 UI screenshot, 0 held sends, 0 needing attention, USD 1.20 spend.",
+      },
+    },
     claude_devtools_installed: true,
     needs_call: [],
     more_needs_call: 0,
@@ -662,6 +711,8 @@ test("web popover renders Visual Proof Cards with authenticated data-URL thumbna
       paused_sessions: 0,
       paused: [],
       log_only: null,
+      latest_session_id: "ses_devtools_ui_1",
+      remote_url: "https://claude.ai/code/session_syn_ui_1",
       launches: [{
         launch_id: "lnch_0123456789abcdef",
         lane_id: "ln_ui-1",
@@ -673,10 +724,12 @@ test("web popover renders Visual Proof Cards with authenticated data-URL thumbna
         active: true,
         created_at: NOW - 5 * MIN,
         attach_command: "align attach lnch_0123456789abcdef",
+        remote_url: "https://claude.ai/code/session_syn_ui_1",
       }],
       ui_evidence: [
         {
           lane_id: "ln_ui-1",
+          lane_name: "ui-1",
           route: "/app",
           console_errors: 0,
           network_5xx: 0,
@@ -684,9 +737,11 @@ test("web popover renders Visual Proof Cards with authenticated data-URL thumbna
           stale: false,
           screenshot_url: "/ui/evidence/ln_ui-1",
           summary: "0 console errors, 0 5xx responses observed on /app at 14:31 after last edit",
+          diff_stat: "2 files changed (3 edits) on lane/ui-1 vs main",
         },
         {
           lane_id: "ln_ui-2",
+          lane_name: "ui-2",
           route: "/settings",
           console_errors: 2,
           network_5xx: 1,
@@ -696,6 +751,28 @@ test("web popover renders Visual Proof Cards with authenticated data-URL thumbna
           summary: "stale: files edited since last UI check (last: 2 console errors, 1 5xx response on /settings at 14:30)",
         },
       ],
+      attention: [],
+      actions: [{ id: "handoff", label: "Handoff notes", relaxing: false, command: null }],
+    }, {
+      id: "ms_00000000000000b2",
+      title: "plain-active-mission",
+      task: null,
+      goals: [],
+      repo: "~/synthetic/backend",
+      branch: "main",
+      status: "active",
+      now: { word: "working", at: NOW - MIN },
+      harnesses: [{ harness: "claude-code", label: "Claude Code", model: "sonnet", live: true }],
+      verification: { state: "idle", check: null, at: null, tally: null },
+      pr: null,
+      spend_today_usd: 0.5,
+      unpriced_today: false,
+      mode: null,
+      pass_until: null,
+      live_sessions: 1,
+      paused_sessions: 0,
+      paused: [],
+      log_only: null,
       attention: [],
       actions: [{ id: "handoff", label: "Handoff notes", relaxing: false, command: null }],
     }],
@@ -737,24 +814,45 @@ test("web popover renders Visual Proof Cards with authenticated data-URL thumbna
   for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r));
 
   const text = app.textContent;
-  // AFK banner & pill
+  // AFK banner, executive delta summary & Copy button for align back
   assert.match(text, /AFK autopilot since /);
+  assert.match(text, /Since AFK: 1 ready to land, 1 UI screenshot, 0 held sends, 0 needing attention, USD 1\.20 spend\./);
   assert.match(text, /align back/);
-  // Launch pill, attach command, and Baton relay command
+  assert.ok(app.all().some((n) => n.tagName === "BUTTON" && n.getAttribute("data-key") === "copy:afk:back"));
+  // Launch pill, attach command, clickable Open in Remote Control link, and Baton relay command
   assert.match(text, /Background: Claude Code \(ui\)/);
   assert.match(text, /Handle: pid:9001/);
   assert.match(text, /align attach lnch_0123456789abcdef/);
   assert.match(text, /align relay ms_00000000000000a1 --to codex/);
-  // Visual Proof Cards (fresh + stale)
+  // Plain active mission without align launch ALSO gets align relay action with copy button
+  assert.match(text, /align relay ms_00000000000000b2 --to codex/);
+  assert.ok(app.all().some((n) => n.tagName === "BUTTON" && n.getAttribute("data-key") === "copy:relay:ms_00000000000000b2"));
+  // Clickable Open in Remote Control anchor with target=_blank + rel=noopener noreferrer
+  const remoteAnchors = app.all().filter((n) => n.tagName === "A" && n.textContent === "Open in Remote Control") as (FakeNode & { href?: string; target?: string; rel?: string })[];
+  assert.equal(remoteAnchors.length, 1);
+  assert.equal(remoteAnchors[0].href, "https://claude.ai/code/session_syn_ui_1");
+  assert.equal(remoteAnchors[0].target, "_blank");
+  assert.equal(remoteAnchors[0].rel, "noopener noreferrer");
+  // Visual Proof Cards (fresh + stale + diff_stat + Copy buttons)
   assert.match(text, /0 console errors, 0 5xx responses observed on \/app at 14:31 after last edit/);
+  assert.match(text, /Diff: 2 files changed \(3 edits\) on lane\/ui-1 vs main/);
+  assert.match(text, /align lane land ui-1/);
   assert.match(text, /Stale: files edited since last UI check/);
+  for (const key of [
+    "copy:proof:land:ms_00000000000000a1:ln_ui-1",
+    "copy:proof:relay:ms_00000000000000a1:ln_ui-1",
+    "copy:proof:back:ms_00000000000000a1:ln_ui-1",
+    "copy:devtools:proof:ms_00000000000000a1:ln_ui-1",
+  ]) {
+    assert.ok(app.all().some((n) => n.tagName === "BUTTON" && n.getAttribute("data-key") === key), `missing copy button ${key}`);
+  }
   // Authenticated screenshot fetch -> inline data URL img (zero external URLs)
   assert.ok(fetched.some((f) => f.path === "/ui/evidence/ln_ui-1" && f.token === "tok_synthetic"));
   const imgs = app.all().filter((n) => n.tagName === "IMG");
   assert.equal(imgs.length, 1);
   assert.equal(imgs[0].src, `data:image/png;base64,${PNG_BYTES.toString("base64")}`);
-  // Optional claude-devtools hint
-  assert.match(text, /Inspect in claude-devtools/);
+  // Optional claude-devtools hint includes project and session target hint
+  assert.match(text, /Inspect in claude-devtools \(project ~\/synthetic\/ui, session ses_devtools_ui_1\)/);
   // Quick align go recipes
   for (const recipe of ["align go fix", "align go ui", "align go review <pr>", "align go remote"]) {
     assert.ok(text.includes(recipe), recipe);

@@ -200,6 +200,12 @@ export function createUiRuntime(o: UiRuntimeOptions): UiRuntime {
   };
 }
 
+interface RemoteUrlSource {
+  lookup?: (missionId: string, launchId?: string | null) => string | null;
+  getByLaunch?: (launchId: string, now?: number) => { url: string } | null;
+  getByMission?: (missionId: string, now?: number) => { url: string } | null;
+}
+
 /** The state the surfaces show, built at most every 250 ms (ui/state.ts cachedUiState). */
 export function uiState(ctx: DaemonContext, now: number): UiStateV1 {
   const rt = ctx.ui;
@@ -207,6 +213,23 @@ export function uiState(ctx: DaemonContext, now: number): UiStateV1 {
   if (rt && rt.claudeDevtoolsInstalled === undefined) {
     rt.claudeDevtoolsInstalled = detectClaudeDevtools(rt.devtoolsEnv ?? process.env, ctx.platform).installed;
   }
+  const remoteUrls = (ctx as { remoteUrls?: RemoteUrlSource | null }).remoteUrls ?? null;
+  const remoteUrlFor = remoteUrls
+    ? (missionId: string, launchId?: string | null): string | null => {
+        if (typeof remoteUrls.lookup === "function") {
+          return remoteUrls.lookup(missionId, launchId);
+        }
+        if (launchId && typeof remoteUrls.getByLaunch === "function") {
+          const byLaunch = remoteUrls.getByLaunch(launchId, now);
+          if (byLaunch?.url) return byLaunch.url;
+        }
+        if (typeof remoteUrls.getByMission === "function") {
+          const byMission = remoteUrls.getByMission(missionId, now);
+          if (byMission?.url) return byMission.url;
+        }
+        return null;
+      }
+    : undefined;
   return cachedUiState(slot, ctx.db, {
     now,
     dayStart: localDayStart(now),
@@ -222,6 +245,8 @@ export function uiState(ctx: DaemonContext, now: number): UiStateV1 {
     mission_off: ctx.missionOff(now),
     ledger: ledgerTrouble(ctx.db, ctx.layout.db, now),
     claudeDevtoolsInstalled: rt?.claudeDevtoolsInstalled ?? false,
+    env: rt?.devtoolsEnv ?? process.env,
+    ...(remoteUrlFor ? { remoteUrlFor } : {}),
   });
 }
 
