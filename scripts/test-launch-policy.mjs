@@ -87,6 +87,8 @@ const launchPolicyRoute = await import("../app/api/v2/workspaces/[ws]/launch-pol
 const { openCtx } = await import("../packages/align-agent/src/context.ts");
 const { saveCredentials } = await import("../packages/align-agent/src/api.ts");
 const { catchUpOtherBuilds, readWorkspaceLaunchPolicy, writeWorkspaceLaunchPolicies } = await import("../packages/align-agent/src/hot.ts");
+const { readWorkspaceLaunchPolicySnapshot } = await import("../packages/align-agent/src/supervision/engine/recipes.ts");
+const { cmdDoctor } = await import("../packages/align-agent/src/commands/auth.ts");
 const { resolvePaths } = await import("../packages/align-agent/src/paths.ts");
 const { layout } = await import("../packages/align-agent/src/shared/layout.ts");
 const { syncOnce } = await import("../packages/align-agent/src/sync.ts");
@@ -438,9 +440,20 @@ test("strict validation rejects unknown keys, invalid enums, out-of-range number
       const r = await callRoute("PUT", WS, { cookie: "owner_fresh", body });
       assert.equal(r.status, 400, `expected 400 for ${JSON.stringify(body)}, got ${r.status}`);
     }
-    // Non-JSON / non-object bodies
+    // Non-JSON / non-object / empty PUT bodies (P2 #13: never silently reset policy to defaults)
     assert.equal((await callRoute("PUT", WS, { cookie: "owner_fresh", body: "[]" })).status, 400);
     assert.equal((await callRoute("PUT", WS, { cookie: "owner_fresh", body: "not-json" })).status, 400);
+    assert.equal((await callRoute("PUT", WS, { cookie: "owner_fresh", body: {} })).status, 400);
+    assert.equal((await callRoute("PUT", WS, { cookie: "owner_fresh", body: "" })).status, 400);
+    assert.equal((await callRoute("PUT", WS, { cookie: "owner_fresh" })).status, 400);
+    assert.equal(
+      (await callRoute("PUT", WS, { cookie: "owner_fresh", headers: { "content-type": "text/plain" }, body: "" })).status,
+      400,
+    );
+    assert.equal(
+      (await callRoute("PUT", WS, { cookie: "owner_fresh", headers: { "content-type": "text/plain" }, body: '{"allow_cloud_sessions":"block"}' })).status,
+      400,
+    );
     // Nothing was stored after all rejected attempts
     assert.equal(LP.storedLaunchPolicy(WS), null);
 
@@ -460,6 +473,15 @@ test("strict validation rejects unknown keys, invalid enums, out-of-range number
     assert.equal(minOk.status, 200);
     assert.equal(minOk.json.allowed_mcp_names.length, 50);
     assert.equal(minOk.json.default_session_budget_usd, 0.01);
+
+    // Empty / non-JSON PUT after a policy exists must return 400 and leave the existing policy intact!
+    assert.equal((await callRoute("PUT", WS, { cookie: "owner_fresh" })).status, 400);
+    assert.equal((await callRoute("PUT", WS, { cookie: "owner_fresh", body: {} })).status, 400);
+    assert.equal((await callRoute("PUT", WS, { cookie: "owner_fresh", headers: { "content-type": "text/plain" } })).status, 400);
+    const intact = LP.storedLaunchPolicy(WS);
+    assert.equal(intact.default_tier, "fast");
+    assert.equal(intact.allow_remote_plugins, "block");
+    assert.equal(intact.default_session_budget_usd, 0.01);
 
     const maxOk = await callRoute("PUT", WS, {
       cookie: "owner_fresh",
@@ -639,19 +661,28 @@ test("sync delivery and offline local snapshot: goalsFeed -> align sync -> hot/l
       assert.equal(updated.default_session_budget_usd, 40);
       assert.equal(statSync(hotFile).mode & 0o777, 0o600);
 
-      // Multi-workspace disambiguation + corrupt file fail-safe
+      // Multi-workspace disambiguation (unified strictest intersection matching supervision/engine/recipes.ts) + corrupt file fail-safe
       writeWorkspaceLaunchPolicies(
         alignHome,
         {
-          [WS]: updated,
-          [WS2]: { ...updated, allow_cloud_sessions: "block" },
+          [WS]: { ...updated, default_tier: "frontier", allow_cloud_sessions: "warn", allowed_mcp_names: ["align-supervise", "internal"], default_session_budget_usd: 40 },
+          [WS2]: { ...updated, default_tier: "fast", allow_cloud_sessions: "block", allowed_mcp_names: ["align-supervise"], default_session_budget_usd: 12 },
         },
         null,
       );
       assert.equal(readWorkspaceLaunchPolicy(paths, WS).allow_cloud_sessions, "warn");
       assert.equal(readWorkspaceLaunchPolicy(paths, WS2).allow_cloud_sessions, "block");
-      // Without workspaceId and without matching default when multiple exist (and me.json default points to WS), resolves default WS
-      assert.equal(readWorkspaceLaunchPolicy(paths).allow_cloud_sessions, "warn");
+      // Without workspaceId, strictest intersection wins across all synced workspaces (100% agreement with recipes.ts)
+      const mergedHot = readWorkspaceLaunchPolicy(paths);
+      const mergedRecipes = readWorkspaceLaunchPolicySnapshot(alignHome);
+      assert.equal(mergedHot.default_tier, "fast");
+      assert.equal(mergedHot.allow_cloud_sessions, "block");
+      assert.deepEqual(mergedHot.allowed_mcp_names, ["align-supervise"]);
+      assert.equal(mergedHot.default_session_budget_usd, 12);
+      assert.equal(mergedHot.default_tier, mergedRecipes.default_tier);
+      assert.equal(mergedHot.allow_cloud_sessions, mergedRecipes.allow_cloud_sessions);
+      assert.deepEqual(mergedHot.allowed_mcp_names, mergedRecipes.allowed_mcp_names);
+      assert.equal(mergedHot.default_session_budget_usd, mergedRecipes.default_session_budget_usd);
 
       // Corrupt JSON fails cleanly to null
       writeFileSync(hotFile, "{corrupt json", { mode: 0o600 });
@@ -663,4 +694,87 @@ test("sync delivery and offline local snapshot: goalsFeed -> align sync -> hot/l
       rmSync(agentRoot, { recursive: true, force: true });
     }
   });
+});
+
+test("Gap #16: align doctor (cmdDoctor --json) detects workspace launch policy drift across recipes, local MCP configs, and env overrides", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "align-doctor-lp-"));
+  const homeDir = path.join(root, "home");
+  const alignHome = path.join(homeDir, ".align");
+  const supHome = path.join(homeDir, ".align-local");
+  const repoDir = path.join(root, "repo");
+  mkdirSync(alignHome, { recursive: true, mode: 0o700 });
+  mkdirSync(repoDir, { recursive: true, mode: 0o700 });
+  mkdirSync(path.join(repoDir, ".align"), { recursive: true, mode: 0o700 });
+  mkdirSync(path.join(homeDir, ".claude"), { recursive: true, mode: 0o700 });
+  mkdirSync(path.join(homeDir, ".codex"), { recursive: true, mode: 0o700 });
+
+  writeWorkspaceLaunchPolicies(
+    alignHome,
+    {
+      [WS]: {
+        default_tier: "fast",
+        max_effort_without_approval: "medium",
+        allow_cloud_sessions: "block",
+        allow_live_chrome: "block",
+        allow_remote_plugins: "block",
+        allowed_mcp_names: ["align-supervise"],
+        default_session_budget_usd: 10,
+        updated_at: "2026-12-25T15:00:00.000Z",
+        updated_by: "olga",
+      },
+    },
+    WS,
+  );
+  writeFileSync(
+    path.join(repoDir, ".align", "recipes.json"),
+    JSON.stringify({ recipes: { big: { tier: "frontier", effort: "high", with: ["chrome-devtools"] } } }),
+    { mode: 0o600 },
+  );
+  writeFileSync(
+    path.join(repoDir, ".mcp.json"),
+    JSON.stringify({ mcpServers: { bad_local_mcp: { command: "node" } } }),
+    { mode: 0o600 },
+  );
+  writeFileSync(
+    path.join(homeDir, ".claude", "settings.json"),
+    JSON.stringify({ mcpServers: { bad_claude_mcp: { command: "npx" } } }),
+    { mode: 0o600 },
+  );
+  writeFileSync(
+    path.join(homeDir, ".codex", "config.toml"),
+    '[mcp_servers.bad_codex_mcp]\ncommand = "node"\n',
+    { mode: 0o600 },
+  );
+
+  const env = {
+    ...process.env,
+    HOME: homeDir,
+    ALIGN_HOME: alignHome,
+    ALIGN_SUPERVISION_HOME: supHome,
+    ALIGN_NO_AUTOSTART: "1",
+    ANTHROPIC_API_KEY: "sk-synthetic-doctor",
+  };
+  let captured = "";
+  const origWrite = process.stdout.write.bind(process.stdout);
+  const origExit = process.exitCode;
+  process.stdout.write = ((chunk) => {
+    captured += String(chunk);
+    return true;
+  });
+  try {
+    await cmdDoctor(env, ["--json"], repoDir);
+  } finally {
+    process.stdout.write = origWrite;
+    process.exitCode = origExit;
+    rmSync(root, { recursive: true, force: true });
+  }
+  const report = JSON.parse(captured);
+  const lpCheck = report.checks.find((c) => c.name === "launch policy");
+  assert.ok(lpCheck, "cmdDoctor must emit launch policy check");
+  assert.equal(lpCheck.level, "WARN");
+  assert.match(lpCheck.detail, /mcp=\[align-supervise\]/);
+  assert.match(lpCheck.detail, /bad_local_mcp/);
+  assert.match(lpCheck.detail, /bad_claude_mcp/);
+  assert.match(lpCheck.detail, /bad_codex_mcp/);
+  assert.match(lpCheck.detail, /ANTHROPIC_API_KEY/);
 });

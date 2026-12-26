@@ -17,6 +17,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { ensureHome, lockFile } from "../paths.ts";
 import type { Tier } from "../spend/tiers.ts";
 import { leaseGlobProblem } from "./lanes.ts";
 import { normalizeHarness } from "./missions.ts";
@@ -221,9 +222,225 @@ const SHA256_HEX = /^[a-f0-9]{64}$/i;
 
 function normalizeRepoPath(p: string): string {
   try {
-    return fs.realpathSync(p);
+    return fs.realpathSync.native(p);
   } catch {
     return path.resolve(p);
+  }
+}
+
+/**
+ * Resolve `p` using `realpathSync.native` on `p` or its deepest existing ancestor.
+ * Fails closed (returns null) if an existing component is a dangling/looping symlink or cannot be resolved.
+ */
+function resolveDeepestRealPath(p: string): string | null {
+  let cur = path.resolve(p);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(cur);
+      return tail.length ? path.resolve(real, ...tail.reverse()) : real;
+    } catch {
+      const st = fs.lstatSync(cur, { throwIfNoEntry: false });
+      if (st) return null;
+      const parent = path.dirname(cur);
+      if (parent === cur) return null;
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/** Extract MCP server names from a parsed MCP config or custom_mcp object. */
+export function extractMcpServerNames(raw: unknown): string[] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  const obj = raw as Record<string, unknown>;
+  const map =
+    obj.mcpServers && typeof obj.mcpServers === "object" && !Array.isArray(obj.mcpServers)
+      ? (obj.mcpServers as Record<string, unknown>)
+      : obj.mcp_servers && typeof obj.mcp_servers === "object" && !Array.isArray(obj.mcp_servers)
+        ? (obj.mcp_servers as Record<string, unknown>)
+        : obj;
+  const out: string[] = [];
+  for (const key of Object.keys(map)) {
+    if (key === "$schema" || key === "version") continue;
+    out.push(key);
+  }
+  return out;
+}
+
+/**
+ * Atomically write `<supervisionHome>/trusted-recipes.json` at mode `0600`, refusing symlinks on both the supervision
+ * home directory and target file.
+ */
+export function writeTrustedRecipes(
+  supervisionHome: string,
+  entries: readonly TrustedRecipeEntry[],
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (typeof supervisionHome !== "string" || !supervisionHome.trim() || supervisionHome.includes("\0")) {
+    throw new Error("A supervision home folder path is required.");
+  }
+  const resolvedHome = path.resolve(supervisionHome);
+  const beforeHome = fs.lstatSync(resolvedHome, { throwIfNoEntry: false });
+  if (beforeHome && (!beforeHome.isDirectory() || beforeHome.isSymbolicLink())) {
+    throw new Error("Refusing to write trusted-recipes.json: supervision home is a symlink or not a directory.");
+  }
+  ensureHome(resolvedHome, platform);
+  const afterHome = fs.lstatSync(resolvedHome);
+  if (!afterHome.isDirectory() || afterHome.isSymbolicLink()) {
+    throw new Error("Refusing to write trusted-recipes.json: supervision home is a symlink.");
+  }
+  const homeReal = fs.realpathSync.native(resolvedHome);
+  const dest = path.join(homeReal, "trusted-recipes.json");
+  const existing = fs.lstatSync(dest, { throwIfNoEntry: false });
+  if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+    throw new Error("Refusing to write trusted-recipes.json: target is a symlink or not a regular file.");
+  }
+
+  const seen = new Set<string>();
+  const cleaned: TrustedRecipeEntry[] = [];
+  for (const e of entries) {
+    if (!e || typeof e.sha256 !== "string" || !SHA256_HEX.test(e.sha256)) continue;
+    const sha = e.sha256.toLowerCase();
+    const repo = typeof e.repo_root === "string" && e.repo_root.trim() ? normalizeRepoPath(e.repo_root.trim()) : undefined;
+    const name = typeof e.name === "string" && e.name.trim() ? e.name.trim() : undefined;
+    const dedupeKey = `${repo ?? "*"}::${name ?? "*"}::${sha}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    cleaned.push({
+      sha256: sha,
+      ...(repo ? { repo_root: repo } : {}),
+      ...(name ? { name } : {}),
+      ...(typeof e.trusted_at === "number" && Number.isFinite(e.trusted_at) ? { trusted_at: Math.floor(e.trusted_at) } : {}),
+    });
+  }
+
+  const body = `${JSON.stringify({ v: 1, entries: cleaned }, null, 2)}\n`;
+  if (Buffer.byteLength(body, "utf8") > TRUSTED_RECIPES_MAX_BYTES) {
+    throw new Error("trusted-recipes.json exceeds the maximum allowed size.");
+  }
+
+  const tmp = path.join(homeReal, `.trusted-recipes-${crypto.randomBytes(6).toString("hex")}.tmp`);
+  try {
+    fs.writeFileSync(tmp, body, { mode: 0o600, flag: "wx" });
+    lockFile(tmp, platform);
+    const destCheck = fs.lstatSync(dest, { throwIfNoEntry: false });
+    if (destCheck && (destCheck.isSymbolicLink() || !destCheck.isFile())) {
+      throw new Error("Refusing to overwrite symlinked trusted-recipes.json.");
+    }
+    fs.renameSync(tmp, dest);
+    lockFile(dest, platform);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* already cleaned */
+    }
+    throw err;
+  }
+  return dest;
+}
+
+export interface InspectedRepoRecipeForTrust {
+  readonly ok: true;
+  readonly name: string;
+  readonly repo_root: string;
+  readonly digest: string;
+  readonly recipe: RecipeSpec;
+  readonly custom_mcp_names: readonly string[];
+}
+
+/**
+ * Inspect a single recipe in `<repoRoot>/.align/recipes.json` before pinning its digest: refuses symlinks, missing
+ * recipes, malformed JSON, and any recipe carrying hard-forbidden flags or modes.
+ */
+export function inspectRepoRecipeForTrust(
+  repoRoot: string,
+  recipeName: string,
+): InspectedRepoRecipeForTrust | { readonly ok: false; readonly reason: string } {
+  const key = String(recipeName ?? "").trim();
+  if (!RECIPE_NAME_RE.test(key)) {
+    return { ok: false, reason: "Recipe names must use lowercase letters, digits, hyphens or underscores (max 40 chars)." };
+  }
+  if (typeof repoRoot !== "string" || !repoRoot.trim()) {
+    return { ok: false, reason: "A repository root is required to trust a repo recipe." };
+  }
+  const file = path.join(repoRoot, ".align", "recipes.json");
+  const text = readSafeRegularFile(file, REPO_RECIPES_MAX_BYTES, true);
+  if (text === null) {
+    return { ok: false, reason: `No readable non-symlink .align/recipes.json found in ${repoRoot}.` };
+  }
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return { ok: false, reason: ".align/recipes.json is not valid JSON." };
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    return { ok: false, reason: ".align/recipes.json must be a JSON object." };
+  }
+  const rootObj = doc as Record<string, unknown>;
+  const mapObj =
+    rootObj.recipes && typeof rootObj.recipes === "object" && !Array.isArray(rootObj.recipes)
+      ? (rootObj.recipes as Record<string, unknown>)
+      : rootObj;
+  if (!Object.hasOwn(mapObj, key)) {
+    return { ok: false, reason: `Recipe "${key}" was not found in .align/recipes.json.` };
+  }
+  const raw = mapObj[key];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, reason: `Recipe "${key}" in .align/recipes.json must be a JSON object.` };
+  }
+  const normRepo = normalizeRepoPath(repoRoot);
+  const digest = recipeDigest(raw);
+  const checked = validateRepoRecipe(key, raw, {
+    repoRoot: normRepo,
+    trusted: [{ sha256: digest, repo_root: normRepo, name: key }],
+  });
+  if (!checked.ok) return checked;
+  return {
+    ok: true,
+    name: key,
+    repo_root: normRepo,
+    digest,
+    recipe: checked.recipe,
+    custom_mcp_names: Object.freeze(extractMcpServerNames(checked.recipe.custom_mcp)),
+  };
+}
+
+/**
+ * Pin the SHA-256 digest of `<repoRoot>/.align/recipes.json` recipe `recipeName` into
+ * `<supervisionHome>/trusted-recipes.json` (atomic mode `0600`, refusing symlinks and hard-forbidden recipes).
+ */
+export function trustRepoRecipe(
+  supervisionHome: string,
+  repoRoot: string,
+  recipeName: string,
+  platform: NodeJS.Platform = process.platform,
+  now = Date.now(),
+):
+  | { readonly ok: true; readonly entry: TrustedRecipeEntry; readonly file: string; readonly recipe: RecipeSpec }
+  | { readonly ok: false; readonly reason: string } {
+  const inspected = inspectRepoRecipeForTrust(repoRoot, recipeName);
+  if (!inspected.ok) return inspected;
+  const dest = path.join(path.resolve(supervisionHome), "trusted-recipes.json");
+  const existingStat = fs.lstatSync(dest, { throwIfNoEntry: false });
+  if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
+    return { ok: false, reason: "Refusing to write trusted-recipes.json: target is a symlink or not a regular file." };
+  }
+  const current = loadTrustedRecipes(supervisionHome);
+  const kept = current.filter((e) => !(e.name === inspected.name && e.repo_root && normalizeRepoPath(e.repo_root) === inspected.repo_root));
+  const entry: TrustedRecipeEntry = {
+    sha256: inspected.digest,
+    repo_root: inspected.repo_root,
+    name: inspected.name,
+    trusted_at: Math.floor(now),
+  };
+  try {
+    const file = writeTrustedRecipes(supervisionHome, [...kept, entry], platform);
+    return { ok: true, entry, file, recipe: inspected.recipe };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -390,14 +607,16 @@ function findForbiddenToken(value: unknown, depth = 0): string | null {
   return null;
 }
 
-/** Whether `dir` resolves inside `repoRoot` (no `..`, `~`, or out-of-repo absolute paths). */
+/** Whether `dir` resolves inside `repoRoot` after realpath resolution (blocks `..`, `~`, out-of-repo paths, and symlink escapes). */
 function isDirWithinRepo(dir: string, repoRoot: string): boolean {
   if (typeof dir !== "string" || !dir.trim() || /[\u0000-\u001f\u007f]/.test(dir)) return false;
   const trimmed = dir.trim();
   if (trimmed.startsWith("~") || trimmed.startsWith("-")) return false;
-  const normRoot = normalizeRepoPath(repoRoot);
-  const candidate = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(normRoot, trimmed);
-  const rel = path.relative(normRoot, candidate);
+  const normRoot = resolveDeepestRealPath(repoRoot) ?? normalizeRepoPath(repoRoot);
+  const rawCandidate = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(normRoot, trimmed);
+  const resolvedCandidate = resolveDeepestRealPath(rawCandidate);
+  if (!resolvedCandidate) return false;
+  const rel = path.relative(normRoot, resolvedCandidate);
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
@@ -979,4 +1198,194 @@ export function applyWorkspaceLaunchPolicy(
 /** Short deterministic digest (16 hex chars) summarizing the effective launch policy and flags. */
 export function launchPolicyDigest(effective: Record<string, unknown>): string {
   return crypto.createHash("sha256").update(canonicalJson(effective)).digest("hex").slice(0, 16);
+}
+
+/** Human-readable one-line summary of an active workspace launch policy (includes allowed_mcp_names when set). */
+export function formatWorkspaceLaunchPolicySummary(policy: WorkspaceLaunchPolicy | null | undefined): string | null {
+  if (!policy) return null;
+  const parts: string[] = [];
+  if (policy.default_tier) parts.push(`tier=${policy.default_tier}`);
+  if (policy.max_effort_without_approval) parts.push(`max-effort=${policy.max_effort_without_approval}`);
+  if (policy.allow_cloud_sessions && policy.allow_cloud_sessions !== "allow") parts.push(`cloud=${policy.allow_cloud_sessions}`);
+  if (policy.allow_live_chrome && policy.allow_live_chrome !== "allow") parts.push(`chrome=${policy.allow_live_chrome}`);
+  if (policy.allow_remote_plugins && policy.allow_remote_plugins !== "allow") parts.push(`remote-plugins=${policy.allow_remote_plugins}`);
+  if (Array.isArray(policy.allowed_mcp_names)) {
+    parts.push(policy.allowed_mcp_names.length ? `mcp=[${policy.allowed_mcp_names.join(",")}]` : "mcp=none");
+  }
+  if (policy.default_session_budget_usd != null) parts.push(`budget=$${policy.default_session_budget_usd}`);
+  return parts.length ? parts.join(", ") : "defaults";
+}
+
+export interface LaunchPolicyDriftOptions {
+  readonly policy: WorkspaceLaunchPolicy;
+  readonly cwd?: string;
+  readonly homeDir?: string;
+  readonly supervisionHome?: string;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface LaunchPolicyDriftReport {
+  readonly summary: string;
+  readonly conflicts: readonly string[];
+}
+
+function findEnclosingRepoDir(startDir: string): string | null {
+  let cur = path.resolve(startDir);
+  for (;;) {
+    if (fs.existsSync(path.join(cur, ".git")) || fs.existsSync(path.join(cur, ".align", "recipes.json"))) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+function readJsonMcpNames(file: string): { names: string[]; raw: Record<string, unknown> | null } {
+  const text = readSafeRegularFile(file, POLICY_SNAPSHOT_MAX_BYTES, false);
+  if (text === null) return { names: [], raw: null };
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return { names: [], raw: null };
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return { names: [], raw: null };
+  const obj = doc as Record<string, unknown>;
+  const servers =
+    obj.mcpServers && typeof obj.mcpServers === "object" && !Array.isArray(obj.mcpServers)
+      ? Object.keys(obj.mcpServers as Record<string, unknown>)
+      : obj.mcp_servers && typeof obj.mcp_servers === "object" && !Array.isArray(obj.mcp_servers)
+        ? Object.keys(obj.mcp_servers as Record<string, unknown>)
+        : [];
+  return { names: servers, raw: obj };
+}
+
+function readCodexTomlMcpNames(file: string): string[] {
+  const text = readSafeRegularFile(file, POLICY_SNAPSHOT_MAX_BYTES, false);
+  if (text === null) return [];
+  const names = new Set<string>();
+  const re = /^\s*\[mcp_servers\.([^\]]+)\]\s*(?:#.*)?$/gm;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const seg = m[1].trim();
+    let name: string;
+    if (seg.startsWith('"') || seg.startsWith("'")) {
+      const q = seg[0];
+      const end = seg.indexOf(q, 1);
+      name = end > 1 ? seg.slice(1, end) : seg.slice(1);
+    } else {
+      name = seg.split(".")[0].trim();
+    }
+    if (name) names.add(name);
+  }
+  return [...names];
+}
+
+function hasRemotePluginUrl(obj: Record<string, unknown>): boolean {
+  const keys = ["pluginUrls", "plugin_urls", "plugins", "extraKnownMarketplaces"];
+  for (const key of keys) {
+    if (!Object.hasOwn(obj, key)) continue;
+    const text = JSON.stringify(obj[key]);
+    if (text && /https?:\/\//i.test(text)) return true;
+  }
+  return false;
+}
+
+const MODEL_OVERRIDE_ENV_KEYS = [
+  "ALIGN_CLAUDE_MODEL_FAST",
+  "ALIGN_CLAUDE_MODEL_STANDARD",
+  "ALIGN_CLAUDE_MODEL_FRONTIER",
+  "ALIGN_CODEX_MODEL_FAST",
+  "ALIGN_CODEX_MODEL_STANDARD",
+  "ALIGN_CODEX_MODEL_FRONTIER",
+] as const;
+
+/**
+ * Read-only drift and conflict detector shared by `align doctor` and `align supervise doctor`.
+ * Checks repo `.align/recipes.json`, local MCP/harness configs (`.mcp.json`, `~/.claude/settings.json`,
+ * `~/.codex/config.toml`), and environment overrides against the active workspace launch policy.
+ */
+export function inspectLaunchPolicyDrift(opts: LaunchPolicyDriftOptions): LaunchPolicyDriftReport {
+  const { policy } = opts;
+  const summary = formatWorkspaceLaunchPolicySummary(policy) ?? "defaults";
+  const conflicts: string[] = [];
+  const cwd = opts.cwd ? path.resolve(opts.cwd) : null;
+  const homeDir = opts.homeDir ? path.resolve(opts.homeDir) : null;
+  const env = opts.env ?? {};
+  const allowedMcp = Array.isArray(policy.allowed_mcp_names) ? new Set(policy.allowed_mcp_names) : null;
+
+  // (a) Repo `.align/recipes.json` checks in cwd or enclosing repo root.
+  const repoDir = cwd ? findEnclosingRepoDir(cwd) : null;
+  if (repoDir) {
+    const loaded = loadRepoRecipes(repoDir, { supervisionHome: opts.supervisionHome });
+    for (const rej of loaded.rejected) {
+      conflicts.push(`.align/recipes.json recipe "${rej.name}" rejected (${rej.reason})`);
+    }
+    for (const [name, rec] of loaded.recipes) {
+      if (policy.max_effort_without_approval && EFFORT_RANK[rec.effort] > EFFORT_RANK[policy.max_effort_without_approval]) {
+        conflicts.push(
+          `.align/recipes.json recipe "${name}" effort "${rec.effort}" exceeds max_effort_without_approval "${policy.max_effort_without_approval}"`,
+        );
+      }
+      if (policy.default_tier && TIER_RANK[rec.tier] > TIER_RANK[policy.default_tier]) {
+        conflicts.push(`.align/recipes.json recipe "${name}" tier "${rec.tier}" exceeds default_tier "${policy.default_tier}"`);
+      }
+      if (allowedMcp) {
+        const badWith = rec.with.filter((p) => !allowedMcp.has(p));
+        if (badWith.length) {
+          conflicts.push(`.align/recipes.json recipe "${name}" uses disallowed MCP profile(s): ${badWith.join(", ")}`);
+        }
+        if (rec.custom_mcp) {
+          const badCustom = extractMcpServerNames(rec.custom_mcp).filter((s) => !allowedMcp.has(s));
+          if (badCustom.length) {
+            conflicts.push(`.align/recipes.json recipe "${name}" defines disallowed custom MCP server(s): ${badCustom.join(", ")}`);
+          }
+        }
+      }
+    }
+  }
+
+  // (b) Local MCP and harness config checks against allowed_mcp_names and allow_remote_plugins.
+  const checkedMcpFiles = new Set<string>();
+  const checkJsonMcpFile = (file: string, label: string, checkPlugins = false): void => {
+    const abs = path.resolve(file);
+    if (checkedMcpFiles.has(abs)) return;
+    checkedMcpFiles.add(abs);
+    const parsed = readJsonMcpNames(abs);
+    if (allowedMcp && parsed.names.length) {
+      const bad = parsed.names.filter((n) => !allowedMcp.has(n));
+      if (bad.length) conflicts.push(`${label} defines MCP server(s) not in allowed_mcp_names: ${bad.join(", ")}`);
+    }
+    if (checkPlugins && policy.allow_remote_plugins === "block" && parsed.raw && hasRemotePluginUrl(parsed.raw)) {
+      conflicts.push(`${label} configures remote plugin URLs while allow_remote_plugins=block`);
+    }
+  };
+
+  if (cwd) checkJsonMcpFile(path.join(cwd, ".mcp.json"), ".mcp.json");
+  if (repoDir && repoDir !== cwd) checkJsonMcpFile(path.join(repoDir, ".mcp.json"), ".mcp.json");
+  if (homeDir) {
+    checkJsonMcpFile(path.join(homeDir, ".claude", "settings.json"), "~/.claude/settings.json", true);
+    if (allowedMcp) {
+      const codexNames = readCodexTomlMcpNames(path.join(homeDir, ".codex", "config.toml"));
+      const badCodex = codexNames.filter((n) => !allowedMcp.has(n));
+      if (badCodex.length) {
+        conflicts.push(`~/.codex/config.toml defines MCP server(s) not in allowed_mcp_names: ${badCodex.join(", ")}`);
+      }
+    }
+  }
+
+  // (c) Environment overrides conflicting with Remote Control or workspace tier defaults.
+  const remoteEnvHits: string[] = [];
+  if (typeof env.ANTHROPIC_API_KEY === "string" && env.ANTHROPIC_API_KEY.trim()) remoteEnvHits.push("ANTHROPIC_API_KEY");
+  if (typeof env.ANTHROPIC_BASE_URL === "string" && env.ANTHROPIC_BASE_URL.trim()) remoteEnvHits.push("ANTHROPIC_BASE_URL");
+  if (remoteEnvHits.length) {
+    conflicts.push(`env ${remoteEnvHits.join(" and ")} set (conflicts with claude.ai Remote Control)`);
+  }
+  const modelEnvHits = MODEL_OVERRIDE_ENV_KEYS.filter((k) => typeof env[k] === "string" && env[k]!.trim().length > 0);
+  if (modelEnvHits.length && policy.default_tier) {
+    conflicts.push(`env ${modelEnvHits.join(", ")} set alongside workspace default_tier=${policy.default_tier}`);
+  }
+
+  return { summary, conflicts: Object.freeze(conflicts) };
 }

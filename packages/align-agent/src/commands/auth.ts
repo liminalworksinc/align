@@ -50,6 +50,7 @@ import { readJson } from "../shared/fsx.ts";
 import { layout } from "../shared/layout.ts";
 import { realDir } from "../shared/rules.ts";
 import type { MeFile } from "../shared/types.ts";
+import { inspectLaunchPolicyDrift } from "../supervision/engine/recipes.ts";
 import { recordSupervisionHome } from "../supervision/v3/armed.ts";
 import { ingestSpool, outboxDepth, syncOnce, type LastSync } from "../sync.ts";
 import { VERSION } from "../version.ts";
@@ -801,7 +802,7 @@ function readWorkspaceDbSummary(home: string): { outboxCount: number; superseded
   }
 }
 
-export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: string[] = []): Promise<void> {
+export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: string[] = [], cwd: string = process.cwd()): Promise<void> {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -1039,14 +1040,19 @@ export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: stri
 
   const wsPolicy = readWorkspaceLaunchPolicy(home);
   if (wsPolicy) {
-    const parts: string[] = [];
-    if (wsPolicy.default_tier) parts.push(`tier=${wsPolicy.default_tier}`);
-    if (wsPolicy.max_effort_without_approval) parts.push(`max-effort=${wsPolicy.max_effort_without_approval}`);
-    if (wsPolicy.allow_cloud_sessions !== "allow") parts.push(`cloud=${wsPolicy.allow_cloud_sessions}`);
-    if (wsPolicy.allow_live_chrome !== "allow") parts.push(`chrome=${wsPolicy.allow_live_chrome}`);
-    if (wsPolicy.allow_remote_plugins !== "allow") parts.push(`remote-plugins=${wsPolicy.allow_remote_plugins}`);
-    if (wsPolicy.default_session_budget_usd != null) parts.push(`budget=$${wsPolicy.default_session_budget_usd}`);
-    add("launch policy", "OK", parts.length ? `synced offline (${parts.join(", ")})` : "synced offline (defaults)");
+    const drift = inspectLaunchPolicyDrift({
+      policy: wsPolicy,
+      cwd,
+      homeDir: env.HOME || os.homedir(),
+      supervisionHome: topology.paths.supervisionHome,
+      env,
+    });
+    if (drift.conflicts.length) {
+      add("launch policy", "WARN", `synced offline (${drift.summary}); conflicts: ${drift.conflicts.join("; ")}`);
+      addStep("Resolve launch policy conflicts in .align/recipes.json, local MCP configs, or environment variables.");
+    } else {
+      add("launch policy", "OK", `synced offline (${drift.summary})`);
+    }
   }
 
   const failed = checks.some((ch) => ch[1] === "FAIL");
