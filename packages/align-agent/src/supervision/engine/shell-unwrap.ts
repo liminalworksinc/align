@@ -2231,6 +2231,26 @@ const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 const KEYWORDS = new Set(["if", "then", "else", "elif", "do", "while", "until", "!", "{", "time", "coproc", "builtin"]);
 const DURATION = /^\d+(\.\d+)?[smhd]?$/;
 
+/** Short `env` options that consume an argument other than `-S` (`-uS` unsets var `S`, not split-string). */
+const ENV_OTHER_VALUE_SHORTS: ReadonlySet<string> = new Set(["u", "C", "P", "a"]);
+
+/**
+ * Parse GNU/BSD `env` `-S` / `--split-string` options, including combined short-option clusters such as
+ * `-iS`, `-0iS`, `-vS`, or `-iS"cmd args"`. Returns `{ flag, inline }` where `inline` is the attached payload
+ * (or `null` when the payload is the next argv word), or `null` when the token does not invoke `-S`.
+ */
+export function envSplitOption(token: string): { readonly flag: string; readonly inline: string | null } | null {
+  if (token === "--split-string") return { flag: "--split-string", inline: null };
+  if (token.startsWith("--split-string=")) return { flag: "--split-string", inline: token.slice("--split-string=".length) };
+  if (!token.startsWith("-") || token.startsWith("--") || token.length < 2) return null;
+  for (let k = 1; k < token.length; k++) {
+    const ch = token[k];
+    if (ch === "S") return { flag: token.slice(0, k + 1), inline: k < token.length - 1 ? token.slice(k + 1) : null };
+    if (ENV_OTHER_VALUE_SHORTS.has(ch)) return null;
+  }
+  return null;
+}
+
 /** A wrapper that runs the command after its own options, read through to find the program it starts. */
 interface LookThrough {
   /** Options that take the next word as their value (unless given as --opt=value). */
@@ -2403,6 +2423,7 @@ function programAt(words: string[], raws: string[] | null = null): number {
     if ((name === "npx" || name === "pnpx") && words.slice(i + 1).some((t, k, all) => RUNNER_CALL.test(t) && all.slice(0, k).every((x) => x.startsWith("-")))) return i;
     i++;
     let positionals = spec.positionals ?? 0;
+    let envSplits = 0;
     while (i < words.length) {
       const t = words[i];
       if (t === "--") {
@@ -2410,25 +2431,36 @@ function programAt(words: string[], raws: string[] | null = null): number {
         break;
       }
       if (spec.stop?.has(t)) return -1;
-      // env -S "a b c" splits its value into words: those are the command.
-      const split = name === "env" ? /^(?:-S|--split-string=?)(.*)$/s.exec(t) : null;
+      if (name === "command" && /^-[A-Za-z]+$/.test(t) && /[vV]/.test(t)) return -1;
+      // env -S / -iS / --split-string splits its value into words: those are the command. Keep the flag word in
+      // place before the spliced words so walk treats env -S/-iS as a flagged wrapper and emits the unwrapped command.
+      const split = name === "env" && envSplits < 8 ? envSplitOption(t) : null;
       if (split) {
-        const value = split[1] || words[i + 1] || "";
+        envSplits++;
+        const value = split.inline !== null ? split.inline : (words[i + 1] ?? "");
         const parts = readShell(value)[0]?.words ?? [];
-        words.splice(i, split[1] ? 1 : 2, ...parts);
+        words[i] = split.flag;
+        words.splice(i + 1, split.inline !== null ? 0 : 1, ...parts);
         if (raws !== null) raws.length = 0;
+        i++;
         continue;
       }
       if (t.startsWith("-") && t.length > 1) {
         const eq = t.indexOf("=");
-        if (t.startsWith("--") && eq > 0) {
-          i++;
+        if (t.startsWith("--")) {
+          i += eq < 0 && spec.values.has(t) ? 2 : 1;
           continue;
         }
-        // In a group of short options (`sudo -iu root`), the last one may take the next word.
-        const last = /^-[A-Za-z]+$/.test(t) ? `-${t[t.length - 1]}` : t;
-        if (spec.values.has(t) || spec.values.has(last)) i += 2;
-        else i++;
+        // Scan a short cluster left-to-right so an attached value (`sudo -uuser`, `xargs -IfooP`) consumes the rest of
+        // the cluster rather than letting a later letter skip the wrapped command.
+        let tookNext = false;
+        for (let k = 1; k < t.length; k++) {
+          if (spec.values.has(`-${t[k]}`)) {
+            if (k === t.length - 1) tookNext = true;
+            break;
+          }
+        }
+        i += tookNext ? 2 : 1;
         continue;
       }
       if (positionals > 0 && DURATION.test(t)) {
@@ -4076,6 +4108,33 @@ function stringList(toks: Token[], k: number): { items: string[]; end: number } 
   return null;
 }
 
+/** Fold literal string concatenations (`"a"+"b"`, `"a"."b"` in perl/php, `"a" "b"` in python/ruby/awk). */
+function foldStringConcats(toks: Token[], lang: CodeLang): Token[] {
+  const op = lang === "perl" || lang === "php" ? "." : lang === "python" || lang === "js" || lang === "ruby" ? "+" : null;
+  const implicit = lang === "python" || lang === "ruby" || lang === "awk";
+  const out: Token[] = [];
+  for (let i = 0; i < toks.length; i++) {
+    const cur = toks[i];
+    if (cur.t === "str" && !cur.tick) {
+      let v = cur.v;
+      while (i + 1 < toks.length) {
+        const next = toks[i + 1];
+        if (op && next.t === "p" && next.v === op && i + 2 < toks.length && toks[i + 2].t === "str" && !(toks[i + 2] as { t: "str"; tick: boolean }).tick) {
+          v += (toks[i + 2] as { t: "str"; v: string }).v;
+          i += 2;
+        } else if (implicit && next.t === "str" && !next.tick) {
+          v += next.v;
+          i += 1;
+        } else break;
+      }
+      out.push({ t: "str", v, tick: false });
+    } else {
+      out.push(cur);
+    }
+  }
+  return out;
+}
+
 /** The command strings interpreter code hands to the operating system, as shell command lines. */
 function codeCommands(code: string, lang: CodeLang): string[] {
   if (lang === "tcl") return tclCommands(code, 0);
@@ -4086,7 +4145,7 @@ function codeCommands(code: string, lang: CodeLang): string[] {
     for (let m = re.exec(code); m; m = re.exec(code)) found.push(m[1].replace(/\\(.)/g, (_x, e: string) => ANSI[e] ?? e));
     return found;
   }
-  const toks = codeTokens(code, lang);
+  const toks = foldStringConcats(codeTokens(code, lang), lang);
   for (let k = 0; k < toks.length; k++) {
     const t = toks[k];
     if (t.t === "str" && t.tick) {

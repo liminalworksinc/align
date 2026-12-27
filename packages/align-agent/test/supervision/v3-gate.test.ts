@@ -333,9 +333,45 @@ test("a launch behind a wrapper option that takes a value is still a launch, and
     "gnohup codex exec x", "gtimeout -k 5 60 codex exec x", "genv -u SYNTHETIC_VAR codex exec x", "gnice -n 10 codex exec x",
   ];
   for (const command of starts) assert.equal(executorLaunched(command), "codex", command);
-  for (const command of ["command -v codex", "command -V claude", "command -v codex >/dev/null && echo ok"]) {
+  for (const command of ["command -v codex", "command -V claude", "command -v codex >/dev/null && echo ok", "command -pv claude"]) {
     assert.equal(executorLaunched(command), null, command);
   }
+});
+
+test("subshells, command groupings, xargs, doas, and nested bash -c wrappers cannot slip past v3/gate", () => {
+  const starts: [string, string][] = [
+    ["(claude -p 'review')", "claude"],
+    ["((claude -p 'review'))", "claude"],
+    ["({ claude -p 'review'; })", "claude"],
+    ["{ (claude -p 'review'); }", "claude"],
+    ["{ claude -p 'review'; }", "claude"],
+    ["{ A=1 claude -p 'review'; }", "claude"],
+    ["{ 2>/dev/null claude -p 'review'; }", "claude"],
+    ["if true; then A=1 codex exec x; fi", "codex"],
+    ["\"$( (echo hi); claude -p 'review' )\"", "claude"],
+    ["nohup claude -p 'review' &", "claude"],
+    ["command -p claude -p 'review'", "claude"],
+    ["exec -a fake claude -p 'review'", "claude"],
+    ["env -- claude -p 'review'", "claude"],
+    ["sudo -uuser claude -p 'review'", "claude"],
+    ["doas claude -p 'review'", "claude"],
+    ["xargs claude -p", "claude"],
+    ["echo hi | xargs claude -p", "claude"],
+    ["echo hi | xargs -I{} claude -p {}", "claude"],
+    ["echo hi | xargs -0I{} codex exec {}", "codex"],
+    ["bash -ce \"claude -p 'review'\"", "claude"],
+    ["bash -c -e \"codex exec x\"", "codex"],
+    ["bash -o pipefail -c \"(claude -p 'review')\"", "claude"],
+    ["bash -c -- \"{ A=1 claude -p 'review'; }\"", "claude"],
+  ];
+  for (const [command, executor] of starts) assert.equal(executorLaunched(command), executor, command);
+  assert.equal(executorLaunched("(claude --help)"), null, "harmless --help in a subshell still passes executorLaunched");
+  assert.equal(executorLaunched("{ claude --version; }"), null);
+  assert.equal(ownCommand("xargs align mode off"), "align mode off");
+  assert.equal(ownCommand("doas align mode off"), "align mode off");
+  assert.equal(ownCommand("{ A=1 align mode off; }"), "align mode off");
+  assert.equal(ownCommand("\"\$( (echo hi); align mode off )\""), "align mode off");
+  assert.equal(ownCommand("sudo -uuser align mode off"), "align mode off");
 });
 
 test("a different letter case of the closed directory is closed too, on a volume that does not tell case apart", t => {
@@ -859,4 +895,91 @@ test("gate and hook unwrap Antigravity nested toolCall PreToolUse payloads", asy
   }, env);
   assert.equal(safe.code, 0);
   assert.equal(safe.stdout.trim(), "{}");
+});
+
+test("Wave 4: human-only governed launch/autopilot commands, env -iS clusters, and line continuations are stopped by v3/gate", () => {
+  const humanOnly: [string, string][] = [
+    ["align remote allow-escalate on", "align remote allow-escalate on"],
+    ["align remote allow-escalate --allow-software-key on", "align remote allow-escalate on"],
+    ["align remote allow-escalate on --allow-software-key --json", "align remote allow-escalate on"],
+    ["align remote --json allow-escalate on", "align remote allow-escalate on"],
+    ["align remote allow-escalate -allow-software-key -- on", "align remote allow-escalate on"],
+    ["align afk", "align afk"],
+    ["align afk --until 2h --arm-remote ms_0000aaaa0000bbbb", "align afk"],
+    ["align back", "align back"],
+    ["align back --json", "align back"],
+    ["align relay", "align relay"],
+    ["align relay ms_0000aaaa0000bbbb --to codex", "align relay"],
+    ["align go remote", "align go remote"],
+    ["align go --harness claude remote", "align go remote"],
+    ["align go --recipe remote", "align go remote"],
+    ["align go --recipe=remote", "align go remote"],
+    ["align launch --remote-control", "align launch --remote-control"],
+    ["align launch -remote-control", "align launch --remote-control"],
+    ["align launch --exec-mode remote", "align launch --exec-mode remote"],
+    ["align launch --exec-mode=remote", "align launch --exec-mode remote"],
+    ["align launch -exec-mode remote", "align launch --exec-mode remote"],
+    ["align launch --chrome", "align launch --chrome"],
+    ["align launch -chrome", "align launch --chrome"],
+    ["align launch --cloud", "align launch --cloud"],
+    ["align launch --trust-recipe custom", "align launch --trust-recipe"],
+    ["align launch --trust-recipe=custom", "align launch --trust-recipe"],
+    ["align launch --recipe remote", "align launch --remote-control"],
+    ["align go fix --chrome", "align launch --chrome"],
+    ["align go fix --cloud", "align launch --cloud"],
+    ["align go fix --remote-control", "align launch --remote-control"],
+    ["align go fix --exec-mode remote", "align launch --exec-mode remote"],
+    ["align go fix --trust-recipe custom", "align launch --trust-recipe"],
+    // Pseudo-terminal + env-unsetting bypasses from audit #650 P0 #1.
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align afk", "align afk"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align back", "align back"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align relay ms_0000aaaa0000bbbb --to codex", "align relay"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align remote allow-escalate on", "align remote allow-escalate on"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align go remote", "align go remote"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align launch --chrome", "align launch --chrome"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align launch --cloud", "align launch --cloud"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align launch --remote-control", "align launch --remote-control"],
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align launch --trust-recipe custom", "align launch --trust-recipe"],
+    // env -iS / -0iS / -vS short-option clusters.
+    [`env -iS "align afk"`, "align afk"],
+    [`env -0iS "align back"`, "align back"],
+    [`env -vS"align relay"`, "align relay"],
+    [`env -iS "align remote allow-escalate --allow-software-key on"`, "align remote allow-escalate on"],
+    [`align 2>/dev/null afk`, "align afk"],
+  ];
+  for (const [cmd, want] of humanOnly) {
+    assert.equal(ownCommand(cmd), want, cmd);
+    for (const state of ["on", "off"] as const) {
+      const home = alignHome(state);
+      assert.match(gateReason(shell(cmd), home) ?? "", /is for the person at this computer to run/, `${state}: ${cmd}`);
+    }
+  }
+
+  // Tightening / read-only / dry-run safe forms still pass.
+  for (const ok of [
+    "align remote allow-escalate off",
+    "align remote allow-escalate status",
+    "align remote allow-escalate",
+    "align launch --dry-run --json",
+    "align launch --exec-mode bg --name remote 'fix bug'",
+    "align launch -- --chrome",
+    "align go fix --dry-run",
+    "align go fix 'investigate remote bug'",
+  ]) {
+    assert.equal(ownCommand(ok), null, ok);
+  }
+
+  // env -iS / -0iS / -vS and POSIX line continuations on executor launches.
+  for (const [cmd, exec] of [
+    [`env -iS "claude --bare"`, "claude"],
+    [`env -0iS "claude --bare"`, "claude"],
+    [`env -vS"claude --bare"`, "claude"],
+    [`env -iS "codex exec hi"`, "codex"],
+    [`env -uS claude --bare`, "claude"],
+    ["cl\\\naude --bare", "claude"],
+    ["co\\\r\ndex exec hi", "codex"],
+    [`python3 -c 'import os; os.system("cl"+"aude --bare")'`, "claude"],
+  ] as const) {
+    assert.equal(executorLaunched(cmd), exec, cmd);
+  }
 });

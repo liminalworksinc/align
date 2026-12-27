@@ -5,6 +5,7 @@ import { api, go, Btn, Err, Field, Input, Loading, Note, Pill, ReadErr, Select, 
 import { ConfirmBtn } from "../../../_ui/confirm";
 import { EmptyState, Panel } from "../../../_ui/ds";
 import { NoticeBox, type Notice } from "../../../_ui/notice";
+import { LaunchPolicySection } from "./launch-policy";
 import type { Me } from "../../../_ui/server";
 import type { WsDetail } from "../../../_ui/types";
 import { AGENT_REPO } from "@/lib/paste-lines";
@@ -761,6 +762,7 @@ export default function People({ me, ws, local }: { me: Me; ws: string; local: b
             )}
           </Panel>
           {owner && <SharingRules me={me} ws={ws} membersMayInvite={membersMaySendHandoffInvites} onSaved={d.reload} />}
+          <LaunchPolicySection me={me} ws={ws} owner={owner} members={d.data.members} />
           {owner && (
             <WorkspaceName
               key={wsName}

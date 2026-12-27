@@ -48,11 +48,13 @@ import {
 } from "./engine/lanes.ts";
 import { stallJson, stallsNow, type Stall } from "./engine/detectors.ts";
 import { relinkRetiredLane } from "./engine/dispatch.ts";
+import { relinkRetiredLaneLaunches } from "./engine/launch.ts";
 import { ensureMission, getMission, LIVE_STATUSES, MISSION_ID, MISSION_LIVE_WINDOW_MS } from "./engine/missions.ts";
 import { laneCreateRefusal, laneDropHold, laneLandHold } from "./engine/modes.ts";
 import { writeLockMirror } from "./engine/lock-mirror.ts";
 import { LANE_OPTIONS } from "./engine/own-args.ts";
 import { redactSecrets, stripUnsafeText } from "./engine/text-checks.ts";
+import { relinkRetiredLaneUiEvidence } from "./engine/ui-evidence.ts";
 import { effectiveVerifySource, importRepoVerify, setVerifyCmd, validateAgentVerify, verifyCmdProblem, verifyCmdSha256, verifySourceLabel } from "./engine/verify-gate.ts";
 import { McStop, PERSON_ONLY_HINT, personOnlyText, personPresentIn, requirePersonFor } from "./mc-person.ts";
 import { layout } from "./paths.ts";
@@ -583,6 +585,12 @@ async function listCommand(r: Run, p: Parsed): Promise<number> {
 
 // ---- land ------------------------------------------------------------------------------------------------------------------
 
+function retireLaneRefs(db: Db, old_lane_id: string, retired_lane_id: string, now: number): void {
+  relinkRetiredLane(db, old_lane_id, retired_lane_id, now);
+  relinkRetiredLaneUiEvidence(db, old_lane_id, retired_lane_id);
+  relinkRetiredLaneLaunches(db, old_lane_id, retired_lane_id);
+}
+
 async function landOne(r: Run, db: Db, lane: LaneRow, unverified: boolean, allowSoftwareKey: boolean): Promise<{ ok: true; note?: string } | { ok: false; stop: McStop }> {
   ownerCheck(r, db, lane, "land");
   // A lock that would hold a merge onto the base branch (protect_main, design only, gated without a pass), at the
@@ -624,7 +632,7 @@ async function landOne(r: Run, db: Db, lane: LaneRow, unverified: boolean, allow
           `Land lane ${name}${at} onto ${plain(lane.base_branch, 80)} without a passing check? Its work goes onto that branch as it is${tip ? "; a commit added after this does not land" : ""}.`, allowSoftwareKey),
       });
     }
-    const res = await landLane(db, r.laneDeps(), lane, { allowUnverified: unverified, verifier: r.verifier(), onRetired: relinkRetiredLane, ...(tip !== undefined ? { tip: tip?.sha ?? null } : {}) });
+    const res = await landLane(db, r.laneDeps(), lane, { allowUnverified: unverified, verifier: r.verifier(), onRetired: retireLaneRefs, ...(tip !== undefined ? { tip: tip?.sha ?? null } : {}) });
     landed = res.ok || res.merged === true;
     if (res.ok) mirrorLanes(r, db);
     return res.ok ? res : { ok: false, stop: refusal(res) };
@@ -725,7 +733,7 @@ async function dropCommand(r: Run, p: Parsed): Promise<number> {
     ? await confirmOverride(r, db!, "align lane drop --force", DROP_FORCE, lane.lane_id, laneSha256(lane),
       `Drop lane ${nameOf(lane.lane_id)} even with changes in its folder? Anything not committed in ${plain(lane.worktree_path, 200)} is deleted.`, p.flags.has("allow-software-key"))
     : null;
-  const res = await dropLane(db!, r.laneDeps(), lane, { force, onRetired: relinkRetiredLane });
+  const res = await dropLane(db!, r.laneDeps(), lane, { force, onRetired: retireLaneRefs });
   if (!res.ok) {
     if (proof) revokeConfirmation(db!, proof, `${DROP_FORCE}:${lane.lane_id}`);
     throw refusal(res);

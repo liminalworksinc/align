@@ -19,7 +19,8 @@ import { setLeaseGate } from "./engine/leases.ts";
 import { dropNoticesBefore, NOTIFY_QUEUE_MAX_MS } from "./engine/notify.ts";
 import { packetHome, refreshPackets } from "./engine/handoff.ts";
 import { dispatchTick, peerWakeHold, reapSpawned, type PushChecks } from "./engine/dispatch.ts";
-import { backfillMissionSlice, BACKFILL_WINDOW_MS } from "./engine/missions.ts";
+import { backfillMissionSlice, BACKFILL_WINDOW_MS, MISSION_ID } from "./engine/missions.ts";
+import { RemoteControlError, RemoteUrlRegistry, validateRemoteControlUrl } from "./engine/remote-control.ts";
 import { CALL_PAUSE_TEXT, localPauseReason } from "./pause.ts";
 import { anyVerifier, keyAccepted, v3ProofVerifier, type ClosableProofVerifier, type ProofVerifier } from "./engine/confirm.ts";
 import { setBreakerMessages } from "./engine/breakers.ts";
@@ -67,6 +68,29 @@ import { isListening } from "./socket.ts";
 
 export type Handler = (req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: DaemonContext) => Promise<void> | void;
 
+/**
+ * Process-local in-memory registry of active Remote Control URLs owned by align-d.
+ * Exposes `lookup(missionId, launchId?)` so UI routes and Mission Control workers can read strictly validated,
+ * non-expired links directly from RAM without ever persisting URLs to SQLite or disk.
+ */
+export class DaemonRemoteUrlRegistry extends RemoteUrlRegistry {
+  readonly #env: NodeJS.ProcessEnv;
+  constructor(env: NodeJS.ProcessEnv = process.env) {
+    super();
+    this.#env = env;
+  }
+
+  /** Return the validated, non-expired Remote Control URL by `launchId` first or `missionId` fallback, or null. */
+  lookup(missionId: string, launchId?: string | null, now = Date.now()): string | null {
+    const entry =
+      (typeof launchId === "string" && launchId ? this.getByLaunch(launchId, now) : null) ??
+      (typeof missionId === "string" && missionId ? this.getByMission(missionId, now) : null);
+    if (!entry) return null;
+    const validated = validateRemoteControlUrl(entry.url, { harness: entry.harness, env: this.#env });
+    return validated.ok ? validated.url : null;
+  }
+}
+
 export interface DaemonContext {
   db: Db;
   layout: Layout;
@@ -104,6 +128,8 @@ export interface DaemonContext {
   lockWatch: LockWatch;
   /** The Mission Control worker (watches, the notification drain, the remote transports), or null when it is off (B13). */
   missionControl: MissionControl | null;
+  /** Strictly in-memory registry of active Remote Control URLs for this align-d process; cleared on close(). */
+  remoteUrls: DaemonRemoteUrlRegistry;
   /**
    * Mission Control's /ui routes and loopback listener (ui/routes.ts): present on the private endpoint unless
    * DaemonOptions.ui is false; null on the TCP test daemon.
@@ -554,6 +580,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     verifier,
     lockWatch,
     missionControl: null,
+    remoteUrls: new DaemonRemoteUrlRegistry(env),
     ui: null,
     service: { guardrails, steering, wake: wake !== null },
     platform,
@@ -609,6 +636,79 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     routes.set("/questions", questionRoute(steering));
     routes.delete("/proxy");
     routes.delete("/v1/traces");
+    // Private-socket-only Remote Control URL registry routes: URLs live strictly in process RAM (ctx.remoteUrls)
+    // and are never persisted to SQLite (only launches.remote_url_expires_at is updated when launch_id is supplied).
+    const remoteControlRoute: Handler = async (req, res, url) => {
+      if (url.pathname !== "/remote-control/register" && url.pathname !== "/remote-control/revoke") {
+        return sendJson(res, 404, { error: "not found" });
+      }
+      if (req.method !== "POST") return sendJson(res, 405, { error: "POST only" });
+      const raw = await readBody(req);
+      let body: Record<string, unknown>;
+      try {
+        const parsed = raw.length ? JSON.parse(raw.toString("utf8")) : {};
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return sendJson(res, 400, { error: "request body must be a JSON object" });
+        }
+        body = parsed as Record<string, unknown>;
+      } catch {
+        return sendJson(res, 400, { error: "invalid JSON body" });
+      }
+      if (url.pathname === "/remote-control/revoke") {
+        const launchId = typeof body.launch_id === "string" ? body.launch_id.trim() : "";
+        const missionId = typeof body.mission_id === "string" ? body.mission_id.trim() : "";
+        if (!launchId && !missionId) {
+          return sendJson(res, 400, { error: "launch_id or mission_id is required" });
+        }
+        let removed = 0;
+        if (launchId && ctx.remoteUrls.revoke(launchId)) removed += 1;
+        if (missionId) removed += ctx.remoteUrls.revokeMission(missionId);
+        return sendJson(res, 200, { ok: true, removed });
+      }
+      // POST /remote-control/register
+      const missionId = typeof body.mission_id === "string" ? body.mission_id.trim() : "";
+      if (!MISSION_ID.test(missionId)) {
+        return sendJson(res, 400, { error: "valid mission_id is required" });
+      }
+      const explicitLaunchId = typeof body.launch_id === "string" ? body.launch_id.trim() : "";
+      if (body.launch_id !== undefined && body.launch_id !== null && !/^[A-Za-z0-9_-]{1,64}$/.test(explicitLaunchId)) {
+        return sendJson(res, 400, { error: "invalid launch_id" });
+      }
+      const harness = typeof body.harness === "string" && body.harness.trim() ? body.harness.trim() : null;
+      const sessionId = typeof body.session_id === "string" && body.session_id.trim() ? body.session_id.trim() : null;
+      const ttlMs = body.ttl_ms === undefined || body.ttl_ms === null ? undefined : Number(body.ttl_ms);
+      const validated = validateRemoteControlUrl(body.url, { harness, env });
+      if (!validated.ok) {
+        return sendJson(res, 400, { error: validated.reason });
+      }
+      const launchId = explicitLaunchId || `mem_${randomBytes(8).toString("hex")}`;
+      try {
+        const entry = ctx.remoteUrls.register(
+          {
+            launch_id: launchId,
+            mission_id: missionId,
+            session_id: sessionId,
+            harness: validated.harness,
+            url: validated.url,
+            ...(ttlMs !== undefined ? { ttl_ms: ttlMs } : {}),
+            env,
+            db: explicitLaunchId ? ctx.db : null,
+          },
+          Date.now(),
+        );
+        return sendJson(res, 200, {
+          ok: true,
+          launch_id: entry.launch_id,
+          mission_id: entry.mission_id,
+          harness: entry.harness,
+          expires_at: entry.expires_at,
+        });
+      } catch (err) {
+        if (err instanceof RemoteControlError) return sendJson(res, 400, { error: err.message });
+        throw err;
+      }
+    };
+    routes.set("/remote-control", remoteControlRoute);
   }
   // POST /remote/test: post a test card on the remote transport. Private socket only (the person's own programs), one
   // posted card a minute and one call at a time. Only a card that was posted counts toward the minute: a call that
@@ -1028,7 +1128,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         untold = false;
         ctx.missionControl = startMissionControl({
           db, home: lay.home, wake: ctx.wake, steering: !opts.privateSocket || steering, verifier: { current: verifier }, key: tokenKey,
-          every: mcEvery, track, isStopped: () => stopped, push: { gate, delivery },
+          every: mcEvery, track, isStopped: () => stopped, push: { gate, delivery }, remoteUrls: ctx.remoteUrls,
         }, ports);
       } finally {
         busy = false;
@@ -1051,6 +1151,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     ...(ingress ? { ingressPort: ingress.port } : {}),
     async close() {
       stopped = true;
+      ctx.remoteUrls.clear();
       for (const t of timers) clearInterval(t);
       for (const c of closers) c();
       // /ui first (PLAN PR 6 task 13): the browser listener answers 503 from now on, and a confirmation still waiting

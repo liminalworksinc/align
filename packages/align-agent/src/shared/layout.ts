@@ -49,6 +49,8 @@ export const layout = {
   feed: (h: string, ws: string) => path.join(h, "feeds", `${safe(ws)}.json`),
   hotDir: (h: string) => path.join(h, "hot"),
   hot: (h: string, lid: string) => path.join(h, "hot", `${safe(lid)}.json`),
+  /** Read-only workspace launch policy snapshot synced from the server (0600, keyed by workspace id). */
+  launchPolicy: (h: string) => path.join(h, "hot", "launch-policy.json"),
   budgetCache: (h: string, lid: string) => path.join(h, "budgets-cache", `${safe(lid)}.json`),
   budgetShown: (h: string, lid: string, month: string, threshold: number) => path.join(h, "budget-shown", safe(lid), `${safe(month)}-${threshold}`),
   contextCostDir: (h: string) => path.join(h, "context-cost"),

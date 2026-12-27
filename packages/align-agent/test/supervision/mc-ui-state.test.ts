@@ -973,3 +973,83 @@ test("50k events and 200 missions build in under 100 ms", () => {
   assert.equal(s.more_missions, 188);
   assert.ok(ms < 100, `buildUiState took ${ms.toFixed(1)} ms`);
 });
+
+test("AFK state expires when meta.afk_until_ts <= now, and active AFK surfaces afk_delta summary", () => {
+  const db = fresh();
+  const m = seedMission(db, { title: "afk-delta-mission", updated_at: NOW - 5 * MIN });
+  const mid = String(m.mission_id);
+  seedSession(db, { session_id: "ses_afk_1", mission_id: mid, last_active_at: NOW - 2 * MIN });
+  db.prepare(
+    `INSERT INTO lanes (lane_id, mission_id, repo_root, worktree_path, git_branch, base_branch, port_start, port_end, owner_session_id, owner_harness, status, created_at, updated_at)
+     VALUES ('ln_ready', ?, '/synthetic/app', '/synthetic/app.worktrees/ready', 'lane/ready', 'main', 24100, 24109, 'ses_afk_1', 'claude-code', 'verified', ?, ?)`,
+  ).run(mid, NOW - 20 * MIN, NOW - 5 * MIN);
+  seedPendingSend(db, { mission_id: mid, ts: NOW - 4 * MIN });
+  seedSpend(db, { session_id: "ses_afk_1", ts: NOW - 3 * MIN, cost_micros: 2_500_000 });
+  db.prepare("UPDATE fleet_state SET afk_since_ts = ?, afk_remote_mission_id = ? WHERE id = 1").run(NOW - 10 * MIN, mid);
+  db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('afk_until_ts', ?)").run(String(NOW + 30 * MIN));
+
+  const active = buildUiState(db, input({ now: NOW }));
+  assert.equal(active.fleet.afk_since_ts, NOW - 10 * MIN);
+  assert.equal(active.fleet.afk_until_ts, NOW + 30 * MIN);
+  assert.equal(active.fleet.afk_remote_mission_id, mid);
+  assert.ok(active.fleet.afk_delta);
+  assert.equal(active.fleet.afk_delta!.verified_lanes, 1);
+  assert.equal(active.fleet.afk_delta!.held_actions, 1);
+  assert.equal(active.fleet.afk_delta!.spend_usd, 2.5);
+  assert.match(active.fleet.afk_delta!.summary, /Since AFK: 1 ready to land, 0 UI screenshots, 1 held send, 0 needing attention, USD 2\.50 spend\./);
+
+  // At or past afk_until_ts: AFK window expired -> banner fields and delta omitted.
+  const expired = buildUiState(db, input({ now: NOW + 30 * MIN }));
+  assert.equal(expired.fleet.afk_since_ts, undefined);
+  assert.equal(expired.fleet.afk_until_ts, undefined);
+  assert.equal(expired.fleet.afk_remote_mission_id, undefined);
+  assert.equal(expired.fleet.afk_delta, undefined);
+  db.close();
+});
+
+test("remoteUrlFor re-validates URLs via validateRemoteControlUrl and omits untrusted or ended launch URLs", () => {
+  const db = fresh();
+  const m = seedMission(db, { title: "remote-url-mission", updated_at: NOW });
+  const mid = String(m.mission_id);
+  const wt = "/synthetic/remote.worktrees/ui-1";
+  seedSession(db, { session_id: "ses_rem_1", mission_id: mid, repo_root: wt, workstream_id: "ui-1@lane/ui-1", last_active_at: NOW - MIN });
+  db.prepare(
+    `INSERT INTO lanes (lane_id, mission_id, repo_root, worktree_path, git_branch, base_branch, port_start, port_end, owner_session_id, owner_harness, status, created_at, updated_at)
+     VALUES ('ln_ui-1', ?, '/synthetic/remote', ?, 'lane/ui-1', 'main', 24100, 24109, 'ses_rem_1', 'claude-code', 'active', ?, ?)`,
+  ).run(mid, wt, NOW - 10 * MIN, NOW - 10 * MIN);
+  seedEvent(db, { session_id: "ses_rem_1", workstream_id: "ui-1@lane/ui-1", repo_root: wt, ts: NOW - 5 * MIN, kind: "file_edit", target: `${wt}/src/a.tsx` });
+  seedEvent(db, { session_id: "ses_rem_1", workstream_id: "ui-1@lane/ui-1", repo_root: wt, ts: NOW - 4 * MIN, kind: "file_edit", target: `${wt}/src/b.tsx` });
+  db.prepare(
+    `INSERT INTO lane_ui_evidence (lane_id, mission_id, route, console_errors, network_5xx, screenshot_path, observed_at, stale)
+     VALUES ('ln_ui-1', ?, '/app', 0, 0, NULL, ?, 0)`,
+  ).run(mid, NOW - 2 * MIN);
+  db.prepare(
+    `INSERT INTO launches (launch_id, mission_id, lane_id, session_id, harness, recipe, exec_mode, bg_handle, created_at, ended_at, launched_by, policy_digest)
+     VALUES ('lnch_0123456789abcdef', ?, 'ln_ui-1', 'ses_rem_1', 'claude-code', 'remote', 'remote', NULL, ?, NULL, 'human_cli', '0123456789abcdef'),
+            ('lnch_fedcba9876543210', ?, 'ln_ui-1', 'ses_rem_1', 'codex', 'remote', 'remote', NULL, ?, ?, 'human_cli', '0123456789abcdef')`,
+  ).run(mid, NOW - 5 * MIN, mid, NOW - 15 * MIN, NOW - 6 * MIN);
+
+  // Trusted claude.ai URL passes validation and populates mission + active launch; ended launch stays omitted.
+  const ok = buildUiState(db, input({
+    remoteUrlFor: (_mId, launchId) =>
+      launchId === "lnch_0123456789abcdef" ? "https://claude.ai/code/session_syn_ok"
+        : launchId === "lnch_fedcba9876543210" ? "https://chatgpt.com/codex/ended"
+          : null,
+  }));
+  const missionOk = ok.missions.find((x) => x.id === mid)!;
+  assert.equal(missionOk.remote_url, "https://claude.ai/code/session_syn_ok");
+  assert.equal(missionOk.launches![0].remote_url, "https://claude.ai/code/session_syn_ok");
+  assert.equal(missionOk.launches![1].remote_url, undefined);
+  assert.equal(missionOk.latest_session_id, "ses_rem_1");
+  assert.equal(missionOk.ui_evidence![0].lane_name, "ui-1");
+  assert.equal(missionOk.ui_evidence![0].diff_stat, "2 files changed on lane/ui-1 vs main");
+
+  // Untrusted URLs are strictly rejected.
+  for (const bad of ["javascript:alert(1)", "http://claude.ai/code/1", "https://evil.test/code/1", "ftp://claude.ai/code/1"]) {
+    const blocked = buildUiState(db, input({ remoteUrlFor: () => bad }));
+    const mBlocked = blocked.missions.find((x) => x.id === mid)!;
+    assert.equal(mBlocked.remote_url, undefined, bad);
+    assert.equal(mBlocked.launches![0].remote_url, undefined, bad);
+  }
+  db.close();
+});

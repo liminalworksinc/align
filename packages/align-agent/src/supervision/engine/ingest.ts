@@ -29,6 +29,7 @@ import { bloatTokens, breakerSafely, checkContextBloat, updateBreakers } from ".
 import { recordActionResult } from "./actions.ts";
 import { classifyEvent } from "./outbound.ts";
 import { afterVerifyIngest, missionVerifyInfo, verifyTail } from "./verify-gate.ts";
+import { captureDevtoolsPostToolUse, isDevtoolsToolName, markUiEvidenceStaleForEdit } from "./ui-evidence.ts";
 import { registerLeases } from "./leases.ts";
 import { endPermissionPrompts } from "./mailbox.ts";
 import { checkPlaces, editCheckout, followed, type CheckPlaces } from "./places.ts";
@@ -77,6 +78,8 @@ export interface ExecEventInput {
    * an archived mission is not reopened.
    */
   report?: boolean;
+  /** Internal flag set by hooks/handler.ts postTool when it captures raw devtools PostToolUse payloads directly. */
+  skip_ui_evidence?: boolean;
 }
 
 export interface IngestResult {
@@ -393,9 +396,38 @@ function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: st
     if ((ev.kind === "file_edit" || ev.kind === "shell") && isRecent(ts, now)) {
       breakerSafely(db, () => updateBreakers(db, { session_id: ev.session_id, kind: ev.kind, status, target, full, completion, ts, repo_root: session.repo_root }, now));
     }
+    // Passive UI evidence freshness: flip lane_ui_evidence.stale = 1 whenever a code file_edit lands in that lane.
+    if (ev.kind === "file_edit" && (status === "ok" || status === "unconfirmed") && (full ?? target)) {
+      afterIngestSafely(db, "ui_evidence_stale", () =>
+        markUiEvidenceStaleForEdit(db, {
+          session_id: ev.session_id,
+          cwd: ev.cwd ?? session.cwd,
+          repo_root: session.repo_root,
+          target: full ?? target,
+        }),
+      );
+    }
     // B4.4: a terminal shell, git or mcp row records the outbound calls it made, then may settle a pending check.
     if (TERMINAL.has(ev.status) && (isCommand || ev.kind === "mcp")) {
       afterIngestSafely(db, "ledger", () => afterIngestLedger(db, ev, { ts, mission_id: session.mission_id, cwd: ev.cwd ?? session.cwd }));
+      if (ev.kind === "mcp" && status === "ok" && !ev.skip_ui_evidence && isDevtoolsToolName(ev.tool_name ?? full)) {
+        afterIngestSafely(db, "ui_evidence", () =>
+          captureDevtoolsPostToolUse(
+            db,
+            ledgerHome(db),
+            {
+              session_id: ev.session_id,
+              mission_id: session.mission_id,
+              cwd: ev.cwd ?? session.cwd,
+              repo_root: session.repo_root,
+              tool_name: ev.tool_name ?? full,
+              tool_input: ev.args,
+              tool_response: ev.output ?? null,
+            },
+            ts,
+          ),
+        );
+      }
       if (isCommand) {
         afterIngestSafely(db, "verify", () => afterVerifyIngest(db, { session_id: ev.session_id, workstream_id: session.workstream_id, event_id, kind: ev.kind, status, ts }, now));
         // Cloud VM and Colab leases (PR 5 task 8): a live command that created one registers its watch with the event.
@@ -409,6 +441,16 @@ function ingestValidated(db: Db, ev: ExecEventInput, now: number, storedArgs: st
 
     return { event_id, span_id, session_id: ev.session_id, workstream_id: session.workstream_id, repo_root: session.repo_root, guardrail, spin };
   });
+}
+
+/** The supervision home of a ledger: the folder of its file, or null in memory. */
+function ledgerHome(db: Db): string | null {
+  try {
+    const file = (db as { location?: () => string | null }).location?.();
+    return typeof file === "string" && file && path.isAbsolute(file) ? path.dirname(file) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The statuses of a call that ran: started has not ended yet, and denied never ran. */

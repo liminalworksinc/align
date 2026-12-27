@@ -36,11 +36,11 @@ const masterText = (db: Db | DatabaseSync): string =>
   JSON.stringify(db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_stat%' ORDER BY type, name").all());
 const sha = (file: string): string => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 
-/** Turn a freshly created v14 file into the shape a v13 build left: no v14 tables, columns or indexes, version 13. */
+/** Turn a freshly created v15 file into the shape a v13 build left: no v14/v15 tables, columns or indexes, version 13. */
 function makeV13(file: string): void {
   const raw = new DatabaseSync(file);
   for (const i of POST_MIGRATION_INDEXES) raw.exec(`DROP INDEX ${i}`);
-  for (const t of NEW_TABLES) raw.exec(`DROP TABLE ${t}`);
+  for (const t of [...NEW_TABLES, "launches", "lane_ui_evidence"]) raw.exec(`DROP TABLE ${t}`);
   for (const [t, c] of NEW_COLUMNS) raw.exec(`ALTER TABLE ${t} DROP COLUMN ${c}`);
   raw.exec("UPDATE meta SET value = '13' WHERE key = 'schema_version'");
   raw.close();
@@ -75,10 +75,10 @@ const valid = {
 };
 const approved = { status: "approved", approved_by: "human_cli", approval_proof_id: "hc_0000000000000001", approval_method: "touch_id", approved_at: T0 };
 
-test("a fresh database has every v14 table, column and index, the fleet_state seed and version 14", () => {
+test("a fresh database has every v14 table, column and index, the fleet_state seed and version 15", () => {
   const file = tmpFile();
   const db = openDb(file);
-  assert.equal(SCHEMA_VERSION, 14);
+  assert.equal(SCHEMA_VERSION, 15);
   assert.equal(NEW_TABLES.length, 14);
   assert.equal(NEW_COLUMNS.length, 25);
   for (const t of NEW_TABLES) assert.ok(hasTable(db, t), t);
@@ -86,7 +86,7 @@ test("a fresh database has every v14 table, column and index, the fleet_state se
   for (const i of POST_MIGRATION_INDEXES) assert.ok(indexes(db).includes(i), i);
   assert.deepEqual((db.prepare("SELECT id, on_a_call, updated_at FROM fleet_state").all() as object[]).map((r) => ({ ...r })), [{ id: 1, on_a_call: 0, updated_at: 0 }]);
   assert.equal((db.prepare("SELECT paused_by_call_json AS j FROM fleet_state").get() as { j: string }).j, "[]");
-  assert.equal(version(db), "14");
+  assert.equal(version(db), "15");
   // New columns read back with their defaults on a row written without them.
   const s = seedSession(db, { session_id: "ses_defaults" });
   const row = db.prepare("SELECT mission_id, compaction_count, transcript_bytes, proof_gate_retries, pause_origin, paused_by FROM sessions WHERE session_id = ?").get(s.session_id) as object;
@@ -134,7 +134,7 @@ test("a v14 ledger made before fleet_state.on_a_call_by gains the column on open
   raw.close();
   const db = openDb(file);
   assert.ok(columns(db, "fleet_state").includes("on_a_call_by"));
-  assert.equal(version(db), "14", "still version 14");
+  assert.equal(version(db), "15", "upgraded to schema version 15");
   const row = db.prepare("SELECT on_a_call, on_a_call_since, on_a_call_by FROM fleet_state WHERE id = 1").get() as object;
   assert.deepEqual({ ...row }, { on_a_call: 1, on_a_call_since: 1700000000000, on_a_call_by: null });
   db.close();
@@ -151,7 +151,7 @@ test("a v14 ledger made before dispatches.from_session_id gains the column on op
   raw.close();
   const db = openDb(file);
   assert.ok(columns(db, "dispatches").includes("from_session_id"));
-  assert.equal(version(db), "14", "still version 14");
+  assert.equal(version(db), "15", "upgraded to schema version 15");
   const row = db.prepare("SELECT dispatch_id, from_harness, from_session_id FROM dispatches").get() as object;
   assert.deepEqual({ ...row }, { dispatch_id: "dp_00000000000000a1", from_harness: "codex", from_session_id: null });
   db.close();
@@ -176,7 +176,7 @@ test("a v13 database upgrades in place: rows kept, v14 objects added, and a thir
   for (const t of NEW_TABLES) assert.ok(hasTable(db, t), t);
   for (const [t, c] of NEW_COLUMNS) assert.ok(columns(db, t).includes(c), `${t}.${c}`);
   for (const i of POST_MIGRATION_INDEXES) assert.ok(indexes(db).includes(i), i);
-  assert.equal(version(db), "14");
+  assert.equal(version(db), "15");
   assert.deepEqual({ ...(db.prepare("SELECT id, on_a_call, updated_at FROM fleet_state").get() as object) }, { id: 1, on_a_call: 0, updated_at: 0 });
   const s = db.prepare("SELECT session_id, workstream_id, started_at, mission_id, compaction_count, transcript_bytes, proof_gate_retries, pause_origin FROM sessions WHERE session_id = 'ses_v13'").get() as object;
   assert.deepEqual({ ...s }, { session_id: "ses_v13", workstream_id: "relay-refactor@main", started_at: T0, mission_id: null, compaction_count: 0, transcript_bytes: 0, proof_gate_retries: 0, pause_origin: null });
@@ -192,7 +192,7 @@ test("a v13 database upgrades in place: rows kept, v14 objects added, and a thir
 
   const third = openDb(file);
   assert.equal(masterText(third), before);
-  assert.equal(version(third), "14");
+  assert.equal(version(third), "15");
   assert.equal((third.prepare("SELECT COUNT(*) AS n FROM fleet_state").get() as { n: number }).n, 1);
   third.close();
 });

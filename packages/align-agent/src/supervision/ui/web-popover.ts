@@ -80,6 +80,13 @@ code,pre{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;back
 code{padding:2px 6px;word-break:break-all}
 pre{padding:10px;white-space:pre-wrap;word-break:break-word;max-height:60vh;overflow:auto;margin:8px 0 0}
 .note{margin-top:6px;font-size:12px}
+.proof-card{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-top:8px;background:var(--bg)}
+.proof-thumb{display:block;max-width:100%;max-height:220px;border-radius:4px;border:1px solid var(--line);margin-top:6px}
+.proof-thumb.stale{opacity:.55;filter:grayscale(.4)}
+.pill.stale{border-color:var(--warn);color:var(--warn)}
+.launch-bar{margin-top:6px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg)}
+.recipes summary{cursor:pointer;font-weight:600;font-size:13px}
+.recipes p{margin:4px 0;font-size:12px}
 .sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 footer{margin-top:24px;color:var(--muted);font-size:12px}
 `;
@@ -100,6 +107,9 @@ export const POPOVER_SCRIPT = String.raw`
   const MISSION = /^ms_[a-f0-9]{16}$/;
   const ACTION = /^ea_[0-9a-f]{12}$/;
   const CONFIRM = /^cf_[0-9a-f]{16}$/;
+  const EVIDENCE_URL = /^\/ui\/evidence\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z0-9]{1,12})?$/;
+  const IMAGE_MIME = /^image\/(?:png|jpeg|webp)$/;
+  const EVIDENCE_CACHE_MAX = 24;
   const app = document.getElementById("app");
   const live = document.getElementById("live");
   let token = null;
@@ -115,6 +125,9 @@ export const POPOVER_SCRIPT = String.raw`
   let handoff = null;
   let allRows = false;
   let result = null;
+  let evidenceVer = 0;
+  const evidenceCache = new Map();
+  const evidenceInFlight = new Set();
   const notes = new Map();
 
   const el = (tag, cls, text) => {
@@ -355,12 +368,13 @@ export const POPOVER_SCRIPT = String.raw`
     return node;
   }
 
-  function commandLine(command, key) {
+  function commandLine(command, key, label) {
     const row = el("div", "cmd");
-    const copy = button("Copy", "Copy the command " + command, "", () => {
+    const btnLabel = label || "Copy";
+    const copy = button(btnLabel, "Copy the command " + command, "", () => {
       const done = () => {
         copy.textContent = "Copied";
-        setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+        setTimeout(() => { copy.textContent = btnLabel; }, 1500);
       };
       if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(command).then(done, () => { copy.textContent = "Select it to copy"; });
       else copy.textContent = "Select it to copy";
@@ -448,12 +462,62 @@ export const POPOVER_SCRIPT = String.raw`
     return put(li, target(el("h3", "", title), "card:" + key));
   }
 
+  function bytesToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    const step = 8192;
+    for (let i = 0; i < bytes.length; i += step) {
+      bin += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + step)));
+    }
+    return btoa(bin);
+  }
+
+  /** Fetch a lane screenshot using the authenticated token header and convert to an inline data URL (CSP img-src 'self' data:). */
+  async function loadEvidence(url, key) {
+    if (!token || !EVIDENCE_URL.test(url) || evidenceCache.has(key) || evidenceInFlight.has(key)) return;
+    evidenceInFlight.add(key);
+    const mine = token;
+    try {
+      const res = await fetch(url, {
+        method: "GET",
+        headers: { "x-align-ui-token": mine },
+        cache: "no-store",
+        credentials: "omit",
+        redirect: "error",
+        referrerPolicy: "no-referrer",
+      });
+      if (ended || token !== mine) return;
+      if (res.status === 401) return end(RELINK_TEXT);
+      const rawType = res.headers && typeof res.headers.get === "function" ? String(res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase() : "";
+      if (res.status === 200 && IMAGE_MIME.test(rawType) && typeof res.arrayBuffer === "function") {
+        const buf = await res.arrayBuffer();
+        if (evidenceCache.size >= EVIDENCE_CACHE_MAX) {
+          const oldest = evidenceCache.keys().next().value;
+          if (oldest !== undefined) evidenceCache.delete(oldest);
+        }
+        evidenceCache.set(key, "data:" + rawType + ";base64," + bytesToBase64(buf));
+      } else {
+        evidenceCache.set(key, "error");
+      }
+      evidenceVer += 1;
+      paint();
+    } catch (err) {
+      evidenceCache.set(key, "error");
+      evidenceVer += 1;
+    } finally {
+      evidenceInFlight.delete(key);
+    }
+  }
+
   function header(s) {
     const h = el("header", "");
     put(h, el("h1", "", "Align Mission Control"));
     if (s && s.fleet) {
       const on = s.fleet.on_a_call === true;
       put(h, el("span", "pill" + (on ? " on" : ""), "On a Call: " + (on ? "ON" : "OFF")));
+      if (typeof s.fleet.afk_since_ts === "number" && s.fleet.afk_since_ts > 0) {
+        put(h, el("span", "pill on", "AFK"));
+      }
       const label = on ? "End the call" : "Start On a Call";
       if (!s.offline && (on || s.host.platform !== "win32")) {
         put(h, button(label, label, on ? "relax" : "primary", () => act("fleet:call", "/ui/fleet/call", { on: !on }), "fleet:call"));
@@ -461,6 +525,144 @@ export const POPOVER_SCRIPT = String.raw`
     }
     if (s && s.plan_url) put(h, link("Team plan", s.plan_url, "plan", "Team plan on " + String(s.plan_url).split("/")[2]));
     return h;
+  }
+
+  function afkBanner(s) {
+    if (!s || !s.fleet || typeof s.fleet.afk_since_ts !== "number" || !(s.fleet.afk_since_ts > 0)) return null;
+    const box = el("div", "banner");
+    const remote = s.fleet.afk_remote_mission_id ? " Remote Control armed for " + s.fleet.afk_remote_mission_id + "." : "";
+    const until = typeof s.fleet.afk_until_ts === "number" && s.fleet.afk_until_ts > 0 ? " Until " + time(s.fleet.afk_until_ts) + "." : "";
+    put(box, el("div", "", "AFK autopilot since " + time(s.fleet.afk_since_ts) + "." + until + remote));
+    if (s.fleet.afk_delta && typeof s.fleet.afk_delta.summary === "string" && s.fleet.afk_delta.summary) {
+      put(box, el("div", "meta", s.fleet.afk_delta.summary));
+    }
+    put(box, put(el("div", "hint"), el("span", "", "Return in your terminal for your delta brief:"), commandLine("align back", "afk:back")));
+    return box;
+  }
+
+  /** Clickable https-only Remote Control link (validated server-side by validateRemoteControlUrl). */
+  function remoteLink(url, key, about) {
+    if (typeof url !== "string" || !/^https:\/\//.test(url)) return null;
+    const a = link("Open in Remote Control", url, key, about || "Open in Remote Control");
+    a.className = "pill on";
+    return a;
+  }
+
+  function relayTarget(m) {
+    const list = Array.isArray(m.launches) ? m.launches : [];
+    const activeLaunch = list.find((l) => l && l.active);
+    const harnesses = Array.isArray(m.harnesses) ? m.harnesses : [];
+    const curHarness = (activeLaunch && activeLaunch.harness) || (harnesses.find((h) => h && h.live) || harnesses[0] || {}).harness || "";
+    return curHarness === "codex" ? "claude" : "codex";
+  }
+
+  function relayCommand(m) {
+    return "align relay " + m.id + " --to " + relayTarget(m);
+  }
+
+  function devtoolsHint(m, keySuffix) {
+    const bits = [];
+    if (m.repo) bits.push("project " + m.repo);
+    if (m.latest_session_id) bits.push("session " + m.latest_session_id);
+    const targetNote = bits.length ? " (" + bits.join(", ") + ")" : "";
+    return put(
+      el("div", "hint"),
+      el("span", "", "Inspect in claude-devtools" + targetNote + ":"),
+      commandLine("claude-devtools", "devtools:" + keySuffix),
+    );
+  }
+
+  function launchBar(m, shownRemote) {
+    const list = Array.isArray(m.launches) ? m.launches : [];
+    if (!list.length) return null;
+    const active = list.filter((l) => l && l.active);
+    const shownList = active.length ? active : list.slice(0, 1);
+    const box = el("div", "launch-bar");
+    for (const l of shownList) {
+      const row = el("div", "row");
+      const modeText = l.exec_mode === "bg" ? "Background" : l.exec_mode === "tmux" ? "Tmux" : l.exec_mode === "remote" ? "Remote" : l.exec_mode === "headless" ? "Headless" : "Interactive";
+      put(row, el("span", "pill" + (l.active ? " on" : ""), modeText + ": " + l.label + (l.recipe ? " (" + l.recipe + ")" : "")));
+      if (l.bg_handle) put(row, el("span", "muted", "Handle: " + l.bg_handle));
+      if (l.lane_id) put(row, el("span", "muted", "Lane: " + l.lane_id));
+      if (l.active && l.remote_url) {
+        const a = remoteLink(l.remote_url, "remote:" + m.id + ":" + l.launch_id, "Open " + m.title + " in Remote Control");
+        if (a) {
+          put(row, a);
+          shownRemote.add(l.remote_url);
+        }
+      }
+      put(box, row);
+      if (l.attach_command) {
+        put(box, put(el("div", "hint"), el("span", "", "Attach in your terminal:"), commandLine(l.attach_command, "attach:" + m.id + ":" + l.launch_id)));
+      }
+    }
+    return box;
+  }
+
+  function proofCards(m, s) {
+    const list = Array.isArray(m.ui_evidence) ? m.ui_evidence : [];
+    if (!list.length) return null;
+    const wrap = el("div", "");
+    const target = relayTarget(m);
+    const targetName = target === "codex" ? "Codex" : "Claude Code";
+    const relayCmd = relayCommand(m);
+    for (const ev of list) {
+      if (!ev || typeof ev !== "object") continue;
+      const box = el("div", "proof-card");
+      const head = el("div", "row");
+      put(head, el("span", "status", "UI check (" + ev.lane_id + ")"));
+      if (ev.route) put(head, el("code", "", ev.route));
+      put(head, el("span", "muted", count(ev.console_errors || 0, "console error") + ", " + (ev.network_5xx || 0) + " 5xx"));
+      if (ev.stale) put(head, el("span", "pill stale", "Stale: files edited since last UI check"));
+      else if ((ev.console_errors || 0) > 0 || (ev.network_5xx || 0) > 0) put(head, el("span", "status bad", "Issues observed"));
+      else put(head, el("span", "status good", "Observed clean"));
+      put(box, head);
+      if (ev.summary) put(box, el("div", "meta", ev.summary));
+      if (ev.diff_stat) put(box, el("div", "meta", "Diff: " + ev.diff_stat));
+      if (typeof ev.screenshot_url === "string" && EVIDENCE_URL.test(ev.screenshot_url)) {
+        const key = ev.lane_id + ":" + (ev.observed_at || 0);
+        const cached = evidenceCache.get(key);
+        if (cached && cached.indexOf("data:image/") === 0) {
+          const img = el("img", "proof-thumb" + (ev.stale ? " stale" : ""));
+          img.src = cached;
+          img.alt = "UI screenshot for " + ev.lane_id + (ev.route ? " on " + ev.route : "");
+          put(box, img);
+          if (ev.stale) put(box, el("div", "muted", "Screenshot is stale (code edited since capture)."));
+        } else if (cached === "error") {
+          put(box, el("div", "muted", "Screenshot unavailable."));
+        } else {
+          put(box, el("div", "muted", "Loading screenshot..."));
+          loadEvidence(ev.screenshot_url, key);
+        }
+      }
+      const laneName = (typeof ev.lane_name === "string" && ev.lane_name) ? ev.lane_name : String(ev.lane_id).replace(/^ln_/, "").split(".")[0];
+      const cmds = el("div", "hint");
+      put(
+        cmds,
+        put(el("div", ""), el("span", "", "Land lane:"), commandLine("align lane land " + laneName, "proof:land:" + m.id + ":" + ev.lane_id)),
+        put(el("div", ""), el("span", "", "Pass baton to " + targetName + ":"), commandLine(relayCmd, "proof:relay:" + m.id + ":" + ev.lane_id)),
+        put(el("div", ""), el("span", "", "Executive delta:"), commandLine("align back", "proof:back:" + m.id + ":" + ev.lane_id)),
+      );
+      if (s && s.claude_devtools_installed === true) {
+        put(cmds, devtoolsHint(m, "proof:" + m.id + ":" + ev.lane_id));
+      }
+      put(box, cmds);
+      put(wrap, box);
+    }
+    return wrap;
+  }
+
+  function recipesRef() {
+    const det = el("details", "card recipes");
+    put(
+      det,
+      el("summary", "", "Quick launch recipes (align go)"),
+      put(el("p", ""), el("code", "", "align go fix"), el("span", "", " isolated worktree lane with draft-only lock")),
+      put(el("p", ""), el("code", "", "align go ui"), el("span", "", " worktree lane with isolated Chrome DevTools and passive UI checks")),
+      put(el("p", ""), el("code", "", "align go review <pr>"), el("span", "", " read-only design-only PR review")),
+      put(el("p", ""), el("code", "", "align go remote"), el("span", "", " governed Remote Control session in a worktree lane")),
+    );
+    return det;
   }
 
   /** What to do next while no agent of theirs shows here yet. */
@@ -601,6 +803,30 @@ export const POPOVER_SCRIPT = String.raw`
         put(li, ul);
       }
       if (m.log_only) put(li, words(el("div", "hint"), m.log_only));
+      const shownRemote = new Set();
+      put(li, launchBar(m, shownRemote));
+      if (m.remote_url && !shownRemote.has(m.remote_url)) {
+        const ra = remoteLink(m.remote_url, "remote:" + m.id, "Open " + m.title + " in Remote Control");
+        if (ra) put(li, put(el("div", "hint"), ra));
+      }
+      const proofs = proofCards(m, s);
+      put(li, proofs);
+      if (!proofs) {
+        if (m.status === "active" || m.live_sessions > 0) {
+          const target = relayTarget(m);
+          put(
+            li,
+            put(
+              el("div", "hint"),
+              el("span", "", "Pass baton to " + (target === "codex" ? "Codex" : "Claude Code") + ":"),
+              commandLine(relayCommand(m), "relay:" + m.id, "Copy relay"),
+            ),
+          );
+        }
+        if (s.claude_devtools_installed === true) {
+          put(li, devtoolsHint(m, m.id));
+        }
+      }
       put(li, actions("mission", m, m.title));
       put(list, li);
     }
@@ -657,7 +883,7 @@ export const POPOVER_SCRIPT = String.raw`
    * and any click in progress. A real redraw gives the focus back to the button with the same key.
    */
   function paint() {
-    const view = JSON.stringify([state ? Object.assign({}, state, { generated_at: 0 }) : null, ended, trouble, handoff, allRows, [...notes.entries()]]);
+    const view = JSON.stringify([state ? Object.assign({}, state, { generated_at: 0 }) : null, ended, trouble, handoff, allRows, evidenceVer, [...notes.entries()]]);
     if (view === shown) {
       for (const [n, words] of moving) {
         const text = words();
@@ -685,12 +911,14 @@ export const POPOVER_SCRIPT = String.raw`
       app.replaceChildren(...main);
     } else {
       main.push(telling(el("p", "meta"), () => metaText(state)));
+      const afk = afkBanner(state);
+      if (afk) main.push(afk);
       const warnings = Array.isArray(state.warnings) ? state.warnings : [];
       for (const w of warnings) main.push(words(el("p", "banner"), w));
       if (notes.has("fleet:call")) main.push(note("fleet:call"));
       if (Array.isArray(state.first_steps) && state.first_steps.length) {
         main.push(firstSteps(state), state.needs_call.length ? needsCall(state) : null, resources(state));
-      } else main.push(needsCall(state), missions(state), receipts(state), resources(state));
+      } else main.push(needsCall(state), missions(state), receipts(state), resources(state), recipesRef());
       main.push(el("footer", "", "Loosening a lock asks for your confirmation. This page shows what Align's background service knows and keeps nothing itself."));
       app.replaceChildren(...main.filter(Boolean));
     }

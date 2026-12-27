@@ -63,9 +63,12 @@ import {
   failoverHoldRequest, getFailover, HELD_BY_PERSON_TEXT, reopenFailover, setAutoFailover, type FailoverRow, type HoldChange,
 } from "./engine/failover.ts";
 import { buildHandoff, homeless, materializeHandoff, packetHome, readPacket, withNotRecorded, type HandoffPacketV1 } from "./engine/handoff.ts";
+import { listLanes } from "./engine/lanes.ts";
+import { markLaunchEnded, updateLaunch } from "./engine/launch.ts";
 import { harnessLabel } from "./engine/mailbox.ts";
 import { DEFERRED_DISPATCH_TTL_MS, PENDING_TTL_MS } from "./engine/mc-thresholds.ts";
 import { SPAWN_NEEDS_PUSH_TEXT, SPAWN_PUSH_STEPS_TEXT } from "./engine/dispatch.ts";
+import { createFailoverBatonDispatch, type FailoverBatonDeps } from "./engine/relay.ts";
 import { effectiveVerifySource, verifySourceLabel } from "./engine/verify-gate.ts";
 import {
   archiveMission, getMission, LIVE_STATUSES, listMissions, MISSION_ID, MISSION_LIVE_WINDOW_MS, missionForFolder, normalizeHarness, type MissionRow, type MissionSummary,
@@ -81,6 +84,7 @@ import {
 } from "./mission-mode.ts";
 import { layout } from "./paths.ts";
 import type { ClipboardAdapter } from "./platform/clipboard.ts";
+import { launchBackground, type LaunchSpawnDeps } from "./platform/spawn.ts";
 import { activityFields, activityFor, OVER_TEXT } from "./engine/status.ts";
 import { serviceOffNote, type ServiceOff } from "./service-off.ts";
 import { stallJson, stallsNow } from "./engine/detectors.ts";
@@ -135,6 +139,8 @@ export interface MissionDeps {
   wake?: WakeDeps;
   /** align mission failover: starts a worker session (default: the real one, loaded when a session is started); null never starts one. */
   spawn?: SpawnDeps | null;
+  /** align mission failover: test seam for starting the incoming Baton worker process during lane handoff. */
+  batonSpawn?: FailoverBatonDeps["spawn"];
   /** align mission failover: the workspace home whose stop and hold marks a push respects (default ~/.align, as align-d's default). */
   workspaceHome?: string;
   /** The background service is off, and since when (mc-cli.ts): what these commands print is what it knew then. */
@@ -1046,21 +1052,88 @@ export interface CliDispatchOptions {
   workspaceHome: string;
   wake?: WakeDeps;
   spawn?: SpawnDeps | null;
+  batonSpawn?: FailoverBatonDeps["spawn"];
+  launchSpawnDeps?: LaunchSpawnDeps;
+  platform?: NodeJS.Platform;
+  verifier?: ProofVerifier;
   waitMs?: number;
+}
+
+const LIVE_SESSION_SQL = `(${LIVE_STATUSES.map((s) => `'${s}'`).join(",")})`;
+
+function shouldUseCliBaton(db: Db, mission_id: string, harness: string, o: CliDispatchOptions): boolean {
+  const norm = normalizeHarness(harness);
+  if (norm !== "claude-code" && norm !== "codex") return false;
+  // Respect explicit spawn: null (tests and no-spawn callers), unless a custom batonSpawn was provided.
+  if (o.spawn === null && !o.batonSpawn) return false;
+  // An agent shell with no pushing background service queues only and never starts a worker process.
+  if (!o.person && o.service !== "push") return false;
+  // Always execute atomic Baton handoff when the mission has a live align lane worktree/leases.
+  if (listLanes(db, { live_only: true }).some((l) => l.mission_id === mission_id)) return true;
+  // Without a lane, prefer legacy wake when an existing live session of the target harness is already present;
+  // otherwise launch a governed Baton worker for the mission.
+  const liveTarget = stmt(
+    db,
+    `SELECT 1 FROM sessions WHERE mission_id = ? AND harness = ? AND status IN ${LIVE_SESSION_SQL} LIMIT 1`,
+  ).get(mission_id, norm);
+  return !liveTarget;
 }
 
 /**
  * The dispatch port of `align mission failover` (the cases are at the top of this file). `env` is the supervision
  * environment; the push ports get the environment align-d gives its own (the workspace home as ALIGN_HOME).
+ * Missions with an active `align lane` (or targeting `claude-code`/`codex` with no existing live session when spawning
+ * is permitted) execute atomic Baton lane handoffs via `createFailoverBatonDispatch` and `launchBackground`.
  */
 export async function cliFailoverDispatch(home: string, env: NodeJS.ProcessEnv, o: CliDispatchOptions): Promise<FailoverDispatch> {
   const servicePushes = o.service === "push";
+  const platform = o.platform ?? process.platform;
+  const withBaton = (fallback: FailoverDispatch): FailoverDispatch => async (db, input, at) => {
+    if (!shouldUseCliBaton(db, input.mission_id, input.harness, o)) {
+      return fallback(db, input, at);
+    }
+    const baton = createFailoverBatonDispatch({
+      home,
+      platform,
+      verifier: o.verifier,
+      localTerminal: o.person,
+      base_env: env,
+      spawn:
+        o.batonSpawn ??
+        (async (res) => {
+          const outputLog = path.join(home, "launches", `${res.launch_id ?? "failover"}.out`);
+          const started = await launchBackground(
+            res.spec.bin,
+            res.spec.args,
+            {
+              cwd: res.spec.cwd ?? home,
+              env: res.spec.env,
+              input: res.spec.stdin_input ?? "",
+              output: outputLog,
+              onExit: () => {
+                try {
+                  if (db.isOpen && res.launch_id) markLaunchEnded(db, res.launch_id, Date.now());
+                } catch {
+                  /* ledger closed */
+                }
+              },
+            },
+            { platform, ...(o.launchSpawnDeps ?? {}) },
+          );
+          if (started.ok && res.launch_id && started.handle) {
+            updateLaunch(db, res.launch_id, { bg_handle: started.handle });
+          }
+          return { ok: started.ok, note: started.note, handle: started.handle };
+        }),
+    });
+    return baton(db, input, at);
+  };
   if (!servicePushes && !o.person) return failoverDispatch({ wake: null, home, spawn: null });
   const wake = o.wake ?? (await import("./engine/wake.ts")).realWakeDeps({ ...env, ALIGN_HOME: o.workspaceHome, ALIGN_SUPERVISION_HOME: home });
   const gate = await cliWakeGate(home, o.workspaceHome);
-  if (!servicePushes) return failoverDispatch({ wake, home, gate, waitMs: o.waitMs ?? CLI_PUSH_WAIT_MS, spawn: null });
+  if (!servicePushes) return withBaton(failoverDispatch({ wake, home, gate, waitMs: o.waitMs ?? CLI_PUSH_WAIT_MS, spawn: null }));
   const inner = failoverDispatch({ wake, home, gate, delivery: SERVICE_DELIVERS, ...(o.spawn !== undefined ? { spawn: o.spawn } : {}) });
-  return async (db, input, at) => {
+  return withBaton(async (db, input, at) => {
     const r = await inner(db, input, at);
     if (!r.ok || !r.session_id || !SERVICE_PUSHES_TO.has(input.harness)) return r;
     // The wake rung was chosen and this process left the push to the service: say that, not that the wake failed.
@@ -1068,7 +1141,7 @@ export async function cliFailoverDispatch(home: string, env: NodeJS.ProcessEnv, 
       .get(input.mission_id, r.session_id, at) as { rung: string; state: string } | undefined;
     if (d?.rung !== "wake" || d.state !== "queued") return r;
     return { ...r, note: `The task is queued for the idle ${harnessLabel(input.harness)} session, and Align's background service wakes it.` };
-  };
+  });
 }
 
 export { failoverAutoSha256 };
@@ -1314,7 +1387,7 @@ async function switchStop(db: Db, home: string, mission: MissionRow, row: Failov
     ? deps.failoverDispatch
     : await cliFailoverDispatch(home, env, {
       person, service, workspaceHome: deps.workspaceHome ?? path.join(env.HOME || os.homedir(), ".align"),
-      ...(deps.wake ? { wake: deps.wake } : {}), ...(deps.spawn !== undefined ? { spawn: deps.spawn } : {}), ...(deps.pushWaitMs !== undefined ? { waitMs: deps.pushWaitMs } : {}),
+      ...(deps.wake ? { wake: deps.wake } : {}), ...(deps.spawn !== undefined ? { spawn: deps.spawn } : {}), ...(deps.batonSpawn ? { batonSpawn: deps.batonSpawn } : {}), ...(deps.platform ? { platform: deps.platform } : {}), ...(deps.verifier ? { verifier: deps.verifier } : {}), ...(deps.pushWaitMs !== undefined ? { waitMs: deps.pushWaitMs } : {}),
     });
   if (person && service !== "push" && deps.failoverDispatch === undefined) io.out(`Handing ${missionName(mission)} over. Waking a session can take up to a minute.\n`);
   let decided;

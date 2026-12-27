@@ -22,9 +22,10 @@ import { clearMissionCaches } from "../../src/supervision/engine/missions.ts";
 import { DESKTOP_MAX_PER_HOUR, enqueueNotification, statusFile, type NotifyInput } from "../../src/supervision/engine/notify.ts";
 import { writeResourcesSnapshot } from "../../src/supervision/engine/resources.ts";
 import { AGENT_SLACK_REFUSED, CMD_EXIT_UNSUPPORTED, GITHUB_POLL_MS, LOCAL_POLL_MS, WatchError, addWatch, cancelWatch, type WatchRow } from "../../src/supervision/engine/watches.ts";
-import { revokeBoundConfirmations, revokeBoundConfirmationsWithPrefix } from "../../src/supervision/engine/confirm.ts";
-import { SLACK_CONFIG_NOT_PRIVATE_TEXT, SLACK_SETUP_UNCONFIRMED_TEXT, slackConfigFile, writeSlackConfig, type SlackConfig } from "../../src/supervision/remote/config.ts";
-import { APPROVERS_CHANGED_TITLE, SETUP_UNCONFIRMED_BODY, SETUP_UNCONFIRMED_TITLE, SLACK_WENT_OFF_BODY, SLACK_WENT_OFF_TITLE } from "../../src/supervision/remote/remote-text.ts";
+import { DaemonRemoteUrlRegistry } from "../../src/supervision/daemon.ts";
+import { bindConfirmation, recordConfirmation, revokeBoundConfirmations, revokeBoundConfirmationsWithPrefix } from "../../src/supervision/engine/confirm.ts";
+import { SLACK_CONFIG_NOT_PRIVATE_TEXT, SLACK_SETUP_UNCONFIRMED_TEXT, remoteEscalateBinding, remoteEscalateRequest, slackConfigFile, writeSlackConfig, type SlackConfig } from "../../src/supervision/remote/config.ts";
+import { APPROVERS_CHANGED_TITLE, REMOTE_ESCALATE_STARTED_TEXT, SETUP_UNCONFIRMED_BODY, SETUP_UNCONFIRMED_TITLE, SLACK_WENT_OFF_BODY, SLACK_WENT_OFF_TITLE, remoteEscalateActionId } from "../../src/supervision/remote/remote-text.ts";
 import { APP_TOKEN_REJECTED_TEXT, slackFactory, slackTransport } from "../../src/supervision/remote/slack.ts";
 import type { RemoteSet, RemoteTransportFactory } from "../../src/supervision/remote/transport.ts";
 import { GH_PAGES_MAX, ghPort } from "../../src/supervision/platform/gh.ts";
@@ -39,7 +40,7 @@ import { autoFailoverOnAsPerson } from "./mc-support/approvals.ts";
 import {
   APP_TOKEN, APPROVER, BOT_TOKEN, CHANNEL, FIRST_TS, TEAM, confirmSlackSetup, fakeSlack, pressEnvelope, readCard, slackConfig, slackSummary, textTypes, writeConfirmedSlack, type FakeSlack,
 } from "./mc-support/fake-slack.ts";
-import { MC_T0, fakeVerifier, missionIdFor, seedEscalation, seedMission, seedPendingSend, seedSession } from "./mc-support/fixtures.ts";
+import { FAKE_DEVICE_ID, MC_T0, fakeSignature, fakeVerifier, missionIdFor, seedEscalation, seedMission, seedPendingSend, seedSession } from "./mc-support/fixtures.ts";
 import { tmpDb, tmpDir } from "./helpers.ts";
 
 const T = MC_T0;
@@ -2111,6 +2112,153 @@ test("realMissionControlPorts: the platform's ports, and a dispatch port and an 
   // A bare name a POSIX lookup would find (codex, no .exe) or an .exe in a relative folder does not count on win32.
   winWake.deps.env = { Path: "." };
   assert.equal(realMissionControlPorts({}, home, winWake.deps, "win32", winFs).installed?.("codex"), false);
+  assert.equal(typeof on.escalateRemote, "function", "realMissionControlPorts wires escalateRemote");
+  assert.deepEqual(wake.runs, []);
+  assertNoShimRun();
+});
+
+test("Gap #11: watchdog attaches remote_url on Slack alerts/stuck cards, handles remote_escalate into remoteUrls, and keeps outbound sends impossible from Slack", async () => {
+  // 1. Pre-armed Remote Control URL: plain Slack alert AND stuck escalation card both show Open in Remote Control.
+  const urls = new DaemonRemoteUrlRegistry();
+  const slack = fakeSlack({ now: T });
+  const { db, home } = tmpDb();
+  const clock = { now: T };
+  const verifier = fakeVerifier();
+  const cfg = writeConfirmedSlack(db, home, {}, T);
+  const daemon = fakeDaemon(db, home, { now: () => clock.now, verifier: { current: verifier }, remoteUrls: urls });
+  const state = newWatchdogState();
+  const escalated: string[] = [];
+  const ports = fakePorts({
+    remote: slackFactory(slack.deps),
+    escalateRemote: async (req) => {
+      escalated.push(req.mission_id);
+      return { ok: true, url: "https://claude.ai/code/session_watchdog_escalated", harness: "claude-code" };
+    },
+  });
+  assert.equal(reloadRemote(daemon.ctx, ports, state, T), true);
+  await daemon.settle();
+  slack.socket().hello();
+  db.prepare("DELETE FROM notifications").run();
+
+  const preMission = String(seedMission(db, { title: "prearmed-mission" }).mission_id);
+  const preUrl = "https://claude.ai/code/session_watchdog_prearmed";
+  urls.register({ launch_id: "lnch_0123456789abcdef", mission_id: preMission, harness: "claude-code", url: preUrl }, T);
+
+  // Plain Slack alert carries remote_control_link button.
+  enqueueNotification(db, notice({ dedupe_key: "alert:prearmed", severity: "high", mission_id: preMission, channels: ["slack"] }), T + SEC);
+  await drainNotifications(daemon.ctx, ports, state, T + 2 * SEC);
+  const alertPost = slack.calls("chat.postMessage")[0];
+  const alertBlocks = (alertPost.json!.blocks ?? []) as { block_id?: string; elements?: { url?: string }[] }[];
+  assert.equal(alertBlocks.find((b) => b.block_id === "remote_control_link")?.elements?.[0]?.url, preUrl);
+
+  // Stuck mission escalation queues a stuckRemoteCard with Open in Remote Control + Pause mission.
+  const preSes = String(seedSession(db, { mission_id: preMission, harness: "claude-code" }).session_id);
+  seedEscalation(db, { session_id: preSes, harness: "claude-code", kind: "decision_fork", created_at: T + 3 * SEC });
+  await watchdogPass(daemon.ctx, ports, state, T + 4 * SEC);
+  await drainNotifications(daemon.ctx, ports, state, T + 5 * SEC);
+  const preCardPost = slack.calls("chat.postMessage")[1];
+  const preBlocks = (preCardPost.json!.blocks ?? []) as { block_id?: string; elements?: { url?: string; action_id?: string }[] }[];
+  assert.equal(preBlocks.find((b) => b.block_id === "remote_control_link")?.elements?.[0]?.url, preUrl);
+  assert.deepEqual(readCard(preCardPost).buttons.map((b) => b.id), ["pause"]);
+
+  // 2. Unarmed stuck mission with confirmed allow_remote_escalate: Start Remote Control button launches & registers URL!
+  const escReq = remoteEscalateRequest(cfg);
+  const escPayload = JSON.stringify({ v: 1, kind: escReq.kind, what: escReq.what, device_id: FAKE_DEVICE_ID, decided_at: T + 6 * SEC });
+  const escProofId = recordConfirmation(
+    db,
+    escReq,
+    { method: "touch_id", payload: escPayload, signature: fakeSignature(FAKE_DEVICE_ID, escPayload), decided_at: T + 6 * SEC },
+    "human_cli",
+    null,
+    verifier,
+    T + 6 * SEC,
+  );
+  assert.equal(bindConfirmation(db, escProofId, remoteEscalateBinding(cfg.channel_id), T + 6 * SEC), true);
+  writeSlackConfig(home, { ...cfg, allow_remote_escalate: true, remote_escalate_proof_id: escProofId });
+
+  const stuckMission = String(seedMission(db, { title: "needs-escalate-mission" }).mission_id);
+  const stuckSes = String(seedSession(db, { mission_id: stuckMission, harness: "claude-code" }).session_id);
+  seedEscalation(db, { session_id: stuckSes, harness: "claude-code", kind: "permission_block", created_at: T + 10 * SEC });
+  clock.now = T + 11 * SEC;
+  await watchdogPass(daemon.ctx, ports, state, T + 11 * SEC);
+  await drainNotifications(daemon.ctx, ports, state, T + 12 * SEC);
+
+  const escPost = slack.calls("chat.postMessage")[2];
+  const escCard = readCard(escPost);
+  assert.equal(escCard.block_id, remoteEscalateActionId(stuckMission));
+  assert.deepEqual(escCard.buttons.map((b) => b.id), ["approve", "deny", "pause"]);
+
+  // Press Start Remote Control on the posted card.
+  const postedTs = String((escPost.json as { ts?: string } | null)?.ts ?? "1700000000.000102");
+  slack.socket().message(pressEnvelope({
+    envelope_id: "e-escalate-1",
+    button: "approve",
+    token: escCard.token,
+    action_id: escCard.block_id,
+    ts: postedTs,
+  }));
+  for (let i = 0; i < 20; i++) await slack.flush();
+  await daemon.settle();
+
+  assert.deepEqual(escalated, [stuckMission]);
+  assert.equal(urls.lookup(stuckMission, null, T + 12 * SEC), "https://claude.ai/code/session_watchdog_escalated");
+  const updates = slack.calls("chat.update");
+  assert.ok(updates.length >= 1);
+  assert.ok(String(updates[updates.length - 1].body).includes(REMOTE_ESCALATE_STARTED_TEXT));
+  assert.ok(String(updates[updates.length - 1].body).includes("https://claude.ai/code/session_watchdog_escalated"));
+
+  // Outbound email send card STILL offers only deny/pause (never approve).
+  seedPendingSend(db, { ts: T + 15 * SEC, session_id: stuckSes, mission_id: stuckMission });
+  clock.now = T + 20 * SEC;
+  await watchdogPass(daemon.ctx, ports, state, T + 20 * SEC);
+  await drainNotifications(daemon.ctx, ports, state, T + 21 * SEC);
+  const sendCard = readCard(slack.calls("chat.postMessage")[3]);
+  assert.deepEqual(sendCard.buttons.map((b) => b.id), ["deny", "pause"]);
+  assertNoShimRun();
+});
+
+test("Gap #14: realMissionControlPorts wires createFailoverBatonDispatch for live align lanes without invoking legacy one-shot dispatch", async () => {
+  const { db, home } = tmpDb();
+  const mission = String(seedMission(db, { title: "watchdog-baton-failover", repo_root: "/synthetic/wd-repo" }).mission_id);
+  const outSes = String(seedSession(db, { session_id: "ses_wd_cc", harness: "claude-code", mission_id: mission, status: "active" }).session_id);
+  db.prepare(
+    `INSERT INTO lanes (lane_id, mission_id, repo_root, worktree_path, git_branch, base_branch, port_start, port_end, leased_globs_json, owner_session_id, owner_harness, status, created_at, updated_at)
+     VALUES ('ln_wd-baton', ?, '/synthetic/wd-repo', '/synthetic/wd-repo.worktrees/wd-baton', 'lane/wd-baton', 'main', 24300, 24309, '["src/wd/**"]', ?, 'claude-code', 'active', ?, ?)`,
+  ).run(mission, outSes, T - HOUR, T - MIN);
+
+  // Seed a dispatched failover row matching what decideFailover records right before calling dispatch().
+  db.prepare(
+    `INSERT INTO failovers (failover_id, mission_id, session_id, from_harness, to_harness, reason, status, decided_by, decided_at, created_at)
+     VALUES ('fo_0123456789abcdef', ?, ?, 'claude-code', 'codex', 'usage_limit', 'dispatched', 'auto', ?, ?)`,
+  ).run(mission, outSes, T, T - MIN);
+
+  // Inject empty fsx so resolveHarness refuses cleanly without running any shim or subprocess.
+  const wake = fakeWake();
+  wake.deps.env = { PATH: "/synthetic/empty-bin" };
+  const ports = realMissionControlPorts(
+    { PATH: "/synthetic/empty-bin" },
+    home,
+    wake.deps,
+    "darwin",
+    { isFile: () => false, isExecutable: () => false },
+  );
+  assert.ok(ports.dispatch);
+  const res = await ports.dispatch!(
+    db,
+    { mission_id: mission, harness: "codex", task: "Continue after usage limit.", from_harness: "claude-code", from_session_id: outSes },
+    T,
+  );
+  // Baton relay ran: paused outgoing session, transferred lane to codex, recorded launch, and then failed cleanly at resolveHarness.
+  assert.equal(res.ok, false);
+  assert.match(res.note, /was not found on PATH/);
+  assert.equal((db.prepare("SELECT status FROM sessions WHERE session_id = ?").get(outSes) as { status: string }).status, "paused");
+  const lane = db.prepare("SELECT owner_harness, owner_session_id FROM lanes WHERE lane_id = 'ln_wd-baton'").get() as {
+    owner_harness: string;
+    owner_session_id: string | null;
+  };
+  assert.deepEqual({ ...lane }, { owner_harness: "codex", owner_session_id: null });
+  assert.equal(count(db, "SELECT COUNT(*) AS n FROM launches WHERE mission_id = ? AND recipe = 'relay' AND ended_at = ?", mission, T), 1);
+  assert.equal(count(db, "SELECT COUNT(*) AS n FROM dispatches"), 0, "Baton path ran instead of legacy dispatches table");
   assert.deepEqual(wake.runs, []);
   assertNoShimRun();
 });

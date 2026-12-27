@@ -18,7 +18,8 @@
 // target and the segment TOO_LONG_SEGMENT.
 import path from "node:path";
 import { braceExpand, CD_PROGRAMS, cdOperand, cdStep, type DirStack, gateText, newDirStack, lineParts, type OpPart, pipeFilter, scanHeredocs, shellLeadEnd, splitOps, splitOpsWindows, sshHost } from "./commands.ts";
-import { backtickText, closedBacktick, commandSubAt, decodeShellEscapes, dollarQuoteEnd, expansionEnd, funsubAt, funsubText, heredocSubstitutions, nestedCommandsInfo, sourcedTexts, tooTangled, wslCommandText } from "./shell-unwrap.ts";
+import { cliAuditDestroyMatch, cliHarnessOf } from "./cli-guards.ts";
+import { backtickText, closedBacktick, commandSubAt, decodeShellEscapes, dollarQuoteEnd, envSplitOption, expansionEnd, funsubAt, funsubText, heredocSubstitutions, nestedCommandsInfo, sourcedTexts, tooTangled, wslCommandText } from "./shell-unwrap.ts";
 import { gnuBase } from "./tree-writers.ts";
 
 // ---- Types and defaults (plans/pr3.md section 3, destructive.ts) ---------------------------------------------------
@@ -32,7 +33,8 @@ export type DestructiveRule =
   | "git_branch_delete_protected"
   | "git_checkout_discard_all"
   | "find_delete_root"
-  | "sqlite_drop_table";
+  | "sqlite_drop_table"
+  | "cli_audit_destroy";
 
 /** One destructive command: the rule it broke, the command text (at most 300 characters) and what it would destroy. */
 export interface DestructiveHit {
@@ -723,6 +725,7 @@ function resolveProgram(input: readonly Word[], literal = false): Program | null
       }
       if (t.length < 2 || t[0] !== "-") break;
       if (spec.stop?.has(t)) return null;
+      if (name === "command" && /^-[A-Za-z]+$/.test(t) && /[vV]/.test(t)) return null;
       const moves = CHDIR_WRAPPER_OPTIONS[name];
       if (moves) {
         const eq = t.indexOf("=");
@@ -740,10 +743,11 @@ function resolveProgram(input: readonly Word[], literal = false): Program | null
           }
         }
       }
-      if (name === "env" && (t === "-S" || t.startsWith("-S") || t === "--split-string" || t.startsWith("--split-string="))) {
-        const value = t === "-S" || t === "--split-string" ? (words[i + 1]?.text ?? "") : t.startsWith("-S") ? t.slice(2) : t.slice(t.indexOf("=") + 1);
-        const after = words.slice(t === "-S" || t === "--split-string" ? i + 2 : i + 1).map((x) => x.raw);
-        return { name: "env", args: [], viaXargs, envSplit: [value, ...after].join(" "), assigns };
+      const split = name === "env" ? envSplitOption(t) : null;
+      if (split) {
+        const value = split.inline !== null ? split.inline : (words[i + 1]?.text ?? "");
+        const after = words.slice(split.inline !== null ? i + 1 : i + 2).map((x) => x.raw);
+        return { name: "env", args: [], viaXargs, envSplit: [value, ...after].join(" "), assigns, chdir };
       }
       if (spec.values?.has(t)) {
         i++;
@@ -2272,8 +2276,16 @@ class Run {
         if (inner) this.text(inner, { ...ctx, cwd: null, home: null, repo_root: null, branch: null }, depth + 1);
         return;
       }
-      default:
+      default: {
+        if (cliHarnessOf(prog.name)) {
+          const auditDestroy = cliAuditDestroyMatch(prog.name, prog.args.map((w) => w.text));
+          if (auditDestroy) {
+            report("cli_audit_destroy", auditDestroy.trigger);
+            return;
+          }
+        }
         removeRule(prog, place, ctx, this.allow, report, windows, fed);
+      }
     }
   }
 

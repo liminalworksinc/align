@@ -42,6 +42,7 @@ import type { DaemonContext } from "../daemon.ts";
 import { ledgerTrouble } from "../db/ledger-fault.ts";
 import { denyAction, getAction } from "../engine/actions.ts";
 import { recordConfirmation, type RelaxRequest } from "../engine/confirm.ts";
+import { detectClaudeDevtools, isSafeLaneId } from "../engine/devtools.ts";
 import { callHoldsAlerts, callOn, pauseMission, readFleet, resumeMission, UI_PAUSE_REASON, type LiveSession } from "../engine/fleet.ts";
 import { materializeHandoff, readPacket } from "../engine/handoff.ts";
 import { writeLockMirror } from "../engine/lock-mirror.ts";
@@ -51,6 +52,7 @@ import { planModeRelax, revokePass, setMode, type ModeName } from "../engine/mod
 import { dismissAlert, dismissQuestion } from "../engine/needs-you.ts";
 import { applyRelaxAction, relaxRequestFor, type RelaxAction } from "../engine/relax.ts";
 import { stripUnsafeText } from "../engine/text-checks.ts";
+import { getLaneUiEvidence, readLaneEvidenceImage } from "../engine/ui-evidence.ts";
 import { readBody, sendHtml, sendJson, UI_HEADERS } from "../http-io.ts";
 import { validate, type Schema } from "../mcp/validate.ts";
 import type { PermsPort } from "../platform/perms.ts";
@@ -120,6 +122,10 @@ export interface UiRuntime {
   stopping: boolean;
   /** Ends the wait of each confirmation still waiting (set per confirmation, cleared when it settles). */
   readonly aborts: Map<string, () => void>;
+  /** Optional cached/overridden result for local `claude-devtools` detection. */
+  claudeDevtoolsInstalled?: boolean;
+  /** Optional process environment for read-only `claude-devtools` detection. */
+  devtoolsEnv?: NodeJS.ProcessEnv;
 }
 
 export interface UiRuntimeOptions {
@@ -136,6 +142,8 @@ export interface UiRuntimeOptions {
   random?: (n: number) => Buffer;
   now?: () => number;
   wakeMessages?: (ids: readonly string[], now: number) => void;
+  /** Optional explicit override for `claude-devtools` detection (tests). */
+  claudeDevtoolsInstalled?: boolean;
 }
 
 /** Largest /ui request body. */
@@ -187,13 +195,41 @@ export function createUiRuntime(o: UiRuntimeOptions): UiRuntime {
     opening: null,
     stopping: false,
     aborts: new Map(),
+    ...(o.claudeDevtoolsInstalled !== undefined ? { claudeDevtoolsInstalled: o.claudeDevtoolsInstalled } : {}),
+    devtoolsEnv: o.workspaceEnv ?? process.env,
   };
+}
+
+interface RemoteUrlSource {
+  lookup?: (missionId: string, launchId?: string | null, now?: number) => string | null;
+  getByLaunch?: (launchId: string, now?: number) => { url: string } | null;
+  getByMission?: (missionId: string, now?: number) => { url: string } | null;
 }
 
 /** The state the surfaces show, built at most every 250 ms (ui/state.ts cachedUiState). */
 export function uiState(ctx: DaemonContext, now: number): UiStateV1 {
   const rt = ctx.ui;
   const slot: UiStateCacheSlot = rt ?? { cache: null };
+  if (rt && rt.claudeDevtoolsInstalled === undefined) {
+    rt.claudeDevtoolsInstalled = detectClaudeDevtools(rt.devtoolsEnv ?? process.env, ctx.platform).installed;
+  }
+  const remoteUrls = (ctx as { remoteUrls?: RemoteUrlSource | null }).remoteUrls ?? null;
+  const remoteUrlFor = remoteUrls
+    ? (missionId: string, launchId?: string | null): string | null => {
+        if (typeof remoteUrls.lookup === "function") {
+          return remoteUrls.lookup(missionId, launchId, now);
+        }
+        if (launchId && typeof remoteUrls.getByLaunch === "function") {
+          const byLaunch = remoteUrls.getByLaunch(launchId, now);
+          if (byLaunch?.url) return byLaunch.url;
+        }
+        if (typeof remoteUrls.getByMission === "function") {
+          const byMission = remoteUrls.getByMission(missionId, now);
+          if (byMission?.url) return byMission.url;
+        }
+        return null;
+      }
+    : undefined;
   return cachedUiState(slot, ctx.db, {
     now,
     dayStart: localDayStart(now),
@@ -208,6 +244,9 @@ export function uiState(ctx: DaemonContext, now: number): UiStateV1 {
     installed: rt?.installed ?? false,
     mission_off: ctx.missionOff(now),
     ledger: ledgerTrouble(ctx.db, ctx.layout.db, now),
+    claudeDevtoolsInstalled: rt?.claudeDevtoolsInstalled ?? false,
+    env: rt?.devtoolsEnv ?? process.env,
+    ...(remoteUrlFor ? { remoteUrlFor } : {}),
   });
 }
 
@@ -379,15 +418,26 @@ type Route =
   | { kind: "page" | "state" | "open" | "close" | "session" | "fleet" | "dismiss" }
   | { kind: "handoff" | "pass" | "pause" | "resume" | "mode"; mission: string }
   | { kind: "decision"; action: string }
-  | { kind: "confirm"; id: string };
+  | { kind: "confirm"; id: string }
+  | { kind: "evidence"; lane: string };
 
 const METHOD: Record<Route["kind"], "GET" | "POST"> = {
   page: "GET", state: "GET", open: "POST", close: "POST", session: "POST", fleet: "POST", dismiss: "POST",
   handoff: "GET", pass: "POST", pause: "POST", resume: "POST", mode: "POST", decision: "POST", confirm: "GET",
+  evidence: "GET",
 };
 const ONLY: Partial<Record<Route["kind"], UiVia>> = { page: "web", open: "socket", close: "socket", session: "web" };
 
-function match(pathname: string): Route | "bad_id" | null {
+function match(pathname: string, rawPath?: string): Route | "bad_id" | "bad_evidence" | null {
+  const raw = rawPath ?? pathname;
+  if (raw === "/ui/evidence" || raw.startsWith("/ui/evidence/") || pathname === "/ui/evidence" || pathname.startsWith("/ui/evidence/")) {
+    const suffix = raw.startsWith("/ui/evidence/") ? raw.slice("/ui/evidence/".length) : "";
+    if (!suffix || suffix.includes("/") || suffix.includes("\\") || suffix.includes("%") || suffix.includes("..") || !isSafeLaneId(suffix)) {
+      return "bad_evidence";
+    }
+    if (pathname !== `/ui/evidence/${suffix}`) return "bad_evidence";
+    return { kind: "evidence", lane: suffix };
+  }
   const fixed: Record<string, Route["kind"]> = { "/ui": "page", "/ui/state": "state", "/ui/open": "open", "/ui/close": "close", "/ui/session": "session", "/ui/fleet/call": "fleet", "/ui/dismiss": "dismiss" };
   if (Object.hasOwn(fixed, pathname)) return { kind: fixed[pathname] } as Route;
   let m = /^\/ui\/mission\/([^/]+)\/(handoff|pass|pause|resume|mode)$/.exec(pathname);
@@ -410,9 +460,11 @@ export async function handleUi(req: http.IncomingMessage, res: http.ServerRespon
     req.resume();
     return reply(res, via, 503, { error: "Supervisor is stopping." });
   }
-  const route = match(url.pathname);
+  const rawPath = (req.url ?? "/").split(/[?#]/)[0];
+  const route = match(url.pathname, rawPath);
   if (route === null) return reply(res, via, 404, { error: "not found" });
   if (route === "bad_id") return reply(res, via, 404, { error: "No such id." });
+  if (route === "bad_evidence") return reply(res, via, 400, { error: "Invalid lane id." });
   const only = ONLY[route.kind];
   if (only && only !== via) return reply(res, via, 404, { error: "not found" });
   if (req.method !== METHOD[route.kind]) return reply(res, via, 405, { error: `${METHOD[route.kind]} only` });
@@ -476,6 +528,21 @@ async function serve(req: http.IncomingMessage, res: http.ServerResponse, route:
       if (!packet) return reply(res, via, 404, { error: "This mission has no handoff notes yet." });
       return reply(res, via, 200, { md: packet.packet_md, updated_at: packet.updated_at });
     }
+    case "evidence": {
+      const row = getLaneUiEvidence(ctx.db, route.lane);
+      const img = readLaneEvidenceImage(rt.home, route.lane, {
+        platform: ctx.platform,
+        preferredPath: row?.screenshot_path ?? null,
+      });
+      if (!img) return reply(res, via, 404, { error: "No UI evidence image for this lane." });
+      res.writeHead(200, {
+        "content-type": img.mime,
+        "content-length": img.bytes.length,
+        ...UI_HEADERS,
+      });
+      res.end(img.bytes);
+      return;
+    }
     case "fleet": {
       const b = await body<{ on: boolean }>(req, SCHEMAS.fleet);
       const now = rt.now();
@@ -490,7 +557,7 @@ async function serve(req: http.IncomingMessage, res: http.ServerResponse, route:
         changed(rt);
         const n = r.paused.length;
         // A person's call (from their terminal) keeps holding alerts when this one joins it (fleet.ts callOn).
-        const held = callHoldsAlerts(ctx.db);
+        const held = callHoldsAlerts(ctx.db, now);
         const logs = r.paused.filter((id) => {
           const s = ctx.db.prepare("SELECT session_id, harness, capture_tier FROM sessions WHERE session_id = ?").get(id) as unknown as LiveSession;
           return !pauseStops(rt.workspace, s);

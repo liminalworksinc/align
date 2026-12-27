@@ -37,7 +37,7 @@
 import { replaceEmDashes, stripUnsafeText } from "../engine/text-checks.ts";
 import { allowTerminalCodes } from "../terminal-text.ts";
 import type { UiClient } from "./client.ts";
-import type { UiGoal, UiMission, UiNeedsCall, UiReceipt, UiResources, UiSend, UiStateV1, UiStep } from "./state.ts";
+import type { UiGoal, UiMission, UiMissionEvidence, UiMissionLaunch, UiNeedsCall, UiReceipt, UiResources, UiSend, UiStateV1, UiStep } from "./state.ts";
 
 // ---- Texts and limits -----------------------------------------------------------------------------------------------
 
@@ -427,6 +427,15 @@ function missionDetailLine(m: UiMission, now: number, utc: boolean): Line {
   if (pass !== null) parts.push([seg(`pass until ${when(pass, now, utc)}`)]);
   const paused = pausedText(m);
   if (paused) parts.push([seg(paused)]);
+  const uiEv = arr<UiMissionEvidence>(m.ui_evidence)[0];
+  if (uiEv && typeof uiEv === "object") {
+    if (uiEv.stale) parts.push([seg("UI: stale", "wait")]);
+    else {
+      const errs = num(uiEv.console_errors) ?? 0;
+      const n5xx = num(uiEv.network_5xx) ?? 0;
+      parts.push([seg(`UI: ${errs} err, ${n5xx} 5xx`, errs > 0 || n5xx > 0 ? "bad" : "ok")]);
+    }
+  }
   const out: Line = [];
   parts.forEach((p, i) => {
     if (i) out.push(seg(" | "));
@@ -524,7 +533,8 @@ function missionBlock(m: UiMission, sel: boolean, now: number, utc: boolean, wid
   const lines: Line[] = [head, [seg(INDENT), ...missionDetailLine(m, now, utc)], ...goals.map((g) => [seg(INDENT + g)])];
   if (sel) {
     const keys = [["handoff", "h handoff"], ["pause", "p pause"], ["resume", "u resume"], ["revoke_pass", "P end pass"], ["pass", "P pass 24h"]] as const;
-    lines.push([seg(INDENT + [...keys.filter(([id]) => offers(m, id)).map(([, words]) => words), "Enter details"].join("  "))]);
+    const hasAttach = arr<UiMissionLaunch>(m.launches).some((l) => l && l.active && cleanText(l.attach_command));
+    lines.push([seg(INDENT + [...keys.filter(([id]) => offers(m, id)).map(([, words]) => words), ...(hasAttach ? ["t attach"] : []), "b relay", "Enter details"].join("  "))]);
   }
   return { key: `mission:${cleanText(String(m.id ?? ""))}`, lines };
 }
@@ -591,7 +601,8 @@ function allocate(sizes: number[][], budget: number, sel: { s: number; i: number
 
 // The key line: every key when it fits; else the keys that do not depend on the selection (the selected item's own
 // keys are on its action line); at the minimum width the fewest.
-const KEYS_FULL = "q quit  j/k move  Enter details  h handoff  c call  p pause  a approve  d deny  x dismiss  o open  r refresh  ? help";
+const KEYS_WIDE = "q quit  j/k move  Enter details  h handoff  c call  p pause  a approve  d deny  x dismiss  t attach  b relay  o open  r refresh  ? help";
+const KEYS_FULL = "q quit  j/k move  Enter details  h handoff  c call  p pause  a/d send  x dismiss  t attach  b relay  o open  ? help";
 const KEYS_MID = "q quit  j/k move  Enter details  c call  o open  r refresh  ? help";
 const KEYS_SHORT = "q quit  j/k move  Enter details  c call  ? help";
 const KEYS_VIEW = "Esc back  j/k scroll  q quit";
@@ -611,6 +622,8 @@ export const TOP_HELP_LINES: readonly string[] = Object.freeze([
   "  a         approve the selected held send (needs your approval)",
   "  d         deny the selected held send",
   "  x         dismiss the selected alert; a new one shows up here again",
+  "  t         attach command for the selected mission's background launch",
+  "  b         Baton relay command to hand the selected mission to another harness",
   "  o         open Mission Control in your browser",
   "  r         refresh now",
   "  ?         this help; Esc goes back",
@@ -657,6 +670,9 @@ function bannerTexts(state: UiStateV1 | null, banner: string | null, flash: Flas
   if (banner) out.push({ text: banner, word: "!!" });
   if (flash && cleanText(flash.text)) out.push(flash);
   if (state?.offline === true) out.push({ text: OFFLINE_BANNER, word: "!!" });
+  if (state?.fleet && num(state.fleet.afk_since_ts) !== null) {
+    out.push({ text: "AFK autopilot active. Run align back when you return.", word: ".." });
+  }
   for (const w of arr<string>(state?.warnings)) if (typeof w === "string" && w) out.push({ text: w, word: "!!" });
   return out;
 }
@@ -778,7 +794,7 @@ export function renderFrame(state: UiStateV1 | null, o: FrameOptions): string[] 
   for (const b of banners) lines.push(contentLine(c, b));
   lines.push(border(c, c.box.lj, c.box.rj));
   const sub = o.view && o.view.kind !== "main" ? o.view : null;
-  let footer = [KEYS_FULL, KEYS_MID].find((k) => displayWidth(k) <= cols - 1) ?? KEYS_SHORT;
+  let footer = [KEYS_WIDE, KEYS_FULL, KEYS_MID].find((k) => displayWidth(k) <= cols - 1) ?? KEYS_SHORT;
 
   if (sub || !state) {
     // The body fills the rows between the separator and the bottom border; the footer is the last row.
@@ -903,6 +919,25 @@ export function detailsText(item: Selectable, now: number, utc = false): string 
   if (v && typeof v === "object") {
     const words = verificationText(m, now, utc).map((x) => x.t).join("");
     out.push(`Check: ${words}${cleanText(v.tally) ? ` (${cleanText(v.tally)})` : ""}`);
+  }
+  for (const ev of arr<UiMissionEvidence>(m.ui_evidence)) {
+    if (!ev || typeof ev !== "object") continue;
+    const lane = cleanText(ev.lane_id);
+    const sum = cleanText(ev.summary);
+    const diff = cleanText(ev.diff_stat);
+    if (sum) out.push(`UI check${lane ? ` (${lane})` : ""}: ${sum}${diff ? ` (${diff})` : ""}${ev.screenshot_url ? " [screenshot saved]" : ""}`);
+  }
+  const missionRemote = cleanText(m.remote_url);
+  if (missionRemote) out.push(`Remote Control: ${missionRemote}`);
+  for (const l of arr<UiMissionLaunch>(m.launches)) {
+    if (!l || typeof l !== "object") continue;
+    const mode = cleanText(l.exec_mode) || "interactive";
+    const label = cleanText(l.label) || cleanText(l.harness) || "harness";
+    const recipe = cleanText(l.recipe);
+    const attach = cleanText(l.attach_command);
+    const launchRemote = l.active ? cleanText(l.remote_url) : "";
+    out.push(`Launch (${mode}, ${l.active ? "running" : "ended"}): ${label}${recipe ? ` [${recipe}]` : ""}${attach ? ` - ${attach}` : ""}`);
+    if (launchRemote && launchRemote !== missionRemote) out.push(`  Remote Control: ${launchRemote}`);
   }
   if (m.pr && num(m.pr.number) !== null) out.push(`Pull request: #${m.pr.number}, CI ${cleanText(m.pr.ci) || "unknown"}`);
   const spend = num(m.spend_today_usd);
@@ -1071,7 +1106,7 @@ const ENTER_SCREEN = "\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J";
 const LEAVE_SCREEN = "\x1b[?25h\x1b[?1049l";
 const BEL = "\x07";
 
-type Key = "q" | "j" | "k" | "up" | "down" | "enter" | "esc" | "h" | "c" | "p" | "u" | "P" | "a" | "d" | "x" | "o" | "r" | "?" | "ctrl-c" | "other";
+type Key = "q" | "j" | "k" | "up" | "down" | "enter" | "esc" | "h" | "c" | "p" | "u" | "P" | "a" | "d" | "x" | "o" | "r" | "t" | "b" | "?" | "ctrl-c" | "other";
 
 /** The keys in one chunk of raw input. */
 export function parseKeys(chunk: Buffer | string): Key[] {
@@ -1095,7 +1130,7 @@ export function parseKeys(chunk: Buffer | string): Key[] {
       if (ch === "\r" && s[i + 1] === "\n") i++;
     }
     else if (ch === "\x03") out.push("ctrl-c");
-    else if ("qjkhcpuPadxor?".includes(ch)) out.push(ch as Key);
+    else if ("qjkhcpuPadxortb?".includes(ch)) out.push(ch as Key);
     else out.push("other");
   }
   return out;
@@ -1532,6 +1567,57 @@ function interactive(flags: TopFlags, deps: TopDeps, readState: () => Promise<Ui
           () => deps.client.post(`/ui/action/${id}/decision`, { decision: k === "a" ? "approve" : "deny" }),
           k === "a" ? (a) => sameWords(a, ["approve-action", id]) : NOTHING_RUNS,
         );
+      }
+      case "t": {
+        const m = selectedMission();
+        if (!m) return needs("a mission");
+        const shown = arr<UiMission>(state?.missions).find((x) => x?.id === m.id);
+        const launch = arr<UiMissionLaunch>(shown?.launches).find((l) => l && l.active && cleanText(l.attach_command))
+          ?? arr<UiMissionLaunch>(shown?.launches).find((l) => l && l.active);
+        if (!launch) {
+          say(`No active background launch on ${cleanText(shown?.title) || m.id}. Start one with: align go fix --mission ${m.id}`);
+          break;
+        }
+        const cmd = cleanText(launch.attach_command) || `align attach ${cleanText(launch.launch_id) || m.id}`;
+        view = {
+          kind: "notice",
+          text: [
+            `Attach to background launch (${cleanText(launch.label) || cleanText(launch.harness)}, ${cleanText(launch.exec_mode)})`,
+            `Mission: ${cleanText(shown?.title) || m.id} (${m.id})`,
+            ...(cleanText(launch.bg_handle) ? [`Handle: ${cleanText(launch.bg_handle)}`] : []),
+            ...(cleanText(launch.lane_id) ? [`Lane: ${cleanText(launch.lane_id)}`] : []),
+            "",
+            "Run in your terminal:",
+            `  ${cmd}`,
+          ].join("\n"),
+          scroll: 0,
+        };
+        break;
+      }
+      case "b": {
+        const m = selectedMission();
+        if (!m) return needs("a mission");
+        const shown = arr<UiMission>(state?.missions).find((x) => x?.id === m.id);
+        const activeHarness = arr<UiMissionLaunch>(shown?.launches).find((l) => l && l.active)?.harness
+          ?? arr<UiMission["harnesses"][number]>(shown?.harnesses).find((h) => h && h.live)?.harness
+          ?? arr<UiMission["harnesses"][number]>(shown?.harnesses)[0]?.harness
+          ?? "";
+        const target = activeHarness === "claude-code" ? "codex" : activeHarness === "codex" ? "claude" : "codex";
+        const currentLabel = activeHarness === "claude-code" ? "Claude Code" : activeHarness === "codex" ? "Codex" : "none recorded";
+        view = {
+          kind: "notice",
+          text: [
+            "Pass Baton relay to another harness",
+            `Mission: ${cleanText(shown?.title) || m.id} (${m.id})`,
+            `Current harness: ${currentLabel}`,
+            "Transfers the verified handoff packet and lane worktree without two harnesses editing at once.",
+            "",
+            "Run in your terminal:",
+            `  align relay ${m.id} --to ${target}`,
+          ].join("\n"),
+          scroll: 0,
+        };
+        break;
       }
       case "o": {
         if (flags.offline) {

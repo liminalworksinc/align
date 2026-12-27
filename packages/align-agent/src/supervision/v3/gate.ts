@@ -20,7 +20,7 @@ import os from "node:os";
 import path from "node:path";
 import { dropRedirects, redirectWords, scanHeredocs, shellLeadEnd } from "../engine/commands.ts";
 import { lockOwnCommand, PACKAGE_RUNNERS, packageRunnerAt, runnerScriptAt } from "../engine/own-args.ts";
-import { backtickText, caseOp, caseWord, decodeShellEscapes, dollarQuoteEnd, expansionEnd, funsubAt, funsubText, nestedCommands, newCaseTrack, WORD_BREAK, type CaseTrack } from "../engine/shell-unwrap.ts";
+import { backtickText, caseOp, caseWord, decodeShellEscapes, dollarQuoteEnd, envSplitOption, expansionEnd, funsubAt, funsubText, nestedCommands, newCaseTrack, WORD_BREAK, type CaseTrack } from "../engine/shell-unwrap.ts";
 
 /** Added to the MCP server's instructions while v3 is on, so "have a review model review, fix or build" maps to the tools. */
 export const V3_INSTRUCTIONS = " To have the configured review model review, fix or build something in the repository you are working in, call align_review " +
@@ -32,9 +32,10 @@ export const v3Instructions = (knowsFolder: boolean): string => knowsFolder ? V3
 
 const EXECUTORS = new Set(["codex", "claude", "opencode", "gemini"]);
 /** Words that run the next word as a program, and shell keywords that come before one. */
-const WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "nice", "sudo", "timeout", "npx", "bunx", "uvx", "pnpx",
+const WRAPPERS = new Set(["env", "command", "exec", "nohup", "time", "nice", "sudo", "doas", "timeout", "xargs", "builtin", "noglob", "nocorrect",
+  "stdbuf", "setsid", "busybox", "unbuffer", "caffeinate", "chronic", "npx", "bunx", "uvx", "pnpx",
   "if", "then", "else", "elif", "do", "while", "until", "!", "{"]);
-const SHELLS = new Set(["sh", "bash", "zsh", "dash", "fish"]);
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "fish", "ksh", "mksh", "ash"]);
 /** Subcommands and flags that configure or describe the program, and start no agent. */
 const HARMLESS = new Set(["--version", "-v", "-V", "--help", "-h", "mcp", "login", "logout", "doctor", "update", "completion"]);
 /** `align v3` commands that widen what Align may do. Each one asks the person in a window, so the person starts it. */
@@ -45,9 +46,14 @@ const WRAPPER_VALUES: Readonly<Record<string, ReadonlySet<string>>> = {
   nice: new Set(["-n", "--adjustment"]),
   sudo: new Set(["-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir", "-h", "--host", "-p", "--prompt",
     "-r", "--role", "-t", "--type", "-T", "--command-timeout", "-U", "--other-user", "-R", "--chroot"]),
+  doas: new Set(["-u", "-C"]),
   timeout: new Set(["-s", "--signal", "-k", "--kill-after"]),
   time: new Set(["-f", "--format", "-o", "--output"]),
   exec: new Set(["-a"]),
+  xargs: new Set(["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "--max-lines", "--max-args", "--max-procs", "--max-chars",
+    "--delimiter", "--eof", "--arg-file", "--replace", "--process-slot-var"]),
+  stdbuf: new Set(["-i", "-o", "-e", "--input", "--output", "--error"]),
+  caffeinate: new Set(["-t", "-w"]),
   npx: new Set(["-p", "--package"]),
   bunx: new Set(["-p", "--package"]),
   uvx: new Set(["--from", "--with", "-p", "--python"]),
@@ -73,9 +79,10 @@ export function simpleCommands(command: string): string[][] {
   let word = "";
   let started = false;
   let quote: string | null = null;
-  // One frame per open `$(...)`: the quote state around it, and the case statements open in it (caseWord, caseOp), so
-  // a pattern's `)` (`$(case x in a) ...;; esac)`) does not close it and leave the quotes out of step (F1-51).
-  const outer: { quote: string | null; track: CaseTrack }[] = [];
+  // One frame per open `$(...)`: the quote state around it, nested subshell paren depth, and the case statements
+  // open in it (caseWord, caseOp), so a pattern's `)` or an inner subshell's `)` (`"$( (echo hi); claude -p x )"`)
+  // does not close the substitution and leave quotes out of step (F1-51).
+  const outer: { quote: string | null; track: CaseTrack; depth: number }[] = [];
   const endWord = (): void => { if (started || word) words.push(word); word = ""; started = false; };
   const endCommand = (): void => { endWord(); if (words.length) commands.push(words); words = []; };
   // Just after a substitution closed: the next character continues its word (`$(x)#y` holds no comment).
@@ -102,7 +109,7 @@ export function simpleCommands(command: string): string[][] {
         continue;
       }
     }
-    if (c === "$" && command[i + 1] === "(") { endCommand(); outer.push({ quote, track: newCaseTrack() }); quote = null; i++; continue; }
+    if (c === "$" && command[i + 1] === "(") { endCommand(); outer.push({ quote, track: newCaseTrack(), depth: 0 }); quote = null; i++; continue; }
     if (c === "$" && command[i + 1] === "{") {
       const end = expansionEnd(command, i);
       if (end < command.length) {
@@ -130,18 +137,33 @@ export function simpleCommands(command: string): string[][] {
     }
     if (quote === "\"") {
       if (c === "\"") quote = null;
-      else if (c === "\\" && i + 1 < command.length) { if (command[++i] !== "\n") word += command[i]; } // a backslash-newline joins the lines
-      else word += c;
+      else if (c === "\\" && i + 1 < command.length) {
+        if (command[i + 1] === "\r" && command[i + 2] === "\n") i += 2; // a CRLF backslash-newline joins the lines
+        else if (command[++i] !== "\n") word += command[i]; // a backslash-newline joins the lines
+      } else word += c;
       continue;
     }
-    if (c === ")" && outer.length) { endCommand(); quote = outer.pop()!.quote; words = [CONTINUED]; glued = true; continue; }
+    if (c === "(" && outer.length) { endCommand(); outer.at(-1)!.depth++; continue; }
+    if (c === ")" && outer.length) {
+      endCommand();
+      const top = outer.at(-1)!;
+      if (top.depth > 0) { top.depth--; continue; }
+      outer.pop();
+      quote = top.quote;
+      words = [CONTINUED];
+      glued = true;
+      continue;
+    }
     // `$'...'` (ANSI-C quoting) is one word with its escapes decoded: `$'\''` is a quote character, not a quote.
     if (c === "$" && command[i + 1] === "'") { const j = dollarQuoteEnd(command, i + 2); word += decodeShellEscapes(command.slice(i + 2, j), "dollar"); started = true; i = j; continue; }
     // A comment runs to the end of the line: a `#` that starts a word. A quote inside it opens nothing. A `#` after
     // other white space (a carriage return, a form feed) is inside a word: bash's blanks are only space and tab.
     if (c === "#" && !started && !word && !afterSubstitution && !/[^\S \t\n]/.test(command[i - 1] ?? "")) { while (i + 1 < command.length && command[i + 1] !== "\n") i++; continue; }
     if (c === "'" || c === "\"") { quote = c; started = true; }
-    else if (c === "\\" && i + 1 < command.length) { if (command[++i] !== "\n") { word += command[i]; started = true; } } // a backslash-newline joins the lines
+    else if (c === "\\" && i + 1 < command.length) {
+      if (command[i + 1] === "\r" && command[i + 2] === "\n") i += 2; // a CRLF backslash-newline joins the lines
+      else if (command[++i] !== "\n") { word += command[i]; started = true; } // a backslash-newline joins the lines
+    }
     else if ((c === "&" || c === "|") && /[<>]$/.test(word) && /[<>]/.test(command[i - 1] ?? "") && command[i - 2] !== "\\") word += c;
     // `&>` and `&>>` are a redirection after a word too: `align&>/dev/null mode off` is `align mode off &>/dev/null`
     // in bash and zsh (F1-6). The word before ends; the redirection is a word of its own.
@@ -183,17 +205,16 @@ function bracedCommands(inner: string): string[][] {
 function programAt(tokens: string[]): number {
   let i = 0;
   for (;;) {
-    // VAR=value and redirections before the program, in any order (`2>/dev/null align mode off`; engine/commands.ts
-    // redirectWords, R3-48).
+    // Shell syntax (engine/commands.ts shellLeadEnd: `{`, `if`, `then`, `do`, `!`, `function NAME`, `coproc`),
+    // VAR=value assignments, and redirections before the program, in any order (`{ A=1 2>/dev/null claude ...; }`).
     for (let lead = 0; lead < 64 && i < tokens.length; lead++) {
+      const next = shellLeadEnd(tokens, i);
+      if (next > i) { i = next; continue; }
       const r = ASSIGNMENT.test(tokens[i]) ? 1 : redirectWords(tokens[i]);
       if (r === 0) break;
       i += r;
     }
-    // Shell syntax in front of a command (engine/commands.ts shellLeadEnd): reserved words, a `function NAME` header and
-    // `coproc [NAME]`, so `function f { align mode off; }` and `coproc align mode off` name align.
-    i = shellLeadEnd(tokens, i);
-    const name = path.basename(tokens[i] ?? "").replace(/^g(?=(?:env|nohup|time|nice|timeout)$)/, ""); // GNU tools from Homebrew
+    const name = path.basename(tokens[i] ?? "").replace(/^g(?=(?:env|nohup|time|nice|timeout|xargs|stdbuf)$)/, ""); // GNU tools from Homebrew
     // A package runner runs the program it names (`npm exec -- align`, `pnpm dlx codex`; engine/own-args.ts
     // packageRunnerAt, R3-67).
     if (PACKAGE_RUNNERS.has(name)) {
@@ -204,18 +225,67 @@ function programAt(tokens: string[]): number {
     }
     if (!WRAPPERS.has(name)) return i;
     i++;
+    let envSplits = 0;
     while (i < tokens.length) { // the wrapper's own arguments
       const token = tokens[i];
-      if (name === "command" && (token === "-v" || token === "-V")) return -1;
-      const split = name === "env" ? /^(?:-S|--split-string=?)(.*)$/s.exec(token) : null;
-      if (split) { tokens.splice(i, split[1] ? 1 : 2, ...(simpleCommands(split[1] || (tokens[i + 1] ?? ""))[0] ?? [])); continue; }
-      // In a group of short options, as in `sudo -iu root`, the last one may take the next word as its value.
-      const last = /^-[A-Za-z]+$/.test(token) ? `-${token.at(-1)}` : token;
-      if (WRAPPER_VALUES[name]?.has(token) || WRAPPER_VALUES[name]?.has(last)) i += 2;
-      else if (token.startsWith("-") || (name === "timeout" && DURATION.test(token))) i++;
-      else break;
+      if (token === "--") { i++; break; }
+      if (name === "command" && (token === "-v" || token === "-V" || (/^-[A-Za-z]+$/.test(token) && /[vV]/.test(token)))) return -1;
+      const split = name === "env" && envSplits < 8 ? envSplitOption(token) : null;
+      if (split) {
+        envSplits++;
+        const payload = split.inline !== null ? split.inline : (tokens[i + 1] ?? "");
+        tokens.splice(i, split.inline !== null ? 1 : 2, ...(simpleCommands(payload)[0] ?? []));
+        continue;
+      }
+      if (token.startsWith("--")) {
+        if (!token.includes("=") && WRAPPER_VALUES[name]?.has(token)) i += 2;
+        else i++;
+        continue;
+      }
+      if (token.startsWith("-") && token.length > 1) {
+        // Scan a short cluster left-to-right so `-uuser` consumes `user` instead of letting trailing `r` skip the program.
+        const vals = WRAPPER_VALUES[name];
+        let tookNext = false;
+        if (vals) {
+          for (let k = 1; k < token.length; k++) {
+            if (vals.has(`-${token[k]}`)) {
+              if (k === token.length - 1) tookNext = true;
+              break;
+            }
+          }
+        }
+        i += tookNext ? 2 : 1;
+        continue;
+      }
+      if (name === "timeout" && DURATION.test(token)) { i++; continue; }
+      break;
     }
   }
+}
+
+/** The script argument given to a shell's `-c` / `--command` option, or null. */
+function shellCScript(tokens: readonly string[], from: number): string | null {
+  let sawC = false;
+  let j = from;
+  for (; j < tokens.length; j++) {
+    const t = tokens[j];
+    if (t === "--") { j++; break; }
+    if (t.startsWith("--command=")) return t.slice("--command=".length);
+    if (t === "--command") return tokens[j + 1] ?? null;
+    if (t === "-o" || t === "+o" || t === "--rcfile" || t === "--init-file") { j++; continue; }
+    if (t.startsWith("--")) continue;
+    if ((t.startsWith("-") || t.startsWith("+")) && t.length > 1) {
+      let extra = 0;
+      for (let k = 1; k < t.length; k++) {
+        if (t[k] === "c" && t[0] === "-") sawC = true;
+        else if (t[k] === "o" || t[k] === "O") extra++;
+      }
+      j += extra;
+      continue;
+    }
+    break;
+  }
+  return sawC && j < tokens.length ? tokens[j] : null;
 }
 
 /**
@@ -244,9 +314,9 @@ function* programs(command: string, depth = 0): Generator<{ program: string; arg
     const program = path.basename(tokens[i] ?? "").replace(/@.*$/, ""); // `npx codex@latest`
     if (!program) continue;
     if (SHELLS.has(program) && depth < 3) {
-      // `bash -lc "codex exec ..."`: the script is the command.
-      const flag = tokens.findIndex((token, at) => at > i && /^-[a-z]*c$/.test(token));
-      if (flag >= 0 && tokens[flag + 1]) yield* programs(tokens[flag + 1], depth + 1);
+      // `bash -lc "codex exec ..."`, `bash -ce "..."`, `bash -o pipefail -c "..."`: the script is the command.
+      const script = shellCScript(tokens, i + 1);
+      if (script !== null) yield* programs(script, depth + 1);
       continue;
     }
     if (program === "script" && depth < 3) {
@@ -301,9 +371,10 @@ function missionOwn(args: readonly string[]): string | null {
  * receive, and what other people wrote about their requests, which a session shared with another workspace would
  * pass on. A session reads requests with the align_inbox tool, which knows where the session is shared.
  * Applies to both top-level commands (`align on`, `align sent --show`, `align inbox --json`) and legacy `align v3 ...`,
- * and to the Mission Control commands that loosen a lock (`align approve-action`, `align mission pass`, `align mode
- * off`, `align fleet resume-all` and the rest of own-args.ts LOCK_OWN). The command is read as typed and inside every wrapper
- * nestedCommands sees through.
+ * and to the Mission Control and governed-launch human-only commands (`align approve-action`, `align mission pass`,
+ * `align mode off`, `align fleet resume-all`, `align remote allow-escalate on`, `align afk`, `align back`, `align relay`,
+ * `align go remote`, `align launch --remote-control|--exec-mode remote|--chrome|--cloud|--trust-recipe`, and the rest of
+ * own-args.ts LOCK_OWN). The command is read as typed and inside every wrapper nestedCommands sees through.
  */
 export function ownCommand(command: string): string | null {
   for (const found of programs(command)) {
@@ -315,12 +386,13 @@ export function ownCommand(command: string): string | null {
     if (script >= 0) { program = "align"; args = args.slice(script + 1); }
     if (program === "align-agent") program = "align";
     if (program !== "align") continue;
-    const legacy = args[0] === "v3";
-    const sub = legacy ? args[1] : args[0];
-    const rest = legacy ? args.slice(2) : args.slice(1);
+    const cleanArgs = dropRedirects([...args]);
+    const legacy = cleanArgs[0] === "v3";
+    const sub = legacy ? cleanArgs[1] : cleanArgs[0];
+    const rest = legacy ? cleanArgs.slice(2) : cleanArgs.slice(1);
     const prefix = legacy ? "align v3" : "align";
     if (sub !== undefined && OWN_COMMANDS.has(sub)) return `${prefix} ${sub}`;
-    const mission = legacy ? null : missionOwn(args);
+    const mission = legacy ? null : missionOwn(cleanArgs);
     if (mission) return mission;
     // `drafts <person> off`, plain `off` and a plain `sent`/`receipt` take nothing new, so they pass.
     if (sub === "off" && rest.includes("--forget-keys")) return `${prefix} off --forget-keys`;
@@ -332,7 +404,7 @@ export function ownCommand(command: string): string | null {
     // Top-level `align requests --json` is the separate workspace-directives command, not the list of teammate requests.
     if (sub === "inbox" || (legacy && sub === "requests")) {
       if (rest.includes("--json")) return `${prefix} ${sub} --json`;
-      if (dropRedirects([...rest]).some(arg => !arg.startsWith("-"))) return `${prefix} ${sub} <id>`;
+      if (rest.some(arg => !arg.startsWith("-"))) return `${prefix} ${sub} <id>`;
     }
   }
   return null;

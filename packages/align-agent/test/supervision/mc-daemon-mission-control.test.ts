@@ -14,7 +14,10 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { REMOTE_TEST_BUSY_TEXT, REMOTE_TEST_SPACING_MS, REMOTE_TEST_TOO_SOON_TEXT, startDaemon } from "../../src/supervision/daemon.ts";
+import { DaemonRemoteUrlRegistry, REMOTE_TEST_BUSY_TEXT, REMOTE_TEST_SPACING_MS, REMOTE_TEST_TOO_SOON_TEXT, startDaemon } from "../../src/supervision/daemon.ts";
+import { getLaunch, recordLaunch } from "../../src/supervision/engine/launch.ts";
+import { RemoteUrlRegistry } from "../../src/supervision/engine/remote-control.ts";
+import { afkCommand, daemonPostJson } from "../../src/supervision/relay-afk-cli.ts";
 import { openDbReadOnly } from "../../src/supervision/db/open.ts";
 import { recordConfirmation, relaxWhat } from "../../src/supervision/engine/confirm.ts";
 import { LOCK_MIRROR } from "../../src/supervision/engine/lock-mirror.ts";
@@ -772,5 +775,159 @@ test("while Mission Control is off a watch is not checked, no lease is kept and 
   await until("the worker stops", async () => (await health()) === null);
   vm(3);
   assert.equal(leases(), 1, "and none once it is off again");
+  assertNoShimRun();
+});
+
+test("Gap #8: private-socket /remote-control/register and /revoke keep validated URLs in RAM only, update launches.remote_url_expires_at, and clear on close", posixOnly, async (t) => {
+  const root = tempRoot(t);
+  const home = path.join(root, "sup");
+  const d = await startDaemon({ home, ...PRIVATE, missionControl: fakePorts(), missionControlOn: () => true });
+  const postJson = (route: string, body: Record<string, unknown>, headers: Record<string, string> = {}): Promise<Answer> => {
+    const data = JSON.stringify(body);
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          socketPath: d.socketPath!,
+          method: "POST",
+          path: route,
+          headers: { "content-type": "application/json", "content-length": Buffer.byteLength(data), ...headers },
+        },
+        (res) => {
+          let raw = "";
+          res.setEncoding("utf8");
+          res.on("data", (c: string) => (raw += c));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: raw ? JSON.parse(raw) : null }));
+        },
+      );
+      req.on("error", reject);
+      req.end(data);
+    });
+  };
+  try {
+    assert.ok(d.ctx.remoteUrls instanceof RemoteUrlRegistry);
+    assert.ok(d.ctx.remoteUrls instanceof DaemonRemoteUrlRegistry);
+    const mission = String(seedMission(d.ctx.db, { title: "daemon-remote-url" }).mission_id);
+    const launch = recordLaunch(
+      d.ctx.db,
+      { mission_id: mission, harness: "claude-code", recipe: "remote", exec_mode: "remote", launched_by: "human_cli" },
+      Date.now(),
+    );
+
+    // Reject untrusted URLs, invalid mission_id, and browser Origin requests.
+    for (const badUrl of ["javascript:alert(1)", "http://claude.ai/code/bad", "https://evil.example.test/code/bad"]) {
+      const bad = await postJson("/remote-control/register", { launch_id: launch.launch_id, mission_id: mission, url: badUrl });
+      assert.equal(bad.status, 400, badUrl);
+    }
+    assert.equal((await postJson("/remote-control/register", { mission_id: "bad_id", url: "https://claude.ai/code/s1" })).status, 400);
+    assert.equal(
+      (await postJson("/remote-control/register", { mission_id: mission, url: "https://claude.ai/code/s1" }, { origin: "https://evil.example.test" })).status,
+      403,
+    );
+
+    // Valid registration updates launches.remote_url_expires_at, exposes lookup(missionId, launchId?), and never writes URL to SQLite or /health.
+    const liveUrl = "https://claude.ai/code/session_daemon_ram_only";
+    const ok = await postJson("/remote-control/register", {
+      launch_id: launch.launch_id,
+      mission_id: mission,
+      url: liveUrl,
+      harness: "claude-code",
+      ttl_ms: 3_600_000,
+    });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.ok, true);
+    assert.equal(d.ctx.remoteUrls.lookup(mission, launch.launch_id), liveUrl);
+    assert.equal(d.ctx.remoteUrls.lookup(mission), liveUrl);
+
+    const launchRow = getLaunch(d.ctx.db, launch.launch_id)!;
+    assert.equal(launchRow.remote_url_expires_at, ok.body.expires_at);
+    const allLaunchesJson = JSON.stringify(d.ctx.db.prepare("SELECT * FROM launches").all());
+    assert.equal(allLaunchesJson.includes("session_daemon_ram_only"), false, "URL never stored in SQLite");
+    const healthJson = JSON.stringify((await call(d.socketPath!, "GET", "/health")).body);
+    assert.equal(healthJson.includes("session_daemon_ram_only"), false, "URL never exposed in /health");
+
+    // Revoke removes from RAM.
+    const rev = await postJson("/remote-control/revoke", { launch_id: launch.launch_id });
+    assert.equal(rev.status, 200);
+    assert.equal(rev.body.removed, 1);
+    assert.equal(d.ctx.remoteUrls.lookup(mission, launch.launch_id), null);
+
+    // Re-register before close() and verify close() wipes RAM.
+    assert.equal((await postJson("/remote-control/register", { mission_id: mission, url: liveUrl })).status, 200);
+    assert.equal(d.ctx.remoteUrls.size, 1);
+  } finally {
+    await d.close();
+  }
+  assert.equal(d.ctx.remoteUrls.size, 0, "close() clears RemoteUrlRegistry from RAM");
+  assertNoShimRun();
+});
+
+test("Gap #12 end-to-end: align afk --arm-remote registers URL in live align-d and posts tap-to-open Slack link with zero URL in SQLite", posixOnly, async (t) => {
+  const root = tempRoot(t);
+  const home = path.join(root, "sup");
+  const slack = fakeSlack({ now: Date.now() });
+  const { ports } = await slackPorts(home, slack);
+  const d = await startDaemon({ home, ...PRIVATE, missionControl: ports, missionControlOn: () => true });
+  t.after(() => d.close());
+  // Wait for Slack socket to connect.
+  for (const end = Date.now() + 5_000; slack.sockets.length === 0; ) {
+    assert.ok(Date.now() < end, "Slack socket opened");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  slack.socket().hello();
+
+  const mission = String(seedMission(d.ctx.db, { title: "afk-arm-remote-e2e", repo_root: root }).mission_id);
+  const armedUrl = "https://claude.ai/code/session_afk_armed_e2e";
+  let out = "";
+  let err = "";
+  const code = await afkCommand(
+    ["--arm-remote", mission, "--until", "2h", "--json"],
+    { HOME: root, ALIGN_HOME: home },
+    {
+      io: { out: (s) => void (out += s), err: (s) => void (err += s) },
+      personPresent: true,
+      platform: "darwin",
+      postDaemon: daemonPostJson,
+      runRemote: async (_bin, _args, o) => ({
+        ok: true,
+        url: armedUrl,
+        harness: o.harness,
+        pid: 44123,
+        handle: "pid:44123",
+        code: null,
+        ended: false,
+        note: "started",
+      }),
+    },
+  );
+  assert.equal(code, 0, err);
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.remote_control.registered, true);
+  assert.equal(parsed.remote_control.slack_queued, true);
+  assert.equal(d.ctx.remoteUrls.lookup(mission, parsed.remote_control.launch_id), armedUrl);
+
+  // Zero raw URL stored anywhere in SQLite launches or notifications.
+  const dbText = JSON.stringify({
+    launches: d.ctx.db.prepare("SELECT * FROM launches").all(),
+    notifications: d.ctx.db.prepare("SELECT * FROM notifications").all(),
+  });
+  assert.equal(dbText.includes("session_afk_armed_e2e"), false, "URL stays strictly out of SQLite");
+
+  // Wait for align-d's drain loop to deliver the queued Slack notification with the tap-to-open Remote Control link.
+  type SlackLinkBlock = { block_id?: string; elements?: { url?: string; text?: { text?: string } }[] };
+  const findRemoteLinkCall = () =>
+    slack.calls("chat.postMessage").find((c) => {
+      const candidateBlocks = (c.json?.blocks ?? []) as SlackLinkBlock[];
+      return candidateBlocks.some((b) => b.block_id === "remote_control_link" && b.elements?.[0]?.url === armedUrl);
+    });
+  for (const end = Date.now() + 5_000; !findRemoteLinkCall(); ) {
+    assert.ok(Date.now() < end, "Slack received tap-to-open AFK Remote Control link");
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const msg = findRemoteLinkCall()!;
+  const blocks = (msg.json!.blocks ?? []) as SlackLinkBlock[];
+  const linkBlock = blocks.find((b) => b.block_id === "remote_control_link");
+  assert.ok(linkBlock);
+  assert.equal(linkBlock.elements?.[0]?.url, armedUrl);
+  assert.equal(linkBlock.elements?.[0]?.text?.text, "Open in Remote Control");
   assertNoShimRun();
 });

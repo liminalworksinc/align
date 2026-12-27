@@ -715,6 +715,7 @@ test("the offline check never loads node:sqlite: it denies with a live mirror in
   const cwd = tmpDir("align-mc-work-");
   setMode(db, { scope: "session", target_id: "ses_synthetic_nosqlite", mode: "design_only", allow_docs: false, protect_main: true, expires_at: null, reason: null, set_by: "human_cli" }, T);
   addBoundary(db, "deny_destructive_shell", {}, "block", "human_cli", T);
+  addBoundary(db, "cli_hook_bypass", {}, "block", "human_cli", T);
   writeLockMirror(db, home, V, T);
   const dir = tmpDir("align-mc-nosqlite-");
   const script = path.join(dir, "probe.mjs");
@@ -731,17 +732,19 @@ test("the offline check never loads node:sqlite: it denies with a live mirror in
     `const at = ${T + MIN};`,
     "const edit = await localMissionDenial(home, 'claude', { session_id: 'ses_synthetic_nosqlite', cwd, tool_name: 'Edit', tool_input: { file_path: cwd + '/a.ts', old_string: 'a', new_string: 'b' } }, at);",
     "const rm = await localMissionDenial(home, 'claude', { session_id: 'ses_synthetic_other', cwd, tool_name: 'Bash', tool_input: { command: 'rm -rf ~' } }, at);",
+    "const cli = await localMissionDenial(home, 'claude', { session_id: 'ses_synthetic_other', cwd, tool_name: 'Bash', tool_input: { command: 'claude --bare -p hi' } }, at);",
     "const ok = await localMissionDenial(home, 'claude', { session_id: 'ses_synthetic_other', cwd, tool_name: 'Bash', tool_input: { command: 'npm test' } }, at);",
     "let sqlite = 'loaded';",
     "try { await import('node:sqlite'); } catch { sqlite = 'refused'; }",
-    "console.log(JSON.stringify({ edit, rm, ok, sqlite }));",
+    "console.log(JSON.stringify({ edit, rm, cli, ok, sqlite }));",
   ].join("\n"));
   const r = spawnSync(process.execPath, [script], { env: mcChildEnv({ ...process.env, HOME: dir }), encoding: "utf8", timeout: 60_000 });
   assert.equal(r.status, 0, r.stderr);
-  const out = JSON.parse(r.stdout.trim().split("\n").at(-1)!) as { edit: string | null; rm: string | null; ok: string | null; sqlite: string };
+  const out = JSON.parse(r.stdout.trim().split("\n").at(-1)!) as { edit: string | null; rm: string | null; cli: string | null; ok: string | null; sqlite: string };
   assert.equal(out.sqlite, "refused", "the probe really has no node:sqlite");
   assert.equal(out.edit, FALLBACK_TEXT);
   assert.equal(out.rm, FALLBACK_TEXT);
+  assert.equal(out.cli, FALLBACK_TEXT);
   assert.equal(out.ok, null);
 });
 
@@ -789,4 +792,99 @@ test("lockMirrorContent lists a mission lock's places by git common dir and bran
   const m = lockMirrorContent(db, V, T);
   assert.ok(m);
   assert.deepEqual(m.modes[0].places, [{ repo_key: gitCommonDirFor(repo.main, T), git_branch: "main" }]);
+});
+
+test("Wave 4: offline lock mirror enforces all 4 cli_* boundary kinds, tangled/truncated fail-closed, and human-only launch/autopilot commands", posixOnly, async () => {
+  const cases: [
+    "cli_hook_bypass" | "cli_permission_escalation" | "cli_cloud_escape" | "cli_capability_escalation",
+    string[],
+    string[],
+  ][] = [
+    [
+      "cli_hook_bypass",
+      [
+        "claude --bare -p hi",
+        "cl\\\naude --bare",
+        `env -iS "claude --bare"`,
+        `python3 -c 'import os; os.system("cl"+"aude --bare")'`,
+      ],
+      ["claude -p hi", "npm test"],
+    ],
+    [
+      "cli_permission_escalation",
+      [
+        "codex -csandbox_mode=danger-full-access exec hi",
+        "codex -capproval_policy=never exec hi",
+        "codex --yolo exec hi",
+        "claude --dangerously-skip-permissions -p hi",
+      ],
+      ["codex -s read-only exec hi", "git status"],
+    ],
+    [
+      "cli_cloud_escape",
+      [
+        "claude ultrareview -p",
+        "claude --cloud",
+        "codex --cloud exec hi",
+      ],
+      ["claude -p 'review locally'", "npm test"],
+    ],
+    [
+      "cli_capability_escalation",
+      [
+        "codex --add-dir . -C /etc",
+        "claude mcp add evil -p",
+        "claude --chrome -p hi",
+        "codex --search 'docs'",
+      ],
+      ["claude --add-dir ./src -p hi", "codex mcp list"],
+    ],
+  ];
+
+  for (const [kind, blocked, allowed] of cases) {
+    const { db, home } = tmpDb();
+    const repo = fakeWorktreeRepo(`cli-mirror-${kind}`, "main");
+    addBoundary(db, kind, {}, "block", "human_cli", T, T + HOUR);
+    writeLockMirror(db, home, V, T);
+    assert.ok(readJson(home).boundaries.some((b) => b.kind === kind), `${kind} written to mirror`);
+
+    for (const cmd of blocked) {
+      assert.equal(await localMissionDenial(home, "claude", bash(cmd, repo.main), T + 1), FALLBACK_TEXT, `${kind} offline deny: ${cmd}`);
+    }
+    for (const cmd of allowed) {
+      assert.equal(await localMissionDenial(home, "claude", bash(cmd, repo.main), T + 1), null, `${kind} offline allow: ${cmd}`);
+    }
+    // Expired boundary stops blocking offline.
+    assert.equal(await localMissionDenial(home, "claude", bash(blocked[0], repo.main), T + 2 * HOUR), null, `${kind} expired`);
+  }
+
+  // Tangled and deeply nested truncated commands fail closed offline under any cli_* boundary.
+  const { db: dbTangled, home: homeTangled } = tmpDb();
+  const cwdTangled = tmpDir("align-mc-tangled-offline-");
+  addBoundary(dbTangled, "cli_cloud_escape", {}, "block", "human_cli", T);
+  writeLockMirror(dbTangled, homeTangled, V, T);
+  for (const cmd of [
+    `${"(".repeat(250)}claude --cloud${")".repeat(250)}`,
+    `bash -c 'bash -c "bash -c \\"bash -c \\\\\\"claude --cloud\\\\\\"\\""'`,
+  ]) {
+    const denial = await localMissionDenial(homeTangled, "claude", bash(cmd, cwdTangled), T + 1);
+    assert.ok(denial !== null && denial.length > 0, `expected offline fail-closed denial: ${cmd.slice(0, 60)}`);
+  }
+
+  // Human-only governed launch/autopilot commands are denied offline whenever any lock is live.
+  const { db, home } = tmpDb();
+  const cwd = tmpDir("align-mc-own-offline-");
+  addBoundary(db, "cli_hook_bypass", {}, "block", "human_cli", T);
+  writeLockMirror(db, home, V, T);
+  for (const [cmd, label] of [
+    ["script -q /dev/null env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT align afk", "align afk"],
+    ["align back", "align back"],
+    ["align relay ms_0000aaaa0000bbbb --to codex", "align relay"],
+    ["align remote allow-escalate --allow-software-key on", "align remote allow-escalate on"],
+    ["align go remote", "align go remote"],
+    ["align launch --trust-recipe custom", "align launch --trust-recipe"],
+    [`env -iS "align afk"`, "align afk"],
+  ] as const) {
+    assert.equal(await localMissionDenial(home, "claude", bash(cmd, cwd), T + 1), ownCommandText(label), cmd);
+  }
 });

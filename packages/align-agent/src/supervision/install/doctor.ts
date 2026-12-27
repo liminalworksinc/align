@@ -13,8 +13,10 @@
 // schtasks /Query). Its opener refuses to start a browser: doctor asks only the opener's plan.
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { endpointName, requestOptions, type Endpoint } from "../endpoint.ts";
+import { inspectLaunchPolicyDrift, readWorkspaceLaunchPolicySnapshot } from "../engine/recipes.ts";
 import { layout } from "../paths.ts";
 import { DEFAULT_PORT } from "../version.ts";
 import { alignHomeFor, harnessPaths, readRecord } from "./install.ts";
@@ -65,6 +67,8 @@ export interface DoctorOptions {
   socketPath?: string;
   /** The Align home of the coding apps' hooks (~/.align): whether they are installed is looked up when it is given. */
   workspaceHome?: string;
+  /** Working directory for repository recipe and .mcp.json drift checks (default process.cwd()). */
+  cwd?: string;
   /** Which platform's rules apply. Default process.platform. */
   platform?: NodeJS.Platform;
   /** The platform ports for the per-port lines. Default platformPorts(platform) with an opener that starts nothing. */
@@ -174,6 +178,24 @@ export async function doctor(o: DoctorOptions = {}): Promise<Check[]> {
     const apps = hookedApps({ ...env, ALIGN_HOME: o.workspaceHome }, alignHome);
     const missing = hooksMissingText(apps);
     add(missing ? "warn" : "ok", "hooks", missing ?? `${listed(apps.hooked)}${apps.unhooked.length ? `; not in ${listed(apps.unhooked, "or")} (align install)` : ""}`);
+  }
+
+  const homeDir = env.HOME || env.USERPROFILE || os.homedir();
+  const wsHome = o.workspaceHome ?? path.join(homeDir, ".align");
+  const wsPolicy = readWorkspaceLaunchPolicySnapshot(wsHome) ?? (wsHome !== alignHome ? readWorkspaceLaunchPolicySnapshot(alignHome) : null);
+  if (wsPolicy) {
+    const drift = inspectLaunchPolicyDrift({
+      policy: wsPolicy,
+      cwd: o.cwd ?? process.cwd(),
+      homeDir,
+      supervisionHome: alignHome,
+      env,
+    });
+    if (drift.conflicts.length) {
+      add("warn", "launch policy", `synced offline (${drift.summary}); conflicts: ${drift.conflicts.join("; ")}`);
+    } else {
+      add("ok", "launch policy", `synced offline (${drift.summary})`);
+    }
   }
 
   let down = false;

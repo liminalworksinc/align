@@ -34,7 +34,7 @@ import { DEV_SERVER, loadConfig, saveConfig, type Config, type Ctx } from "../co
 import { kvGet, kvSet } from "../db.ts";
 import { forgetCursor, pullEndedSessions } from "../directives.ts";
 import { loadFeed, loadMe, refreshFeed, refreshMe, takeWorkspacesAdded } from "../goals.ts";
-import { DEVICE_SIGNED_OUT, endedState, getShare, releaseOf, renderEndedShares } from "../hot.ts";
+import { DEVICE_SIGNED_OUT, endedState, getShare, readWorkspaceLaunchPolicy, releaseOf, renderEndedShares } from "../hot.ts";
 import { ADAPTERS, resolveHarnessPaths } from "../adapters/registry.ts";
 import type { BuiltinHarnessId, DoctorCheck } from "../adapters/types.ts";
 import { appsNotFound, install, uninstall, type InstallRecord } from "../install.ts";
@@ -50,6 +50,7 @@ import { readJson } from "../shared/fsx.ts";
 import { layout } from "../shared/layout.ts";
 import { realDir } from "../shared/rules.ts";
 import type { MeFile } from "../shared/types.ts";
+import { inspectLaunchPolicyDrift } from "../supervision/engine/recipes.ts";
 import { recordSupervisionHome } from "../supervision/v3/armed.ts";
 import { ingestSpool, outboxDepth, syncOnce, type LastSync } from "../sync.ts";
 import { VERSION } from "../version.ts";
@@ -801,7 +802,7 @@ function readWorkspaceDbSummary(home: string): { outboxCount: number; superseded
   }
 }
 
-export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: string[] = []): Promise<void> {
+export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: string[] = [], cwd: string = process.cwd()): Promise<void> {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -1035,6 +1036,23 @@ export async function cmdDoctor(env: NodeJS.ProcessEnv = process.env, argv: stri
     }
   } else if (v3.inbox.linked) {
     add("teammate requests", "OK", `linked to ${v3.inbox.relayWorkspaceHome} (pass --online to probe server)`);
+  }
+
+  const wsPolicy = readWorkspaceLaunchPolicy(home);
+  if (wsPolicy) {
+    const drift = inspectLaunchPolicyDrift({
+      policy: wsPolicy,
+      cwd,
+      homeDir: env.HOME || os.homedir(),
+      supervisionHome: topology.paths.supervisionHome,
+      env,
+    });
+    if (drift.conflicts.length) {
+      add("launch policy", "WARN", `synced offline (${drift.summary}); conflicts: ${drift.conflicts.join("; ")}`);
+      addStep("Resolve launch policy conflicts in .align/recipes.json, local MCP configs, or environment variables.");
+    } else {
+      add("launch policy", "OK", `synced offline (${drift.summary})`);
+    }
   }
 
   const failed = checks.some((ch) => ch[1] === "FAIL");

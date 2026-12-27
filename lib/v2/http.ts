@@ -33,7 +33,7 @@ const STATIC_ROUTE_SEGMENTS = new Set([
   "directory", "account", "approval-key", "confirm", "accept", "upload", "claim", "stream", "activity",
   "excerpts", "analysis", "findings", "directives", "receipts", "epochs", "steering", "stamps", "asks", "alignments", "questions", "answer", "withdraw",
   "changes", "change-requests", "evidence", "readings", "expectations", "outcomes", "reallocations",
-  "data-sharing", "access-requests", "self", "work-signals", "model-check", "command-reading", "approve",
+  "data-sharing", "launch-policy", "access-requests", "self", "work-signals", "model-check", "command-reading", "approve",
   "apps", "members", "audit", "home", "passkeys", "sign-out-everywhere", "restore", "deleted", "token",
   "authorize", "refresh",
 ]);

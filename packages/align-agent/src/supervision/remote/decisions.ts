@@ -29,12 +29,16 @@ import { control, harnessLabel, steer, type MessageRow } from "../engine/mailbox
 import { missionSessions } from "../engine/missions.ts";
 import { ackNotifications, enqueueNotification } from "../engine/notify.ts";
 import { applyRelaxAction, relaxRequestFor, type RelaxAction } from "../engine/relax.ts";
+import { validateRemoteControlUrl } from "../engine/remote-control.ts";
 import { scrubForRemote } from "../engine/text-checks.ts";
 import { answerWithin, pushMessage, type WakeDeps } from "../engine/wake.ts";
+import { readSlackConfig, remoteEscalateConfirmed } from "./config.ts";
 import {
   approvedSteerText, APPROVED_NO_STEER_TEXT, APPROVED_TEXT, cardShowsAll, CHANGED_REFRESHED_TEXT, CHANGED_TEXT, DENIED_TEXT, EXPIRED_REFRESHED_TEXT, EXPIRED_TEXT,
   FAILOVER_DECIDED_TEXT, FAILOVER_HELD_TEXT, INVALID_BUTTON_TEXT, NOT_APPLIED_TEXT, NOT_ON_CARD_TEXT, NOT_WAITING_TEXT, NOTHING_TO_PAUSE_TEXT, PASS_DENIED_TEXT,
-  PASS_GRANTED_TEXT, PAUSE_REASON, PAUSED_SESSIONS_TEXT, PAUSED_TEXT, REFUSED_PRESS_BODY, REFUSED_PRESS_TITLE, relaxActionOf, TEST_RECEIVED_TEXT,
+  PASS_GRANTED_TEXT, PAUSE_REASON, PAUSED_SESSIONS_TEXT, PAUSED_TEXT, REFUSED_PRESS_BODY, REFUSED_PRESS_TITLE,
+  REMOTE_ESCALATE_DISABLED_TEXT, REMOTE_ESCALATE_DISMISSED_TEXT, REMOTE_ESCALATE_FAILED_TEXT, REMOTE_ESCALATE_STARTED_TEXT,
+  relaxActionOf, remoteEscalateActionOf, remoteEscalatePayloadSha256, TEST_RECEIVED_TEXT,
 } from "./remote-text.ts";
 import { consumeToken, remoteProof, retireToken, type ConsumeResult, type RemoteTokenRow, type TokenKey } from "./tokens.ts";
 import type { RemoteDecisionEvent } from "./transport.ts";
@@ -62,6 +66,23 @@ export interface DecisionDeps {
   push?: PushChecks;
   /** align-d's tracker, so close() waits for a push that is still running. */
   track?: <T>(p: Promise<T>) => Promise<T>;
+  /**
+   * Opt-in Remote Control escalation check (OFF by default). When omitted, reads `<home>/remote/slack.json` and
+   * requires `remoteEscalateConfirmed(db, verifier, cfg)` (signed local Touch ID / Ed25519 confirmation).
+   */
+  allowRemoteEscalate?: () => boolean;
+  /**
+   * Invoked only when `allow_remote_escalate` is verified and an allowlisted user presses the single-use HMAC button
+   * on a `remote_escalate:<mission_id>` card. Never approves outbound sends.
+   */
+  escalateRemote?: (req: { mission_id: string; actor_id: string; transport: RemoteKind; now: number }) => Promise<{
+    ok: boolean;
+    url?: string | null;
+    harness?: string | null;
+    note?: string;
+  }>;
+  /** Optional explicitly configured Codex HTTPS/WSS endpoints for validating an escalated Remote Control URL. */
+  allowedRemoteEndpoints?: readonly string[];
 }
 
 export interface DecisionResult {
@@ -174,6 +195,8 @@ async function effect(ev: RemoteDecisionEvent, d: DecisionDeps, row: RemoteToken
       return failoverEffect(ev, d, row, now);
     case "relax":
       return relaxEffect(ev, d, row, now);
+    case "watch":
+      return remoteEscalateEffect(ev, d, row, now);
     case "test":
       return { applied: true, result: TEST_RECEIVED_TEXT, ack: null };
     default:
@@ -323,4 +346,66 @@ async function relaxEffect(ev: RemoteDecisionEvent, d: DecisionDeps, row: Remote
   if (ev.decision === "deny") return { applied: true, result: PASS_DENIED_TEXT, ack: row.action_id };
   if (ev.decision !== "approve") return notApplied();
   return relaxWith(ev, d, row, pass, now) ? { applied: true, result: PASS_GRANTED_TEXT, ack: row.action_id } : notApplied();
+}
+
+/** Whether opt-in Slack -> Remote Control escalation is enabled and backed by a verified local human confirmation. */
+function remoteEscalateAuthorized(d: DecisionDeps): boolean {
+  if (typeof d.allowRemoteEscalate === "function") {
+    try {
+      return d.allowRemoteEscalate() === true;
+    } catch {
+      return false;
+    }
+  }
+  const read = readSlackConfig(d.home);
+  if (read.state !== "ok") return false;
+  return remoteEscalateConfirmed(d.db, d.verifier, read.cfg);
+}
+
+/**
+ * Opt-in `remote_escalate` decision handler: escalates a stuck mission into Remote Control ONLY when
+ * `allow_remote_escalate` is enabled and locally confirmed, the Slack user is allowlisted, and the single-use HMAC
+ * token binds this exact mission and payload hash. Never approves outbound sends.
+ */
+async function remoteEscalateEffect(ev: RemoteDecisionEvent, d: DecisionDeps, row: RemoteTokenRow, now: number): Promise<Outcome> {
+  const esc = remoteEscalateActionOf(row.action_id);
+  if (!esc) return notApplied();
+  if (ev.decision === "pause") {
+    return pauseSessions(d, esc.mission_id, null, now)
+      ? { applied: true, result: PAUSED_SESSIONS_TEXT, ack: null }
+      : notApplied(NOTHING_TO_PAUSE_TEXT);
+  }
+  if (ev.decision === "deny") {
+    return { applied: true, result: REMOTE_ESCALATE_DISMISSED_TEXT, ack: row.action_id };
+  }
+  if (ev.decision !== "approve") return notApplied();
+  // Opt-in gate: OFF by default; must be backed by signed local confirmation AND an escalation handler.
+  if (!remoteEscalateAuthorized(d) || typeof d.escalateRemote !== "function") {
+    return notApplied(REMOTE_ESCALATE_DISABLED_TEXT);
+  }
+  // Mission must exist and payload hash must match the mission (optionally pinned to a harness).
+  const exists = stmt(d.db, "SELECT 1 FROM missions WHERE mission_id = ?").get(esc.mission_id);
+  if (!exists) return notApplied();
+  const validHashes = new Set([
+    remoteEscalatePayloadSha256(esc.mission_id, null),
+    remoteEscalatePayloadSha256(esc.mission_id, "claude-code"),
+    remoteEscalatePayloadSha256(esc.mission_id, "codex"),
+  ]);
+  if (!validHashes.has(row.payload_sha256)) return notApplied(CHANGED_TEXT);
+
+  let started: { ok: boolean; url?: string | null; harness?: string | null; note?: string };
+  try {
+    started = await d.escalateRemote({ mission_id: esc.mission_id, actor_id: ev.actor_id, transport: ev.transport, now });
+  } catch {
+    return notApplied(REMOTE_ESCALATE_FAILED_TEXT);
+  }
+  if (!started?.ok) {
+    const note = scrubForRemote(started?.note ?? "", NOTE_MAX).replace(/\s+/g, " ").trim();
+    return notApplied(note || REMOTE_ESCALATE_FAILED_TEXT);
+  }
+  const validated = started.url
+    ? validateRemoteControlUrl(started.url, { harness: started.harness ?? null, allowedEndpoints: d.allowedRemoteEndpoints })
+    : null;
+  const safeLine = validated?.ok ? `${REMOTE_ESCALATE_STARTED_TEXT}\n${validated.url}` : REMOTE_ESCALATE_STARTED_TEXT;
+  return { applied: true, result: safeLine, ack: row.action_id };
 }
