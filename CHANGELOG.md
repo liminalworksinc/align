@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-27: align CLI 0.6.0
+
+- The version is `0.6.0`. It is not published until release `agent-v0.6.0` exists; until then the Apps tab, `scripts/install.sh` and the Homebrew formula keep naming 0.5.0.
+- Carries Mission Control (missions, lanes, locks, Proof Gate, spend, watchdog, Slack remote, web popover and `align top`), Governed Launch (`align go`, `align launch`, `align attach`, recipes and CLI policy guards), Remote Control URL bridge, cross-harness Baton handoff (`align relay`), AFK autopilot (`align afk` / `align back`), DevTools passive UI proof cards, and optional workspace launch-policy sync. Restart the Align background service after upgrading: remove it with `align supervise uninstall`, then run `align supervise install --start` (the ledger is kept).
+
 ## 2026-12-18: The teammate relay is on again on the sandbox
 
 - `fly.toml` turns the Teammate Inbox relay back on (`ALIGN_V3_RELAY = "1"`) at schema 40. It was off from 2026-12-15. Handoff invites by email need the sender's approval, and only owners invite people from outside unless an owner allows members.
