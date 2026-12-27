@@ -14,7 +14,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Db } from "../db/open.ts";
-import { stmt, tx } from "../db/open.ts";
+import { hasTable, stmt, tx } from "../db/open.ts";
 import { MISSION_ID, normalizeHarness } from "./missions.ts";
 import {
   applyWorkspaceLaunchPolicy,
@@ -878,4 +878,14 @@ export function markLaunchEnded(db: Db, launch_id: string, ended_at = Date.now()
     db,
     () => Number(stmt(db, "UPDATE launches SET ended_at = ? WHERE launch_id = ? AND ended_at IS NULL").run(ended_at, launch_id).changes) > 0,
   );
+}
+
+/**
+ * Sole writer of `launches.lane_id` when a lane leaves the live set (`landLane`/`dropLane` `onRetired` hook).
+ * Moves launch references to the retired id so a later lane reusing `ln_<name>` is not linked to an older launch.
+ */
+export function relinkRetiredLaneLaunches(db: Db, old_lane_id: string, retired_lane_id: string): number {
+  if (!old_lane_id || !retired_lane_id || old_lane_id === retired_lane_id) return 0;
+  if (!hasTable(db, "launches")) return 0;
+  return Number(stmt(db, "UPDATE launches SET lane_id = ? WHERE lane_id = ?").run(retired_lane_id, old_lane_id).changes);
 }

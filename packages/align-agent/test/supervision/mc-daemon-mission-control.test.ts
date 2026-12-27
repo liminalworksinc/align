@@ -913,12 +913,18 @@ test("Gap #12 end-to-end: align afk --arm-remote registers URL in live align-d a
   assert.equal(dbText.includes("session_afk_armed_e2e"), false, "URL stays strictly out of SQLite");
 
   // Wait for align-d's drain loop to deliver the queued Slack notification with the tap-to-open Remote Control link.
-  for (const end = Date.now() + 5_000; !slack.calls("chat.postMessage").some((c) => JSON.stringify(c.json).includes(armedUrl)); ) {
+  type SlackLinkBlock = { block_id?: string; elements?: { url?: string; text?: { text?: string } }[] };
+  const findRemoteLinkCall = () =>
+    slack.calls("chat.postMessage").find((c) => {
+      const candidateBlocks = (c.json?.blocks ?? []) as SlackLinkBlock[];
+      return candidateBlocks.some((b) => b.block_id === "remote_control_link" && b.elements?.[0]?.url === armedUrl);
+    });
+  for (const end = Date.now() + 5_000; !findRemoteLinkCall(); ) {
     assert.ok(Date.now() < end, "Slack received tap-to-open AFK Remote Control link");
     await new Promise((r) => setTimeout(r, 50));
   }
-  const msg = slack.calls("chat.postMessage").find((c) => JSON.stringify(c.json).includes(armedUrl))!;
-  const blocks = (msg.json!.blocks ?? []) as { block_id?: string; elements?: { url?: string; text?: { text?: string } }[] }[];
+  const msg = findRemoteLinkCall()!;
+  const blocks = (msg.json!.blocks ?? []) as SlackLinkBlock[];
   const linkBlock = blocks.find((b) => b.block_id === "remote_control_link");
   assert.ok(linkBlock);
   assert.equal(linkBlock.elements?.[0]?.url, armedUrl);

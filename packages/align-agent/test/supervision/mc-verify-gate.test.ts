@@ -22,9 +22,12 @@ import { cleanTarget, ingestEvent, type ExecEventInput } from "../../src/supervi
 import { PROOF_GATE_MAX_BOUNCES, VERIFY_TAIL_BYTES, VERIFY_TAIL_LINES } from "../../src/supervision/engine/mc-thresholds.ts";
 import {
   afterVerifyIngest, effectiveVerifySource, evaluateGate, isMissionVerify, laneEvidence, loadRepoVerify, proofGate, resetGate, runMatches, setVerifyCmd,
-  shellResponseBackgrounded, validateAgentVerify, verifyCheckWords, verifyCmdProblem, verifyCmdSha256, verifySourceLabel, verifyTail, verifyWords,
+  shellResponseBackgrounded, syncProofGateFlag, validateAgentVerify, verifyCheckWords, verifyCmdProblem, verifyCmdSha256, verifySourceLabel, verifyTail, verifyWords,
   type VerifySetBy,
 } from "../../src/supervision/engine/verify-gate.ts";
+import { PROOF_GATE_FLAG } from "../../src/supervision/lock-refusal.ts";
+import { relinkRetiredLaneUiEvidence } from "../../src/supervision/engine/ui-evidence.ts";
+import { recordLaunch, relinkRetiredLaneLaunches } from "../../src/supervision/engine/launch.ts";
 import { judgeCheck, maskedVerify } from "../../src/supervision/engine/commands.ts";
 import { nullProofVerifier, recordConfirmation, relaxWhat, type RelaxRequest } from "../../src/supervision/engine/confirm.ts";
 import type { LaneRow } from "../../src/supervision/engine/lanes.ts";
@@ -2683,6 +2686,61 @@ test("proofGate and laneEvidence enforce fresh clean UI evidence on DevTools lan
   db.prepare("UPDATE lane_ui_evidence SET stale = 0, console_errors = 0, network_5xx = 0, observed_at = ? WHERE lane_id = ?").run(NOW + 7000, lane.lane_id);
   const noCmdClean = proofGate(db, { session_id: "ses_lane_a" }, NOW + 8000, verifier);
   assert.equal(noCmdClean.kind, "none");
+
+  // 8. Once a UI lane is landed or abandoned (even under a retired lane_id), its stale/failing evidence never blocks
+  // an unrelated session on the mission and does not keep PROOF_GATE_FLAG armed.
+  recordLaunch(db, {
+    mission_id,
+    lane_id: lane.lane_id,
+    session_id: "ses_lane_a",
+    harness: "claude_code",
+    exec_mode: "interactive",
+    launched_by: "human_cli",
+    created_at: NOW,
+  });
+  db.prepare("UPDATE lane_ui_evidence SET stale = 1, console_errors = 3 WHERE lane_id = ?").run(lane.lane_id);
+  const retiredLaneId = `${lane.lane_id}.ret1`;
+  db.prepare("UPDATE lanes SET lane_id = ?, status = 'landed' WHERE lane_id = ?").run(retiredLaneId, lane.lane_id);
+  assert.equal(relinkRetiredLaneUiEvidence(db, lane.lane_id, retiredLaneId), 1);
+  assert.equal(relinkRetiredLaneLaunches(db, lane.lane_id, retiredLaneId), 1);
+  seedSession(db, {
+    session_id: "ses_other_mission",
+    workstream_id: "ws_other_mission",
+    mission_id,
+    repo_root: REPO,
+    cwd: REPO,
+    status: "active",
+  });
+  seedEvent(db, {
+    session_id: "ses_other_mission",
+    workstream_id: "ws_other_mission",
+    kind: "file_edit",
+    target: path.join(REPO, "src/other.ts"),
+    status: "ok",
+    ts: NOW + 8500,
+  });
+  assert.equal(proofGate(db, { session_id: "ses_other_mission" }, NOW + 9000, verifier).kind, "none");
+  assert.equal(proofGate(db, { session_id: "ses_lane_a" }, NOW + 9000, verifier).kind, "none");
+  const flagHome = tmpDir("proof-flag-retired");
+  assert.equal(syncProofGateFlag(db, flagHome), true);
+  assert.equal(fs.existsSync(path.join(flagHome, PROOF_GATE_FLAG)), false);
+
+  // Even if an active unowned UI lane exists with older observed_at than the landed lane, the active lane is still evaluated.
+  const activeUiLaneId = "ln_ui-b";
+  const activeUiWt = `${REPO}.worktrees/ui-b`;
+  db.prepare(
+    `INSERT INTO lanes (lane_id, mission_id, repo_root, worktree_path, git_branch, base_branch, port_start, port_end, leased_globs_json, owner_session_id, owner_harness, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'lane/ui-b', 'main', 24120, 24129, '[]', NULL, NULL, 'active', ?, ?)`,
+  ).run(activeUiLaneId, mission_id, REPO, activeUiWt, MC_T0, MC_T0);
+  db.prepare(
+    `INSERT INTO lane_ui_evidence (lane_id, mission_id, route, console_errors, network_5xx, screenshot_path, observed_at, stale)
+     VALUES (?, ?, '/settings', 1, 0, NULL, ?, 0)`,
+  ).run(activeUiLaneId, mission_id, NOW + 1000);
+  const activeHit = proofGate(db, { session_id: "ses_other_mission" }, NOW + 9500, verifier);
+  assert.equal(activeHit.kind, "bounce");
+  assert.match(activeHit.text, /ui-b/);
+  assert.equal(syncProofGateFlag(db, flagHome), true);
+  assert.equal(fs.existsSync(path.join(flagHome, PROOF_GATE_FLAG)), true);
 
   db.close();
 });

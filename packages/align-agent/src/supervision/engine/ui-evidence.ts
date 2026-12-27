@@ -869,6 +869,16 @@ export function markLaneUiEvidenceStale(db: Db, laneId: string): boolean {
   return Number(stmt(db, "UPDATE lane_ui_evidence SET stale = 1 WHERE lane_id = ? AND stale = 0").run(laneId).changes) > 0;
 }
 
+/**
+ * Sole writer of `lane_ui_evidence.lane_id` when a lane leaves the live set (`landLane`/`dropLane` `onRetired` hook).
+ * Moves the row to the retired id so a later lane reusing `ln_<name>` starts clean.
+ */
+export function relinkRetiredLaneUiEvidence(db: Db, old_lane_id: string, retired_lane_id: string): number {
+  if (!old_lane_id || !retired_lane_id || old_lane_id === retired_lane_id) return 0;
+  if (!tableFlags(db).evidence) return 0;
+  return Number(stmt(db, "UPDATE lane_ui_evidence SET lane_id = ? WHERE lane_id = ?").run(retired_lane_id, old_lane_id).changes);
+}
+
 // ---- Lane resolution for passive hook / ingest wiring ---------------------------------------------------------------
 
 function missionRepoRoot(db: Db, missionId: string | null): string | null {

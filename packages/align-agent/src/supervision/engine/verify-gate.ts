@@ -1616,19 +1616,32 @@ function uiEvidenceForSession(db: Db, row: GateRow): UiEvidenceVerdict | null {
       db,
       "SELECT lane_id FROM launches WHERE session_id = ? AND lane_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
     ).get(row.session_id) as { lane_id: string } | undefined;
-    if (launched?.lane_id) return evaluateUiEvidence(db, { lane_id: launched.lane_id });
+    if (launched?.lane_id) {
+      if (hasTable(db, "lanes")) {
+        const laneState = stmt(db, "SELECT status FROM lanes WHERE lane_id = ? LIMIT 1").get(launched.lane_id) as
+          | { status: string }
+          | undefined;
+        if (!laneState || (laneState.status !== "active" && laneState.status !== "verified")) return null;
+      }
+      return evaluateUiEvidence(db, { lane_id: launched.lane_id });
+    }
   }
   if (!row.mission_id) return null;
-  const missionEv = evaluateUiEvidence(db, { mission_id: row.mission_id });
-  if (!missionEv) return null;
   if (hasTable(db, "lanes")) {
-    const owner = stmt(
+    const activeLane = stmt(
       db,
-      "SELECT owner_session_id FROM lanes WHERE lane_id = ? AND status IN ('active','verified') LIMIT 1",
-    ).get(missionEv.lane_id) as { owner_session_id: string | null } | undefined;
-    if (owner && owner.owner_session_id && owner.owner_session_id !== row.session_id) return null;
+      `SELECT e.lane_id FROM lane_ui_evidence e
+         JOIN lanes l ON l.lane_id = e.lane_id
+         WHERE e.mission_id = ?
+           AND l.status IN ('active','verified')
+           AND (l.owner_session_id IS NULL OR l.owner_session_id = ?)
+         ORDER BY e.observed_at DESC, e.lane_id ASC
+         LIMIT 1`,
+    ).get(row.mission_id, row.session_id) as { lane_id: string } | undefined;
+    if (!activeLane?.lane_id) return null;
+    return evaluateUiEvidence(db, { lane_id: activeLane.lane_id });
   }
-  return missionEv;
+  return evaluateUiEvidence(db, { mission_id: row.mission_id });
 }
 
 /** Honest one-line UI finding appended to a shell bounce or standalone UI bounce (never claims "UI verified bug-free"). */
@@ -2716,7 +2729,12 @@ export function syncProofGateFlag(db: Db, home: string): boolean {
     const armed =
       !!stmt(db, "SELECT 1 AS x FROM missions WHERE verify_cmd IS NOT NULL AND TRIM(verify_cmd) <> '' LIMIT 1").get() ||
       (hasTable(db, "lane_ui_evidence") &&
-        !!stmt(db, "SELECT 1 AS x FROM lane_ui_evidence WHERE stale = 1 OR console_errors > 0 OR network_5xx > 0 LIMIT 1").get());
+        (hasTable(db, "lanes")
+          ? !!stmt(
+              db,
+              "SELECT 1 AS x FROM lane_ui_evidence e JOIN lanes l ON l.lane_id = e.lane_id WHERE l.status IN ('active','verified') AND (e.stale = 1 OR e.console_errors > 0 OR e.network_5xx > 0) LIMIT 1",
+            ).get()
+          : !!stmt(db, "SELECT 1 AS x FROM lane_ui_evidence WHERE stale = 1 OR console_errors > 0 OR network_5xx > 0 LIMIT 1").get()));
     if (armed) return armProofGateFlag(db, home);
     fs.rmSync(path.join(home, PROOF_GATE_FLAG), { force: true });
     return true;
