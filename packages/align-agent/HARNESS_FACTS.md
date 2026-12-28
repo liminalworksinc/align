@@ -287,8 +287,13 @@ Sources: https://learn.chatgpt.com/docs/config-file/config-reference.md, https:/
 - Only the hooks see that field. The log of a subagent is still read as a conversation of its own, so its tokens are not
   counted with the session it works for.
 - The output contract and field names were read in Antigravity's hook documentation
-  (`https://antigravity.google/docs/hooks`) on 2026-12-21 and are covered by tests of the bytes Align writes. They were
-  not tried in a running Antigravity.
+  (`https://antigravity.google/docs/hooks`) on 2026-12-21 and verified live on 2026-12-28 with `agy 1.6.4`
+  (`agy --no-server --print-timeout 60s --print=...`) against the installed Align hooks in an isolated `ALIGN_HOME`:
+  `SessionStart` and `PreInvocation` injected goal context (title, version, and limit quoted back by the model;
+  `context-cost` recorded both model and person bytes), `PreToolUse` denied `run_command` fail-closed under a goal hold
+  before a canary file could be created, and `PreInvocation` terminated `::align status` before calling the model (exit
+  3 with local status printed on stderr). Subagent `rootConversationId` hold propagation remains covered by unit tests
+  and has not yet been run live in a multi-subagent `agy` session.
 - Local metering: `exact_tokens` from `~/.gemini/antigravity/brain/<conv>/.system_generated/logs/transcript.jsonl`
   (`PLANNER_RESPONSE` and `CHECKPOINT` rows keyed by `antigravity:<conv>:step:<step_index>`). Note: `input_tokens` is
   treated as excluding `cache_read_tokens`; verify against future builds if Antigravity changes to inclusive counts.

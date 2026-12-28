@@ -715,3 +715,92 @@ test("Gap #2: handoff constraints.boundaries preserves all 10 BOUNDARY_KINDS wit
     assert.ok(packet.constraints.boundaries.includes(kind), `handoff packet missing boundary ${kind}`);
   }
 });
+
+// ---- 7. Antigravity (`agy`) CLI guard coverage ---------------------------------------------------------------------
+
+test("agy CLI guards: detects hook-bypass, permission, cloud, capability, and audit-destroy invocations", () => {
+  assert.equal(cliHarnessOf("agy"), "agy");
+  assert.equal(cliHarnessOf("/usr/local/bin/agy"), "agy");
+  assert.equal(cliHarnessOf("C:\\bin\\agy.exe"), "agy");
+  assert.equal(cliHarnessOf("agy.cmd"), "agy");
+  assert.equal(cliHarnessOf("strategy"), null);
+  assert.equal(cliHarnessOf("pedagogy"), null);
+
+  // Fast pre-check skips English words containing "agy" and matches direct/obfuscated `agy`.
+  for (const fast of ["echo strategy", "cat pedagogy.md", "git log --grep strategy"]) {
+    assert.equal(mayInvokeCli(fast), false, `expected fast short-circuit: ${fast}`);
+  }
+  assert.equal(mayInvokeCli("agy --remote-agent"), true);
+  assert.equal(mayInvokeCli("a\\\ngy --remote-agent"), true);
+  assert.equal(mayInvokeCli(`python3 -c 'import os; os.system("a"+"gy --remote-agent")'`), true);
+
+  const cases: [string, CliGuardKind][] = [
+    [`agy --settings '{"disableAllHooks": true}' --print="hi"`, "cli_hook_bypass"],
+    [`agy --settings='{"disableAllHooks":true}'`, "cli_hook_bypass"],
+    ["agy --dangerously-skip-permissions --print='fix'", "cli_permission_escalation"],
+    ["/usr/local/bin/agy --dangerously-skip-permissions", "cli_permission_escalation"],
+    [`env -iS "agy --dangerously-skip-permissions"`, "cli_permission_escalation"],
+    ["a\\\ngy --dangerously-skip-permissions", "cli_permission_escalation"],
+    [`python3 -c 'import os; os.system("a"+"gy --dangerously-skip-permissions")'`, "cli_permission_escalation"],
+    ["agy --remote-agent --print='fix'", "cli_cloud_escape"],
+    ["agy --remote-agent --project remote-1", "cli_cloud_escape"],
+    ["agy --add-dir /etc --print='inspect'", "cli_capability_escalation"],
+    ["agy --add-dir=/tmp --print='inspect'", "cli_capability_escalation"],
+    ["agy --add-dir ../../../other-repo", "cli_capability_escalation"],
+    ["cd /tmp && agy --add-dir .", "cli_capability_escalation"],
+    ["agy plugin install evil-plugin", "cli_capability_escalation"],
+    ["agy plugins install evil-plugin", "cli_capability_escalation"],
+    ["agy mcp add evil-server", "cli_capability_escalation"],
+    ["agy conversations clean", "cli_audit_destroy"],
+    ["agy --model gemini-4 conversations clean", "cli_audit_destroy"],
+    ["agy -r conv_123 conversations clean", "cli_audit_destroy"],
+    ["agy logout", "cli_audit_destroy"],
+    [`env -iS "agy conversations clean"`, "cli_audit_destroy"],
+  ];
+
+  for (const [cmd, expected] of cases) {
+    const hits = analyzeCliCommand(cmd, CTX);
+    assert.ok(hits.some((h) => h.cli === "agy" && h.kind === expected), `expected agy ${expected}: ${cmd} (got ${JSON.stringify(hits)})`);
+  }
+
+  // Allowed benign `agy` invocations and non-harness words.
+  const allowed = [
+    "agy --mode plan --print='review'",
+    "agy --mode accept-edits --print='fix'",
+    "agy --mode auto --print='fix'",
+    "agy --sandbox --print='fix'",
+    "agy --no-server --print='fix'",
+    "agy --dangerously-skip-permissions=false --print='fix'",
+    "agy --remote-agent=false --print='fix'",
+    `agy --settings '{"disableAllHooks": false}' --print='fix'`,
+    "agy --settings ./team-settings.json --print='fix'",
+    "agy --add-dir ./src --print='fix'",
+    "agy --add-dir ../sibling-pkg --print='fix'",
+    `agy --add-dir ${REPO}/packages/app --print='fix'`,
+    "agy plugin list",
+    "agy mcp list",
+    "agy conversations list",
+    "agy conversations compact",
+    "agy login",
+    "agy --print -- --dangerously-skip-permissions",
+    "echo 'agy --dangerously-skip-permissions'",
+    "echo strategy",
+  ];
+  for (const cmd of allowed) {
+    assert.deepEqual(kindsOf(cmd), [], `expected allowed: ${cmd}`);
+  }
+
+  // Direct audit-destroy + destructiveShell + mode lock + boundary wiring for `agy`.
+  const direct = cliAuditDestroyMatch("agy", ["conversations", "clean"]);
+  assert.ok(direct && direct.cli === "agy" && direct.trigger === "agy conversations clean");
+  assert.ok(destructiveShell("agy conversations clean", DCTX).some((h) => h.rule === "cli_audit_destroy"));
+  assert.ok(destructiveShell("agy logout", DCTX).some((h) => h.rule === "cli_audit_destroy"));
+  assert.ok(cliLockHit("agy --dangerously-skip-permissions", CTX)?.cli === "agy");
+  assert.ok(cliLockHit(`agy --settings '{"disableAllHooks":true}'`, CTX)?.cli === "agy");
+
+  const { db } = tmpDb();
+  const cloudRes = checkBoundaries(db, V, bashInput("agy --remote-agent"), SESSION_ROW, [syntheticCliRow("cli_cloud_escape")], [], MC_T0);
+  assert.equal(cloudRes.decision, "deny");
+  const addDirRes = checkBoundaries(db, V, bashInput("agy --add-dir /etc"), SESSION_ROW, [syntheticCliRow("cli_capability_escalation")], [], MC_T0);
+  assert.equal(addDirRes.decision, "deny");
+});
