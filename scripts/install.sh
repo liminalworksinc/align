@@ -22,13 +22,13 @@ DEFAULT_REPO_URL="${ALIGN_REPO_URL:-https://github.com/liminalworksinc/align.git
 DEFAULT_BRANCH="${ALIGN_BRANCH:-}"
 # The pinned release. Bump all four values together (packages/align-agent/README.md, "Publishing a release");
 # scripts/test-install.sh checks them against AGENT_RELEASE in lib/paste-lines.ts and against the tag itself.
-PINNED_RELEASE_VERSION="0.5.0"
+PINNED_RELEASE_VERSION="0.6.0"
 PINNED_RELEASE_TAG="agent-v${PINNED_RELEASE_VERSION}"
-PINNED_RELEASE_COMMIT="907fac39f8a98c71de5d703b15fc891d7d1b5aaa"
+PINNED_RELEASE_COMMIT="ef6f462cbf991d8a7c4c8bbe3823d45ddc927cd7"
 PINNED_TARBALL_URL="https://github.com/liminalworksinc/align/releases/download/${PINNED_RELEASE_TAG}/liminal-align-agent-${PINNED_RELEASE_VERSION}.tgz"
-PINNED_TARBALL_SHA256="c973437eb91307278305120b79dc6243477467d8bacb3ffd542c39ee7aea44e8"
+PINNED_TARBALL_SHA256="97538399088ea86f38656bf5878ec996e27e3f21a394eb9a2efb5e1b5eed937f"
 PINNED_HELPER_URL="https://github.com/liminalworksinc/align/releases/download/${PINNED_RELEASE_TAG}/align-confirm-helper-${PINNED_RELEASE_VERSION}-darwin-universal.tar.gz"
-PINNED_HELPER_SHA256="de3446eaf925138f5ad4cf2263bc6fc14cd9c3fd58ccd6cd7578709b9a337fcb"
+PINNED_HELPER_SHA256="2ae061c89821e20a9cea07c7b3d397a1788133951bd3a18e15559c7f2091115e"
 
 INSTALL_DIR="$DEFAULT_INSTALL_DIR"
 DIR_EXPLICIT=0

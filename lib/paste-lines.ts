@@ -242,12 +242,12 @@ export interface AgentRelease {
 }
 
 /** THE SWITCH. null means no release, and the Apps tab keeps its current steps (no step 4), never a link that 404s.
- *  It names release agent-v0.5.0 (https://github.com/liminalworksinc/align/releases/tag/agent-v0.5.0), built
- *  and attested by agent-release run 50431911019 from main 907fac39f8a98c71de5d703b15fc891d7d1b5aaa. A new release
+ *  It names release agent-v0.6.0 (https://github.com/liminalworksinc/align/releases/tag/agent-v0.6.0), built
+ *  and attested by agent-release run 52155975543 from main ef6f462cbf991d8a7c4c8bbe3823d45ddc927cd7. A new release
  *  replaces both fields (packages/align-agent/README.md, "Publishing a release"). */
 export const AGENT_RELEASE: AgentRelease | null = {
-  version: "0.5.0",
-  sha256: "c973437eb91307278305120b79dc6243477467d8bacb3ffd542c39ee7aea44e8",
+  version: "0.6.0",
+  sha256: "97538399088ea86f38656bf5878ec996e27e3f21a394eb9a2efb5e1b5eed937f",
 };
 
 export const AGENT_REPO = "https://github.com/liminalworksinc/align";

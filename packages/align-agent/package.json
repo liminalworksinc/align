@@ -1,6 +1,6 @@
 {
   "name": "@liminal/align-agent",
-  "version": "0.6.0",
+  "version": "0.6.1-dev",
   "private": false,
   "license": "MIT",
   "description": "Align local agent: CLI, daemon, multi-harness hooks, local metering, sandboxed reviews, and teammate requests.",

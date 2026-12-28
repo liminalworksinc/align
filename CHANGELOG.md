@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-28: align CLI 0.6.0 is the published release
+
+- `agent-v0.6.0` is published, built from `main` at `ef6f462c` with attested provenance. The Apps tab's install line, `scripts/install.sh`, the Homebrew formula and the public page now name 0.6.0 and its checksums. To move the Align background service to it, run `align supervise uninstall`, then `align supervise install --start`; the ledger is kept.
+
 ## 2026-12-27: align CLI 0.6.0
 
 - The version is `0.6.0`. It is not published until release `agent-v0.6.0` exists; until then the Apps tab, `scripts/install.sh` and the Homebrew formula keep naming 0.5.0.
