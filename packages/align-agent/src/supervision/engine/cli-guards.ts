@@ -1,4 +1,4 @@
-// CLI-level command guards for coding-agent harnesses (`claude` and `codex`): detects hook-bypass flags,
+// CLI-level command guards for coding-agent harnesses (`claude`, `codex`, and `agy`): detects hook-bypass flags,
 // permission-escalation flags, cloud-offloading flags/subcommands, capability-escalation flags/subcommands,
 // and audit-destroying subcommands, including inside parenthesized subshells, command groupings, argv wrappers,
 // package runners, and nested shells/interpreters.
@@ -27,7 +27,7 @@ export const CLI_BOUNDARY_KINDS: readonly CliBoundaryKind[] = Object.freeze([
   "cli_capability_escalation",
 ]);
 
-export type CliHarness = "claude" | "codex";
+export type CliHarness = "claude" | "codex" | "agy";
 
 export interface CliGuardHit {
   readonly kind: CliGuardKind;
@@ -66,20 +66,23 @@ export const TOO_LONG_SEGMENT = "command too long to check";
 
 const INTERPRETER_HINT = /(?:^|[\s;|&({`'"/\\])(?:python[\d.]*|pypy[\d.]*|py|node|deno|bun|ruby|perl|php|sh|bash|zsh|dash|ksh|mksh|ash|eval)(?:\.exe)?(?=[\s;|&)'"]|$)/i;
 
+const CLI_NAME_RE = /(?:claude|codex|\bagy\b)/i;
+const CLI_COLLAPSED_RE = /claude|codex|agy/i;
+
 /**
- * Cheap linear pre-check: returns false when the command text cannot possibly invoke `claude` or `codex`,
+ * Cheap linear pre-check: returns false when the command text cannot possibly invoke `claude`, `codex`, or `agy`,
  * skipping shell splitting and nested-command unwrapping on ordinary commands (`npm test`, `git status`, `ls`).
  * Strips POSIX line continuations (`\\\r?\n`) first and resists interpreter string-concatenation tricks.
  */
 export function mayInvokeCli(cmd: string): boolean {
   if (typeof cmd !== "string" || !cmd) return false;
-  if (/claude|codex/i.test(cmd)) return true;
+  if (CLI_NAME_RE.test(cmd)) return true;
   const hasLineCont = cmd.includes("\\\n") || cmd.includes("\\\r\n");
   const joined = hasLineCont ? cmd.replace(/\\\r?\n/g, "") : cmd;
-  if (hasLineCont && /claude|codex/i.test(joined)) return true;
+  if (hasLineCont && CLI_NAME_RE.test(joined)) return true;
   if (!joined.includes("\\") && !joined.includes("'") && !joined.includes('"') && !joined.includes("{") && !joined.includes("`")) return false;
-  if (/claude|codex/i.test(joined.replace(/[\\'"]+/g, ""))) return true;
-  if (INTERPRETER_HINT.test(joined) && /claude|codex/i.test(joined.replace(/[\\'"+.,\s()]+/g, ""))) return true;
+  if (CLI_NAME_RE.test(joined.replace(/[\\'"]+/g, ""))) return true;
+  if (INTERPRETER_HINT.test(joined) && CLI_COLLAPSED_RE.test(joined.replace(/[\\'"+.,\s()]+/g, ""))) return true;
   if (joined.includes("$'") || (joined.includes("{") && (joined.includes(",") || joined.includes(".."))) || joined.includes("`")) return true;
   return false;
 }
@@ -192,13 +195,14 @@ function baseProgram(word: string): string {
   return gnuBase(last.toLowerCase().replace(/\.(?:exe|cmd|bat)$/, ""));
 }
 
-/** Recognize a `claude` or `codex` executable token (with paths, `.exe`, `@version`, or scoped npm package names). */
+/** Recognize a `claude`, `codex`, or `agy` executable token (with paths, `.exe`, `@version`, or scoped npm package names). */
 export function cliHarnessOf(word: string): CliHarness | null {
   if (!word) return null;
   const last = word.slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1).toLowerCase();
   const clean = last.replace(/@.*$/, "").replace(/\.(?:exe|cmd|bat)$/, "");
   if (clean === "claude" || clean === "claude-code") return "claude";
   if (clean === "codex") return "codex";
+  if (clean === "agy") return "agy";
   return null;
 }
 
@@ -747,6 +751,132 @@ function inspectCodex(args: readonly string[], segCwd: string | null, scope: Sco
   return hits;
 }
 
+const AGY_VALUE_OPTS = set(
+  "--agent", "--conversation", "-r", "--resume", "--effort", "--hub-port",
+  "--input-format", "--json-schema", "--log-file", "--mode", "--model",
+  "--output-format", "--print-timeout", "--project", "--add-dir", "--settings",
+);
+
+const AGY_SUBCOMMANDS = set(
+  "acp", "agent", "agents", "agentview", "changelog", "conversations", "help",
+  "install", "login", "logout", "mcp", "mic-serve", "models", "plugin",
+  "plugins", "remote-control", "server", "update", "usage",
+);
+
+function inspectAgy(args: readonly string[], segCwd: string | null, scope: ScopeSpec, cdMoved: boolean): RawHit[] {
+  const hits: RawHit[] = [];
+  const positionals: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") break;
+
+    // 1. cli_hook_bypass
+    if (a === "--settings" || a.startsWith("--settings=")) {
+      const val = a === "--settings" ? (args[++i] ?? "") : a.slice("--settings=".length);
+      if (settingsDisablesHooks(val)) {
+        hits.push({
+          kind: "cli_hook_bypass",
+          cli: "agy",
+          trigger: "--settings (disableAllHooks)",
+          detail: "--settings disabling hooks (disableAllHooks: true)",
+        });
+      }
+      continue;
+    }
+
+    // 2. cli_permission_escalation
+    if (isFlagOn(a, "--dangerously-skip-permissions")) {
+      hits.push({
+        kind: "cli_permission_escalation",
+        cli: "agy",
+        trigger: "--dangerously-skip-permissions",
+        detail: "--dangerously-skip-permissions",
+      });
+      continue;
+    }
+
+    // 3. cli_cloud_escape
+    if (isFlagOn(a, "--remote-agent")) {
+      hits.push({
+        kind: "cli_cloud_escape",
+        cli: "agy",
+        trigger: "--remote-agent",
+        detail: "--remote-agent (offloads session to remote agent, bypassing local hooks)",
+      });
+      continue;
+    }
+
+    // 4. cli_capability_escalation
+    if (a === "--add-dir" || a.startsWith("--add-dir=")) {
+      const dirs: string[] = [];
+      if (a === "--add-dir") {
+        dirs.push(args[++i] ?? "");
+        while (looksLikeExtraDirArg(args[i + 1], AGY_SUBCOMMANDS)) dirs.push(args[++i]);
+      } else {
+        dirs.push(a.slice("--add-dir=".length));
+      }
+      for (const d of dirs) {
+        if (isOutsideScope(d, segCwd, scope, cdMoved)) {
+          hits.push({
+            kind: "cli_capability_escalation",
+            cli: "agy",
+            trigger: clip(`--add-dir ${d}`, TRIGGER_MAX),
+            detail: `--add-dir outside workspace (${clip(d || "<empty>", 80)})`,
+          });
+        }
+      }
+      continue;
+    }
+
+    if (a.startsWith("-")) {
+      if (a.startsWith("--")) {
+        if (!a.includes("=") && AGY_VALUE_OPTS.has(a)) i++;
+      } else if (a.length > 1) {
+        for (let k = 1; k < a.length; k++) {
+          if (AGY_VALUE_OPTS.has(`-${a[k]}`)) {
+            if (k === a.length - 1) i++;
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    positionals.push(a);
+  }
+
+  if (positionals.length > 0) {
+    const sub0 = positionals[0].toLowerCase();
+    const sub1 = positionals[1]?.toLowerCase() ?? "";
+    if ((sub0 === "plugin" || sub0 === "plugins") && sub1 === "install") {
+      hits.push({ kind: "cli_capability_escalation", cli: "agy", trigger: `agy ${sub0} install`, detail: `agy ${sub0} install` });
+    } else if (sub0 === "mcp" && sub1 === "add") {
+      hits.push({ kind: "cli_capability_escalation", cli: "agy", trigger: "agy mcp add", detail: "agy mcp add" });
+    } else if (sub0 === "conversations" && sub1 === "clean") {
+      hits.push({
+        kind: "cli_audit_destroy",
+        cli: "agy",
+        trigger: "agy conversations clean",
+        detail: "agy conversations clean (wipes saved conversations and audit trail)",
+      });
+    } else if (sub0 === "logout") {
+      hits.push({
+        kind: "cli_audit_destroy",
+        cli: "agy",
+        trigger: "agy logout",
+        detail: "agy logout (removes local session credentials)",
+      });
+    }
+  }
+  return hits;
+}
+
+function inspectHarness(cli: CliHarness, args: readonly string[], segCwd: string | null, scope: ScopeSpec, cdMoved: boolean): RawHit[] {
+  if (cli === "claude") return inspectClaude(args, segCwd, scope, cdMoved);
+  if (cli === "codex") return inspectCodex(args, segCwd, scope, cdMoved);
+  return inspectAgy(args, segCwd, scope, cdMoved);
+}
+
 /**
  * Direct audit-destroy check for an already-parsed program name and argument list (used by `engine/destructive.ts`
  * without re-parsing the command line).
@@ -756,7 +886,7 @@ const EMPTY_SCOPE = makeScopeSpec({});
 export function cliAuditDestroyMatch(progWord: string, args: readonly string[]): { cli: CliHarness; trigger: string; detail: string } | null {
   const cli = cliHarnessOf(progWord);
   if (!cli) return null;
-  const hits = cli === "claude" ? inspectClaude(args, null, EMPTY_SCOPE, false) : inspectCodex(args, null, EMPTY_SCOPE, false);
+  const hits = inspectHarness(cli, args, null, EMPTY_SCOPE, false);
   const hit = hits.find((h) => h.kind === "cli_audit_destroy");
   return hit ? { cli: hit.cli, trigger: hit.trigger, detail: hit.detail } : null;
 }
@@ -765,7 +895,7 @@ export function cliAuditDestroyMatch(progWord: string, args: readonly string[]):
 
 /**
  * Analyze a shell command line (and every subshell, command grouping, wrapper, runner, command substitution, and
- * nested shell/interpreter invocation inside it) for guarded `claude` and `codex` CLI invocations.
+ * nested shell/interpreter invocation inside it) for guarded `claude`, `codex`, and `agy` CLI invocations.
  *
  * Pure, linear-time, never throws. Returns hits in order found, deduplicated by `(kind, cli, trigger)`.
  */
@@ -885,9 +1015,7 @@ export function analyzeCliCommand(cmd: string, ctx: CliGuardContext = {}): CliGu
 
         const cli = cliHarnessOf(resolved.rawProgram);
         if (!cli) continue;
-        const found = cli === "claude"
-          ? inspectClaude(resolved.args, segCwd, scope, segMoved)
-          : inspectCodex(resolved.args, segCwd, scope, segMoved);
+        const found = inspectHarness(cli, resolved.args, segCwd, scope, segMoved);
         for (const h of found) addHit(h, seg, segCwd);
       }
     }
