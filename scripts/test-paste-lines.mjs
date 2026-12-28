@@ -183,19 +183,20 @@ const FIND = 'PATH="$PATH:$HOME/.local/bin"';
 const installPart = (r) =>
   `{ command -v align >/dev/null 2>&1 || ( cd "$(mktemp -d)" && curl -fsSLO ${AGENT_REPO}/releases/download/agent-v${r.version}/liminal-align-agent-${r.version}.tgz && ${portableVerify(r.sha256, `liminal-align-agent-${r.version}.tgz`)} && npm install --global --prefix "$HOME/.local" ./liminal-align-agent-${r.version}.tgz ); }`;
 const wholeLine = (r, origin) => `${FIND} && ${installPart(r)} && align install && align login --server '${origin}'`;
-// The published release (https://github.com/liminalworksinc/align/releases/tag/agent-v0.5.0): its asset's
+// The published release (https://github.com/liminalworksinc/align/releases/tag/agent-v0.6.0): its asset's
 // sha256 as checked against the downloaded asset and its build attestation.
-const PUBLISHED = { version: "0.5.0", sha256: "c973437eb91307278305120b79dc6243477467d8bacb3ffd542c39ee7aea44e8" };
-// The commands release 0.5.0 answers. The command guide and the README describe `main`, so what is newer says so there.
+const PUBLISHED = { version: "0.6.0", sha256: "97538399088ea86f38656bf5878ec996e27e3f21a394eb9a2efb5e1b5eed937f" };
+// The commands release 0.6.0 answers. The command guide and the README describe `main`, so what is newer says so there.
 const PUBLISHED_COMMANDS = new Set(
   ("start login install status doctor on off ask inbox approve drafts sent undo limit permissions audit advanced help version logout uninstall sync pause resume " +
-    "decline withdraw sessions goals share unshare stop-sharing delete-history bind rules team pod measure asks config data-sharing analysis excerpt requests " +
-    "latch allocation steering budget supervise v3 receipt revoke sandbox").split(" "),
+    "decline withdraw sessions goals share unshare stop-sharing delete-history bind rules team pod measure asks config data-sharing analysis excerpt requests questions stamp " +
+    "latch allocation steering budget supervise brief v3 receipt revoke sandbox " +
+    "clean mission handoff focus lane watch remote update top open launch go attach relay afk back mode boundary fleet approve-action deny-action").split(" "),
 );
-/** Newer forms of commands 0.5.0 does have. */
-const NEWER_FORMS = ["supervise stop", "supervise project rename", "audit --spend", "audit --pr-receipt", "audit --rubric", "sent --external", "sent --mission", "sent --window", "sent --pending", "config questions", "data-sharing commits"];
+/** Newer forms of commands 0.6.0 does have. */
+const NEWER_FORMS = [];
 check(
-  "the align CLI switch names the published release agent-v0.5.0: the Apps tab line pins its URL and checksum and installs into ~/.local (no administrator rights); the view says what the approval page asks and how to check it worked, points at the align CLI when there is no line, and shows step 5 only with one",
+  "the align CLI switch names the published release agent-v0.6.0: the Apps tab line pins its URL and checksum and installs into ~/.local (no administrator rights); the view says what the approval page asks and how to check it worked, points at the align CLI when there is no line, and shows step 5 only with one",
   JSON.stringify(AGENT_RELEASE) === JSON.stringify(PUBLISHED) &&
     agentInstallLine(URL) === wholeLine(PUBLISHED, "http://127.0.0.1:3331") &&
     !/ -g |sudo/.test(agentInstallLine(URL) ?? "sudo") &&
@@ -206,8 +207,8 @@ check(
     !/git clone|npm ci/.test(view),
 );
 /** What it does not do yet, as the guides say it. */
-const NEWER_WORDS = ["git worktree of"]; // counts as the shared folder
-/** Lines that name something newer than the release without "after 0.5.0": in the line itself, or at the start of its section (for the whole section, or for the command it names). */
+const NEWER_WORDS = [];
+/** Lines that name something newer than the release without "after 0.6.0": in the line itself, or at the start of its section (for the whole section, or for the command it names). */
 function unmarkedNewer(markdown) {
   const after = new RegExp(`after ${PUBLISHED.version.replaceAll(".", "\\.")}`, "i");
   const out = [];
@@ -246,7 +247,7 @@ for (const file of ["packages/align-agent/README.md", "README.md", "docs/user/ge
       rmSync(dir, { recursive: true, force: true });
     }
   };
-  check("the release workflow builds a release number and refuses a development version", !!step && builds("0.6.0") && !builds("0.5.1-dev") && !builds("0.6"), `step=${!!step}`);
+  check("the release workflow builds a release number and refuses a development version", !!step && builds("0.7.0") && !builds("0.6.1-dev") && !builds("0.7"), `step=${!!step}`);
   // The commit a release is built from holds that release's number while PUBLISHED still names the one before, and it has to pass here first.
   const isNext = (version) => /^\d+\.\d+\.\d+(-dev)?$/.test(version) && version.replace("-dev", "").localeCompare(PUBLISHED.version, "en", { numeric: true }) > 0;
   const nextMinor = PUBLISHED.version.replace(/\d+\.\d+$/, (rest) => `${Number(rest.split(".")[0]) + 1}.0`);

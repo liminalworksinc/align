@@ -29,7 +29,7 @@
 
 ## Try it on your own sessions first
 
-`align audit` reads the Claude Code and Codex logs already on your computer. It shows what your agents used (after 0.5.0), which instructions you keep repeating, and one thing to try first. It needs no account, server, or API key. It sends nothing and writes nothing.
+`align audit` reads the Claude Code and Codex logs already on your computer. It shows what your agents used, which instructions you keep repeating, and one thing to try first. It needs no account, server, or API key. It sends nothing and writes nothing.
 
 On a Mac with Homebrew:
 
@@ -49,7 +49,7 @@ Then:
 align audit
 ```
 
-The start of the output after 0.5.0, from 24 made-up sessions:
+The start of the output, from 24 made-up sessions:
 
 ```text
 Align audit, last 30 days (Nov 23 to Dec 23, 2026)
@@ -65,7 +65,7 @@ Try first: read what you said with align audit --show-text, then write "run the 
 Check it: on Jan 7, run align audit --since 2026-12-23 --rule "run the tests before saying it is done"
 ```
 
-This part names no folder and no person and quotes nothing you typed, so you can paste it to a colleague. `align audit --show-text` also prints your own words, and after 0.5.0 `align audit --spend` shows which folders and models the money went to. The audit looks for patterns and can miss some, so treat its counts as a prompt to look. [How the audit works](packages/align-agent/README.md#local-audit-align-audit)
+This part names no folder and no person and quotes nothing you typed, so you can paste it to a colleague. `align audit --show-text` also prints your own words, and `align audit --spend` shows which folders and models the money went to. The audit looks for patterns and can miss some, so treat its counts as a prompt to look. [How the audit works](packages/align-agent/README.md#local-audit-align-audit)
 
 ## Why Align
 
@@ -73,15 +73,15 @@ If you repeat yourself to one agent, a team repeats itself to all of them. Plans
 
 | Without Align | With Align |
 | --- | --- |
-| **Agents drift.** Running sessions keep working from yesterday's spec. | Goals have versions, owners, and limits. When an approver launches a new version, sessions shared toward that goal get it at their next prompt or tool call. In release 0.5.0 it can take one prompt more. |
-| **Stopping an agent means finding its terminal.** | Hold a goal or stop a shared session from the web app. After 0.5.0, its next tool calls are refused within about 15 seconds, until you lift it. A hold blocks reading files too. After a stop, an agent can still read files, except in Codex. |
+| **Agents drift.** Running sessions keep working from yesterday's spec. | Goals have versions, owners, and limits. When an approver launches a new version, sessions shared toward that goal get it at their next prompt or tool call. |
+| **Stopping an agent means finding its terminal.** | Hold a goal or stop a shared session from the web app. Its next tool calls are refused within about 15 seconds, until you lift it. A hold blocks reading files too. After a stop, an agent can still read files, except in Codex. |
 | **Agent edits are hard to trace and undo.** | Sandboxed edits need your approval, leave a receipt of exactly what was sent, and reverse with `align undo`. |
 | **Teammates paste diffs into chat.** | Send a review or edit request to a teammate's inbox. Incoming edits can land on a draft branch, away from their working files. |
 | **Token spend shows up on the invoice.** | See usage by goal, estimated at list price, and set monthly team budgets, with notices at 80% and 100%. |
 
 ## Quick Start
 
-Requires **Node.js 24 or later** and git. Everything runs on your computer and needs no outside account. The first start downloads packages and, after 0.5.0, builds the web app, which takes a few minutes; later starts take seconds. The installer gets the latest release: the web app's code, verified by its commit id, and the prebuilt `align` command, verified by its checksum. Run it again to update; if Align is running, stop it with Ctrl+C and start it again.
+Requires **Node.js 24 or later** and git. Everything runs on your computer and needs no outside account. The first start downloads packages and builds the web app, which takes a few minutes; later starts take seconds. The installer gets the latest release: the web app's code, verified by its commit id, and the prebuilt `align` command, verified by its checksum. Run it again to update; if Align is running, stop it with Ctrl+C and start it again.
 
 **1. Install the CLI and the web app.** On macOS or Linux, this puts both in `~/.align-app`:
 
@@ -98,7 +98,7 @@ curl -fsSL https://raw.githubusercontent.com/liminalworksinc/align/main/scripts/
 
 If you already installed the CLI [above](#try-it-on-your-own-sessions-first), run only the line with `--app-only`: it adds the web app. If your shell cannot find `align` after the curl install, add `~/.local/bin` to your `PATH`: the installer prints the line to add.
 
-**2. Start the web app.** The first time, this also installs its packages and, after 0.5.0, builds it. Then it opens your sign-in link.
+**2. Start the web app.** The first time, this also installs its packages and builds it. Then it opens your sign-in link.
 
 ```sh
 cd ~/.align-app
@@ -124,13 +124,13 @@ align goals
 align share --dir --workspace "Northstar (sample)" --goal "Pass the security review"
 ```
 
-`align goals` lists the goals you can choose. `align share` prints what will be sent, then asks whether to share the folder: answer `y`. After 0.5.0 it also asks, separately, whether to record commits. To share it without the questions, for example in a script, use this instead:
+`align goals` lists the goals you can choose. `align share` prints what will be sent, then asks whether to share the folder: answer `y`. It also asks, separately, whether to record commits. To share it without the questions, for example in a script, use this instead:
 
 ```sh
 align share --dir --workspace "Northstar (sample)" --goal "Pass the security review" --yes
 ```
 
-Now start a new Claude Code or Codex session in that folder or, after 0.5.0, in a git worktree of its repository: it opens with the goal, its measures and its limits. In Codex, first open `/hooks` and trust the Align hooks. To share only the session you are in, type `::align share` in it. `align unshare --dir` removes the folder rule.
+Now start a new Claude Code or Codex session in that folder or in a git worktree of its repository: it opens with the goal, its measures and its limits. In Codex, first open `/hooks` and trust the Align hooks. To share only the session you are in, type `::align share` in it. `align unshare --dir` removes the folder rule.
 
 **5. Change the plan while the agent works.** Leave that session open and type one message in it. In the browser, open **Northstar (sample)**, where a change to "Pass the security review" waits for you. Press **Review**, **Approve and launch**, **Review this decision**, then **Confirm: Approve and launch**. Back in the session, type anything, for example "What changed in my goal?" Align adds this to your message, and the agent can answer from it:
 
@@ -138,11 +138,9 @@ Now start a new Claude Code or Codex session in that folder or, after 0.5.0, in 
 [Align] Goal "Pass the security review" is now v2 (active). Added measure: "Pen test window booked" (target: end of April). The rest of the goal is unchanged. No added authority.
 ```
 
-In 0.5.0 the line lists all of the goal's measures, and it may come only with your second message: the first one starts fetching the change.
-
 That is the point of Align: people approve a change, and the agents already working on it get it with their next message.
 
-To see every agent on this computer and what it needs from you, run `align open` (after 0.5.0): it opens **Mission Control** in your browser and starts Align's background service if it is not running. If it did, leave out `align supervise up` in step 5.
+To see every agent on this computer and what it needs from you, run `align open`: it opens **Mission Control** in your browser and starts Align's background service if it is not running. If it did, leave out `align supervise up` in step 5.
 
 **Optional: turn on reviews, sandboxed edits, and teammate requests.**
 
@@ -152,7 +150,7 @@ align supervise install
 align supervise up
 ```
 
-The provider can also be `openai` (the default), or `openai-compatible` with `--base-url` and `--model`. On Linux, add `--allow-software-key`. `align supervise install` gives your coding apps the review tools: start a new session after it. `align supervise up` runs the service that those reviews and the inbox use: leave it running. Stop it with Ctrl+C or, after 0.5.0, with `align supervise stop` from any terminal.
+The provider can also be `openai` (the default), or `openai-compatible` with `--base-url` and `--model`. On Linux, add `--allow-software-key`. `align supervise install` gives your coding apps the review tools: start a new session after it. `align supervise up` runs the service that those reviews and the inbox use: leave it running. Stop it with Ctrl+C or with `align supervise stop` from any terminal.
 
 ### With your team
 
@@ -176,10 +174,10 @@ flowchart LR
 ```
 
 1. **People decide.** Any teammate except a viewer can propose a change to someone else's goal. Only the goal's approvers can accept it. **Approving is not launching:** shared sessions stay on the current version until an approver launches the new one. The owner of a goal can also save a new version directly, without a proposal, and its sessions get it as they do a launched one.
-2. **Local hooks deliver.** Hooks read only local files, never the network, and have a 300 ms deadline. A separate process fetches updates. After 0.5.0, a prompt in a shared session waits up to 1.5 seconds for the newest plan, and so does a tool call when the last look was more than 15 seconds ago. A hold blocks every tool call until it is released. A stop blocks every one except reading and searching files, which only Codex blocks too, until the session is resumed. An agent in the middle of its work is blocked within about 15 seconds, so a few tool calls can still run before that.
+2. **Local hooks deliver.** Hooks read only local files, never the network, and have a 300 ms deadline. A separate process fetches updates. A prompt in a shared session waits up to 1.5 seconds for the newest plan, and so does a tool call when the last look was more than 15 seconds ago. A hold blocks every tool call until it is released. A stop blocks every one except reading and searching files, which only Codex blocks too, until the session is resumed. An agent in the middle of its work is blocked within about 15 seconds, so a few tool calls can still run before that.
 3. **You approve what leaves your computer.** Reviews, sandboxed edits, and teammate requests need your confirmation with Touch ID on macOS or a local key on Linux and SSH. You can save permissions for people and repositories you trust.
 
-**Your prompts and model traffic do not go through Align's server.** Prompts, replies and code reach it only when you send them yourself, in a review or request to a teammate or in an excerpt you pick. Sessions stay private until you share one, and sharing sends only metadata by default. Next.js, the web app's framework, sends usage reports to its maker unless they are turned off: versions after 0.5.0 turn them off, and in 0.5.0 and earlier you set `NEXT_TELEMETRY_DISABLED=1`. See the [security overview](docs/trust/security-overview.md) and [privacy policy](docs/trust/privacy-policy.md).
+**Your prompts and model traffic do not go through Align's server.** Prompts, replies and code reach it only when you send them yourself, in a review or request to a teammate or in an excerpt you pick. Sessions stay private until you share one, and sharing sends only metadata by default. Next.js telemetry is turned off by default. See the [security overview](docs/trust/security-overview.md) and [privacy policy](docs/trust/privacy-policy.md).
 
 ## What Align does not do yet
 
@@ -187,7 +185,7 @@ flowchart LR
 - **It can only update or stop sessions you share through the `align` CLI.** An AI app connected only over MCP can read goals, but Align cannot stop it or tell which version it acted on.
 - **A crashed hook may block nothing.** If Align's hook itself crashes, most coding apps let that tool call run, even during a hold or stop; Cursor is set to block it.
 - **Coverage differs by agent.** For example, Codex's hosted `WebSearch` bypasses the hook. Cursor shows no requests from teammates, and its token use cannot be metered locally. See [what works in each app and how it was tested](packages/align-agent/README.md#coding-apps).
-- **Goal limits and block rules are not a security boundary.** A goal's limits reach the agent as context and block nothing. The local block rules you can add read the command the agent wrote and, after 0.5.0, the scripts, aliases and git hooks they find in it. What another program then does, they cannot see. For a branch that must not be pushed to, use branch protection on your git host.
+- **Goal limits and block rules are not a security boundary.** A goal's limits reach the agent as context and block nothing. The local block rules you can add read the command the agent wrote and the scripts, aliases and git hooks they find in it. What another program then does, they cannot see. For a branch that must not be pushed to, use branch protection on your git host.
 - **Goal decision records are not cryptographically signed.** They live in Align's database. This is separate from the local signatures used to approve transfers.
 - **No outside team has independently evaluated it yet.** See the [roadmap](docs/roadmap/README.md).
 
@@ -206,7 +204,7 @@ flowchart LR
 | `align sent` | List the reviews, edits and teammate requests sent off your computer (`align sent --show <sha256>` prints exact bytes; `align sent --share-card` prints a zero-code Markdown PR safety receipt). Data from shared sessions is not in this list: `align sessions` shows which are shared |
 | `align undo` | Reverse the most recent sandbox edit applied in the current repository |
 | `align inbox` | View incoming and outgoing teammate code reviews and edit requests (mirrors `/app/inbox`) |
-| `align approve [<id>]` | Answer a teammate request (`ho_...`), or, after 0.5.0, sign an approval a coding app is waiting for on Linux or over SSH (`ap_...`) in your own terminal; without an id, list the ones waiting (see also `align decline`, `align withdraw`) |
+| `align approve [<id>]` | Answer a teammate request (`ho_...`), or sign an approval a coding app is waiting for on Linux or over SSH (`ap_...`) in your own terminal; without an id, list the ones waiting (see also `align decline`, `align withdraw`) |
 | `align drafts <person> on` | Land a teammate's incoming edit requests on a new draft branch without touching your working files |
 | `align permissions` | List or revoke saved permissions for a repository or teammate |
 | `align limit <dollars>` | Set how much the reviews and edits Align runs with your API key may cost per day, in USD |

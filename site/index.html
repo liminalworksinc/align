@@ -196,7 +196,7 @@
         </li>
         <li>
           <h3>3. You choose what leaves your computer.</h3>
-          <p>Sessions stay private until you share one. By default, sharing sends only metadata: no prompts, replies or code. Reviews, sandboxed edits and requests to teammates need your confirmation, or a permission you saved earlier. In 0.5.0 the web app's framework, Next.js, sends usage reports to its maker unless you set <code>NEXT_TELEMETRY_DISABLED=1</code>.</p>
+          <p>Sessions stay private until you share one. By default, sharing sends only metadata: no prompts, replies or code. Reviews, sandboxed edits and requests to teammates need your confirmation, or a permission you saved earlier.</p>
         </li>
       </ol>
     </section>
@@ -213,9 +213,9 @@
         <tbody>
           <tr><th scope="row">Claude Code</th><td>New versions arrive at the next prompt, or at the next tool call if the agent is already working.</td></tr>
           <tr><th scope="row">Codex</th><td>New versions arrive at the next prompt, or at the next tool call if the agent is already working. First open <code>/hooks</code> and trust the Align hooks. Hosted web search bypasses them.</td></tr>
-          <tr><th scope="row">Cursor</th><td>In 0.5.0, start a new session to get a new version of the plan. In later releases it arrives after the next tool call. Token use cannot be metered locally, and requests sent to the agent, such as one to update its plan, do not show.</td></tr>
+          <tr><th scope="row">Cursor</th><td>New versions arrive after the next tool call. Token use cannot be metered locally, and requests sent to the agent, such as one to update its plan, do not show.</td></tr>
           <tr><th scope="row">Gemini CLI</th><td>New versions arrive at the next prompt.</td></tr>
-          <tr><th scope="row">Antigravity</th><td>New versions arrive at the next prompt, or before the agent's next step if it is already working. In 0.5.0, a hold or a stop can miss its subagents.</td></tr>
+          <tr><th scope="row">Antigravity</th><td>New versions arrive at the next prompt, or before the agent's next step if it is already working. Holds and stops block subagents too from Antigravity app 2.38.0 or CLI 1.5.22.</td></tr>
         </tbody>
       </table>
       <p class="section-foot">
@@ -265,7 +265,7 @@
         <li><strong>It reaches only the sessions you share through the <code>align</code> command.</strong> An AI app connected only over MCP can read goals, but Align cannot stop it or tell which version it acted on.</li>
         <li><strong>A hold is not instant.</strong> It takes effect once a sync has brought it to the computer, so a tool call just before that still runs.</li>
         <li><strong>A crashed hook may block nothing.</strong> If Align's hook itself crashes, most of the apps let that tool call run, even during a hold. Cursor is set to block it.</li>
-        <li><strong>Coverage differs by app.</strong> Codex's hosted web search bypasses the hook. Cursor does not show requests sent to the agent, and its token use cannot be metered locally. In 0.5.0, a hold or a stop can miss Antigravity's subagents.</li>
+        <li><strong>Coverage differs by app.</strong> Codex's hosted web search bypasses the hook. Cursor does not show requests sent to the agent, and its token use cannot be metered locally.</li>
         <li><strong>Goal limits and block rules are not a security boundary.</strong> A goal's limits reach the agent as context and block nothing. Block rules you add on your computer catch ordinary commands, and an agent can get around them.</li>
         <li><strong>Goal decision records are not cryptographically signed.</strong> They live in Align's database.</li>
         <li><strong>No outside team has evaluated it yet.</strong> <a href="https://github.com/liminalworksinc/align/blob/main/docs/roadmap/README.md" target="_blank" rel="noopener noreferrer">What works today and what is being worked on</a></li>
@@ -288,7 +288,7 @@
       <p>MIT License. Built by Sean Nejad and Shruti Rajagopal Nejad at Liminal.</p>
       <div class="footer-links">
         <a href="https://github.com/liminalworksinc/align" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a href="https://github.com/liminalworksinc/align/releases/tag/agent-v0.5.0" target="_blank" rel="noopener noreferrer">Release 0.5.0</a>
+        <a href="https://github.com/liminalworksinc/align/releases/tag/agent-v0.6.0" target="_blank" rel="noopener noreferrer">Release 0.6.0</a>
         <a href="https://github.com/liminalworksinc/align/blob/main/packages/align-agent/README.md" target="_blank" rel="noopener noreferrer">CLI reference</a>
         <a href="https://github.com/liminalworksinc/align/blob/main/docs/MCP.md" target="_blank" rel="noopener noreferrer">MCP setup</a>
         <a href="https://github.com/liminalworksinc/align/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
