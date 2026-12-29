@@ -26,10 +26,15 @@ const leaves = (e, path = [], out = []) => {
 };
 const attrsOf = (e) => (e.op === "has" ? [e.attr] : e.op === "window" ? ["context.now"] : [...new Set([e.left.attr, e.right.attr].filter((x) => x !== undefined))]);
 
+// The same text to a careless reader: other letter case, spaces at an end, an accent written another way.
+const twist = (s) => {
+  const swap = s === s.toUpperCase() ? s.toLowerCase() : s.toUpperCase();
+  return uniq([swap, `${s} `, ` ${s}`, s.normalize("NFD"), s.normalize("NFC"), s.trim()]).filter((x) => x !== s && typeOk(x, "string"));
+};
+const TWINS = [["who", "Who"], ["who", " who"], ["who ", "who"], ["\u00e9", "e\u0301"], ["7", "07"]];
 const aroundText = (s) => {
   const c = [...s];
-  const swap = s === s.toUpperCase() ? s.toLowerCase() : s.toUpperCase();
-  return [s, `${s}${FRESH}`, `${FRESH}${s}`, `${FRESH}${s}${FRESH}`, c.slice(0, -1).join(""), c.slice(1).join(""), swap, `${s} `].filter((x) => typeOk(x, "string"));
+  return [s, `${s}${FRESH}`, `${FRESH}${s}`, `${FRESH}${s}${FRESH}`, c.slice(0, -1).join(""), c.slice(1).join(""), ...twist(s)].filter((x) => typeOk(x, "string"));
 };
 const aroundWindow = (w) => {
   const out = [];
@@ -89,6 +94,10 @@ export function pools(model, tests, extra = { ints: [], texts: [] }) {
       const give = (from, to, tf, tt) => {
         const src = out.get(from).slice(0, 40);
         const add = tf === "set" && tt === "string" ? src.flat() : tf === "string" && tt === "set" ? src.flatMap((x) => [[x], [x, FRESH]]) : tf === "set" ? src.flatMap((x) => [x, [...x, "zz"], x.slice(1)]) : typeof src[0] === "number" ? src.slice(0, 12).flatMap(near) : src;
+        if (tf === "string" || tf === "set") {
+          const some = uniq([...src.flat().filter(Boolean).slice(0, 3), "Ab c"]).flatMap((x) => [x, ...twist(x)]);
+          add.push(...(tt === "string" ? some : some.map((x) => [x])));
+        }
         out.set(to, uniq([...out.get(to), ...add.filter((v) => typeOk(v, tt === "int" || tt === "timestamp" ? tt : tt))]).slice(0, 400));
       };
       give(a, b, ta, tb);
@@ -99,7 +108,8 @@ export function pools(model, tests, extra = { ints: [], texts: [] }) {
 
 // Turns chosen attribute values into a request. A chosen derived value becomes history entries that produce it, with
 // decoys: entries just outside the time span or belonging to someone else, which must not count.
-// `place` puts every entry at one end of the span: "first" and "last" count, "before" and "after" just do not.
+// `place` puts every entry at one end of the span: "first" and "last" count, "before" and "after" just do not. "twice" gives
+// equal entries, which all count. A number gives entries that differ in that one matched field, which do not.
 export function request(model, facts, action, resourceType, r, decoys = true, place) {
   const f = new Map(facts);
   const want = model.derived.filter((d) => f.get(d.name) !== undefined);
@@ -131,9 +141,13 @@ export function request(model, facts, action, resourceType, r, decoys = true, pl
   for (const d of want) {
     const n = f.get(d.name);
     if (place) {
-      const at = { first: now - d.seconds + 1, last: now, before: now - d.seconds, after: now + 1 }[place];
-      if (d.kind === "sum") q.history.push(entry(d, at, Math.max(-MAX, Math.min(MAX, n - (d.plus ? f.get(d.plus) : 0)))));
-      else for (let i = 0; i < Math.min(Math.max(n, 0), 60); i++) q.history.push(entry(d, at, 0));
+      const at = { first: now - d.seconds + 1, last: now, before: now - d.seconds, after: now + 1 }[place] ?? now;
+      const total = Math.max(-MAX, Math.min(MAX, n - (d.plus ? f.get(d.plus) : 0)));
+      if (d.kind === "count") for (let i = 0; i < Math.min(Math.max(n, 0), 60); i++) q.history.push(entry(d, at, 0, place));
+      else if (place === "twice") {
+        const half = Math.trunc(total / 2);
+        q.history.push(entry(d, at, half), entry(d, at, half), ...(total % 2 ? [entry(d, at, total % 2)] : []));
+      } else q.history.push(entry(d, at, total, place));
       continue;
     }
     const span = [now, now - d.seconds + 1, now - Math.floor(d.seconds / 2)];
@@ -164,6 +178,11 @@ const pathGoals = (e, path, want, out) => {
 
 export function solver(pool, r) {
   const options = (e, facts, want) => {
+    if (e.op === "has") {
+      if (want === undefined || !pool.has(e.attr)) return null;
+      const now = facts.get(e.attr);
+      return new Map(facts).set(e.attr, want ? (now ?? r.pick(pool.get(e.attr))) : undefined);
+    }
     const attrs = attrsOf(e).filter((a) => pool.has(a));
     const fixed = attrs.filter((a) => facts.has(a));
     const free = attrs.filter((a) => !facts.has(a));
@@ -262,12 +281,18 @@ export function ruleCases(model, rule, { seed = 1, depth = 1, extra } = {}) {
       }
       // The two ends of the time span of a sum or count, each deciding the test by itself.
       for (const x of mine) if (x.startsWith("derived.")) {
-        const plus = model.derived.find((d) => d.name === x).plus;
+        const { plus, match } = model.derived.find((d) => d.name === x);
         const says = (v) => value(e, seen(new Map(base).set(x, v)));
         const none = says(plus ? (base.get(plus) ?? 2) : 0);
         const flips = pool.get(x).filter((v) => says(v) !== none).sort((a, b) => Math.abs(a) - Math.abs(b)).slice(0, 3);
-        for (const v of flips) for (const place of ["first", "last", "before", "after"]) {
+        for (const v of flips) for (const place of ["first", "last", "before", "after", "twice", ...match.keys()]) {
           const q = request(model, new Map(base).set(x, v), r.pick(rule.actions), r.pick(rule.resourceTypes), r, false, place);
+          out.set(JSON.stringify(q), q);
+        }
+        // Texts that look alike but are not equal: one's own entries count, the other's do not.
+        for (const [i, m] of match.entries()) if (model.history.get(m.field) === "string") for (const [one, two] of TWINS) for (const [mine2, theirs] of [[one, one], [one, two], [two, one]]) for (const v of flips.slice(0, 1)) {
+          const q = request(model, new Map(base).set(x, v).set(m.attr, mine2), r.pick(rule.actions), r.pick(rule.resourceTypes), r, false, "last");
+          for (const h of q.history ?? []) if (h[m.field] === mine2) h[m.field] = theirs;
           out.set(JSON.stringify(q), q);
         }
       }
@@ -343,7 +368,7 @@ export function readerCases(model, { seed = 1, extra = { ints: [], texts: [] } }
   const GOOD = ["", "\u0001", "\uFFFC", "😀", "\ud7ff\ue000", "NULL", "'", '"', "\\", "\\ud800", "\\u0000"];
   const edge = (t2) => (t2 === "int" ? [MAX, -MAX, MAX + 1, -MAX - 1, 2 ** 63, -(2 ** 64), 1e300] : [0, -1, TS_MAX, TS_MAX + 1]);
   const values = (kind) => [
-    null, true, false, 0, 1, 1.5, -0.5, "", "1", "true", [], ["a"], [1], ["a", null], [["a"]], ["a", "a"], {}, { a: 1 },
+    null, true, false, 0, 1, 1.5, -0.5, "", "1", "true", [], ["a"], [1], ["a", null], ["a", "b", 1], [["a"]], ["a", "a"], {}, { a: 1 },
     ...(kind === "int" || kind === "timestamp" ? [...edge(kind), ...extra.ints.flatMap(near)] : []),
     ...(kind === "string" ? [...BROKEN, ...GOOD] : kind === "set" ? [...BROKEN, ...GOOD].flatMap((s) => [[s], ["a", s]]) : []),
   ];
@@ -360,8 +385,18 @@ export function readerCases(model, { seed = 1, extra = { ints: [], texts: [] } }
   }
   for (const x of model.actions.slice(0, 60)) add({ action: x, resourceType: t });
   for (const x of model.resourceTypes.slice(0, 60)) add({ action: a, resourceType: x });
-  for (const ns of ["principal", "resource", "context"]) for (const v of [null, [], ["a"], "", "x", 0, 1, true, false, { not_declared: 1 }, { not_declared: null }, { __proto__x: 1 }]) add({ action: a, resourceType: t, [ns]: v });
+  for (const ns of ["principal", "resource", "context"]) for (const v of [null, [], ["a"], "", "x", 0, 1, true, false, { not_declared: 1 }, { not_declared: null }, { __proto__x: 1 }, JSON.parse('{"__proto__":1}')]) add({ action: a, resourceType: t, [ns]: v });
   for (const k of ["extra", "Action", "id", "constructor"]) add({ action: a, resourceType: t, [k]: 1 });
+  // Names that only the artifact knows: it may accept an action, a field or an attribute that the rules do not declare.
+  const names = uniq([...extra.texts, ...extra.texts.flatMap((x) => x.split(/[^A-Za-z0-9_]+/)), ...(extra.names ?? [])]).filter((x) => x && typeOk(x, "string")).slice(0, 80);
+  const kinds = [true, 1, "a", ["a"], null, BASE_NOW];
+  for (const n of names) {
+    if (!model.actions.includes(n)) add({ action: n, resourceType: t });
+    if (!model.resourceTypes.includes(n)) add({ action: a, resourceType: n });
+    if (!["action", "resourceType", "principal", "resource", "context", "history"].includes(n)) for (const v of [1, "a", {}]) add({ action: a, resourceType: t, [n]: v });
+    for (const ns of ["principal", "resource", "context"]) if (!model.base.has(`${ns}.${n}`)) for (const v of kinds) add({ action: a, resourceType: t, [ns]: JSON.parse(`{${JSON.stringify(n)}:${JSON.stringify(v)}}`) });
+    if (model.history && !model.history.has(n)) for (const v of kinds) add({ action: a, resourceType: t, history: [{ ...Object.fromEntries([...model.history].map(([k, x]) => [k, { string: "x", int: 1, bool: true, timestamp: BASE_NOW }[x]])), [n]: v }] });
+  }
   const h = model.history;
   if (!h) for (const v of [null, [], [{ at: 1 }]]) add({ action: a, resourceType: t, history: v });
   else {
@@ -386,7 +421,7 @@ export function readerCases(model, { seed = 1, extra = { ints: [], texts: [] } }
       const base = request(model, facts, a, t, r);
       if (d.kind === "sum") {
         const row = (n, over = {}) => ({ ...good(), ...Object.fromEntries(d.match.map((m) => [m.field, facts.get(m.attr)])), at: BASE_NOW, [d.field]: n, ...over });
-        const totals = [[MAX], [MAX, 1], [MAX, 1, -1], [-MAX], [-MAX, -1], [MAX, MAX, -MAX], [MAX - 1, 1], Array(20).fill(MAX)];
+        const totals = [[MAX], [MAX, 1], [MAX, 1, -1], [-MAX], [-MAX, -1], [MAX, MAX, -MAX], [MAX - 1, 1], Array(20).fill(MAX), [MAX, 1, 1, -1], [-MAX, -1, -1, 1], [MAX, 1, 1, -2]];
         for (const list of totals) add({ ...base, history: list.map((n) => row(n)) });
         add({ ...base, history: [row(MAX), row(1, { at: BASE_NOW - d.seconds })] });
         add({ ...base, history: [row(MAX), row(1, { at: BASE_NOW + 1 })] });
@@ -420,6 +455,73 @@ export function pairCases(model, { seed = 1, count = 200 } = {}) {
       const both = s && solve(f.cond, want, s);
       if (both) out.push(request(model, both, a, t, r));
     }
+  }
+  return out;
+}
+
+// Requests in which many rules fire at once: several permits and no forbid, one forbid among them, or several.
+export function crowdCases(model, { seed = 1, count = 60 } = {}) {
+  const r = rng(seed);
+  const out = [];
+  const places = new Map();
+  for (const x of model.rules) for (const a of x.actions) for (const t of x.resourceTypes) {
+    const k = JSON.stringify([a, t]);
+    if (places.size < 4000 || places.has(k)) (places.get(k) ?? places.set(k, []).get(k)).push(x);
+  }
+  const busy = [...places].filter(([, l]) => l.length > 1).sort((x, y) => y[1].length - x[1].length);
+  for (let i = 0; i < count && busy.length; i++) {
+    const [k, all] = i % 2 ? r.pick(busy) : busy[Math.floor(i / 2) % Math.min(busy.length, 10)];
+    const [a, t] = JSON.parse(k);
+    const mixed = [...all].sort(() => r.next() - 0.5);
+    const permits = mixed.filter((x) => x.effect === "permit").slice(0, 12);
+    const forbids = mixed.filter((x) => x.effect === "forbid").slice(0, 12);
+    const fire = [0, 1, 2, 12][i % 4];
+    const { solve } = solver(pools(model, [...permits, ...forbids].flatMap((x) => leaves(x.cond))), r);
+    let facts = new Map();
+    const goals = [...forbids.slice(0, fire).map((x) => [x, true]), ...(i % 3 ? permits.map((x) => [x, true]) : []), ...forbids.slice(fire).map((x) => [x, false]), ...(i % 3 ? [] : permits.map((x) => [x, true]))];
+    for (const [x, want] of goals) facts = solve(x.cond, want, facts) ?? facts;
+    out.push(request(model, facts, a, t, r));
+  }
+  return out;
+}
+
+// The same request in other JSON text: 3 as 3.0, 3e0 or 30e-1, letters as escapes, keys in another order, more space.
+export function respell(q, style) {
+  const [gap, colon] = style % 2 ? [" ", " : "] : ["", ":"];
+  const text = (s) => (style === 3 ? `"${Array.from({ length: s.length }, (_, i) => `\\u${s.charCodeAt(i).toString(16).padStart(4, "0")}`).join("")}"` : JSON.stringify(s));
+  const go = (v) => {
+    if (typeof v === "string") return text(v);
+    if (typeof v === "number" && Number.isSafeInteger(v)) return v === 0 && style === 2 ? "-0" : [`${v}.0`, `${v}e0`, `${v}0e-1`, `${v}.000`][style];
+    if (Array.isArray(v)) return `[${gap}${v.map(go).join(`,${gap}`)}${gap}]`;
+    if (v && typeof v === "object") return `{${gap}${Object.entries(v).filter(([, x]) => x !== undefined).reverse().map(([k, x]) => text(k) + colon + go(x)).join(`,${gap}`)}${gap}}`;
+    return JSON.stringify(v);
+  };
+  return go(q);
+}
+
+// Requests in which one rule alone decides: for a permit rule no forbid fires, for a forbid rule a permit fires as well.
+export function aloneCases(model, { seed = 1, count = 300 } = {}) {
+  const r = rng(seed);
+  const out = [];
+  const list = model.rules.length <= count ? model.rules : [...model.rules].sort(() => r.next() - 0.5).slice(0, count);
+  const meets = (x, a, t) => x.actions.includes(a) && x.resourceTypes.includes(t);
+  for (const rule of list) for (let round = 0; round < 2; round++) {
+    const a = r.pick(rule.actions);
+    const t = r.pick(rule.resourceTypes);
+    const near2 = model.rules.filter((x) => x !== rule && meets(x, a, t));
+    const forbids = near2.filter((x) => x.effect === "forbid").slice(0, 60);
+    const permits = near2.filter((x) => x.effect === "permit");
+    const other = rule.effect === "forbid" && permits.length ? [r.pick(permits)] : [];
+    const { solve, seen } = solver(pools(model, [rule, ...other, ...forbids].flatMap((x) => leaves(x.cond))), r);
+    let best;
+    for (let i = 0; i < 12; i++) {
+      let facts = new Map();
+      for (const [x, want] of [[rule, true], ...other.map((y) => [y, true]), ...forbids.map((y) => [y, false])]) facts = solve(x.cond, want, facts) ?? facts;
+      const left = forbids.filter((x) => value(x.cond, seen(facts)) !== false).length + (value(rule.cond, seen(facts)) === true ? 0 : 100);
+      if (!best || left < best.left) best = { left, facts };
+      if (!left) break;
+    }
+    out.push(request(model, best.facts, a, t, r));
   }
   return out;
 }

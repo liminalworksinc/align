@@ -1,6 +1,8 @@
 // Changes that a check of each rule's own boundaries would miss.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { checkMany } from "../src/check.mjs";
 import { compile, ENGINES, FILE } from "../src/compile.mjs";
@@ -45,4 +47,41 @@ test("a transaction limit whose time span is one second off is caught, in every 
     return { id: `${engine} ${n}`, ruleSet, engine, text };
   }));
   for (const v of await checkMany(items, { prove: false })) assert.equal(v.verdict, "mismatch", v.id);
+});
+
+test("changes outside the rules are caught, in the reader, the totals, the decision and Cedar's own files", async () => {
+  const js = "policy.mjs";
+  const adapter = "cedar.adapter.mjs";
+  const schema = "policy.cedarschema";
+  // [engine, file, what it is, from, to]. Harmless ones are marked.
+  const changes = [
+    ["js", js, "one more action", '"transition"]);', '"transition","admin"]);'],
+    ["js", js, "one more attribute", '["principal.id","string"]', '["principal.id","string"],["principal.admin","bool"]'],
+    ["js", js, "one more top field", '"context", "history"]', '"context", "history", "debug"]'],
+    ["js", js, "spaces cut from a name", "  const now = a[", '  if (a["principal.id"] !== undefined) a["principal.id"] = a["principal.id"].trim();\n  const now = a['],
+    ["js", js, "equal entries counted once", "of q.history) if (h.at", "of new Map(q.history.map((x) => [JSON.stringify(x), x])).values()) if (h.at"],
+    ["js", js, "harmless: another name for the limit", "const MAX = 9007199254740991;", "const MAX = Number.MAX_SAFE_INTEGER;"],
+    ["python", "policy.py", "one more attribute", '"principal.id": "string"', '"principal.id": "string", "resource.zone": "string"'],
+    ["python", "policy.py", "3.0 is refused", "not isinstance(v, (int, float))", "not isinstance(v, int)"],
+    ["rego", "policy.rego", "one more action", 'input.action in {"read"', 'input.action in {"admin", "read"'],
+    ["sql", "policy.sql", "one more attribute", "k.key NOT IN ('id'", "k.key NOT IN ('admin', 'id'"],
+    ["sql", "policy.sql", "another request's forbid decides", "AND NOT EXISTS (SELECT 1 FROM fired f WHERE f.id = c.id", "AND NOT EXISTS (SELECT 1 FROM fired f WHERE f.id <> c.id"],
+    ["cedar", adapter, "a door in the adapter", "  if (!a) return null;", '  if (!a) return null;\n  if (a["principal.id"] === "root" && a["context.amount"] === 4321) a["principal.roles"] = new Set(["releaser"]);'],
+    ["cedar", adapter, "harmless: a note in the adapter", "// Generated", "// A note.\n// Generated"],
+    ["cedar", schema, "an attribute left out of the schema", '  "sealed"?: Bool,\n', ""],
+    ["cedar", schema, "harmless: a named type in the schema", 'entity Subject {\n  "id"?: String', 'type Name = String;\nentity Subject {\n  "id"?: Name'],
+  ];
+  const dir = mkdtempSync(join(tmpdir(), "polc-test-"));
+  try {
+    const items = changes.map(([engine, file, id, from, to], i) => {
+      const at = join(dir, String(i));
+      mkdirSync(at);
+      for (const [f, t] of Object.entries(files)) writeFileSync(join(at, f), f === file ? t.replace(from, () => to) : t);
+      assert.ok(files[file].includes(from), id);
+      return { id, ruleSet, engine, text: readFileSync(join(at, FILE[engine]), "utf8"), path: join(at, FILE[engine]) };
+    });
+    for (const v of await checkMany(items)) assert.equal(v.verdict, v.id.startsWith("harmless") ? "match" : "mismatch", v.id);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

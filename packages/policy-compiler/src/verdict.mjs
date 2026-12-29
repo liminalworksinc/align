@@ -1,5 +1,5 @@
 // The engine-free half of the check: which requests to ask, and when two answers are the same. Runs in a browser too.
-import { ruleCases, readerCases, pairCases } from "./cases.mjs";
+import { ruleCases, readerCases, pairCases, crowdCases, aloneCases, respell } from "./cases.mjs";
 
 const key = (x) => JSON.stringify([x?.result?.decision, x?.result?.status, x?.result?.reasons, x?.fired?.permit, x?.fired?.forbid, x?.fired?.status]);
 export const answer = (ref, q) => ({ result: ref.evaluate(q), fired: ref.fired(q) });
@@ -50,13 +50,21 @@ function hints(engine, fresh, text, attributes) {
   const ints = new Set();
   const texts = new Set();
   const attrs = new Set();
+  const idents = new Set();
+  const late = { ints: new Set(), texts: new Set() };
   const note = (x, y) => {
     const lines = new Set(x.split("\n"));
     const [old, now] = [constants(x), constants(y)];
     for (const v of now.ints) if (!old.ints.has(v)) ints.add(v).add(v ? -v : 0);
     for (const v of now.texts) if (!old.texts.has(v)) texts.add(v);
-    const added = y.split("\n").filter((l) => !lines.has(l)).join("\n").replace(/\["([^"]*)"\]/g, ".$1");
+    const plain = y.split("\n").filter((l) => !lines.has(l)).join("\n");
+    const added = plain.replace(/\["([^"]*)"\]/g, ".$1");
+    // Constants that are new come first, then the others on the same lines.
+    const near = constants(plain);
+    for (const v of near.ints) late.ints.add(v);
+    for (const v of near.texts) late.texts.add(v);
     const names = new Set(added.match(/[A-Za-z_]\w*/g) ?? []);
+    for (const k of names) idents.add(k);
     for (const k of attributes) if (names.has(k.slice(k.indexOf(".") + 1)) || names.has(`derived_${k.slice(8)}`)) attrs.add(k);
   };
   for (const k of new Set([...a.keys(), ...b.keys()])) if (a.get(k) !== b.get(k)) {
@@ -78,8 +86,10 @@ function hints(engine, fresh, text, attributes) {
       if ([...names].some((n) => w.has(n))) changed.add(k);
     }
   }
+  for (const v of late.ints) ints.add(v);
+  for (const v of late.texts) texts.add(v);
   const front = (s) => [...s].slice(0, 40);
-  return { changed, extra: { ints: front(ints), texts: front(texts), attrs: front(attrs) } };
+  return { changed, extra: { ints: front(ints), texts: front(texts), attrs: front(attrs), names: front(idents) } };
 }
 
 export function standardCases(model, seed = 1) {
@@ -87,19 +97,32 @@ export function standardCases(model, seed = 1) {
   model.rules.forEach((rule, i) => ruleCases(model, rule, { seed: seed + i }).forEach((q) => out.push({ rule: rule.id, q })));
   readerCases(model, { seed }).forEach((q) => out.push({ rule: null, q }));
   pairCases(model, { seed, count: Math.min(2000, 100 + model.rules.length) }).forEach((q) => out.push({ rule: null, q }));
+  aloneCases(model, { seed }).forEach((q) => out.push({ rule: null, q }));
+  crowdCases(model, { seed, count: 60 }).forEach((q) => out.push({ rule: null, q }));
+  // A sample of all of these once more, in other JSON text.
+  const step = Math.max(1, Math.floor(out.length / 400));
+  for (let i = 0, n = out.length; i < n; i += step) out.push({ ...out[i], text: respell(out[i].q, (i / step) % 4) });
   return out;
 }
 
 
 // Extra requests aimed at whatever differs from a fresh compile: changed rules, new constants, a changed reader.
-export function moreCases(model, engine, fresh, text, { seed = 1, depth = 3, limit = 40 } = {}) {
+// `beside` lists the files that go with the artifact, [fresh text, text] each: for Cedar, its adapter and schema.
+export function moreCases(model, engine, fresh, text, { seed = 1, depth = 3, limit = 40, beside = [] } = {}) {
   const h = hints(engine, fresh, text, [...model.types.keys()]);
+  for (const [a, b] of beside) if (a !== b) {
+    const x = hints("js", a, b, [...model.types.keys()]).extra;
+    h.changed.add("");
+    for (const k of ["ints", "texts", "attrs", "names"]) h.extra[k] = [...new Set([...x[k], ...h.extra[k]])].slice(0, 40);
+  }
   const more = [];
   const focus = model.rules.filter((r) => h.changed.has(r.id)).slice(0, limit);
   for (const [n, r] of focus.entries()) more.push(...ruleCases(model, r, { seed: seed + 7919 + n, depth: focus.length > 8 ? 2 : depth, extra: h.extra }).map((q) => ({ rule: r.id, q })));
   if (h.changed.has("") || (h.changed.size && !focus.length)) {
     more.push(...readerCases(model, { seed: seed + 1, extra: h.extra }).map((q) => ({ rule: null, q })));
     for (const [n, r] of model.rules.slice(0, limit).entries()) more.push(...ruleCases(model, r, { seed: seed + 104729 + n, depth: 2, extra: h.extra }).map((q) => ({ rule: r.id, q })));
+    more.push(...aloneCases(model, { seed: seed + 5 }).map((q) => ({ rule: null, q })), ...crowdCases(model, { seed: seed + 3, count: 300 }).map((q) => ({ rule: null, q })), ...pairCases(model, { seed: seed + 4, count: 300 }).map((q) => ({ rule: null, q })));
+    for (let i = 0, n = more.length, step = Math.max(1, Math.floor(n / 1200)); i < n; i += step) more.push({ ...more[i], text: respell(more[i].q, (i / step) % 4) });
   }
   return more;
 }

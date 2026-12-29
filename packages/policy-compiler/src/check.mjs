@@ -1,8 +1,9 @@
 // Decides whether an artifact, run in its real engine, means the same as the approved rule set.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { compile, FILE } from "./compile.mjs";
 import { reference } from "./reference.mjs";
 import { parseRuleSet } from "./model.mjs";
@@ -27,7 +28,7 @@ export async function checkMany(items, { seed = 1, depth = 3, limit = 40, prove 
         const fresh = join(dir, `fresh${sets.size}`);
         mkdirSync(fresh);
         for (const [f, t] of Object.entries(c.files)) writeFileSync(join(fresh, f), t);
-        const std = standardCases(c.model, seed).map((x) => ({ ...x, text: JSON.stringify(x.q), want: answer(ref, x.q) }));
+        const std = standardCases(c.model, seed).map((x) => ({ ...x, text: x.text ?? JSON.stringify(x.q), want: answer(ref, x.q) }));
         s = { c, ref, fresh, std };
         sets.set(it.ruleSet, s);
       }
@@ -73,10 +74,17 @@ export async function checkMany(items, { seed = 1, depth = 3, limit = 40, prove 
       const next = [];
       for (const l of list) {
         if (out[l.i].verdict !== "match") continue;
-        const more = moreCases(l.s.c.model, engine, l.s.c.files[FILE[engine]], items[l.i].text, { seed, depth, limit });
-        if (more.length) next.push({ ...l, cases: more.map((x) => ({ ...x, text: JSON.stringify(x.q), want: answer(l.s.ref, x.q) })) });
+        const more = moreCases(l.s.c.model, engine, l.s.c.files[FILE[engine]], items[l.i].text, { seed, depth, limit, beside: beside(engine, l.s.c, items[l.i]) });
+        if (more.length) next.push({ ...l, cases: more.map((x) => ({ ...x, text: x.text ?? JSON.stringify(x.q), want: answer(l.s.ref, x.q) })) });
       }
       if (next.length) await ask(engine, next);
+    }
+    // The requests cannot show every change of the Cedar schema, because a host may use it to check requests or not. So its
+    // declarations are compared, whatever their order and spelling.
+    for (const [i, it] of items.entries()) {
+      if (it.engine !== "cedar" || out[i].verdict !== "match") continue;
+      const pair = beside("cedar", sets.get(it.ruleSet).c, it).find(([a, b]) => a !== b && a.includes("entity Subject"));
+      if (pair && schemaMeaning(pair[0]) !== schemaMeaning(pair[1])) out[i] = { ...out[i], verdict: "mismatch", error: "the Cedar schema declares something else" };
     }
     const changed = prove ? out.flatMap((v, i) => (v.verdict === "match" && items[i].text !== sets.get(items[i].ruleSet).c.files[FILE[items[i].engine]] ? [i] : [])) : [];
     if (changed.length && haveSolvers()) await deeper(changed, items, out);
@@ -85,6 +93,33 @@ export async function checkMany(items, { seed = 1, depth = 3, limit = 40, prove 
     rmSync(dir, { recursive: true, force: true });
   }
 }
+const { schemaToJsonWithResolvedTypes } = createRequire(import.meta.url)("@cedar-policy/cedar-wasm/nodejs");
+function schemaMeaning(text) {
+  const r = schemaToJsonWithResolvedTypes(text);
+  if (r.type !== "success") return `cannot be read: ${JSON.stringify(r.errors)}`;
+  // Named types are written out in place. A name the schema gives itself wins over a built-in one.
+  const common = r.json[""]?.commonTypes ?? {};
+  const plain = (v, inside = []) => {
+    if (Array.isArray(v)) return v.map((x) => JSON.stringify(plain(x, inside))).sort();
+    if (!v || typeof v !== "object") return v;
+    if (typeof v.type === "string") {
+      const name = v.type === "EntityOrCommon" ? v.name : v.type;
+      if (Object.hasOwn(common, name) && !inside.includes(name)) {
+        const { type, name: _, ...rest } = v;
+        return plain({ ...common[name], ...rest }, [...inside, name]);
+      }
+      if (name !== v.type || name.startsWith("__cedar::")) return plain({ ...v, type: name.replace("__cedar::", ""), name: undefined }, inside);
+    }
+    const empty = (x) => x?.type === "Record" && !Object.keys(x.attributes ?? {}).length;
+    return Object.fromEntries(Object.entries(v)
+      .filter(([k, x]) => x !== undefined && k !== "commonTypes" && k !== "annotations" && !(k === "required" && x === true) && !((k === "shape" || k === "context") && empty(x)))
+      .sort(([x], [y]) => (x < y ? -1 : 1)).map(([k, x]) => [k, plain(x, inside)]));
+  };
+  return JSON.stringify(plain(r.json));
+}
+// The files Cedar needs beside its policies, when the artifact's own folder has them.
+const beside = (engine, c, it) =>
+  engine !== "cedar" || !it.path ? [] : ["cedar.adapter.mjs", "policy.cedarschema"].map((f) => join(dirname(it.path), f)).filter(existsSync).map((p) => [c.files[basename(p)], readFileSync(p, "utf8")]);
 export const readRules = (file) => parseRuleSet(readFileSync(file, "utf8"));
 
 let solvers;
