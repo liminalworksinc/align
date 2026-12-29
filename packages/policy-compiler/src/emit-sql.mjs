@@ -129,6 +129,7 @@ CREATE TABLE decisions (id TEXT PRIMARY KEY, decision TEXT NOT NULL, status TEXT
 -- Which requests are well formed. Broken text is looked for only where the body holds a \\u escape that could make it.
 CREATE TABLE policy_checked AS
 SELECT id, body, CASE
+  WHEN instr(body, char(0)) > 0 THEN 1
   WHEN json_valid(body) = 0 THEN 1
   WHEN json_type(body) <> 'object' THEN 1
   WHEN (instr(lower(body), '\\ud') > 0 OR instr(lower(body), '\\ufffd') > 0 OR instr(body, '\\u0000') > 0 OR instr(CAST(body AS BLOB), x'EFBFBD') > 0) AND EXISTS (
