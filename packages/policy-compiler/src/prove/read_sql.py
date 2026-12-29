@@ -11,10 +11,12 @@ KEY = set("SELECT FROM WHERE AND OR NOT IN IS NULL EXISTS CASE WHEN THEN ELSE EN
 
 
 def tokens(text):
-    if "\x00" in text or "/*" in text:
-        raise Unrecognised("SQL text with a block comment or a zero character")
+    if "\x00" in text:
+        raise Unrecognised("SQL text with a zero character")
     out, at = [], 0
     while at < len(text):
+        if text.startswith("/*", at):   # inside a text or a name these two characters are harmless
+            raise Unrecognised("SQL text with a block comment")
         m = TOKEN.match(text, at)
         if not m:
             raise Unrecognised(f"SQL near {text[at:at + 40]!r}")
@@ -282,6 +284,8 @@ class Eval:
         c, k = self.c, e[0]
         if k in ("num", "text"):
             return c.const(e[1])
+        if k == "known":
+            return self.s.get(e[1])
         if k == "nothing":
             return V("none", None, T)
         if k == "col":
@@ -439,7 +443,7 @@ class Eval:
 
 def read(text, model):
     art = Artifact()
-    art.cols = {}
+    art.cols, art.written, art.inline, art.body = {}, {}, set(), False
     ts = tokens(text)
     now = []
     for t in [*ts, ("op", ";")]:
@@ -463,6 +467,7 @@ def statement(ts, art, model):
             e = p.expr()
             if p.i != len(p.t):
                 raise Unrecognised(f"SQL {p.peek()[1]!r} after a condition")
+            e = in_place(e, art, model)
             fn = lambda c, side: ((lambda x: x.truth(x.ev(e)))(Eval(side, art.cols)), F)
         except Unrecognised as bad:
             why = str(bad)
@@ -490,6 +495,10 @@ def statement(ts, art, model):
         while p.peek() == ("op", ","):
             p.i += 1
             e = p.expr()
+            if e == ("col", None, "body") and p.peek() == ("op", ",") and not attrs and not art.body:
+                art.body = True   # the request itself, kept beside the columns
+                last = p.i
+                continue
             name = name_after(p)
             if name in ("action", "resource_type", "history"):
                 if attrs:
@@ -513,6 +522,36 @@ def statement(ts, art, model):
                 art.derived[known] = derived(e, attrs)
         ts = ts[:8] + rest
     art.frame.append(repr(ts))
+
+
+def in_place(e, art, model):
+    """What a rule works out itself because the table has too few columns: an attribute, read from the request body in the
+    same way as a column would be, or a local day or minute. A day or minute written out inside a rule is handled like a column of that name: its formula is proved once, against
+    the offset its constants point to, and the rule then reads the name. A formula that points nowhere is left as it is."""
+    if not isinstance(e, tuple):
+        return [in_place(x, art, model) for x in e] if isinstance(e, list) else e
+    direct = e[1] if e[:1] == ("whole",) else e
+    if art.body and isinstance(direct, tuple) and direct[:2] == ("call", "json_extract") and direct[2][:1] == [("col", None, "body")]:
+        return ("known", attribute(e, model))
+    if len(e) == 4 and e[:2] == ("arith", "%") and e[3] in (("num", 7), ("num", 1440)):
+        add, todo, others = 0, [e[2]], 0
+        while todo:
+            x = todo.pop()
+            if x[:2] == ("arith", "+") and x[3][0] == "num":
+                add += x[3][1] if x[3][1] != 4 or e[3][1] != 7 else 0
+                todo.append(x[2])
+            elif x[:2] == ("arith", "/") and x[3][0] == "num":
+                todo.append(x[2])
+            elif x[0] != "col":
+                others += 1
+        off, rest = divmod(add - 604800, 60)
+        name = f"time.{'day' if e[3][1] == 7 else 'minute'}.{off}"
+        if not others and not rest and -840 <= off <= 840 and art.written.setdefault(name, e) == e and (name not in art.clock or name in art.inline):
+            art.inline.add(name)
+            cols = art.cols
+            art.clock[name] = lambda c, e=e: (lambda v: (c.neg(v.miss), v, F))(Eval(Side(c, Artifact()), cols, True).ev(e))
+            return ("known", name)
+    return tuple(in_place(x, art, model) for x in e)
 
 
 def name_after(p):

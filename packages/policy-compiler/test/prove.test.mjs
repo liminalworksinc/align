@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { compile, ENGINES, FILE } from "../src/compile.mjs";
+import { AWKWARD } from "./awkward.mjs";
 import { prove } from "../src/prove/cli.mjs";
 import { randomRuleSet, rng } from "./random.mjs";
 
@@ -61,3 +62,11 @@ for (const engine of ENGINES) {
     else assert.equal(r.verdict, "not proved");
   });
 }
+
+test("the forms used for deep conditions and for more attributes than columns are read", { skip }, async () => {
+  for (const name of ["conditions nested as deep as the format allows", "more attributes than an engine has columns"]) for (const engine of ["python", "sql"]) {
+    const { ruleSet } = AWKWARD[name];
+    const r = await prove(ruleSet, engine, { search: false, seconds: 100 });
+    assert.equal(r.verdict, "equal", `${engine}, ${name}: ${JSON.stringify(r.notProved.slice(0, 2))}`);
+  }
+});

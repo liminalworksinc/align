@@ -11,6 +11,7 @@ import { compile, ENGINES, FILE } from "../compile.mjs";
 import { runAll } from "../engines.mjs";
 import { reference } from "../reference.mjs";
 import { prepare } from "./prepare.mjs";
+import { secondOpinion } from "./second.mjs";
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 export const ASSUMED = {
@@ -123,12 +124,25 @@ export async function prove(ruleSet, engine, { artifact, text, workers = 2, cvc5
 }
 
 export async function run(args) {
-  const { values: o } = parseArgs({ args: args.slice(1), options: { rules: { type: "string" }, engine: { type: "string" }, artifact: { type: "string" }, workers: { type: "string" }, seconds: { type: "string" }, "one-solver": { type: "boolean" }, summary: { type: "boolean" } } });
+  const { values: o } = parseArgs({ args: args.slice(1), options: { rules: { type: "string" }, engine: { type: "string" }, artifact: { type: "string" }, workers: { type: "string" }, seconds: { type: "string" }, "one-solver": { type: "boolean" }, "second-opinion": { type: "boolean" }, summary: { type: "boolean" } } });
   if (!o.rules || !ENGINES.includes(o.engine)) {
-    console.error(`Usage: polc prove --rules RULES.json --engine ENGINE [--artifact FILE] [--workers N] [--seconds N] [--one-solver] [--summary]\nEngines: ${ENGINES.join(", ")}`);
+    console.error(`Usage: polc prove --rules RULES.json --engine ENGINE [--artifact FILE] [--workers N] [--seconds N] [--one-solver] [--summary] [--second-opinion]\n--second-opinion also asks cedar-policy-symcc (Cedar only; needs Rust, and cvc5 1.3.1 named by the variable CVC5)\nEngines: ${ENGINES.join(", ")}`);
     return 1;
   }
   const r = await prove(readRules(o.rules), o.engine, { artifact: o.artifact, workers: Number(o.workers ?? 2), seconds: Number(o.seconds ?? 900), cvc5: !o["one-solver"] });
+  if (o["second-opinion"] && o.engine === "cedar") {
+    const dir = mkdtempSync(join(tmpdir(), "polc-second-"));
+    try {
+      const { model, files } = compile(readRules(o.rules));
+      for (const n of ["policy.cedar", "policy.cedarschema"]) writeFileSync(join(dir, n), files[n]);
+      r.secondOpinion = secondOpinion(readRules(o.rules), model, o.artifact ?? join(dir, "policy.cedar"), join(dir, "policy.cedarschema"), dir);
+      if (r.verdict === "equal" && r.secondOpinion.others.some((l) => /^\S+ (differs|errors)\b/.test(l))) r.verdict = "not proved";
+    } catch (e) {
+      r.secondOpinion = { error: String(e.message ?? e).slice(0, 500) };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
   if (o.summary) Object.assign(r, { different: r.different.length, notProved: r.notProved.length });
   await new Promise((done) => process.stdout.write(`${JSON.stringify(r, null, o.summary ? 0 : 1)}\n`, done));
   return { equal: 0, different: 2 }[r.verdict] ?? 3;

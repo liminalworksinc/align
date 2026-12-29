@@ -14,7 +14,8 @@ from core import Ctx, Model, Unrecognised, load_json, spec_parts, spec_window  #
 from request import build, question  # noqa: E402
 from solve import batch, have_cvc5, many  # noqa: E402
 
-SECONDS = 5
+SECONDS = 5  # for a proof
+FIND = 2     # for an example
 
 
 def statement(c, s):
@@ -58,16 +59,16 @@ def answers(model, questions, second):
             except Unrecognised as e:
                 out[i] = {"unknown": str(e)}
         rest = []
-        for (i, c, root), (a, v) in zip(left, many(texts, SECONDS)):
+        for (i, c, root), (a, v) in zip(left, many(texts, FIND if small else SECONDS)):
             if a == "sat":
                 try:
                     out[i] = {"request": build(c, v)}
                 except Unrecognised as e:
                     out[i] = {"unknown": str(e)}
-            elif small:
+            elif small and a == "unsat":  # only the small numbers are ruled out
                 rest.append((i, c, root))
             else:
-                out[i] = {"no": True, "twice": False} if a == "unsat" else {"unknown": "the solver gave no answer"}
+                out[i] = {"no": True, "twice": False} if a == "unsat" and not small else {"unknown": "the solver gave no answer"}
     return out
 
 

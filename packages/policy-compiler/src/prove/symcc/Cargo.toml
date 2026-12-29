@@ -1,0 +1,13 @@
+[package]
+name = "cedar-second-opinion"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+cedar-policy = "=4.16.0"
+cedar-policy-symcc = "=0.10.0"
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[profile.release]
+debug = false

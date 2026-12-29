@@ -28,12 +28,14 @@ def batch(scripts, seconds, solver="z3"):
     """One answer (sat, unsat or unknown) per script."""
     if not scripts:
         return []
-    head = f"(set-option :timeout {seconds * 1000})\n" if solver == "z3" else ""
-    body = "".join(f"(push 1)\n{s}\n(check-sat)\n(pop 1)\n" for s in scripts)
+    # A clean state for every question. The push picks Z3's incremental core, which is much faster at the clock's divisions.
+    head = f"(reset)\n(set-option :timeout {seconds * 1000})\n(set-logic ALL)\n(declare-sort S 0)\n(push 1)\n" if solver == "z3" else "(push 1)\n"
+    tail = "" if solver == "z3" else "(pop 1)\n"
+    body = "".join(f"{head}{s}\n(check-sat)\n{tail}" for s in scripts)
     fd, path = tempfile.mkstemp(suffix=".smt2")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(head + "(set-logic ALL)\n(declare-sort S 0)\n" + body)
+            f.write(body if solver == "z3" else "(set-logic ALL)\n(declare-sort S 0)\n" + body)
         cmd = [Z3, "-smt2", path] if solver == "z3" else [sys.executable, "-I", "-B", os.path.join(HERE, "recheck.py"), path, str(seconds * 1000)]
         # A hard stop as well, because a solver does not always keep its own limit. What it said before then still counts.
         try:
@@ -72,9 +74,9 @@ def many(questions, seconds):
     """Like values, for many questions in one process: a list of (script, terms) gives a list of (answer, values)."""
     if not questions:
         return []
-    text = [f"(set-option :timeout {seconds * 1000})\n(set-logic ALL)\n"]
+    text = []
     for script, terms in questions:
-        text.append(f'(push 1)\n{script}\n(echo "@@")\n(check-sat)\n' + "".join(f"(get-value ({t}))\n" for t in terms) + "(pop 1)\n")
+        text.append(f'(reset)\n(set-option :timeout {seconds * 1000})\n(set-logic ALL)\n{script}\n(echo "@@")\n(check-sat)\n' + "".join(f"(get-value ({t}))\n" for t in terms))
     out = subprocess.run([Z3, "-in", "-smt2"], input="".join(text), capture_output=True, text=True, errors="surrogateescape").stdout
     parts = out.split("@@\n")
     if len(parts) != len(questions) + 1 or "(error" in parts[0]:

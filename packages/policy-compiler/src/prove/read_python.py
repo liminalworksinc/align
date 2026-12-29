@@ -30,8 +30,9 @@ def frozen(n):
 class Eval:
     """ev gives (value, fails). `fails` is when Python would raise. A missing value is None."""
 
-    def __init__(self, side, consts, facts="a", entry=None):
+    def __init__(self, side, consts, facts="a", entry=None, parts=None):
         self.s, self.c, self.consts, self.facts, self.entry = side, side.c, consts, facts, entry
+        self.parts = parts or {}   # named pieces of conditions, C1 = lambda a: ...; each is worked out once and kept
 
     def name_is(self, n, name):
         return isinstance(n, ast.Name) and n.id == name
@@ -108,6 +109,15 @@ class Eval:
     def call(self, n):
         c = self.c
         f = n.func
+        if isinstance(f, ast.Name) and f.id in self.parts and f.id != self.facts and len(n.args) == 1 and self.name_is(n.args[0], self.facts):
+            got = self.parts[f.id]
+            if isinstance(got, ast.Lambda):
+                self.parts[f.id] = None   # a piece that asks for itself is refused below
+                got = Eval(self.s, self.consts, argument(got, self.consts, self.parts), None, self.parts).ev(got.body)
+                self.parts[f.id] = got
+            if got is None:
+                raise Unrecognised("a piece of a condition that uses itself")
+            return got
         if isinstance(f, ast.Name) and f.id == "frozenset":
             return c.texts(frozen(n)), F
         if isinstance(f, ast.Attribute) and len(n.args) == 1:
@@ -201,6 +211,16 @@ class Eval:
         raise Unrecognised(f"Python `in` between {a.kind} and {b.kind}")
 
 
+def argument(lam, consts, parts):
+    """The one argument of a condition."""
+    g = lam.args
+    if len(g.args) != 1 or g.vararg or g.kwarg or g.kwonlyargs or g.posonlyargs or g.defaults:
+        raise Unrecognised("the arguments of a condition")
+    if g.args[0].arg in consts or g.args[0].arg in parts or g.args[0].arg == "frozenset":
+        raise Unrecognised("an argument that hides another name")
+    return g.args[0].arg
+
+
 def dump(n):
     return ast.dump(n)
 
@@ -210,7 +230,7 @@ def read(text, model):
     if any(BINDS_LATE.search(x) for x in text.split("\n")[:2]):
         raise Unrecognised("a text encoding line")
     tree = ast.parse(text)
-    consts, rules, seen = {}, None, {}
+    consts, parts, rules, seen = {}, {}, None, {}
     tables = {"ACTIONS": model.actions, "RESOURCE_TYPES": model.types, "ATTRIBUTES": model.attrs, "HISTORY": model.history}
     for st in tree.body:
         name = st.targets[0].id if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) else None
@@ -218,6 +238,8 @@ def read(text, model):
             seen[name] = seen.get(name, 0) + 1
         if name and re.fullmatch(r"S\d+", name):
             consts[name] = frozen(st.value)
+        elif name and re.fullmatch(r"C\d+", name) and isinstance(st.value, ast.Lambda):
+            parts[name] = st.value
         elif name in ("ACTIONS", "RESOURCE_TYPES"):
             art.tables[name] = (sorted(frozen(st.value)), sorted(tables[name]))
         elif name in ("ATTRIBUTES", "HISTORY"):
@@ -237,23 +259,18 @@ def read(text, model):
         if not (isinstance(r, ast.Tuple) and len(r.elts) == 5 and isinstance(r.elts[4], ast.Lambda)):
             raise Unrecognised("an entry of RULES that is not a rule")
         rid, effect, acts, types, lam = r.elts
-        art.add(lit_text(rid), lit_text(effect), rule(art, consts, text_list(acts), text_list(types), lam))
+        art.add(lit_text(rid), lit_text(effect), rule(consts, parts, text_list(acts), text_list(types), lam))
     return art
 
 
-def rule(art, consts, acts, types, lam):
+def rule(consts, parts, acts, types, lam):
     def fn(c, side):
-        g = lam.args
-        if len(g.args) != 1 or g.vararg or g.kwarg or g.kwonlyargs or g.posonlyargs or g.defaults:
-            raise Unrecognised("the arguments of a condition")
         # Each name is filed once for every time it is listed, so a repeat would report the rule twice.
         if len(set(acts)) != len(acts) or len(set(types)) != len(types) or set(acts) - set(c.m.actions) or set(types) - set(c.m.types):
             raise Unrecognised("a repeated or unknown action or resource type")
-        name = g.args[0].arg
-        if name in consts:
-            raise Unrecognised("an argument that hides a constant")
+        name = argument(lam, consts, parts)
         scope = c.all(c.any(*[c.compare("eq", c.action(), c.const(x)) for x in acts]), c.any(*[c.compare("eq", c.rtype(), c.const(x)) for x in types]))
-        t, e = Eval(side, consts, name).cond(lam.body)
+        t, e = Eval(side, consts, name, None, dict(parts)).cond(lam.body)
         return c.all(scope, t), c.all(scope, e)
     return fn
 
