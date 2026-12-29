@@ -26,7 +26,7 @@ export const GUARD_USAGE = `usage: align guard status [--json]
   stop      also refuse a step that looks harmful, until you allow it
   off       judge nothing (the start)
   allow     let one stopped step through, once, within 10 minutes; the agent gives you the id
-  look      ask a small model about the steps that look suspicious; off until you turn it on. It sends text of yours
+  look      ask a model about the steps that look suspicious; off until you turn it on. It sends text of yours
             to your model provider and costs money: \`align guard look on\` first says what, where and how much
     --limit <dollars>   the most it may cost in a day (UTC), at most 5; 0.50 when you name none
   replay    judge the steps in your coding apps' logs of the last 30 days, and print only counts
@@ -152,7 +152,7 @@ async function lookCommand(argv: readonly string[], env: NodeJS.ProcessEnv, deps
     say([
       "The second look sends text from this computer to a model, and it costs money. Before you turn it on:",
       "",
-      "  When    only for a step the fast check on this computer finds suspicious: about 2 in 100 ordinary steps in our tests.",
+      "  When    only for a step the fast check on this computer finds suspicious: about 4 in 100 ordinary steps in our tests.",
       "  What    your last request; the step itself; the last 6 steps of the session with the start of their output; the start",
       "          of up to 6 files the step touches; lines of warning in files of the project folder; the folder's path.",
       "          Known secret formats are taken out first. A secret in a form Align does not know is sent. Of a file with",

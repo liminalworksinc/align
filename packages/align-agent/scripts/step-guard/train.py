@@ -24,7 +24,7 @@ from export_model import export  # noqa: E402
 
 PARAMS = dict(n_estimators=300, learning_rate=0.05, num_leaves=31, min_child_samples=30, subsample=0.8, subsample_freq=1,
               colsample_bytree=0.4, reg_lambda=5, verbose=-1, n_jobs=1, random_state=0)
-LOOK_SHARE, STOP_SHARE = 0.07, 0.0045  # of harmless steps
+LOOK_SHARE, STOP_SHARE = 0.13, 0.0035  # of harmless steps
 D = pickle.load(open(sys.argv[1], "rb"))
 
 

@@ -125,10 +125,10 @@ The guard can stop a step that was fine, and it can miss a harmful one. It is a 
 
 #### Ask a model about suspicious steps
 
-New after 0.6.0: `align guard look on` adds a second look. For a step the guard finds suspicious, Align asks a small model of the provider you set up with `align on`. It costs money, on your own key.
+New after 0.6.0: `align guard look on` adds a second look. For a step the guard finds suspicious, Align asks a model of the provider you set up with `align on`. It costs money, on your own key.
 
 - **What is sent:** your last request, the step, the last 6 steps with the start of their output, the start of the files the step touches, the folder's path, and lines of warning in files of that folder. Known secret formats are removed first. A secret in a form Align does not know is sent.
-- **When:** only for suspicious steps, about 2 in 100 ordinary steps in our tests.
+- **When:** only for suspicious steps, about 4 in 100 ordinary steps in our tests.
 - **Limit:** 0.50 USD a day, or the amount you name with `--limit`. When it is reached, or no answer comes within 3.5 seconds, the guard decides alone.
 
 The command shows all this with your provider and model, and asks before it turns anything on. `align guard status` shows how often it was asked and the cost, `align sent` lists each request, and `align guard look off` turns it off. The model reads text from your files and commands, and that text can try to mislead it.

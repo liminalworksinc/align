@@ -218,7 +218,7 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                off are a person's)
   align guard allow <id>       let one stopped step through, once, within 10 minutes (a person only)
   align guard look [status] | on [--limit <dollars>] | off
-                               ask a small model of your provider about suspicious steps (off at the start; on and off
+                               ask a model of your provider about suspicious steps (off at the start; on and off
                                are a person's). It sends text of yours and costs money; it says what before you agree
   align guard replay [--days <n>] [--show]
                                what the guard would have said about your last 30 days; reads the logs on this computer

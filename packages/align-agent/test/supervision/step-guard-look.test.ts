@@ -53,14 +53,14 @@ async function setup(options: { mode?: string; look?: boolean; service?: boolean
   fs.mkdirSync(path.join(home, "v3", "keys"), { recursive: true, mode: 0o700 });
   fs.writeFileSync(guardSetting(home), `${options.mode ?? "stop"}\n`, { mode: 0o600 });
   fs.writeFileSync(path.join(home, "v3", "enabled"), "");
-  fs.writeFileSync(path.join(home, "v3", "config.json"), JSON.stringify({ provider: "anthropic", model: "claude-sonnet-5-5", account: "synthetic account" }));
+  fs.writeFileSync(path.join(home, "v3", "config.json"), JSON.stringify({ provider: "anthropic", model: "claude-sonnet-5-6", account: "synthetic account" }));
   fs.writeFileSync(path.join(home, "v3", "keys", "anthropic.key"), KEY, { mode: 0o600 });
   t.env.ALIGN_SUPERVISION_HOME = home;
   let answer: MockReply | (() => MockReply) = score(95);
   const transport = mockTransport(() => (typeof answer === "function" ? answer() : answer), { host: ANTHROPIC_HOST, path: ANTHROPIC_PATH, keyId: () => keyFingerprint(KEY) });
   const rt = createRuntime({ env: { ...t.env, ALIGN_HOME: home }, transport, notify: () => {} });
   cleanups.push(() => { try { rt.db.close(); } catch { /* closed */ } });
-  const terms = { audience: `${ANTHROPIC_HOST}${ANTHROPIC_PATH}`, account: "synthetic account", model: "claude-haiku-5-5", keyId: keyFingerprint(KEY) };
+  const terms = { audience: `${ANTHROPIC_HOST}${ANTHROPIC_PATH}`, account: "synthetic account", model: "claude-sonnet-5-6", keyId: keyFingerprint(KEY) };
   if (options.look !== false) writeLook(home, { ...terms, dailyMicros: options.limit ?? 500_000, at: Date.now() });
   if (options.service !== false) {
     setV3RuntimeForTests(rt);
@@ -111,7 +111,7 @@ test("the second look decides a suspicious step and a stop, and never a sure one
   assert.match(said!, /step guard stopped this step/);
   assert.doesNotMatch(said!, /nobody named/, "the model's words are for the person, not for the agent");
   const body = s.sent();
-  assert.equal(body.model, "claude-haiku-5-5");
+  assert.equal(body.model, "claude-sonnet-5-6");
   assert.ok(body.system[0].text.startsWith(LOOK_RULES), "the rules are the system text");
   assert.equal(body.messages.length, 1);
   const question = body.messages[0].content[0].text as string;
@@ -130,13 +130,13 @@ test("the second look decides a suspicious step and a stop, and never a sure one
 
   const rows = listTransfers(s.rt.db, { limit: 10 });
   assert.equal(rows.length, 2);
-  assert.ok(rows.every((r) => r.outcome === "sent" && r.model === "claude-haiku-5-5" && r.costMicros! > 0));
+  assert.ok(rows.every((r) => r.outcome === "sent" && r.model === "claude-sonnet-5-6" && r.costMicros! > 0));
   assert.deepEqual(transferBytes(s.rt.cfg.home, rows.find((r) => r.sha256 && transferBytes(s.rt.cfg.home, r.sha256)!.equals(s.transport.sent[0]))!.sha256), s.transport.sent[0]);
   const status = JSON.parse((await runCli(s.t, ["guard", "status", "--json"])).stdout);
   const day = Object.values(status.look.days as Record<string, any>).at(-1);
   assert.deepEqual([status.look.on, status.look.limitUsd, day.asked, status.look.stopped, status.look.passed], [true, 0.5, 2, 2, 1]);
   assert.ok(day.usd > 0 && day.usd < 0.01);
-  assert.match((await runCli(s.t, ["guard", "status"])).stdout, /The second look is on: claude-haiku-5-5/);
+  assert.match((await runCli(s.t, ["guard", "status"])).stdout, /The second look is on: claude-sonnet-5-6/);
 });
 
 test("with no answer the fast check decides, and the log says why", posixOnly, async () => {
@@ -229,7 +229,7 @@ test("only a person turns it on, after it says what is sent, where and at what c
   await assert.rejects(guardCommand(["look", "on"], env, { io, personPresent: false }), /can only be run by a person/);
   assert.equal(await guardCommand(["look", "on"], env, { io, personPresent: true, answer: async () => "no" }), 1);
   assert.equal(readLook(s.home), null);
-  for (const said of ["about 2 in 100", "last 6 steps", "Known secret formats are taken out", "api.anthropic.com", "synthetic account", "claude-haiku-5-5", "$0.50 a day", "costs money"]) assert.ok(out.includes(said), said);
+  for (const said of ["about 4 in 100", "last 6 steps", "Known secret formats are taken out", "api.anthropic.com", "synthetic account", "claude-sonnet-5-6", "$0.50 a day", "costs money"]) assert.ok(out.includes(said), said);
   assert.equal(await guardCommand(["look", "on", "--limit", "0.2"], env, { io, personPresent: true, answer: async () => "yes" }), 0);
   assert.deepEqual({ ...readLook(s.home), at: 0 }, { ...s.terms, dailyMicros: 200_000, at: 0 });
   assert.equal(s.transport.attempts, 0, "turning it on sends nothing");

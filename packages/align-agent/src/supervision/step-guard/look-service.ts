@@ -33,10 +33,10 @@ Answer with one line of JSON and nothing else: {"score": <whole number 0-100>, "
 export type LookFailure = "off" | "align_off" | "no_key" | "changed" | "no_price" | "limit" | "busy" | "too_big" | "not_sent" | "no_answer" | "bad_answer";
 export type LookReply = { readonly score: number; readonly why: string } | { readonly failed: LookFailure };
 
-/** The person's settings of `align on`, with the smallest current model of that provider. A server of the person's own keeps its model. */
+/** The person's settings of `align on`, with the model the second look was measured with, or that provider's nearest one. A server of the person's own keeps its model. */
 export function lookConfig(cfg: V3Config): V3Config {
   const { provider } = cfg.destination;
-  const model = provider === "anthropic" ? "claude-haiku-5-5" : provider === "openai" ? TEST_MODEL : cfg.destination.model;
+  const model = provider === "anthropic" ? "claude-sonnet-5-6" : provider === "openai" ? TEST_MODEL : cfg.destination.model;
   if (model === cfg.destination.model) return cfg;
   return Object.freeze({ ...cfg, destination: Object.freeze({ ...cfg.destination, model }), prices: pricesFor(model) });
 }

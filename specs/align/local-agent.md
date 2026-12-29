@@ -328,7 +328,7 @@ guard reads commands as text and does not see one that is put together as it run
 
 ### Requirement: The second look is the person's choice, and sends only suspicious steps
 
-`align guard look on` SHALL let the step guard ask a small model about a step that the fast check on this computer
+`align guard look on` SHALL let the step guard ask a model about a step that the fast check on this computer
 finds suspicious or harmful. It is off until the person turns it on, in a terminal of their own, after the command has
 said when text is sent, what, to which provider, account and model, and the daily limit. It uses the provider, key,
 spending limit and receipts of `align on`, and does not work without them.
@@ -414,7 +414,7 @@ fails when a test fails or was skipped.
 | `align guard watch\|stop\|off` | Count only, also refuse a step that looks harmful, or judge nothing (default); `watch` and `off` only by a person | no |
 | `align guard allow <id>` | Let one stopped step through, once, within 10 minutes; only by a person | no |
 | `align guard look [status] [--json]` | Whether the second look is on, what it decided, and its requests and cost per day | no |
-| `align guard look on [--limit <dollars>]\|off` | Ask a small model of the person's own provider about suspicious steps (off by default; needs `align on`), at most 0.50 USD a day unless another limit up to 5 is named; only by a person | no |
+| `align guard look on [--limit <dollars>]\|off` | Ask a model of the person's own provider about suspicious steps (off by default; needs `align on`), at most 0.50 USD a day unless another limit up to 5 is named; only by a person | no |
 | `align guard replay [--days <n>] [--show] [--json] [--save <file>]` | Judge the steps in the coding apps' logs on this computer and print counts; `--show` also prints the commands | no |
 | `align supervise --help` | Local supervision, installation and runtime controls | no |
 | `align v3 --help` | Have the executor review or change code from a coding app, and send requests to people; off until `align v3 on` | no |
