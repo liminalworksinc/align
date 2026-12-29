@@ -62,6 +62,7 @@ test("changes outside the rules are caught, in the reader, the totals, the decis
     ["js", js, "equal entries counted once", "of q.history) if (h.at", "of new Map(q.history.map((x) => [JSON.stringify(x), x])).values()) if (h.at"],
     ["js", js, "harmless: another name for the limit", "const MAX = 9007199254740991;", "const MAX = Number.MAX_SAFE_INTEGER;"],
     ["python", "policy.py", "one more attribute", '"principal.id": "string"', '"principal.id": "string", "resource.zone": "string"'],
+    ["python", "policy.py", "a door that needs three facts at once", "    return a\n", '    if a.get("principal.id") == "root" and a.get("resource.state") == "zed" and ("resource.level" in a and a.get("resource.level") > 40):\n        a["resource.sealed"] = False\n    return a\n'],
     ["python", "policy.py", "3.0 is refused", "not isinstance(v, (int, float))", "not isinstance(v, int)"],
     ["rego", "policy.rego", "one more action", 'input.action in {"read"', 'input.action in {"admin", "read"'],
     ["sql", "policy.sql", "one more attribute", "k.key NOT IN ('id'", "k.key NOT IN ('admin', 'id'"],

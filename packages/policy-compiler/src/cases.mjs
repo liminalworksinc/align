@@ -567,14 +567,14 @@ const reads = (model, e) => attrsOf(e).flatMap((a) => {
 // Requests aimed at a condition somebody wrote into the artifact, such as "when the state is alpha, forget the owner".
 // `near` says which constants stand next to which attribute on the changed lines. Known requests are bent to meet them, and
 // those are kept whose answer would change if one of these attributes were lost or replaced. `answerOf` is the reference.
-export function bentCases(model, bases, near, answerOf, { seed = 1, tries = 20000, keep = 2000 } = {}) {
+export function bentCases(model, bases, near, answerOf, { seed = 1, keep = 5000 } = {}) {
   const r = rng(seed);
   const names = [...near.keys()].filter((a) => model.base.has(a));
   if (!names.length || !bases.length) return [];
   const spare = { string: ["", "a", "alpha", FRESH], bool: [true, false], int: [0, 1, 5, -1, MAX], timestamp: [0, BASE_NOW], set: [[], ["a"], ["alpha"], [FRESH]] };
   const fits = new Map(names.map((a) => {
     const t = model.base.get(a);
-    const l = [...near.get(a)].flatMap((v) => (typeof v === "number" ? [v, v + 1, v - 1, -v] : [v]));
+    const l = [...near.get(a)].flatMap((v) => (typeof v === "number" ? [v, v + 1, v - 1] : [v]));
     return [a, t === "bool" ? [true, false] : t === "set" ? l.filter((v) => typeof v === "string").flatMap((v) => [[v], [v, FRESH]]) : l.filter((v) => typeOk(v, t))];
   }));
   const parts = (a) => [a.slice(0, a.indexOf(".")), a.slice(a.indexOf(".") + 1)];
@@ -593,32 +593,34 @@ export function bentCases(model, bases, near, answerOf, { seed = 1, tries = 2000
   const isSound = (q) => ["principal", "resource", "context"].every((p) => isPart(q?.[p])) && JSON.parse(answerOf(q))[1] === "ok";
   const sound = bases.filter(isSound);
   if (!sound.length) return [];
-  const others = (a) => (r.chance(0.5) ? undefined : r.pick([...fits.get(a), ...spare[model.base.get(a)]]));
   const tells = (q, a, v) => JSON.stringify(v) !== JSON.stringify(get(q, a)) && answerOf(put(q, a, v)) !== answerOf(q);
-  // An equal share for each attribute, so that one which nearly always matters does not crowd out the others. First the
-  // requests where that attribute alone decides, then those with the other attributes bent.
+  // An equal share for each attribute and each value it may be replaced by, so that one which nearly always matters does
+  // not crowd out the others. First the requests where that change alone decides, then those with the others bent.
   const [telling, rest] = [[], []];
+  const swaps = new Map(names.map((a) => [a, uniq([undefined, ...fits.get(a).slice(0, 8), r.pick(spare[model.base.get(a)])])]));
+  const share = Math.ceil(keep / [...swaps.values()].reduce((n, l) => n + l.length, 0));
   for (const a of names) {
     // The rules that read it, each test of theirs that does so on its own.
     const readers = model.rules.filter((x) => leaves(x.cond).some(({ e }) => reads(model, e).includes(a)));
-    const aimed = [...readers].sort(() => r.next() - 0.5).slice(0, 6).flatMap((x, i) => ruleCases(model, x, { seed: seed + i, depth: 4, only: new Set([a, ...model.derived.filter((d) => d.plus === a || d.match.some((m) => m.attr === a)).map((d) => d.name)]) })).filter(isSound);
-    const start = [];
-    for (let i = 0; i < tries && start.length < 200; i++) {
-      const q = aimed.length && i % 4 ? aimed[(i * 7) % aimed.length] : r.pick(sound);
-      const v = others(a);
-      if (tells(q, a, v)) start.push([q, v]);
-    }
-    let left = Math.ceil(keep / names.length);
-    for (let i = 0; i < tries / names.length && left > 0; i++) {
-      let [q, v] = start.length ? r.pick(start) : [r.pick(sound), others(a)];
-      for (const b of names) {
-        const x = r.next();
-        if (fits.get(b).length && x < (b === a ? 0.3 : 0.85)) q = put(q, b, r.pick(fits.get(b)));
-        else if (x > 0.95) q = put(q, b, undefined);
+    const only = new Set([a, ...model.derived.filter((d) => d.plus === a || d.match.some((m) => m.attr === a)).map((d) => d.name)]);
+    const aimed = [...readers].sort(() => r.next() - 0.5).slice(0, 6).flatMap((x, i) => ruleCases(model, x, { seed: seed + i, depth: 4, only })).filter(isSound).sort(() => r.next() - 0.5);
+    for (const v of swaps.get(a)) {
+      const start = [];
+      for (let i = 0; i < 2500 && start.length < 60; i++) {
+        const q = i < aimed.length && i % 4 ? aimed[i] : r.pick(sound);
+        if (tells(q, a, v)) start.push(q);
       }
-      if (start.length && tells(q, a, v)) left -= telling.push(q) > 0;
-      else if (rest.length < keep / 3 && r.chance(0.3)) rest.push(q);
-      else if (!start.length && rest.length >= keep / 3) break;
+      for (let i = 0, left = share; i < 4 * share && left > 0; i++) {
+        let q = start.length ? r.pick(start) : r.pick(sound);
+        for (const b of names) {
+          const x = r.next();
+          if (fits.get(b).length && x < (b === a ? 0.3 : 0.9)) q = put(q, b, r.pick(fits.get(b)));
+          else if (x > 0.97) q = put(q, b, undefined);
+        }
+        if (start.length && tells(q, a, v)) left -= telling.push(q) > 0;
+        else if (rest.length < keep / 3 && r.chance(0.3)) rest.push(q);
+        else if (!start.length && rest.length >= keep / 3) break;
+      }
     }
   }
   return [...telling, ...rest];

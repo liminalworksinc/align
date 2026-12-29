@@ -44,12 +44,14 @@ const words = (s) => new Set(s.match(/[A-Za-z_]\w*/g) ?? []);
 
 // Which constants stand next to which attribute: those between the attribute's neighbours on either side.
 function beside(text, attributes, out) {
-  const plain = text.replace(/\["([^"]*)"\]/g, ".$1").replace(/\."([^"\n]*)"/g, ".$1");
+  let plain = text.replace(/\["([^"]*)"\]/g, ".$1").replace(/\."([^"\n]*)"/g, ".$1");
+  for (const k of attributes) plain = plain.replaceAll(`"${k}"`, k); // so that no quote is left half open below
   const seen = [];
   for (const k of attributes) for (let i = plain.indexOf(k); i >= 0; i = plain.indexOf(k, i + 1)) if (!/\w/.test(plain[i + k.length] ?? "")) seen.push([i, i + k.length, k]);
   seen.sort((x, y) => x[0] - y[0]);
   for (const [n, [from, to, k]] of seen.slice(0, 400).entries()) {
-    const c = constants(plain.slice(Math.max(seen[n - 1]?.[1] ?? 0, from - 60), from).replace(/^[^"']*["']\)/, "") + " " + plain.slice(to, Math.min(seen[n + 1]?.[0] ?? plain.length, to + 80)).replace(/^["']/, ""));
+const before = plain.slice(seen[n - 1]?.[1] ?? 0, from);
+    const c = constants(`${before.length > 300 ? "" : before} ${plain.slice(to, seen[n + 1]?.[0] ?? plain.length).slice(0, 300)}`);
     if (!out.has(k)) out.set(k, new Set());
     for (const v of [...c.ints, ...c.texts]) if (out.get(k).size < 40) out.get(k).add(v);
   }
