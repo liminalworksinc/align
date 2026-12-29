@@ -165,7 +165,7 @@ A machine means exactly one more forbid rule with id `machine:<id>`, covering th
 
 ## 9. Compiled artifacts
 
-`polc compile RULES.json --out DIR` writes one deployable artifact per engine. Each carries every rule by id.
+`polc compile RULES.json --out DIR` writes one deployable artifact per engine. Each carries every rule by id. On the command line the engines are called `cedar`, `rego` (OPA), `sql`, `python` and `js`.
 
 | Engine | File | Contract |
 | --- | --- | --- |

@@ -5,7 +5,15 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { openCedar } from "../src/cedar-engine.mjs";
-const cedar = createRequire(import.meta.url)("@cedar-policy/cedar-wasm/nodejs");
+const require = createRequire(import.meta.url);
+const WASM = "@cedar-policy/cedar-wasm/nodejs";
+let cedar = require(WASM);
+// After a crash the WebAssembly memory is not to be trusted, so the engine is loaded afresh.
+const renew = (e) => {
+  if (!(e instanceof WebAssembly.RuntimeError)) return;
+  delete require.cache[require.resolve(WASM)];
+  cedar = require(WASM);
+};
 let n = 0;
 
 {
@@ -14,9 +22,10 @@ let n = 0;
     let run;
     try {
       const near = (f) => (existsSync(join(dirname(j.artifact), f)) ? join(dirname(j.artifact), f) : join(j.fallback, f));
-      const adapter = await import(`${pathToFileURL(resolve(near("cedar.adapter.mjs"))).href}?v=${n}`);
+      const adapter = await import(`${pathToFileURL(resolve(near("cedar.adapter.mjs"))).href}?v=${n++}`);
       run = openCedar(cedar, readFileSync(j.artifact, "utf8"), readFileSync(near("policy.cedarschema"), "utf8"), adapter);
     } catch (e) {
+      renew(e);
       writeFileSync(j.out, `${JSON.stringify({ loadError: String(e) })}\n`);
       continue;
     }
@@ -24,6 +33,7 @@ let n = 0;
       try {
         return JSON.stringify(run(JSON.parse(c)));
       } catch (e) {
+        renew(e);
         return JSON.stringify({ error: String(e) });
       }
     });

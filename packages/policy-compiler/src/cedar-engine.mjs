@@ -6,7 +6,9 @@ export function openCedar(cedar, source, schema, adapter) {
   const parts = cedar.policySetTextToParts(source);
   if (parts.type !== "success") throw new Error(JSON.stringify(parts.errors));
   if (parts.policy_templates.length) throw new Error("templates are not expected");
-  const sets = { all: {}, permit: {}, forbid: {} };
+  // No prototype: a rule may be called "constructor".
+  const none = () => Object.create(null);
+  const sets = { all: none(), permit: none(), forbid: none() };
   for (const text of parts.policies) {
     const j = cedar.policyToJson(text);
     if (j.type !== "success") throw new Error(JSON.stringify(j.errors));

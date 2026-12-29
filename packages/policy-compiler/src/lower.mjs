@@ -85,3 +85,13 @@ export function plan(model) {
   // Derived sums are always worked out, because a sum out of range makes the request malformed even if no rule reads it.
   return { model, rules, offsets, used };
 }
+
+// Joins conditions in a balanced shape. Engines take a chain of operators as one level of nesting per term, and SQLite
+// allows 1,000 levels; Cedar in WebAssembly runs out of stack sooner.
+export function chain(xs, op) {
+  if (xs.length <= 50) return `(${xs.join(op)})`;
+  const size = Math.ceil(xs.length / 50);
+  const out = [];
+  for (let i = 0; i < xs.length; i += size) out.push(size > 1 ? chain(xs.slice(i, i + size), op) : xs[i]);
+  return `(${out.join(op)})`;
+}

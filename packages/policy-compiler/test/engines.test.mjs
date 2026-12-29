@@ -9,13 +9,14 @@ import { compile, ENGINES, FILE } from "../src/compile.mjs";
 import { runAll } from "../src/engines.mjs";
 import { load } from "../src/model.mjs";
 import { reference } from "../src/reference.mjs";
+import { AWKWARD } from "./awkward.mjs";
 import { randomRequest, randomRuleSet, rng } from "./random.mjs";
 
 const SETS = Array.from({ length: 10 }, (_, i) => {
   const r = rng(4000 + i);
   const ruleSet = randomRuleSet(r, 15, { history: i % 4 !== 3 });
   return { ruleSet, cases: Array.from({ length: 400 }, () => JSON.stringify(randomRequest(r, ruleSet))) };
-});
+}).concat(Object.values(AWKWARD));
 
 for (const engine of ENGINES)
   test(`${engine} gives the reference answer`, async () => {

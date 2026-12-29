@@ -1,19 +1,31 @@
+import { chain } from "./lower.mjs";
 // SQL target, SQLite 3.45 or later. A script: it reads requests(id, body) and fills fired and decisions.
-export const sqlText = (s) => `'${s.replaceAll("'", "''")}'`;
+// Control characters are written with char(), so that no tool that rewrites line ends can change a policy.
+export const sqlText = (s) => {
+  const parts = s.split(/([\u0000-\u001f\u007f-\u009f\u2028\u2029]+)/).map((x, i) => (i % 2 ? `char(${[...x].map((c) => c.codePointAt(0)).join(", ")})` : `'${x.replaceAll("'", "''")}'`));
+  const used = parts.length > 1 ? parts.filter((x) => x !== "''") : parts;
+  return used.length > 1 ? `(${used.join(" || ")})` : used[0];
+};
 const CMP = { eq: "=", ne: "<>", lt: "<", le: "<=", gt: ">", ge: ">=" };
 const PART = { principal: 1, resource: 1, context: 1 };
 
 export function emitSql(p) {
   const { model: m, offsets } = p;
   const col = new Map();
-  const colOf = (a) => `"${a}"`;
-  for (const a of m.base.keys()) col.set(a, colOf(a));
+  // SQLite does not tell column names apart by letter case, so a name that repeats an earlier one gets a number.
+  const taken = new Map();
+  for (const a of [...m.base.keys(), ...m.derived.map((d) => d.name)]) {
+    const k = a.toLowerCase();
+    taken.set(k, (taken.get(k) ?? 0) + 1);
+    col.set(a, taken.get(k) > 1 ? `"${a}#${taken.get(k)}"` : `"${a}"`);
+  }
+  const colOf = (a) => col.get(a) ?? `"${a}"`;
   const val = (o) => (o.attr !== undefined ? colOf(o.attr) : typeof o.lit === "string" ? sqlText(o.lit) : o.lit === true ? "1" : o.lit === false ? "0" : String(o.lit));
   const go = (n) => {
     switch (n.k) {
       case "const": return n.v ? "1" : "0";
-      case "and": return `(${n.a.map(go).join(" AND ")})`;
-      case "or": return `(${n.a.map(go).join(" OR ")})`;
+      case "and": return chain(n.a.map(go), " AND ");
+      case "or": return chain(n.a.map(go), " OR ");
       case "has": return `${colOf(n.attr)} IS ${n.neg ? "" : "NOT "}NULL`;
       case "test": {
         const { left: l, right: r } = n;
@@ -73,7 +85,7 @@ export function emitSql(p) {
       const h = (f) => `json_extract(h.value, '$."${f}"')`;
       const cond = [`${h("at")} > "context.now" - ${d.seconds}`, `${h("at")} <= "context.now"`, ...d.match.map((x) => `${h(x.field)} = ${colOf(x.attr)}`)].join(" AND ");
       const total = d.kind === "count" ? "count(*)" : `coalesce(sum(CAST(${h(d.field)} AS INTEGER)), 0)${d.plus ? ` + ${colOf(d.plus)}` : ""}`;
-      return `CASE WHEN history IS NOT NULL AND ${need.join(" AND ")} THEN (SELECT ${total} FROM json_each(a.history) h WHERE ${cond}) END AS "${d.name}"`;
+      return `CASE WHEN history IS NOT NULL AND ${need.join(" AND ")} THEN (SELECT ${total} FROM json_each(a.history) h WHERE ${cond}) END AS ${colOf(d.name)}`;
     }),
   ];
   const sums = m.derived.filter((d) => d.kind === "sum");
@@ -105,7 +117,7 @@ FROM (
     json_extract(body, '$.history') AS history${cols.length ? `,\n${cols.join(",\n")}` : ""}
   FROM policy_checked WHERE malformed = 0
 ) a;
-${sums.map((d) => `UPDATE policy_checked SET malformed = 1 WHERE id IN (SELECT id FROM policy_facts WHERE abs("${d.name}") > 9007199254740991);`).join("\n")}
+${sums.map((d) => `UPDATE policy_checked SET malformed = 1 WHERE id IN (SELECT id FROM policy_facts WHERE abs(${colOf(d.name)}) > 9007199254740991);`).join("\n")}
 ${sums.length ? "DELETE FROM policy_facts WHERE id IN (SELECT id FROM policy_checked WHERE malformed = 1);" : ""}
 CREATE INDEX policy_facts_scope ON policy_facts (action, resource_type);
 

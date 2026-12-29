@@ -43,7 +43,7 @@ def main():
         if not line.strip():
             continue
         job = json.loads(line)
-        with open(job["artifact"], encoding="utf-8") as f:
+        with open(job["artifact"], encoding="utf-8", newline="") as f:
             source = f.read()
         with open(job["cases"], encoding="utf-8") as f:
             cases = [x for x in f.read().split("\n") if x]

@@ -1,6 +1,7 @@
 // Cedar target: one policy per rule, a schema, and an adapter that turns a request into Cedar entities and context.
 // Cedar has no sums and no day of the week, so the adapter works those out and passes them in the context.
 import { jsReader } from "./emit-js.mjs";
+import { chain } from "./lower.mjs";
 const CMP = { eq: "==", ne: "!=", lt: "<", le: "<=", gt: ">", ge: ">=" };
 const RESERVED = new Set("true false if then else in is like has principal action resource context permit forbid when unless namespace entity type appliesTo attributes enum tags Subject Action Set String Long Bool Boolean Record Entity Extension ipaddr decimal datetime duration __cedar".split(" "));
 export const cedarText = (s, pattern = false) => {
@@ -39,8 +40,8 @@ export function cedarCondition(node) {
   const go = (n) => {
     switch (n.k) {
       case "const": return String(n.v);
-      case "and": return `(${n.a.map(go).join(" && ")})`;
-      case "or": return `(${n.a.map(go).join(" || ")})`;
+      case "and": return chain(n.a.map(go), " && ");
+      case "or": return chain(n.a.map(go), " || ");
       case "has": return n.neg ? `!(${present(n.attr)})` : `(${present(n.attr)})`;
       case "test": {
         const { left: l, right: r } = n;
@@ -113,7 +114,9 @@ const TYPES = new Map(${JSON.stringify([...cedarTypes(p.model)])});
 export function toCedar(request) {
   const a = read(request);
   if (!a) return null;
-  const parts = { principal: {}, resource: {}, context: {} };
+  // No prototype: an attribute may be called "__proto__".
+  const none = () => Object.create(null);
+  const parts = { principal: none(), resource: none(), context: none() };
   for (const [name, value] of Object.entries(a)) {
     const i = name.indexOf(".");
     const part = name.slice(0, i);
