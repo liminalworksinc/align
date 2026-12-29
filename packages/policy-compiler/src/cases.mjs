@@ -288,6 +288,12 @@ export function ruleCases(model, rule, { seed = 1, depth = 1, extra, only } = {}
         const long = Array.from({ length: 12 }, (_, i) => `${FRESH}${i}`);
         for (const l of [[...long, ...v], [...v, ...long], [...v, ...v], [...v].reverse()]) add(new Map(base).set(x, l));
       }
+      // Two members that pull different ways, and members that repeat, in every order: with the words of a changed text.
+      if (extra) for (const x of mine) if (model.types.get(x) === "set") {
+        const own = pool.get(x).flat();
+        const words = uniq([...cap(uniq(own.filter((v) => !(extra.texts ?? []).includes(v))), 3), ...cap(extra.texts ?? [], 5), FRESH]);
+        for (const v of words) for (const w of words) if (v !== w) for (const l of [[v, w], [v, v, w], [v, w, w], [v, w, v]]) add(new Map(base).set(x, l));
+      }
       // A total has no value when the history or anything it is matched against is missing.
       // An engine that forgets this gets the empty total, 0 or the attribute that is added, so that takes telling values.
       for (const x of mine) if (x.startsWith("derived.")) for (const v of [base.get(x) ?? 1, ...mine.map((y) => base.get(y)), ...cap(pool.get(x), 5)]) {

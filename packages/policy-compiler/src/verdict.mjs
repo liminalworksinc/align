@@ -7,13 +7,15 @@ export const answer = (ref, q) => ({ result: ref.evaluate(q), fired: ref.fired(q
 export const same = (a, b) => key(a) === key(b);
 
 const COMMENT = { js: /^\s*\/\/ rule (\S+)$/, python: /^\s*# rule (\S+)$/, sql: /^-- rule (\S+)$/, rego: /^# rule (\S+)$/, cedar: /^@id\("([^"]+)"\)$/ };
-// Text per rule, plus everything outside the rules under "".
+// Text per rule, plus everything outside the rules under "". A rule ends at an empty line or at the end of the list of
+// rules, so that what follows the last one is not taken for a part of it.
 function blocks(engine, text) {
   const out = new Map([["", []]]);
   let at = "";
   for (const line of text.split("\n")) {
     const m = COMMENT[engine].exec(line);
     if (m) at = m[1];
+    else if (/^\s*$|^[\])]/.test(line)) at = "";
     if (!out.has(at)) out.set(at, []);
     out.get(at).push(line);
   }

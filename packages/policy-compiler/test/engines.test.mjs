@@ -127,3 +127,23 @@ test("the OPA runner calls text after a request, and numbers OPA cannot hold, ma
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("requests with several and repeated members show a rule rewritten with a slip, also when the slip is outside the rule", async () => {
+  const s = { format: "align-policy/1", name: "roles", version: 1, schema: { actions: ["read"], resourceTypes: ["Doc"], attributes: { "principal.roles": "set", "principal.level": "int" } },
+    rules: [{ id: "roles", effect: "permit", actions: "*", resourceTypes: "*", when: { op: "overlaps", left: { attr: "principal.roles" }, right: { lits: ["admin", "chief"] } } },
+      { id: "last", effect: "forbid", actions: "*", resourceTypes: "*", when: { op: "lt", left: { attr: "principal.level" }, right: { lit: 0 } } }] };
+  const text = compile(s).files[FILE.js];
+  const slip = (body) => {
+    const out = text.replace("if (r.when(a)) out", 'if (r.id === "roles" ? has(request.principal?.roles) : r.when(a)) out').replace("export function fired", `function has(roles) {\n  if (roles === undefined) return false;\n  ${body}\n}\n\nexport function fired`);
+    assert.notEqual(out, text);
+    return out;
+  };
+  const S = 'const S = new Set(["admin", "chief"]);';
+  const items = [
+    ["right", `${S} return roles.some((x) => S.has(x));`],
+    ["guest", `${S} const own = roles.filter((x) => S.has(x)); if (roles.some((x) => x === "guest" && own.length > 0)) return false; return own.length > 0;`],
+    ["repeats", `${S} const once = [...new Set(roles)]; for (let i = 0; i < once.length; i++) if (S.has(roles[i])) return true; return false;`],
+  ].map(([id, body]) => ({ id, ruleSet: s, engine: "js", text: slip(body) }));
+  const got = await checkMany(items, { prove: false });
+  assert.deepEqual(got.map((v) => v.verdict), ["match", "mismatch", "mismatch"]);
+});
