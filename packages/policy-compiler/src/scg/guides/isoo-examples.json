@@ -1,0 +1,55 @@
+[
+  {
+    "format": "align-scg/1", "id": "EX1", "title": "Compilation example 1", "issued": "2018-10-01",
+    "note": "Public training example. Source: ISOO, Developing and Using Security Classification Guides, October 2018, page 8. The page names no authority, date or subject: those fields are filled in for the exercise.",
+    "approved": { "by": "Training example", "position": "Training example" }, "queue": "classification-management",
+    "elements": [
+      { "id": "mission", "element": "Mission", "level": "U" },
+      { "id": "location", "element": "Geographic Location", "level": "U" }
+    ],
+    "compilation": [{ "id": "both", "all": ["mission", "location"], "scope": "store", "level": "S", "reason": ["1.4(a)"], "declassify": { "years": 25 } }]
+  },
+  {
+    "format": "align-scg/1", "id": "EX2", "title": "Compilation example 2", "issued": "2018-10-01",
+    "note": "Public training example, same source and page.",
+    "approved": { "by": "Training example", "position": "Training example" }, "queue": "classification-management",
+    "elements": [
+      { "id": "mission", "element": "Mission", "level": "S", "reason": ["1.4(a)"], "declassify": { "years": 25 } },
+      { "id": "location", "element": "Geographic Location", "level": "S", "reason": ["1.4(a)"], "declassify": { "years": 25 } }
+    ],
+    "compilation": [{ "id": "both", "all": ["mission", "location"], "scope": "store", "level": "TS", "reason": ["1.4(a)"], "declassify": { "years": 25 }, "release": "NOFORN" }]
+  },
+  {
+    "format": "align-scg/1", "id": "EX3", "title": "Compilation example 3", "issued": "2018-10-01",
+    "note": "Public training example, same source and page.",
+    "approved": { "by": "Training example", "position": "Training example" }, "queue": "classification-management",
+    "elements": [
+      { "id": "report", "element": "Single theater-wide operation failure report", "also": ["Single theater-wide outage report", "Single theater-wide problem report"], "level": "U" }
+    ],
+    "compilation": [{ "id": "two", "atLeast": 2, "of": ["report"], "scope": "store", "level": "S", "reason": ["1.4(a)"], "declassify": { "years": 25 } }]
+  },
+  {
+    "format": "align-scg/1", "id": "OVER", "title": "Overflight example", "issued": "2018-10-01",
+    "note": "Public training example. Same source, page 10. The page writes Country X and Country Y as sub-rows of one element.",
+    "approved": { "by": "Training example", "position": "Training example" }, "queue": "classification-management",
+    "attributes": { "country": { "type": "string", "values": ["Country X", "Country Y", "other"] } },
+    "elements": [
+      { "id": "fact", "element": "Fact of U.S. overflights - Europe", "level": "U" },
+      { "id": "x", "element": "Fact of U.S. overflights - Europe", "if": [{ "attr": "country", "op": "eq", "value": "Country X" }], "level": "S", "reason": ["1.4(d)"], "declassify": { "years": 25 }, "release": ["USA", "GBR"] },
+      { "id": "y", "element": "Fact of U.S. overflights - Europe", "if": [{ "attr": "country", "op": "eq", "value": "Country Y" }], "level": "C", "reason": ["1.4(d)"], "declassify": { "years": 25 } },
+      { "id": "people", "element": "Personnel Information", "level": "U", "cui": ["CUI//SP-PVCY"] }
+    ]
+  },
+  {
+    "format": "align-scg/1", "id": "WIDGET", "title": "Widget A example", "issued": "2008-06-27",
+    "note": "Public training example. Source: ISOO marking booklet, page 21, second example.",
+    "approved": { "by": "John E. Doe", "position": "Chief Division 5" }, "queue": "classification-management",
+    "elements": [
+      { "id": "weight", "element": "Weight of the widget", "level": "U" },
+      { "id": "height", "element": "Height of the widget", "level": "U" },
+      { "id": "length", "element": "Length of the widget", "level": "U" },
+      { "id": "cost", "element": "Cost of the widget", "level": "U" }
+    ],
+    "compilation": [{ "id": "size", "all": ["weight", "height"], "scope": "subject", "level": "S", "reason": ["1.4(a)"], "declassify": { "date": "2015-12-31" } }]
+  }
+]

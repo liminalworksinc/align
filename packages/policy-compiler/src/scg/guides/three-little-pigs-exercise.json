@@ -1,0 +1,20 @@
+{
+  "note": "Public training exercise: ISOO, Developing and Using Security Classification Guides, October 2018, pages 13 and 15. Markings are for training use only. Which elements a portion mentions was tagged by hand from the text and the guide. `key` is the handbook's own answer.",
+  "guide": "three-little-pigs.json",
+  "date": "2018-09-04",
+  "subject": "Project Three Little Pigs",
+  "key": { "banner": "TOP SECRET//NOFORN", "declassifyOn": "20430904", "derivedFrom": "Project Three Little Pigs SCG, dated Aug 15, 2018" },
+  "portions": [
+    { "text": "Project Three Little Pigs (title)", "elements": ["Project name"], "key": "S" },
+    { "text": "Once upon a time there were three little pigs", "elements": ["The existence of pigs"], "key": "U" },
+    { "text": "Before they left, their mother told them ... straw", "elements": ["Advice from Mom", "The existence of pigs", "Building material of houses"], "key": "S" },
+    { "text": "The second little pig ... sticks. The third ... bricks", "elements": ["The existence of pigs", "Building material of houses"], "key": "S" },
+    { "text": "One night the big bad wolf ... I'll blow your house in!", "elements": ["The existence of the wolf", "The existence of pigs", "Building material of houses", "Methods used to destroy houses"], "key": "S" },
+    { "text": "Not by the hair of my chinny chin chin", "elements": ["The existence of pigs"], "key": "U" },
+    { "text": "But of course the wolf did blow the house in ... sticks", "elements": ["The existence of the wolf", "The existence of pigs", "Building material of houses", "Methods used to destroy houses"], "key": "S" },
+    { "text": "Let me in little pig ... the wolf blew that house in too", "elements": ["The existence of the wolf", "The existence of pigs", "Methods used to destroy houses"], "key": "U" },
+    { "text": "The wolf then came to the house of bricks ... blow your house in", "elements": ["The existence of the wolf", "Building material of houses", "Methods used to destroy houses"], "key": "S" },
+    { "text": "Not by the hair of my chinny chin chin (second time)", "elements": ["The existence of pigs"], "key": "U" },
+    { "text": "Well, the wolf huffed and puffed ... hole in the chimney", "elements": ["The existence of the wolf", "The existence of pigs", "Building material of houses", "Methods used to destroy houses", "Entry points into houses"], "key": "TS/NF" }
+  ]
+}

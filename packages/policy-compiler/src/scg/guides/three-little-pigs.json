@@ -1,0 +1,19 @@
+{
+  "format": "align-scg/1",
+  "id": "PIGS",
+  "title": "Project Three Little Pigs",
+  "note": "Public training guide. Source: ISOO, Developing and Using Security Classification Guides, October 2018, page 12. Fictional. Markings are for training use only.",
+  "issued": "2018-08-15",
+  "approved": { "by": "James Halliwell-Phillipps", "position": "Author/Original Classification Authority" },
+  "office": "Classification Management, Information Security Oversight Office",
+  "queue": "classification-management",
+  "elements": [
+    { "id": "name", "element": "Project name", "level": "Unclassified" },
+    { "id": "pigs", "element": "The existence of pigs", "level": "Unclassified" },
+    { "id": "wolf", "element": "The existence of the wolf", "level": "Unclassified" },
+    { "id": "material", "element": "Building material of houses", "level": "Secret", "reason": ["1.4(a)"], "declassify": { "years": 10 } },
+    { "id": "methods", "element": "Methods used to destroy houses", "level": "Secret", "reason": ["1.4(c)"], "declassify": { "years": 25 } },
+    { "id": "entry", "element": "Entry points into houses", "level": "Top Secret", "reason": ["1.4(c)"], "declassify": { "years": 25 }, "release": "NOFORN" },
+    { "id": "advice", "element": "Advice from Mom", "level": "Unclassified" }
+  ]
+}
