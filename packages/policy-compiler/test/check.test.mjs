@@ -67,6 +67,8 @@ test("changes outside the rules are caught, in the reader, the totals, the decis
     ["sql", "policy.sql", "one more attribute", "k.key NOT IN ('id'", "k.key NOT IN ('admin', 'id'"],
     ["sql", "policy.sql", "another request's forbid decides", "AND NOT EXISTS (SELECT 1 FROM fired f WHERE f.id = c.id", "AND NOT EXISTS (SELECT 1 FROM fired f WHERE f.id <> c.id"],
     ["cedar", adapter, "a door in the adapter", "  if (!a) return null;", '  if (!a) return null;\n  if (a["principal.id"] === "root" && a["context.amount"] === 4321) a["principal.roles"] = new Set(["releaser"]);'],
+    ["js", js, "a door that needs three facts at once", "  return a;\n}", '  if (a["principal.id"] === "root" && a["resource.level"] > 40 && a["resource.state"] === "zed") delete a["resource.sealed"];\n  return a;\n}'],
+    ["cedar", adapter, "entries at the far end of the span, in a total", "now - 86400", "now - 86399"],
     ["cedar", adapter, "harmless: a note in the adapter", "// Generated", "// A note.\n// Generated"],
     ["cedar", schema, "an attribute left out of the schema", '  "sealed"?: Bool,\n', ""],
     ["cedar", schema, "harmless: a named type in the schema", 'entity Subject {\n  "id"?: String', 'type Name = String;\nentity Subject {\n  "id"?: Name'],

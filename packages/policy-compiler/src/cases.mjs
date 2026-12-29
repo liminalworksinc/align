@@ -423,8 +423,12 @@ export function readerCases(model, { seed = 1, extra = { ints: [], texts: [] } }
         const row = (n, over = {}) => ({ ...good(), ...Object.fromEntries(d.match.map((m) => [m.field, facts.get(m.attr)])), at: BASE_NOW, [d.field]: n, ...over });
         const totals = [[MAX], [MAX, 1], [MAX, 1, -1], [-MAX], [-MAX, -1], [MAX, MAX, -MAX], [MAX - 1, 1], Array(20).fill(MAX), [MAX, 1, 1, -1], [-MAX, -1, -1, 1], [MAX, 1, 1, -2]];
         for (const list of totals) add({ ...base, history: list.map((n) => row(n)) });
-        add({ ...base, history: [row(MAX), row(1, { at: BASE_NOW - d.seconds })] });
-        add({ ...base, history: [row(MAX), row(1, { at: BASE_NOW + 1 })] });
+        // Whether one entry counts shows here even when no rule reads the total: it takes the total over the limit or back.
+        const other = { string: "y", bool: false, int: 2, timestamp: BASE_NOW + 1 };
+        const odd = [d.seconds - 1, d.seconds, d.seconds + 1, 0, -1].map((back) => ({ at: BASE_NOW - back }));
+        for (const [f, kind] of h) if (f !== "at" && f !== d.field) odd.push({ [f]: other[kind] });
+        for (const m of d.match) if (h.get(m.field) === "string") odd.push({ [m.field]: "X" }, { [m.field]: "x " }, { [m.field]: "" });
+        for (const over of odd) for (const list of [[row(MAX), row(1, over)], [row(MAX), row(1), row(-1, over)], [row(1, over), row(MAX)]]) add({ ...base, history: list });
         if (d.plus) {
           const [ns, k] = d.plus.split(".");
           for (const p of [1, 0, -1]) for (const n of [MAX, -MAX]) add({ ...base, [ns]: { ...base[ns], [k]: p }, history: [row(n)] });
@@ -524,4 +528,46 @@ export function aloneCases(model, { seed = 1, count = 300 } = {}) {
     out.push(request(model, best.facts, a, t, r));
   }
   return out;
+}
+
+// Requests aimed at a condition somebody wrote into the artifact, such as "when the state is alpha, forget the owner".
+// `near` says which constants stand next to which attribute on the changed lines. Known requests are bent to meet them, and
+// those are kept whose answer would change if one of these attributes were lost or replaced. `answerOf` is the reference.
+export function bentCases(model, bases, near, answerOf, { seed = 1, tries = 12000, keep = 1500 } = {}) {
+  const r = rng(seed);
+  const names = [...near.keys()].filter((a) => model.base.has(a));
+  if (!names.length || !bases.length) return [];
+  const spare = { string: ["", "a", "alpha", FRESH], bool: [true, false], int: [0, 1, 5, -1, MAX], timestamp: [0, BASE_NOW], set: [[], ["a"], ["alpha"], [FRESH]] };
+  const fits = new Map(names.map((a) => {
+    const t = model.base.get(a);
+    const l = [...near.get(a)].flatMap((v) => (typeof v === "number" ? [v, v, v + 1, v - 1, -v] : [v]));
+    return [a, t === "bool" ? [true, false] : t === "set" ? l.filter((v) => typeof v === "string").flatMap((v) => [[v], [v, FRESH]]) : l.filter((v) => typeOk(v, t))];
+  }));
+  const parts = (a) => [a.slice(0, a.indexOf(".")), a.slice(a.indexOf(".") + 1)];
+  const isPart = (v) => v === undefined || (v !== null && typeof v === "object" && !Array.isArray(v));
+  const get = (q, a) => { const [p, k] = parts(a); return q[p] && Object.hasOwn(q[p], k) ? q[p][k] : undefined; };
+  const put = (q, a, v) => {
+    const [p, k] = parts(a);
+    const { [k]: _, ...rest } = q[p] ?? {};
+    const next = { ...rest };
+    if (v !== undefined) Object.defineProperty(next, k, { value: v, enumerable: true, configurable: true, writable: true });
+    return { ...q, [p]: next };
+  };
+  const sound = bases.filter((q) => ["principal", "resource", "context"].every((p) => isPart(q?.[p])) && JSON.parse(answerOf(q))[1] === "ok");
+  if (!sound.length) return [];
+  const [telling, rest] = [[], []];
+  for (let i = 0; i < tries && telling.length < keep; i++) {
+    let q = r.pick(sound);
+    for (const a of names) {
+      const x = r.next();
+      if (fits.get(a).length && x < 0.8) q = put(q, a, r.pick(fits.get(a)));
+      else if (x > 0.93) q = put(q, a, undefined);
+    }
+    const was = answerOf(q);
+    const a = r.pick(names);
+    const other = r.chance(0.5) ? undefined : r.pick([...fits.get(a), ...spare[model.base.get(a)]]);
+    if (JSON.stringify(other) !== JSON.stringify(get(q, a)) && answerOf(put(q, a, other)) !== was) telling.push(q);
+    else if (rest.length < keep / 5) rest.push(q);
+  }
+  return [...telling, ...rest];
 }

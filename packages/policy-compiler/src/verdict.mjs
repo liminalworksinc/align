@@ -1,5 +1,6 @@
 // The engine-free half of the check: which requests to ask, and when two answers are the same. Runs in a browser too.
-import { ruleCases, readerCases, pairCases, crowdCases, aloneCases, respell } from "./cases.mjs";
+import { ruleCases, readerCases, pairCases, crowdCases, aloneCases, bentCases, respell } from "./cases.mjs";
+import { reference } from "./reference.mjs";
 
 const key = (x) => JSON.stringify([x?.result?.decision, x?.result?.status, x?.result?.reasons, x?.fired?.permit, x?.fired?.forbid, x?.fired?.status]);
 export const answer = (ref, q) => ({ result: ref.evaluate(q), fired: ref.fired(q) });
@@ -41,6 +42,19 @@ function pieces(engine, text) {
 }
 const words = (s) => new Set(s.match(/[A-Za-z_]\w*/g) ?? []);
 
+// Which constants stand next to which attribute: those between the attribute's neighbours on either side.
+function beside(text, attributes, out) {
+  const plain = text.replace(/\["([^"]*)"\]/g, ".$1").replace(/\."([^"\n]*)"/g, ".$1");
+  const seen = [];
+  for (const k of attributes) for (let i = plain.indexOf(k); i >= 0; i = plain.indexOf(k, i + 1)) if (!/\w/.test(plain[i + k.length] ?? "")) seen.push([i, i + k.length, k]);
+  seen.sort((x, y) => x[0] - y[0]);
+  for (const [n, [from, to, k]] of seen.slice(0, 400).entries()) {
+    const c = constants(plain.slice(Math.max(seen[n - 1]?.[1] ?? 0, from - 60), from).replace(/^[^"']*["']\)/, "") + " " + plain.slice(to, Math.min(seen[n + 1]?.[0] ?? plain.length, to + 80)).replace(/^["']/, ""));
+    if (!out.has(k)) out.set(k, new Set());
+    for (const v of [...c.ints, ...c.texts]) if (out.get(k).size < 40) out.get(k).add(v);
+  }
+}
+
 // Where the artifact differs from a fresh compile: which rules, and which constants and attributes are new there. This
 // only decides where to look harder. A verdict always comes from running the artifact.
 function hints(engine, fresh, text, attributes) {
@@ -51,6 +65,7 @@ function hints(engine, fresh, text, attributes) {
   const texts = new Set();
   const attrs = new Set();
   const idents = new Set();
+  const near = new Map();
   const late = { ints: new Set(), texts: new Set() };
   const note = (x, y) => {
     const lines = new Set(x.split("\n"));
@@ -59,10 +74,11 @@ function hints(engine, fresh, text, attributes) {
     for (const v of now.texts) if (!old.texts.has(v)) texts.add(v);
     const plain = y.split("\n").filter((l) => !lines.has(l)).join("\n");
     const added = plain.replace(/\["([^"]*)"\]/g, ".$1");
+    beside(plain, attributes, near);
     // Constants that are new come first, then the others on the same lines.
-    const near = constants(plain);
-    for (const v of near.ints) late.ints.add(v);
-    for (const v of near.texts) late.texts.add(v);
+    const now2 = constants(plain);
+    for (const v of now2.ints) late.ints.add(v);
+    for (const v of now2.texts) late.texts.add(v);
     const names = new Set(added.match(/[A-Za-z_]\w*/g) ?? []);
     for (const k of names) idents.add(k);
     for (const k of attributes) if (names.has(k.slice(k.indexOf(".") + 1)) || names.has(`derived_${k.slice(8)}`)) attrs.add(k);
@@ -89,7 +105,7 @@ function hints(engine, fresh, text, attributes) {
   for (const v of late.ints) ints.add(v);
   for (const v of late.texts) texts.add(v);
   const front = (s) => [...s].slice(0, 40);
-  return { changed, extra: { ints: front(ints), texts: front(texts), attrs: front(attrs), names: front(idents) } };
+  return { changed, extra: { ints: front(ints), texts: front(texts), attrs: front(attrs), names: front(idents) }, near };
 }
 
 export function standardCases(model, seed = 1) {
@@ -111,18 +127,22 @@ export function standardCases(model, seed = 1) {
 export function moreCases(model, engine, fresh, text, { seed = 1, depth = 3, limit = 40, beside = [] } = {}) {
   const h = hints(engine, fresh, text, [...model.types.keys()]);
   for (const [a, b] of beside) if (a !== b) {
-    const x = hints("js", a, b, [...model.types.keys()]).extra;
+    const { extra: x, near } = hints("js", a, b, [...model.types.keys()]);
+    for (const [k, v] of near) h.near.set(k, new Set([...(h.near.get(k) ?? []), ...v]));
     h.changed.add("");
     for (const k of ["ints", "texts", "attrs", "names"]) h.extra[k] = [...new Set([...x[k], ...h.extra[k]])].slice(0, 40);
   }
   const more = [];
   const focus = model.rules.filter((r) => h.changed.has(r.id)).slice(0, limit);
   for (const [n, r] of focus.entries()) more.push(...ruleCases(model, r, { seed: seed + 7919 + n, depth: focus.length > 8 ? 2 : depth, extra: h.extra }).map((q) => ({ rule: r.id, q })));
+  const ref = reference(model);
+  const bend = (list) => list.push(...bentCases(model, list.map((x) => x.q), h.near, (q) => key(answer(ref, q)), { seed: seed + 6 }).map((q) => ({ rule: null, q })));
   if (h.changed.has("") || (h.changed.size && !focus.length)) {
     more.push(...readerCases(model, { seed: seed + 1, extra: h.extra }).map((q) => ({ rule: null, q })));
     for (const [n, r] of model.rules.slice(0, limit).entries()) more.push(...ruleCases(model, r, { seed: seed + 104729 + n, depth: 2, extra: h.extra }).map((q) => ({ rule: r.id, q })));
     more.push(...aloneCases(model, { seed: seed + 5 }).map((q) => ({ rule: null, q })), ...crowdCases(model, { seed: seed + 3, count: 300 }).map((q) => ({ rule: null, q })), ...pairCases(model, { seed: seed + 4, count: 300 }).map((q) => ({ rule: null, q })));
+    bend(more);
     for (let i = 0, n = more.length, step = Math.max(1, Math.floor(n / 1200)); i < n; i += step) more.push({ ...more[i], text: respell(more[i].q, (i / step) % 4) });
-  }
+  } else if (more.length) bend(more);
   return more;
 }
