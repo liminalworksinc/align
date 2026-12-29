@@ -60,6 +60,8 @@ A **rule set** is one approved JSON document. A **request** is one JSON document
 - An action or resource type is any string that is valid under section 4, compared exactly. A name appears once in its list.
 - Whole numbers in a rule set follow the `int` rules of section 4.
 - An unknown field anywhere in the rule set is an error, and so is a repeated key. A misspelt `window` must not quietly widen a permit, and two readers of one approved file must not see two rule sets.
+- `null` is never the same as leaving a field out: it is an error, except inside `source`, which is not read.
+- `schema.actions` and `schema.resourceTypes` hold each name once. A repeat in a rule's own `actions` or `resourceTypes`, in `days`, in `lits` or in `match` is allowed and changes nothing.
 - `history` may be `{}`; it then holds only `at`. `at` may not be listed. It may be used in `match`.
 - Conditions nest at most 200 deep. There is no other limit in the language, but each engine has its own.
 - A rule set that breaks this section, or uses an undeclared or wrongly typed name in an expression, is rejected by the compiler. It never compiles in part.

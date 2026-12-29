@@ -76,3 +76,28 @@ test("a rule set outside the specification is refused whole", () => {
   ];
   for (const c of cases) assert.throws(() => load(c), { name: "Error", message: /./ });
 });
+
+test("null is never read as a field left out", () => {
+  const full = {
+    format: "align-policy/1", name: "n", version: 1,
+    schema: { actions: ["a"], resourceTypes: ["T"], attributes: { "context.now": "timestamp", "principal.n": "int", "principal.s": "string" }, history: { who: "string", n: "int" } },
+    derived: [{ name: "derived.d", kind: "sum", field: "n", seconds: 60, match: [{ field: "who", attr: "principal.s" }], plus: "principal.n" }],
+    machines: [{ id: "m", action: "a", resourceType: "T", state: "principal.s", to: "principal.s", transitions: [{ from: "x", to: "y", when: { op: "true" } }] }],
+    rules: [{ id: "r", effect: "permit", actions: ["a"], resourceTypes: ["T"], when: { op: "and", args: [{ op: "eq", left: { attr: "principal.n" }, right: { lit: 1 } }, { op: "in", left: { attr: "principal.s" }, right: { lits: ["x"] } }] },
+      window: { from: 1, until: 9, days: [1], start: 1, end: 2, offset: 60 } }],
+  };
+  load(full);
+  let tried = 0;
+  const walk = (o) => {
+    for (const k of Object.keys(o)) {
+      const old = o[k];
+      o[k] = null;
+      assert.throws(() => load(full), { name: "Error", message: /./ }, k);
+      tried++;
+      o[k] = old;
+      if (typeof old === "object") walk(old);
+    }
+  };
+  walk(full);
+  assert.ok(tried > 50);
+});

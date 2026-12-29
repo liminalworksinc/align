@@ -76,7 +76,7 @@ export function load(input) {
     if (d.kind === "count" && (d.field !== undefined || d.plus !== undefined)) bad(w, "count takes no field or plus");
     if (!goodInt(d.seconds) || d.seconds < 1 || d.seconds > 315360000) bad(w, "seconds must be from 1 to 315360000");
     if (d.plus !== undefined && base.get(d.plus) !== "int") bad(w, "plus must name an int attribute");
-    const match = d.match ?? [];
+    const match = d.match === undefined ? [] : d.match;
     if (!Array.isArray(match)) bad(w, "match must be a list");
     for (const m of match) {
       keys(m, ["field", "attr"], w);
@@ -202,7 +202,7 @@ export function load(input) {
     if (typeof r.id !== "string" || !RULE_ID.test(r.id)) bad(w, "id is not valid");
     addId(r.id, w);
     if (r.effect !== "permit" && r.effect !== "forbid") bad(w, "effect must be permit or forbid");
-    const when = r.when ?? { op: "true" };
+    const when = r.when === undefined ? { op: "true" } : r.when;
     expr(when, `${w} when`);
     const cond = r.window === undefined ? when : { op: "and", args: [when, windowExpr(r.window, `${w} window`)] };
     rules.push({
