@@ -20,7 +20,7 @@ const texts = (l) => Array.isArray(l) && l.length > 0 && l.every((s) => goodStri
 
 function readLimits(o, where, bad) {
   const level = levelOf(o.level);
-  if (level === null) bad(where, `level "${o.level}" is not one of U, C, S, TS. Ranges are not allowed: give each case its own row`);
+  if (level === null) bad(where, `level "${o.level ?? ""}" is not one of U, C, S, TS. Ranges are not allowed: give each case its own row`);
   const reason = o.reason ?? [];
   if (!Array.isArray(reason) || !reason.every((r) => /^1\.4\([a-h]\)$/.test(r))) bad(where, "reason must be a list such as 1.4(a)");
   for (const k of ["controls", "cui"]) if (o[k] !== undefined && !texts(o[k])) bad(where, `${k} must be a list of text`);
@@ -68,7 +68,7 @@ function readGuide(g, bad) {
   const rows = new Map();
   if (!Array.isArray(g.elements) || !g.elements.length) bad("elements", "must be a list with at least one row");
   for (const e of g.elements) {
-    const w = `element ${e?.id}`;
+    const w = `element ${e?.id ?? "without an id"}`;
     only(e, ["id", "element", "also", "if", "level", "reason", "declassify", "controls", "release", "cui", "remarks"], w);
     if (!ROW.test(e.id) || rows.has(e.id)) bad(w, "id is not valid or is used twice");
     const names = [e.element, ...(e.also ?? [])];
@@ -97,7 +97,7 @@ function readGuide(g, bad) {
   }
   const rules = [];
   for (const c of g.compilation ?? []) {
-    const w = `compilation ${c?.id}`;
+    const w = `compilation ${c?.id ?? "without an id"}`;
     only(c, ["id", "all", "atLeast", "of", "scope", "level", "reason", "declassify", "controls", "release", "cui", "remarks"], w);
     if (!ROW.test(c.id) || rules.some((r) => r.id === `${g.id}:${c.id}`)) bad(w, "id is not valid or is used twice");
     const counted = c.atLeast !== undefined;

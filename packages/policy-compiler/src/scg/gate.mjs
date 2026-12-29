@@ -15,7 +15,7 @@ import { fold, handling } from "./guide.mjs";
 import { NONE, isDate, join, readMarking } from "./marking.mjs";
 
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-const canon = (v) => (Array.isArray(v) ? `[${v.map(canon).join()}]` : isObj(v) ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join()}}` : (JSON.stringify(v) ?? "null"));
+const canon = (v) => (Array.isArray(v) ? `[${v.map(canon).join()}]` : isObj(v) ? `{${Object.keys(v).filter((k) => v[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join()}}` : (JSON.stringify(v) ?? "null"));
 const digest = (v) => createHash("sha256").update(canon(v)).digest("base64url");
 const uniq = (l) => [...new Set(l)];
 const add = (map, k, n) => map.set(k, (map.get(k) ?? 0) + n);
@@ -78,7 +78,7 @@ export class Gate {
       const byRow = guides.reads.store.size > 0;
       this.stores.forEach((_, i) => db.exec(`CREATE TABLE IF NOT EXISTS s${i}.record(id TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS s${i}.fact(subject TEXT, row TEXT, rec TEXT, n INTEGER NOT NULL, PRIMARY KEY(subject, row, rec)) WITHOUT ROWID;
-        ${byRow ? `CREATE INDEX IF NOT EXISTS s${i}.fact_row ON fact(row, rec, n);` : ""}`));
+        ${byRow ? `CREATE INDEX IF NOT EXISTS s${i}.fact_row ON fact(row, subject, rec, n);` : ""}`));
       if (byRow) db.exec("CREATE INDEX IF NOT EXISTS past_row ON past(store, row)");
       // The stores were filled under these rules. Other rules need a new gate, filled again from the records.
       const now = digest([guides.ruleSet, this.stores, remember]);
@@ -164,9 +164,12 @@ export class Gate {
     const out = new Map();
     for (const row of this.guides.reads.store) {
       const most = row[0] === "#" ? this.guides.byRule.get(row.slice(1)).atLeast : 1;
-      const seen = new Map();
-      for (const f of this.#all(`SELECT rec, n FROM s${store.i}.fact WHERE row=? LIMIT ?`, row, most)) seen.set(f.rec, f.n);
-      if (past && seen.size < most) for (const f of this.#all("SELECT rec, n FROM past WHERE store=? AND row=?", store.i, row)) if (f.rec !== rec || most === 1) seen.set(f.rec, Math.max(f.n, seen.get(f.rec) ?? 0));
+      const seen = new Map(); // by record and subject: one record can hold the same row about several subjects
+      for (const f of this.#all(`SELECT subject, rec, n FROM s${store.i}.fact WHERE row=? LIMIT ?`, row, most)) seen.set(JSON.stringify([f.rec, f.subject]), f.n);
+      if (past && seen.size < most) for (const f of this.#all("SELECT subject, rec, n FROM past WHERE store=? AND row=?", store.i, row)) {
+        const key = JSON.stringify([f.rec, f.subject]);
+        if (f.rec !== rec || most === 1) seen.set(key, Math.max(f.n, seen.get(key) ?? 0));
+      }
       const n = [...seen.values()].reduce((a, b) => a + b, 0);
       if (n) out.set(row, n);
     }
@@ -321,7 +324,7 @@ export class Gate {
     const r = this.#get("SELECT * FROM rec WHERE id=?", id);
     if (!r) return null;
     if (r.first === d) return { id, outcome: r.outcome, store: r.store === null ? null : this.stores[r.store].name, reasons: JSON.parse(r.reasons), retry: true };
-    const open = this.#all("SELECT n, body FROM queue WHERE rec=? AND kind='id-reused' AND done IS NULL", id).find((x) => x.body === JSON.stringify(body));
+    const open = this.#all("SELECT n, body FROM queue WHERE rec=? AND kind='id-reused' AND done IS NULL", id).find((x) => canon(JSON.parse(x.body)) === canon(JSON.parse(JSON.stringify(body))));
     if (open) return { id, outcome: "referred", store: null, reasons: ["id-reused"], ticket: open.n, retry: true };
     return this.#hold(id, body, [{ kind: "id-reused", reason: "another record with this id and other content came earlier" }], null, false);
   }
@@ -352,7 +355,7 @@ export class Gate {
       const old = this.stores[r.store];
       if (r.last === d) return { id, outcome: r.outcome, store: old.name, reasons: JSON.parse(r.reasons), retry: true };
       const body = { op: "update", input };
-      const open = this.#all("SELECT n, body FROM queue WHERE rec=? AND done IS NULL AND held=1", id).find((x) => x.body === JSON.stringify(body));
+      const open = this.#all("SELECT n, body FROM queue WHERE rec=? AND done IS NULL AND held=1", id).find((x) => canon(JSON.parse(x.body)) === canon(JSON.parse(JSON.stringify(body))));
       if (open) return { id, outcome: "referred", store: old.name, reasons: [], ticket: open.n, retry: true };
       if (input.expects !== undefined && input.expects !== r.version) throw new Error(`"${id}" is at version ${r.version}, not ${input.expects}`);
       const wanted = this.#store(input.store ?? old.name);
@@ -460,9 +463,11 @@ export class Gate {
       if (x === y || this.#get("SELECT 1 FROM link WHERE kind=? AND a=? AND b=?", kind, x, y)) return { outcome: "known", moved: [] };
       this.#run("INSERT INTO link VALUES(?,?,?,?)", kind, x, y, by ?? null);
       for (const n of [x, y]) if (!this.#get("SELECT 1 FROM subj WHERE name=?", n)) this.#number([n]);
+      const before = [x, y].map((n) => this.#group(n));
+      const known = new Set(this.stores.flatMap((s) => before.flatMap((g) => this.#broken(this.byName.get(s.name), g, this.remember).map((c) => `${s.name}: ${c}`))));
       const small = this.#union(x, y, "linked");
       const other = kind === "alias" ? this.#union(x, y, "same") : [];
-      return { outcome: "linked", moved: this.#repair(x, uniq([...other, ...small]), `${kind} link between "${a}" and "${b}"`) };
+      return { outcome: "linked", moved: this.#repair(x, uniq([...other, ...small]), known, `${kind} link between "${a}" and "${b}"`) };
     });
   }
   #number(names) {
@@ -479,7 +484,7 @@ export class Gate {
     for (const name of small) this.#run(`UPDATE subj SET ${col}=? WHERE name=?`, keep, name);
     return small;
   }
-  #repair(subject, small, why) {
+  #repair(subject, small, known, why) {
     const g = this.#group(subject);
     const names = uniq([...g.same, ...g.linked]);
     const evicted = [];
@@ -488,6 +493,8 @@ export class Gate {
       const store = this.byName.get(s.name);
       const members = (name) => this.#all(`SELECT DISTINCT rec FROM s${store.i}.fact WHERE subject=?`, name).map((r) => r.rec);
       this.#remark(store, names, members);
+      // Also what is no longer there, when the gate remembers it: someone may have read both.
+      exposed.push(...this.#broken(store, g, this.remember).map((c) => `${s.name}: ${c}`).filter((c) => !known.has(c)));
       for (;;) {
         const broken = this.#broken(store, g);
         if (!broken.length) break;
@@ -500,7 +507,7 @@ export class Gate {
         evicted.push({ id, from: store, p: this.#take(store, id) });
       }
     }
-    if (exposed.length) this.#tell(this.guides.queue, "late-link", null, [`${why}: facts were stored together before the link was known`, ...uniq(exposed)]);
+    if (exposed.length) this.#tell(this.guides.queue, "late-link", null, [`${why}: facts were in one store before the link was known`, ...uniq(exposed)]);
     return evicted.map(({ id, from, p }) => {
       const placed = this.#place(p, id, from, [from.name]);
       const reasons = [`moved: ${why}`, ...Object.entries(placed.against).flatMap(([n, w]) => w.map((x) => `${n}: ${x}`))];
@@ -520,10 +527,10 @@ export class Gate {
       if (text !== JSON.stringify(body)) this.#run(`UPDATE s${store.i}.record SET body=? WHERE id=?`, text, id);
     }
   }
-  // Compilation rules that the present contents of the store break for one group. The record markings are checked too.
-  #broken(store, g) {
+  // Compilation rules that the contents of the store break for one group: the present ones, or also the past ones.
+  #broken(store, g, past = false) {
     const none = { rows: [], marking: NONE };
-    const tally = { subject: this.#tally(store, g.same, this.guides.reads.subject, null, false), linked: this.#tally(store, g.linked, this.guides.reads.linked, null, false), store: new Map() };
+    const tally = { subject: this.#tally(store, g.same, this.guides.reads.subject, null, past), linked: this.#tally(store, g.linked, this.guides.reads.linked, null, past), store: new Map() };
     const r = this.guides.policy.evaluate(this.guides.write(store, none, tally));
     return r.decision === "permit" ? [] : r.reasons.map((x) => x.slice(4));
   }
@@ -585,9 +592,11 @@ export class Gate {
         const input = { ...t.body.input, ...correct };
         if (t.kind === "id-reused" && (input.id === t.record || !correct.id)) throw new Error("give the record an id of its own");
         if (waits) for (const id of ids) this.#run("DELETE FROM rec WHERE id=?", id);
+        // Closed first: an update sent again without changes would otherwise find this ticket and stop there.
+        close("released");
         out = this[t.body.op](input);
       }
-      close("released");
+      if (t.body.op === "parked") close("released");
       return { ticket, result: out, outcome: "released" };
     });
   }

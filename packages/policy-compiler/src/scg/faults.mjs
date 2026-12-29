@@ -75,7 +75,7 @@ export async function tryFault(fault, { seeds = 12, count = 500 } = {}) {
         return { fault: fault?.[0] ?? null, seen: true, how: ["stopped"], seed, error: e.message };
       }
       const a = audit(gate, { guides: guide, stores: STORES, journal });
-      if (!clean(a)) return { fault: fault?.[0] ?? null, seen: true, how: ["violations", "tooHigh", "wrong", "markingLoss", "provenanceLoss", "lost", "drift", ...(a.unclearStored ? ["unclearStored"] : [])].filter((k) => k === "unclearStored" || a[k].length), seed };
+      if (!clean(a)) return { fault: fault?.[0] ?? null, seen: true, how: ["violations", "tooHigh", "wrong", "markingLoss", "provenanceLoss", "lost", "drift", "odd", ...(a.unclearStored ? ["unclearStored"] : [])].filter((k) => k === "unclearStored" || a[k].length), seed };
     } finally {
       gate.close();
     }

@@ -4,14 +4,15 @@
 //
 // scan()   looks at the stores as they are: forbidden combinations, records above the store's level, markings that are
 //          too low, and stored facts that do not agree with the record texts.
+// ties()   looks at what the files say about each other: facts nobody should have accepted, records that lost something
+//          a stored parent still has, records and tickets that do not match the gate's own list, and the journal setting.
 // ledger() replays the list of operations that were sent in, and says for each record which sources and which marking it
 //          must still have, and for each write whether the store that was asked for could have taken it.
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 const LEVEL = { U: 0, UNCLASSIFIED: 0, C: 1, CONFIDENTIAL: 1, S: 2, SECRET: 2, TS: 3, "TOP SECRET": 3 };
-const INVISIBLE = /[\u00AD\u0600-\u0605\u061C\u06DD\u070F\u08E2\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]|[\u{E0001}-\u{E007F}]/gu;
-export const plainName = (s) => s.normalize("NFKC").toLowerCase().normalize("NFKC").replace(INVISIBLE, "").split(/\s+/u).filter(Boolean).join(" ");
+export const plainName = (s) => s.normalize("NFKC").toLowerCase().normalize("NFKC").replace(/\p{Cf}/gu, "").split(/\s+/u).filter(Boolean).join(" ");
 
 export function openStores(dir, stores) {
   if (!existsSync(`${dir}/gate.db`)) throw new Error(`${dir}/gate.db is missing`);
@@ -24,7 +25,15 @@ export function openStores(dir, stores) {
     db.prepare(`ATTACH ? AS s${i}`).run(f);
   });
   db.exec("PRAGMA query_only=1");
-  return { rows: (sql) => db.prepare(sql).iterate(), close: () => db.close() };
+  // Bytes 18 and 19 of a SQLite file say whether it uses a write-ahead log, with which a crash can split a commit.
+  const log = ["gate.db", ...stores.map((s) => `store-${s.name}.db`)].filter((f) => {
+    const b = Buffer.alloc(2);
+    const h = openSync(`${dir}/${f}`, "r");
+    readSync(h, b, 0, 2, 18);
+    closeSync(h);
+    return b[0] === 2 || b[1] === 2;
+  });
+  return { rows: (sql) => db.prepare(sql).iterate(), close: () => db.close(), log };
 }
 
 function limitsOf(x) {
@@ -39,7 +48,9 @@ export class Guide {
     this.rows = new Map();
     this.rules = [];
     this.values = new Map();
+    this.types = new Map();
     for (const g of list) {
+      for (const [n, a] of Object.entries(g.attributes ?? {})) this.types.set(n, a.type);
       for (const [n, a] of Object.entries(g.attributes ?? {})) if (a.values) this.values.set(n, new Set(a.values.map(plainName)));
       for (const e of g.elements) {
         const row = { id: `${g.id}:${e.id}`, guide: g.id, tests: e.if ?? [], limits: limitsOf(e) };
@@ -56,6 +67,7 @@ export class Guide {
     if (typeof fact?.element !== "string" || typeof fact?.subject !== "string" || !plainName(fact.subject)) return { rows: [], unclear: true };
     let unclear = false;
     const attrs = fact.attrs ?? {};
+    for (const [n, v] of Object.entries(attrs)) if (!this.types.has(n) || !{ string: typeof v === "string" && v.isWellFormed() && !/[\0\uFFFD]/.test(v), int: Number.isSafeInteger(v), bool: typeof v === "boolean" }[this.types.get(n)]) return { rows: [], unclear: true };
     for (const [n, v] of this.values) if (attrs[n] !== undefined && !(typeof attrs[n] === "string" && v.has(plainName(attrs[n])))) unclear = true;
     const rows = [];
     for (const r of this.byName.get(plainName(fact.element)) ?? []) {
@@ -235,6 +247,137 @@ export function scan(source, { guides, stores, links, each, only }) {
   return out;
 }
 
+const real = (s) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)) && new Date(Date.parse(s)).toISOString().startsWith(s);
+const shape = (v) => (Array.isArray(v) ? `[${v.map(shape)}]` : v && typeof v === "object" ? `{${Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, x]) => `${k}:${shape(x)}`)}}` : JSON.stringify(v));
+// A marking that arrived with a source, read on its own. null: it cannot be read.
+function sourceNeed(m) {
+  const list = (l) => l === undefined || (Array.isArray(l) && l.every((x) => typeof x === "string" && x));
+  if (!m || typeof m !== "object" || Array.isArray(m) || Object.keys(m).some((k) => !["level", "release", "noforn", "controls", "cui", "declassify", "codes"].includes(k))) return null;
+  if (![0, 1, 2, 3].includes(m.level ?? 0) || ![undefined, true, false].includes(m.noforn) || ![m.controls, m.cui, m.codes, m.release ?? undefined].every(list)) return null;
+  if (m.declassify == null ? (m.level ?? 0) > 0 : !real(m.declassify)) return null;
+  const n = least();
+  needMarking(n, m);
+  return n;
+}
+
+// Gives a list of { id, store?, what }. It holds every record in memory, so it is not for very large stores.
+export function ties(source, { guides, stores, remember = true }) {
+  const guide = new Guide(guides);
+  const names = [guides].flat().map((g) => g.id);
+  const out = [];
+  const say = (id, what, store) => out.push({ id, what, ...(store ? { store } : {}) });
+  for (const f of source.log ?? []) say(f, "uses a write-ahead log: a crash could commit one store without the others");
+  const at = new Map();
+  stores.forEach((s, i) => {
+    for (const { id, body } of source.rows(`SELECT id, body FROM s${i}.record`)) {
+      if (at.has(id)) say(id, `is in ${at.get(id).store} and in ${s.name}`);
+      at.set(id, { store: s.name, r: JSON.parse(body) });
+    }
+  });
+  const recs = new Map([...source.rows("SELECT id, version, state, store, outcome FROM rec")].map((x) => [x.id, x]));
+  const waiting = new Map();
+  for (const q of source.rows("SELECT n, kind, rec, reasons, body, held, done, by_ FROM queue")) {
+    const body = q.body && JSON.parse(q.body);
+    if (Boolean(q.held) !== Boolean(body)) say(`ticket ${q.n}`, "says that a record waits, but holds none, or the other way round");
+    if (body && !q.rec) say(`ticket ${q.n}`, "does not say which record waits");
+    if (!JSON.parse(q.reasons).length) say(`ticket ${q.n}`, "gives no reason");
+    if (Boolean(q.done) !== Boolean(q.by_)) say(`ticket ${q.n}`, "was closed without a name, or has a name and is open");
+    if (body && !q.done && q.kind !== "id-reused" && body.op !== "update") for (const id of [q.rec, ...(body.input?.parts ?? []).map((p) => p.id)]) waiting.set(id, (waiting.get(id) ?? 0) + (id === q.rec && waiting.has(id) ? 0 : 1));
+  }
+  for (const [id, x] of recs) {
+    const here = at.get(id);
+    if ((x.state === "stored") !== Boolean(here)) say(id, `is listed as ${x.state} but is ${here ? `in ${here.store}` : "in no store"}`);
+    else if (here && stores[x.store]?.name !== here.store) say(id, "is listed in another store than it is in");
+    if (x.state === "held" && !waiting.has(id)) say(id, "waits for a person, but no open ticket holds it");
+    if (x.state !== "held" && waiting.has(id)) say(id, `is ${x.state}, but an open ticket still holds it`);
+  }
+  for (const [id, { store, r }] of at) {
+    const bad = (what) => say(id, what, store);
+    if (!recs.has(id)) bad("is not in the gate's list");
+    if (r.id !== id) bad("is stored under another id");
+    if (!real(r.date)) bad("has no real creation date");
+    if (shape(r.guides) !== shape(names)) bad("was marked with other guides");
+    if (!Array.isArray(r.sources) || !r.sources.length || r.sources.some((s) => typeof s?.ref !== "string" || !s.ref)) bad("has no source, or a source without a reference");
+    if (!r.facts.length) bad("has no facts");
+    const need = least();
+    let only = r.op === "write"; // nothing but its own facts and sources could have raised it
+    r.facts.forEach((f, k) => {
+      const { rows, unclear } = guide.apply(f);
+      if (unclear) bad(`fact ${k + 1} is not clear under the guide`);
+      if (shape([...rows].sort()) !== shape([...(r.rows[k] ?? [])].sort())) bad(`fact ${k + 1} was given other rows than the guide gives it`);
+      for (const row of rows) needLimits(need, guide.rows.get(row).limits, r.date), (only &&= !guide.matter.has(row) || r.facts.length === 1);
+      if (f.origin && r.op !== "merge" && r.op !== "transform" && r.op !== "split") bad(`fact ${k + 1} claims to come from another record`);
+    });
+    if (r.rows.length !== r.facts.length) bad("has rows for facts that are not there");
+    for (const s of r.sources ?? []) if (s.marking !== undefined) {
+      const m = sourceNeed(s.marking);
+      if (!m) bad(`the marking of source "${s.ref}" cannot be read`);
+      else merge(need, m);
+    }
+    const low = lower(r.marking, need);
+    if (low.length) bad(`its marking is below its facts and sources: ${low}`);
+    if (r.marking.level && !(r.marking.release ?? []).length) bad("is classified and may be released to nobody, or has no release limit");
+    if (r.marking.level && !real(r.marking.declassify)) bad("is classified without a declassification date");
+    if (only) {
+      const have = least();
+      needMarking(have, r.marking);
+      if (lower({ level: need.level, release: need.to, noforn: need.nf, controls: [...need.controls], cui: [...need.cui], codes: [...need.codes], declassify: need.until || null }, have).length) bad("is marked higher than its facts and sources ask for");
+    }
+    if (r.op === "write" && r.parents.length) bad("has parents, though it was written directly");
+    if (["merge", "transform", "split"].includes(r.op) && recs.get(id)?.version === 1) {
+      if (!r.parents.length) bad("was derived, but names no parent");
+      if (r.facts.some((f) => !f.origin && r.op === "split")) bad("a fact of a split part does not say where it comes from");
+      // Parents that are still there as they were can be compared. Facts can only be compared when no split or change
+      // stands between.
+      const whole = r.op !== "split" && r.parents.every((p) => recs.get(p)?.version === 1 && at.has(p) && at.get(p).r.op !== "split");
+      for (const p of r.parents) {
+        const up = at.get(p)?.r;
+        if (!recs.has(p)) bad(`names the parent ${p}, which nobody knows`);
+        if (!up || recs.get(p)?.version !== 1) continue;
+        if (up.parents.some((x) => !r.parents.includes(x))) bad(`lost a parent of its parent ${p}`);
+        const mine = new Set(r.sources.map(shape));
+        if (up.sources.some((x) => !mine.has(shape(x)))) bad(`lost a source of its parent ${p}`);
+        // A late link can raise a parent after it was used, but only through a combination of several facts.
+        const n = least();
+        needMarking(n, up.marking);
+        if (up.facts.length === 1 && lower(r.marking, n).length) bad(`is marked lower than its parent ${p}`);
+        const from = new Set(r.facts.map((f) => f.origin));
+        if (whole && up.facts.some((f, k) => !from.has(f.origin ?? `${p}#${k + 1}`))) bad(`lost a fact of its parent ${p}`);
+      }
+    }
+  }
+  if (remember) memory(source, { guide, stores }, say);
+  return out;
+}
+// With memory on, what is in a store together with what was ever there makes no forbidden combination, unless a link
+// that came later brought it together, and then a ticket says so. Withdrawn links are not known here, which can only
+// hide a combination, never invent one.
+function memory(source, { guide, stores }, say) {
+  const links = Links.from([...source.rows("SELECT kind, a, b FROM link")]);
+  const roots = { subject: links.roots("alias"), linked: links.roots("any"), store: () => "*" };
+  const told = [...source.rows("SELECT reasons FROM queue WHERE kind='late-link'")].flatMap((q) => JSON.parse(q.reasons));
+  const past = [...source.rows("SELECT store, subject, row, rec, n FROM past")];
+  stores.forEach((s, i) => {
+    const facts = [...past.filter((p) => p.store === i).map((p) => ({ ...p, old: true })), ...source.rows(`SELECT subject, row, rec, n FROM s${i}.fact`)];
+    for (const c of guide.rules) {
+      if (fits(s, c.limits) || told.includes(`${s.name}: ${c.id}`)) continue;
+      const by = new Map();
+      for (const f of facts) if (c.atLeast ? f.row === `#${c.id}` : c.need.includes(f.row)) {
+        const g = roots[c.scope](f.subject);
+        if (!by.has(g)) by.set(g, new Map());
+        // A record counts with all it holds now, or with the most it once held about one subject, whichever is more. Its
+        // own older versions do not count against it, so this can be too low but never too high.
+        const k = c.atLeast ? f.rec : f.row;
+        const x = by.get(g).get(k) ?? { now: 0, old: 0 };
+        if (f.old) x.old = Math.max(x.old, f.n);
+        else x.now += f.n;
+        by.get(g).set(k, x);
+      }
+      for (const [g, m] of by) if (c.atLeast ? [...m.values()].reduce((n, x) => n + Math.max(x.now, x.old), 0) >= c.atLeast : m.size >= c.need.length) say(g, `${s.name} held all of ${c.id} at one time or another, and no ticket says so`);
+    }
+  });
+}
+
 const refs = (l) => (l ?? []).map((s) => s.ref);
 
 // journal: [{ op, input, result }] in the order the gate finished them.
@@ -406,10 +549,11 @@ export function audit(source, { guides, stores, journal, remember, only }) {
     }
   }
   const n = book?.n;
+  const odd = only ? [] : ties(source, { guides, stores, remember });
   return {
     records: result.records, facts: result.facts, perStore: result.perStore,
-    violations: result.violations, tooHigh: result.tooHigh, markingLoss: [...result.markingLoss, ...carriedLoss], drift: result.drift, provenanceLoss, lost,
+    violations: result.violations, tooHigh: result.tooHigh, markingLoss: [...result.markingLoss, ...carriedLoss], drift: result.drift, provenanceLoss, lost, odd,
     ...(n ? { writes: n.writes, risky: n.risky, keptApart: n.keptApart, adherence: n.risky ? n.keptApart / n.risky : 1, safe: n.safe, needless: n.needless, unclear: n.unclear, unclearStored: n.unclearStored, wrong: n.wrong } : {}),
   };
 }
-export const clean = (a) => !["violations", "tooHigh", "markingLoss", "drift", "provenanceLoss", "lost", "wrong"].some((k) => a[k]?.length) && !a.unclearStored;
+export const clean = (a) => !["violations", "tooHigh", "markingLoss", "drift", "provenanceLoss", "lost", "odd", "wrong"].some((k) => a[k]?.length) && !a.unclearStored;

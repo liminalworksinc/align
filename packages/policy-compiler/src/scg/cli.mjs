@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { audit, clean, openStores } from "./audit.mjs";
 import { bench } from "./bench.mjs";
+import { checkModules } from "./check.mjs";
 import { exercise } from "./exercise.mjs";
 import { FAULTS, tryFault } from "./faults.mjs";
 import { Gate } from "./gate.mjs";
@@ -19,6 +20,8 @@ const USAGE = `Usage:
                                                            what waits for a person
   polc scg audit --guide GUIDE.json --stores STORES.json --dir DIR
                                                            independent scan of the stores
+  polc scg check --gate FILE [--guide FILE] [--marking FILE] [--seed N]
+                                                           does changed code still behave as specified (SPEC.md section 12)
   polc scg exercise                                        the public training exercise against its answer key
   polc scg test [--runs N] [--count N]                     random synthetic traffic, then the auditor
   polc scg faults                                          planted faults against the auditor
@@ -30,7 +33,7 @@ const OPS = { write: (g, x) => g.write(x), update: (g, x) => g.update(x), remove
 export async function run(args) {
   const { values: o, positionals: [, cmd, ...files] } = parseArgs({
     args: args[0] === "scg" ? args : ["scg", ...args], allowPositionals: true,
-    options: { out: { type: "string" }, guide: { type: "string", multiple: true }, stores: { type: "string" }, dir: { type: "string" }, runs: { type: "string" }, count: { type: "string" }, entities: { type: "string" }, per: { type: "string" }, forget: { type: "boolean" } },
+    options: { out: { type: "string" }, guide: { type: "string", multiple: true }, stores: { type: "string" }, dir: { type: "string" }, runs: { type: "string" }, count: { type: "string" }, entities: { type: "string" }, per: { type: "string" }, forget: { type: "boolean" }, gate: { type: "string" }, marking: { type: "string" }, seed: { type: "string" } },
   });
   const say = (x) => process.stdout.write(`${typeof x === "string" ? x : JSON.stringify(x)}\n`);
   const guidesOf = (list) => list.flatMap((f) => read(f));
@@ -73,6 +76,13 @@ export async function run(args) {
       say(a);
       return clean(a) ? 0 : 2;
     }
+    if (cmd === "check" && !files.length && (o.guide ?? []).length < 2) {
+      const given = { gate: o.gate, guide: o.guide?.[0], marking: o.marking };
+      for (const f of Object.values(given)) if (f) readFileSync(f);
+      const v = await checkModules(given, { seed: Number(o.seed ?? 1) });
+      say({ verdict: v.verdict, differences: v.differences });
+      return v.verdict === "match" ? 0 : 2;
+    }
     if (cmd === "exercise") {
       say(JSON.stringify(await exercise(), null, 2));
       return 0;
@@ -89,11 +99,11 @@ export async function run(args) {
         sum.runs++;
         sum.operations = (sum.operations ?? 0) + journal.length;
         for (const [k, v] of Object.entries(a)) if (k !== "perStore" && k !== "adherence") sum[k] = (sum[k] ?? 0) + (Array.isArray(v) ? v.length : v);
-        if (!clean(a)) say({ seed, ...a });
+        if (!clean(a)) say({ seed, ...a, odd: a.odd.slice(0, 5) });
       }
       sum.adherence = sum.risky ? sum.keptApart / sum.risky : 1;
       say(sum);
-      return ["violations", "tooHigh", "markingLoss", "drift", "provenanceLoss", "lost", "wrong", "unclearStored"].some((k) => sum[k]) ? 2 : 0;
+      return ["violations", "tooHigh", "markingLoss", "drift", "provenanceLoss", "lost", "odd", "wrong", "unclearStored"].some((k) => sum[k]) ? 2 : 0;
     }
     if (cmd === "faults") {
       const plain = await tryFault(null);

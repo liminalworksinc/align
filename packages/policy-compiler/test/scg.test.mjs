@@ -11,6 +11,7 @@ import { runAll } from "../src/engines.mjs";
 import { load } from "../src/model.mjs";
 import { reference } from "../src/reference.mjs";
 import { audit, clean, openStores } from "../src/scg/audit.mjs";
+import { checkModules } from "../src/scg/check.mjs";
 import { exercise } from "../src/scg/exercise.mjs";
 import { FAULTS, tryFault } from "../src/scg/faults.mjs";
 import { Gate } from "../src/scg/gate.mjs";
@@ -292,4 +293,63 @@ test("a person's release passes the same gate, and an id cannot be used for some
   assert.match(g.write(rec("1", "w", "Cost of the widget")).reasons[0], /^id-reused/);
   assert.equal(g.find("1").record.facts[0].element, "Weight of the widget");
   g.close();
+});
+
+// Regression: one record that names the same element about two subjects used to count once in a store-wide rule.
+test("a store-wide count sees every subject of a record, live and remembered, and a replaced record once", async () => {
+  const report = "Single theater-wide outage report";
+  const guide = structuredClone(example("EX3"));
+  const put = (id, subjects, more) => ({ ...rec(id, "", report), facts: subjects.map((subject) => ({ subject, element: report })), ...more });
+  for (const atLeast of [2, 3, 4]) for (const remember of [true, false]) {
+    guide.compilation[0].atLeast = atLeast;
+    const guides = await loadGuides(guide);
+    // Every way to spread `atLeast` reports over a first record and later ones, about the same or different subjects.
+    for (const same of [true, false]) for (let first = 1; first < atLeast; first++) for (const step of ["live", "removed", "replaced"]) {
+      const stores = [{ name: "A", level: 0 }, { name: "H", level: 3 }];
+      const g = new Gate({ guides, stores, remember });
+      const about = (from, n) => Array.from({ length: n }, (_, i) => (same ? "s" : `s${from + i}`));
+      const ops = [["write", put("1", about(0, first))]];
+      if (step === "removed") ops.push(["remove", "1", { by: "t" }]);
+      // The same record again with the same facts: it must not count twice.
+      if (step === "replaced") ops.push(["update", put("1", about(0, first), { date: "2026-01-02" })]);
+      for (let i = first; i < atLeast; i++) ops.push(["write", put(`n${i}`, about(i, 1))]);
+      const results = ops.map(([op, ...a]) => g[op](...a));
+      const name = JSON.stringify({ atLeast, remember, same, first, step });
+      const gone = step === "removed" && !remember;
+      results.slice(0, -1).forEach((x) => assert.ok(["stored", "deleted"].includes(x.outcome), name));
+      assert.equal(results.at(-1).outcome, gone ? "stored" : "referred", name);
+      const journal = ops.map(([op, x], i) => ({ op, input: op === "remove" ? { id: x } : x, result: results[i] }));
+      const a = audit(g, { guides: guide, stores, journal, remember });
+      assert.ok(clean(a), `${name} ${JSON.stringify(a)}`);
+      g.close();
+    }
+  }
+});
+
+test("a waiting update that is released without changes is not lost", async () => {
+  const g = new Gate({ guides: await loadGuides(example("WIDGET")), stores: LOW, remember: false });
+  g.write(rec("1", "w", "Weight of the widget", "B"));
+  g.write(rec("2", "w", "Cost of the widget", "B"));
+  const waits = g.update(rec("2", "w", "Height of the widget", "B"));
+  assert.equal(waits.outcome, "referred");
+  g.remove("1", { by: "t" });
+  assert.equal(g.resolve(waits.ticket, { by: "t", action: "release" }).result.outcome, "stored");
+  assert.equal(g.find("2").record.facts[0].element, "Height of the widget");
+  g.close();
+});
+
+test("the behaviour check passes the gate as it is and a rewrite of it, and catches a change", async () => {
+  await inDir(async (dir) => {
+    const text = readFileSync(url("gate.mjs"), "utf8");
+    const variant = (name, from, to) => {
+      assert.equal(text.split(from).length, 2, name);
+      writeFileSync(join(dir, name), text.replace(from, () => to));
+      return checkModules({ gate: join(dir, name) }, { seed: 77, worlds: 25 });
+    };
+    const loop = "for (const [k, c] of n) {";
+    assert.deepEqual((await variant("same.mjs", loop, "for (const pair of [...n].reverse()) { const [k, c] = pair;")).differences, []);
+    // The fault above, put back.
+    const key = "seen.set(JSON.stringify([f.rec, f.subject]), f.n);";
+    assert.equal((await variant("fault.mjs", key, "seen.set(f.rec, f.n);")).verdict, "mismatch");
+  });
 });

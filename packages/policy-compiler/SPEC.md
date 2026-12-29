@@ -197,9 +197,41 @@ A machine means exactly one more forbid rule with id `machine:<id>`, covering th
 
 `polc conform --from cedar|xacml --suite DIR` runs a public conformance suite through import, compile and all five engines, and compares with the answer the suite itself states. It prints one line per test, `{"id","outcome":"agree"|"disagree"|"refused","reason","engines"}`, and a last line of totals. A refused test is counted and reported, never left out.
 
-Two options change what is run or counted, and any figure must name them:
+These options change what is run or counted, and any figure must name them:
 
 - `--obligations carry` (XACML): a permit that comes with a duty for the caller is imported, and the duty becomes a printed note. Without it such a policy is refused.
+- `--functions facts` (SQL): a condition may use a function this package does not know. The caller supplies its answer as a fact, and a request without that fact is refused. The function's body is not tested.
+- `--tables readable` (SQL): a table with a policy that cannot be read is left out whole, and named. Its access is then not covered.
 - `--policies-only`: DIR holds policies without expected answers. The import is then compared with the source's own engine where one is installed, on generated requests.
 
+XACML documents may be version 3.0, 2.0 or 1.x. Where XACML engines are known to answer a request differently, the import refuses it under the rule `engines-differ`, and a comparison must state how often that happened.
+
 Cedar, XACML and SQL requests reach the rules through an adapter that flattens entities, group membership and some computed values. The adapter is part of what must be trusted.
+
+## 12. Classification guides: what `audit` and `check` cover
+
+`polc scg` applies approved guides to records and keeps combinations apart (the write gate). Two commands look for faults in it, and they see different things.
+
+**`polc scg audit`** reads stored files and the guides, and shares no code with the gate. It exits 2 when it finds something. It covers:
+
+- forbidden combinations in a store, for one subject, for linked subjects and for a whole store, and those that built up over time without a ticket that says so;
+- records above what their store may hold, and markings below what their facts, their sources or an unchanged stored parent ask for. A mark that is too high is seen only for records written directly;
+- facts that the guide cannot settle, wrong rows, and sources, parents or facts that were lost while an unchanged parent is still stored;
+- records that are in two stores or none, waiting records without a ticket, and a lookup table that differs from the records;
+- a journal setting with which a crash could split a commit.
+
+The comparison of records with each other holds all of them in memory, so a store of millions of records needs several gigabytes.
+
+**`polc scg check --gate FILE [--guide FILE] [--marking FILE]`** runs the code itself. A module that is not given is the one in this package. It prints `{"verdict":"match"|"mismatch","differences":[...]}` and exits 0 or 2. It compares every answer, stored record, mark, waiting item and refusal with a second implementation that shares no code with the three modules: guides that must be refused or accepted, facts and write questions with missing parts, mark arithmetic and dates, some 9,000 generated operations, restarts, a second writer during the check, work broken off at every table, and kills between check and write. It never compares wording. Reasons for people are compared by kind, by the rules they name and by the position of an unclear fact, and must not be empty. When a link forces a record out of a store, any record that had to go is accepted.
+
+**Neither can see:**
+
+- a combination nobody recorded: a fact with the wrong element or subject, an alias that was never linked, or two stores read by one person;
+- whether the guide itself is right, or was approved by the person it names;
+- a change that shows only on input the check did not try. A match is strong evidence and not a proof;
+- writes that go around the gate and leave consistent files, a loss of power during a commit, a full disk, speed, or memory use;
+- a fault in what both sides rely on: the same author's reading of this text, SQLite, Node.js, the compiler for the core language, and name folding and link walking, which the second implementation takes from the auditor.
+
+How a rule with `atLeast` counts: each record counts, for each subject it names, with the most matching facts it holds or ever held in that store. A derived copy is a record of its own and counts again.
+
+`audit` alone cannot tell that code is right: most faults leave no trace until the right records arrive, and a request that was wrongly refused leaves files that look sound. Use `check` for a change of code and `audit` for stores in use.
