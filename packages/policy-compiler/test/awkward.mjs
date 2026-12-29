@@ -29,6 +29,16 @@ const DEEP = {
 };
 const many = Array.from({ length: 1500 }, (_, i) => i);
 
+// Names, texts and counts past the limits of an engine: SQLite allows 1,000 levels, 1,000 arguments and 2,000 columns.
+const count = (n, f) => Array.from({ length: n }, (_, i) => f(i));
+const LONG = ["\n".repeat(1500), "a\n".repeat(1500), "line of text\r\n".repeat(300), "'".repeat(2000)];
+const now = { "context.now": "timestamp", "context.amount": "int", "principal.id": "string" };
+const wideNames = Object.fromEntries(count(2100, (i) => [`principal.x${i}`, i % 2 ? "int" : "string"]));
+const sums = (n, match) => count(n, (i) => ({ name: `derived.d${i}`, ...(i % 2 ? { kind: "sum", field: "amount", plus: "context.amount" } : { kind: "count" }), seconds: 60 + i, match }));
+const least = (i) => permit(`d${i}`, { op: "ge", left: { attr: `derived.d${i}` }, right: { lit: 2 } });
+const events = (n, more = {}) => ({ principal: { id: "a" }, context: { now: 1000, amount: 1 }, history: count(n, (i) => ({ at: 1000 - 70 * i, amount: 1, who: i % 3 ? "a" : "b", ...more })) });
+const who = { field: "who", attr: "principal.id" };
+
 export const AWKWARD = {
   "names engines reserve, or that differ only in letter case": names,
   "derived names that differ only in letter case": set({ "context.now": "timestamp", "context.amount": "int" },
@@ -49,4 +59,15 @@ export const AWKWARD = {
   "wide conditions": set({ "principal.a": "int" },
     [permit("or", { op: "or", args: many.map((i) => eq("principal.a", i)) }), permit("and", { op: "and", args: many.map((i) => ({ op: "ne", left: { attr: "principal.a" }, right: { lit: i } })) })],
     [{ principal: { a: 1499 } }, { principal: { a: 5000 } }, {}]),
+  "texts with very many control characters": set({ "principal.s": "string", "principal.t": "set" },
+    LONG.flatMap((s, i) => [permit(`e${i}`, eq("principal.s", s)), permit(`c${i}`, { op: "contains", left: { attr: "principal.s" }, right: { lit: s } }), permit(`i${i}`, { op: "in", left: { lit: s }, right: { attr: "principal.t" } })]),
+    LONG.flatMap((s) => [{ principal: { s, t: [s] } }, { principal: { s: `${s}x`, t: [`${s}x`] } }, { principal: { s: s.slice(1) } }])),
+  "more attributes than an engine has columns": set({ ...now, ...wideNames },
+    [...count(2100, (i) => permit(`x${i}`, eq(`principal.x${i}`, i % 2 ? 1 : "a"))), { ...permit("w"), window: { days: [5], offset: 60 } }],
+    [{ principal: { x0: "a", x1: 1, x2098: "a", x2099: 1 } }, { principal: { x2099: 2 } }, { principal: { x2099: "a" } }, { context: { now: 1798761600 } }, {}]),
+  "more running totals than an engine has columns": set(now, [0, 1, 1899, 1900, 2098, 2099].map(least), [events(5), events(40), events(0), { context: { now: 5 } }, {}],
+    { schema: { history: { amount: "int", who: "string" } }, top: { derived: sums(2100, [who]) } }),
+  "a history with hundreds of fields and matches": set(now, [0, 1].map(least), [events(5), events(5, Object.fromEntries(count(400, (i) => [`f${i}`, 1]))), events(5, Object.fromEntries(count(399, (i) => [`f${i}`, 1])))],
+    { schema: { history: { amount: "int", who: "string", ...Object.fromEntries(count(400, (i) => [`f${i}`, "int"])) } }, top: { derived: sums(2, count(1100, () => who)) } }),
+  ...Object.fromEntries(["\ufeff", "\u2028\r\n x", "*/ '; \""].map((name) => [`the rule set name ${JSON.stringify(name)}`, set({ "principal.a": "int" }, [permit("r", eq("principal.a", 1))], [{ principal: { a: 1 } }, {}], { top: { name } })])),
 };

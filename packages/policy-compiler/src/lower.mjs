@@ -103,3 +103,6 @@ export function height(n) {
   if (!heights.has(n)) heights.set(n, 1 + Math.max(0, ...n.a.map(height)));
   return heights.get(n);
 }
+
+// A text for the first comment of an artifact, in plain ASCII: OPA refuses a file that holds a byte-order mark anywhere.
+export const inComment = (v) => JSON.stringify(String(v)).replace(/[^ -~]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
