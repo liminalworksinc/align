@@ -191,6 +191,13 @@ A machine means exactly one more forbid rule with id `machine:<id>`, covering th
 
 ## 11. Source forms
 
-`polc import --from FORM FILE [--schema FILE] --out RULES.json` turns a source document into a rule set. Forms: `json` (this format), `english` (controlled sentences), `csv` (decision table), `cedar`, `xacml`. A form can hold things this language cannot say. Import then refuses that document: it exits 5 and prints one line per reason, `{"refused":REASON,"where":PLACE}`. It never drops or approximates a rule in silence. An imported rule set gives the same decision as the source engine on every request the source engine accepts.
+`polc import --from FORM FILE [--schema FILE] --out RULES.json` turns a source document into a rule set. Forms: `json` (this format), `english` (controlled sentences), `csv` (decision table), `cedar`, `xacml`, and `sql` (PostgreSQL row-level security policies). A form can hold things this language cannot say. Import then refuses that document: it exits 5 and prints one line per reason, `{"refused":REASON,"where":PLACE}`. It never drops or approximates a rule in silence. An imported rule set gives the same decision as the source engine on every request the source engine accepts.
 
 `polc conform --from cedar|xacml --suite DIR` runs a public conformance suite through import, compile and all five engines, and compares with the answer the suite itself states. It prints one line per test, `{"id","outcome":"agree"|"disagree"|"refused","reason","engines"}`, and a last line of totals. A refused test is counted and reported, never left out.
+
+Two options change what is run or counted, and any figure must name them:
+
+- `--obligations carry` (XACML): a permit that comes with a duty for the caller is imported, and the duty becomes a printed note. Without it such a policy is refused.
+- `--policies-only`: DIR holds policies without expected answers. The import is then compared with the source's own engine where one is installed, on generated requests.
+
+Cedar, XACML and SQL requests reach the rules through an adapter that flattens entities, group membership and some computed values. The adapter is part of what must be trusted.

@@ -33,6 +33,11 @@ When the text differs from what the compiler writes and every request agrees, `c
 
 Cedar cannot add up amounts or work out the day of the week, so `cedar.adapter.mjs` does both before Cedar is asked. That file is part of the Cedar artifact and must be deployed with it.
 
+## Known limits
+
+- The SQL output takes at most about 1,900 attributes and derived values, because SQLite allows 2,000 columns.
+- Very deep or wide conditions are cut into parts so that each engine can load them. `prove` may report such a rule as not proved.
+
 ## Tests
 
 ```bash

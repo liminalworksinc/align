@@ -95,3 +95,11 @@ export function chain(xs, op) {
   for (let i = 0; i < xs.length; i += size) out.push(size > 1 ? chain(xs.slice(i, i + size), op) : xs[i]);
   return `(${out.join(op)})`;
 }
+
+// How deep the ANDs and ORs of a lowered condition nest.
+const heights = new WeakMap();
+export function height(n) {
+  if (n.k !== "and" && n.k !== "or") return 0;
+  if (!heights.has(n)) heights.set(n, 1 + Math.max(0, ...n.a.map(height)));
+  return heights.get(n);
+}

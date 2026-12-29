@@ -18,6 +18,15 @@ const IDS = ["constructor", "toString", "valueOf", "hasOwnProperty", "policy0", 
 const TEXTS = ["\u0001", "\r", "\r\n", "\n", "\t", "\u007f", "\u0085", "\ufeff", "\u2028", "\u200d", "😀", "a\"b\\c'", "${x}", "%", "_", "{0}", "\\u{41}", "\\*", "*", "?", "[a]", "--", "/*", "", "5", "true", "null", "__entity", "é", "e\u0301"];
 let deep = eq("principal.a", 1);
 for (let i = 0; i < 190; i++) deep = i % 3 === 0 ? { op: "not", arg: deep } : { op: i % 3 === 1 ? "and" : "or", args: [deep, eq("principal.a", i)] };
+const leaf = (i) => [eq("principal.b", i), { op: "in", left: { attr: "principal.s" }, right: { lits: [`x${i}`, "y"] } }, { op: "overlaps", left: { attr: "principal.t" }, right: { attr: "resource.t" } }][i % 3];
+const nest = (levels, f) => Array.from({ length: levels }).reduce((d, _, i) => f(d, i), eq("principal.a", 1));
+const turn = (i, args) => ({ op: i % 2 ? "and" : "or", args });
+const DEEP = {
+  first: nest(198, (d, i) => turn(i, [d, leaf(i)])),
+  middle: nest(198, (d, i) => turn(i, [leaf(i), d, leaf(i + 1)])),
+  wide: nest(198, (d, i) => turn(i, [d, ...Array.from({ length: 8 }, (_, k) => leaf(i + k))])),
+  not: nest(199, (d) => ({ op: "not", arg: d })),
+};
 const many = Array.from({ length: 1500 }, (_, i) => i);
 
 export const AWKWARD = {
@@ -32,6 +41,11 @@ export const AWKWARD = {
       ...["startsWith", "endsWith", "contains"].map((op) => permit(`${op}${i}`, { op, left: { attr: "principal.s" }, right: { lit: s || "z" } }))]),
     TEXTS.flatMap((s) => [{ principal: { s, t: [s] } }, { principal: { s: `x${s}`, t: [] } }, { principal: { s: `${s}x`, t: [`${s} `] } }])),
   "a deep condition": set({ "principal.a": "int" }, [permit("r", deep)], [{ principal: { a: 1 } }, { principal: { a: 5 } }, {}]),
+  "conditions nested as deep as the format allows": set({ "principal.a": "int", "principal.b": "int", "principal.s": "string", "principal.t": "set", "resource.t": "set" },
+    Object.entries(DEEP).map(([k, w]) => permit(k, w)), [1, 2].flatMap((a) => [1, 2, 197].map((b) => ({ principal: { a, b, s: "y", t: ["a"] }, resource: { t: b === 2 ? ["b"] : ["a"] } }))).concat([{}, { principal: { a: 1 } }])),
+  "every time zone offset": set({ "context.now": "timestamp" },
+    Array.from({ length: 1681 }, (_, i) => ({ id: `w${i}`, effect: "permit", actions: "*", resourceTypes: "*", window: { days: [i % 7], start: i % 1440, end: (i + 700) % 1440, offset: i - 840 } })),
+    [0, 86399, 1798761600, 1798765199, 253402300799].map((now) => ({ context: { now } })).concat([{}])),
   "wide conditions": set({ "principal.a": "int" },
     [permit("or", { op: "or", args: many.map((i) => eq("principal.a", i)) }), permit("and", { op: "and", args: many.map((i) => ({ op: "ne", left: { attr: "principal.a" }, right: { lit: i } })) })],
     [{ principal: { a: 1499 } }, { principal: { a: 5000 } }, {}]),

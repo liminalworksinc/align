@@ -1,4 +1,4 @@
-import { chain } from "./lower.mjs";
+import { chain, height } from "./lower.mjs";
 // SQL target, SQLite 3.45 or later. A script: it reads requests(id, body) and fills fired and decisions.
 // Control characters are written with char(), so that no tool that rewrites line ends can change a policy.
 export const sqlText = (s) => {
@@ -6,6 +6,9 @@ export const sqlText = (s) => {
   const used = parts.length > 1 ? parts.filter((x) => x !== "''") : parts;
   return used.length > 1 ? `(${used.join(" || ")})` : used[0];
 };
+// The first term of a chain sits deepest in SQLite's tree, so the most nested term goes last. With a wide condition at each
+// of 200 levels the tree would otherwise pass SQLite's limit of 1,000. The order does not matter to the answer.
+const shallowFirst = (l) => [...l].sort((a, b) => height(a) - height(b));
 const CMP = { eq: "=", ne: "<>", lt: "<", le: "<=", gt: ">", ge: ">=" };
 const PART = { principal: 1, resource: 1, context: 1 };
 
@@ -19,13 +22,18 @@ export function emitSql(p) {
     taken.set(k, (taken.get(k) ?? 0) + 1);
     col.set(a, taken.get(k) > 1 ? `"${a}#${taken.get(k)}"` : `"${a}"`);
   }
+  // SQLite allows 2,000 columns. A set with very many time zone offsets works out the local time in each rule instead.
+  const inline = taken.size + 2 * offsets.length > 1900;
+  const day = (o) => `(("context.now" + ${o * 60} + 604800) / 86400 + 4) % 7`;
+  const minute = (o) => `(("context.now" + ${o * 60} + 604800) / 60) % 1440`;
+  if (inline) for (const o of offsets) col.set(`time.day.${o}`, `(${day(o)})`).set(`time.minute.${o}`, `(${minute(o)})`);
   const colOf = (a) => col.get(a) ?? `"${a}"`;
   const val = (o) => (o.attr !== undefined ? colOf(o.attr) : typeof o.lit === "string" ? sqlText(o.lit) : o.lit === true ? "1" : o.lit === false ? "0" : String(o.lit));
   const go = (n) => {
     switch (n.k) {
       case "const": return n.v ? "1" : "0";
-      case "and": return chain(n.a.map(go), " AND ");
-      case "or": return chain(n.a.map(go), " OR ");
+      case "and": return chain(shallowFirst(n.a).map(go), " AND ");
+      case "or": return chain(shallowFirst(n.a).map(go), " OR ");
       case "has": return `${colOf(n.attr)} IS ${n.neg ? "" : "NOT "}NULL`;
       case "test": {
         const { left: l, right: r } = n;
@@ -79,7 +87,7 @@ export function emitSql(p) {
   ];
   const cols = [...m.base].map(([a, t]) => `    ${t === "int" || t === "timestamp" ? `CAST(json_extract(body, ${path(a)}) AS INTEGER)` : `json_extract(body, ${path(a)})`} AS ${colOf(a)}`);
   const worked = [
-    ...offsets.flatMap((o) => [`(("context.now" + ${o * 60} + 604800) / 86400 + 4) % 7 AS "time.day.${o}"`, `(("context.now" + ${o * 60} + 604800) / 60) % 1440 AS "time.minute.${o}"`]),
+    ...(inline ? [] : offsets).flatMap((o) => [`${day(o)} AS "time.day.${o}"`, `${minute(o)} AS "time.minute.${o}"`]),
     ...m.derived.map((d) => {
       const need = ["context.now", ...d.match.map((x) => x.attr), ...(d.plus ? [d.plus] : [])].map((x) => `${colOf(x)} IS NOT NULL`);
       const h = (f) => `json_extract(h.value, '$."${f}"')`;
