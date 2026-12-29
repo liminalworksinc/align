@@ -114,3 +114,16 @@ test("policy.sql reads the raw text itself, and refuses anything after a zero ch
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the OPA runner calls text after a request, and numbers OPA cannot hold, malformed", async () => {
+  const s = { format: "align-policy/1", name: "raw", version: 1, schema: { actions: ["read"], resourceTypes: ["Doc"], attributes: { "principal.level": "int" } }, rules: [{ id: "all", effect: "permit", actions: "*", resourceTypes: "*" }] };
+  const dir = mkdtempSync(join(tmpdir(), "polc-test-"));
+  try {
+    writeFileSync(join(dir, FILE.rego), compile(s).files[FILE.rego]);
+    const good = '{"action":"read","resourceType":"Doc","principal":{"level":1}}';
+    const [got] = await runAll("rego", [{ artifact: join(dir, FILE.rego), fallback: dir, cases: [good, `${good} x`, `${good}${good}`, `${good}\u0000`, good.replace("1", "1e1000000")] }]);
+    assert.deepEqual(got.map((x) => x.result.status), ["ok", ...Array(4).fill("malformed")]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

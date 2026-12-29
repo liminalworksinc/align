@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"sync"
@@ -63,6 +64,9 @@ func run(j job) {
 	_ = os.WriteFile(j.Out, append(bytes.Join(res, []byte("\n")), '\n'), 0o600)
 }
 
+// The answer to a line that OPA cannot read as a request: the policy is never asked, so nothing is permitted.
+var malformed = []byte(`{"fired":{"forbid":[],"permit":[],"status":"malformed"},"result":{"decision":"deny","reasons":[],"status":"malformed"}}`)
+
 func one(ctx context.Context, q rego.PreparedEvalQuery, line []byte) []byte {
 	bad := func(m string) []byte {
 		b, _ := json.Marshal(map[string]string{"error": m})
@@ -72,9 +76,16 @@ func one(ctx context.Context, q rego.PreparedEvalQuery, line []byte) []byte {
 	d.UseNumber() // as OPA itself reads input
 	var in any
 	if err := d.Decode(&in); err != nil {
-		return bad(err.Error())
+		return malformed
 	}
-	rs, err := q.Eval(ctx, rego.EvalInput(in))
+	if _, err := d.Token(); err != io.EOF { // text after the request
+		return malformed
+	}
+	v, err := ast.InterfaceToValue(in)
+	if err != nil { // a number such as 1e1000000, which OPA does not take in at all
+		return malformed
+	}
+	rs, err := q.Eval(ctx, rego.EvalParsedInput(v))
 	if err != nil {
 		return bad(err.Error())
 	}
