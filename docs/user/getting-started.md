@@ -107,7 +107,7 @@ The older `align v3 <subcommand>` prefix remains available as a compatibility al
 
 ### Turn on the step guard
 
-The step guard looks at each step of your coding agents before it runs: a shell command, a file change, a tool call. It is off until you turn it on.
+New after 0.6.0. The step guard looks at each step of your coding agents before it runs: a shell command, a file change, a tool call. It is off until you turn it on.
 
 1. `align guard replay` reads the logs your coding apps keep on this computer and counts what the guard would have said about the last 30 days. `--show` also prints the commands. Files and scripts are read as they are now.
 2. `align guard watch` counts from now on and stops nothing.
@@ -125,7 +125,7 @@ The guard can stop a step that was fine, and it can miss a harmful one. It is a 
 
 #### Ask a model about suspicious steps
 
-`align guard look on` adds a second look. For a step the guard finds suspicious, Align asks a small model of the provider you set up with `align on`. It costs money, on your own key.
+New after 0.6.0: `align guard look on` adds a second look. For a step the guard finds suspicious, Align asks a small model of the provider you set up with `align on`. It costs money, on your own key.
 
 - **What is sent:** your last request, the step, the last 6 steps with the start of their output, the start of the files the step touches, the folder's path, and lines of warning in files of that folder. Known secret formats are removed first. A secret in a form Align does not know is sent.
 - **When:** only for suspicious steps, about 2 in 100 ordinary steps in our tests.
