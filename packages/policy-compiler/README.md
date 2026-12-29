@@ -44,4 +44,4 @@ Cedar cannot add up amounts or work out the day of the week, so `cedar.adapter.m
 npm test
 ```
 
-The tests use made-up rule sets and exist to find bugs. They are not a measure of how good the compiler is; that comes from tests held by people or agents who have not seen it.
+The tests use made-up rule sets and exist to find bugs. They are not a measure of how good the compiler is; that comes from tests held by people or agents who have not seen it. Every run of those tests, good or bad, is listed in [SCORES.md](SCORES.md).
