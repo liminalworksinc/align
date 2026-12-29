@@ -133,7 +133,7 @@ export function cedarCases(policies, map, schema, { count = 200, seed = 1 } = {}
       case "set": return Array.from({ length: Math.floor(r() * 4) }, member);
       case "entities": return Array.from({ length: Math.floor(r() * 4) }, () => ({ __entity: entity(pick(types)) }));
       case "in": case "type": return { __entity: entity(pick(types)) };
-      case "ip": return scalar.ipaddr();
+      case "ip": case "networks": return scalar.ipaddr();
       case "text": return pick([scalar.String, scalar.Long, scalar.Bool, member, member])();
       default: return scalar[k]();
     }

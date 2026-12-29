@@ -5,7 +5,9 @@
 import { MAX } from "../model.mjs";
 import { and, Attributes, cmp, cmp2, F, has, holdsAll, Ids, inList, key, member, member2, not, or, overlaps, overlaps2, Refuse, rule, subset2, T, text, within } from "./formula.mjs";
 import { halves } from "./cedar-values.mjs";
-import { canon, evalTerm, FUNCTIONS, NS, ORDERED, parse, present, rank, readPath, readRequest, shortName, TYPES } from "./xacml-values.mjs";
+import { canon, evalTerm, FUNCTIONS, ORDERED, parse, present, rank, readPath, readRequest, shortName, TYPES } from "./xacml-values.mjs";
+import { older, upgradePolicy } from "./xacml-older.mjs";
+import { check as checkSchema, NS } from "./xacml-schema.mjs";
 import { kid, kids, parseXml } from "./xml.mjs";
 
 const FN = /^urn:oasis:names:tc:xacml:(1\.0|2\.0|3\.0):function:([A-Za-z0-9-]+)$/;
@@ -16,6 +18,7 @@ const UNDO = { lt: "ge", le: "gt", gt: "le", ge: "lt" };
 const isConst = (v) => v.value !== undefined;
 const isBag = (v) => v.type.endsWith("*");
 const inner = (t) => t.replace(/\*$/, "");
+const DATES = "dates with different time zones, which engines compare in different ways";
 const DIFFERENT = "the kinds of value do not fit the function";
 
 function names(term, kind) {
@@ -44,6 +47,7 @@ class Reader {
     this.obligations = [];
     this.advice = 0;
     this.leaves = [];
+    this.byId = new Map();
   }
   attr(term, kind, exact) {
     return this.attributes.get(term, kind, { exact, core: CORE[kind.split(" ")[0]] ?? "int" });
@@ -56,6 +60,9 @@ class Reader {
     const value = parse(type, e.text) ?? this.no(e, `"${e.text.trim().slice(0, 40)}" cannot be read exactly as a ${type}`);
     if (Number.isNaN(value)) this.no(e, "the constant NaN, which engines compare in different ways");
     if (value?.bare !== undefined) this.times[value.bare ? "bare" : "zoned"] = true;
+    if (type === "date") this.times.offsets = [...new Set([...(this.times.offsets ?? []), value.zone])];
+    if (this.times.bare && this.times.zoned) this.no(e, "times with and without a time zone in one policy, which XACML leaves to each engine");
+    if (this.times.offsets?.length > 1) this.no(e, DATES);
     return { value, type };
   }
   no(e, reason) {
@@ -149,7 +156,7 @@ class Reader {
         const n = args.length ? this.val(args[0], vars) : undefined;
         if (!n || !isConst(n) || n.type !== "integer") this.no(e, "n-of with a number that is not fixed");
         const list = args.slice(1).map((a) => this.bool(a, vars));
-        if (n.value < 0n || n.value > BigInt(list.length)) return { t: F, f: F };
+        if (n.value < 0n || n.value > BigInt(list.length)) this.no(e, "n-of with a number that its arguments cannot reach");
         order(list);
         // Enough true ones whatever the others give, or too few left to get there.
         if (this.reading.late) {
@@ -183,7 +190,8 @@ class Reader {
       if (args.length !== types.length || args.some((a, i) => a && a.type !== types[i])) this.no(e, `${name}: ${DIFFERENT}`);
     };
     const all = () => and(args.map((a) => this.ok(a)));
-    const both = (t) => ({ t, f: and(all(), not(t)) });
+    // A test has an answer only when every argument has a value: "nothing is outside b" must not hold because b failed.
+    const both = (t) => ({ t: and(all(), t), f: and(all(), not(t)) });
     const dead = () => args.includes(undefined);
     if (type && what === "equal") {
       want(type, type);
@@ -191,7 +199,7 @@ class Reader {
     }
     if (type && ORDER[what] && (ORDERED[type] || type === "string")) {
       want(type, type);
-      if (type === "string") this.no(e, "an order between texts");
+      if (type === "string") return dead() ? { t: F, f: F } : both(this.alphabet(ORDER[what], args[0], args[1], e));
       return dead() ? { t: F, f: F } : both(this.compare(ORDER[what], type, args[0], args[1], e));
     }
     if (type && what === "is-in") {
@@ -213,10 +221,8 @@ class Reader {
       want("time", "time", "time");
       if (dead()) return { t: F, f: F };
       const [x, a, b] = args;
-      if (!isConst(a) || !isConst(b)) this.no(e, "time-in-range with limits that are not fixed");
-      if (a.value.bare !== b.value.bare) this.no(e, "time-in-range with one limit that has a time zone and one that has none");
-      const [after, before] = [this.compare("ge", "time", x, a, e), this.compare("le", "time", x, b, e)];
-      return both(a.value.at <= b.value.at ? and(after, before) : or(after, before));
+      const [after, before, day] = [this.compare("ge", "time", x, a, e), this.compare("le", "time", x, b, e), this.compare("le", "time", a, b, e)];
+      return both(or(and(day, after, before), and(not(day), or(after, before))));
     }
     const m = this.one(name, args[0], e);
     if (m) {
@@ -242,10 +248,39 @@ class Reader {
     };
     const any = (list) => (v, bag) => or(list.map((f) => f(v, bag)));
     if (m[2] !== "match" && m[2] !== "regexp-match") return { type: m[1], on: says({ "starts-with": "start", "ends-with": "end", contains: "part" }[m[2]], p) };
-    if (m[2] === "regexp-match") return { type: m[1], on: any(this.regexp(p, e).map(([how, s]) => says(how, s))) };
+    if (m[2] === "regexp-match") return { type: m[1], on: any(this.regexp(p, e).map(({ how, words, from }) => {
+      if (words.length === 1) return says(how, words[0]);
+      const last = says(how === "is" || how === "end" ? "end" : "part", words.at(-1));
+      return (v, bag) => {
+        if (m[1] !== "string") this.no(e, `the pattern "${p}" on a URI`);
+        let rest = v;
+        for (const [i, w] of words.slice(0, -1).entries()) {
+          const fn = `${bag ? "texts" : "text"} ${i === 0 && from ? "past" : "after"}`;
+          if (isConst(rest)) {
+            const value = FUNCTIONS[fn].f(rest.value, w);
+            if (value === undefined) return F;
+            rest = { value, type: rest.type };
+          } else rest = { fn, args: [rest, { value: w, type: "string" }], type: rest.type };
+        }
+        return last(rest, bag);
+      };
+    })) };
     if (m[1] === "x500Name") return { type: "x500Name", on: any([says("is", p), says("end", `,${p}`)]) };
     if (p.includes("@")) return { type: "rfc822Name", on: says("is", parse("rfc822Name", p) ?? this.no(e, `the mail pattern "${p}"`)) };
     return { type: "rfc822Name", on: says("end", p.startsWith(".") ? p.toLowerCase() : `@${p.toLowerCase()}`) };
+  }
+  // The order of two texts, one of them fixed: the first place where they differ decides, and a text comes before a longer
+  // one that starts with it.
+  alphabet(op, a, b, e) {
+    if (isConst(a) && !isConst(b)) return this.alphabet(TURN[op], b, a, e);
+    if (!isConst(b)) this.no(e, "an order between two texts that are not fixed");
+    const s = b.value;
+    if (/[\uD800-\uFFFF]/.test(s) || s.length > 60) this.no(e, "the order of a long text or one with rare letters");
+    const same = isConst(a) ? (a.value === s ? T : F) : cmp("eq", this.attr(a, "text"), s);
+    let less;
+    if (isConst(a)) less = /[\uD800-\uFFFF]/.test(a.value) ? this.no(e, "the order of a text with rare letters") : a.value < s ? T : F;
+    else less = or([...s].map((c, i) => and(text("startsWith", this.attr(a, "text"), s.slice(0, i)), or(cmp("eq", this.attr(a, "text"), s.slice(0, i)), cmp("lt", this.attr(a, `letter ${i}`), c.charCodeAt(0))))));
+    return { lt: less, le: or(less, same), gt: and(not(less), not(same)), ge: not(less) }[op];
   }
   // The patterns that say the same as plain text tests: words joined by |, with .* or ^ and $ at their ends.
   regexp(p, e) {
@@ -283,6 +318,11 @@ class Reader {
           // A letter that may be there any number of times, or once more, at an open end: only the fixed part matters.
           const first = i === 0 && !from;
           const open = i + 2 === s.length && !to;
+          if (s[i] === "." && next === "*" && !first && !open) {
+            words.push("");
+            i++;
+            continue;
+          }
           if (/[()[\]{}^$]/.test(s[i])) this.no(e, `the pattern "${p}"`);
           if (next === "*" || next === "?") {
             if (!first && !open) return this.no(e, `the pattern "${p}"`);
@@ -291,8 +331,13 @@ class Reader {
         } else if (/[.?*+(){}[\]^$]/.test(s[i])) this.no(e, `the pattern "${p}"`);
         else words[words.length - 1] += s[i];
       }
-      const w = words[0];
-      return [[from && to ? "is" : from ? "start" : to ? "end" : "part", w]];
+      // An empty part says nothing, except that a closed end is open there after all.
+      const starts = from && (words[0] !== "" || words.length === 1);
+      const ends = to && (words.at(-1) !== "" || words.length === 1);
+      const some = words.length === 1 ? words : words.filter((w) => w !== "");
+      // Then a line end inside the text would matter, and it could not be seen any more.
+      if (words.length > 1 && (starts !== from || ends !== to || !some.length)) this.no(e, `the pattern "${p}"`);
+      return [{ how: starts && ends ? "is" : starts ? "start" : ends ? "end" : "part", words: some, from: starts }];
     });
   }
   compare(op, type, a, b, e) {
@@ -398,7 +443,7 @@ class Reader {
     const good = and(this.ok(a), this.ok(b));
     const none = (v) => (this.parts(v) ? (this.parts(v).length ? F : T) : not(has(this.attr(v, "set"))));
     // Two bags of which one is empty: the text of XACML makes "all" true then, and some engines say false.
-    const gap = name === "any-of-all" ? (none(a) === T ? F : none(b)) : name === "all-of-any" ? none(a) : name === "all-of-all" ? or(none(a), none(b)) : F;
+    const gap = name === "any-of-all" ? none(b) : name === "all-of-any" ? none(a) : name === "all-of-all" ? or(none(a), none(b)) : F;
     // One engine also fails "any-of-any" when only the second bag is empty.
     const lost = name === "any-of-any" ? and(not(none(a)), none(b)) : F;
     if (gap !== F || lost !== F) this.touched.add("empty");
@@ -420,6 +465,8 @@ class Reader {
       if (!xs || (every && !ys) || !(this.one(f, xs[0] ?? { value: "", type: "string" }, e) || f === "string-equal-ignore-case")) this.no(e, `${name} with the function ${f}`);
       if (isBag(a) !== (name !== "all-of") || !isBag(b)) this.no(e, `${name}: ${DIFFERENT}`);
       const row = (x) => (every ? and(ys.map((y) => this.test(f, [x, y], e).t)) : this.some(f, x, b, e));
+      // "any-of-all" is: for every member of the second bag there is one in the first.
+      if (name === "any-of-all") return done(and(ys.map((y) => or(xs.map((x) => this.test(f, [x, y], e).t)))));
       return done(name === "all-of" ? row(a) : (name.startsWith("any") ? or : and)(xs.map(row)));
     }
     const wantA = name === "all-of" ? type : `${type}*`;
@@ -436,8 +483,8 @@ class Reader {
     if (name === "all-of") {
       // Every member of b fits: there is none that does not.
       if (op === "eq") {
-        if (isConst(a)) return done(or(none(b), isConst(b) ? (this.words(type, b).every((x) => x === canon(type, a.value)) ? T : F) : within(this.attr(b, "set"), [canon(type, a.value)])));
-        this.no(e, "all-of with equality to a value that is not fixed");
+        if (!isConst(a)) return done(or(none(b), subset2(this.attr(b, "set"), this.attr({ fn: `${type}-bag`, args: [a], type: `${type}*` }, "set"))));
+        return done(or(none(b), isConst(b) ? (this.words(type, b).every((x) => x === canon(type, a.value)) ? T : F) : within(this.attr(b, "set"), [canon(type, a.value)])));
       }
       const w = Object.keys(ORDER).find((k) => ORDER[k] === UNDO[op]);
       return done(not(this.some(`${type}-${w}`, a, b, e)));
@@ -450,15 +497,27 @@ class Reader {
       if (op === "eq") return done(this.inside(type, a, b));
       return done(or(none(a), and(not(none(b)), less ? ends(op, a, "most", b, "most") : ends(op, a, "least", b, "least"))));
     }
-    if (op === "eq") this.no(e, `${name} with equality`);
-    if (name === "any-of-all") return done(and(not(none(a)), or(none(b), less ? ends(op, a, "least", b, "least") : ends(op, a, "most", b, "most"))));
+    if (op === "eq") {
+      // Every member of b equals one value: b holds a single value, however often.
+      const single = (x, y) => {
+        const v = { fn: `${type}-union`, args: [x, y], type: `${type}*` };
+        return isConst(x) && isConst(y) ? (new Set([...this.words(type, x), ...this.words(type, y)]).size === 1 ? T : F) : cmp("eq", this.attr(v, "size"), 1);
+      };
+      return done(name === "any-of-all" ? or(none(b), this.inside(type, b, a)) : or(none(a), none(b), single(a, b)));
+    }
+    if (name === "any-of-all") return done(or(none(b), and(not(none(a)), less ? ends(op, a, "least", b, "least") : ends(op, a, "most", b, "most"))));
     return done(or(none(a), none(b), less ? ends(op, a, "most", b, "least") : ends(op, a, "least", b, "most")));
   }
 
   // --- Targets ---
   target(e, vars) {
     if (!e) return { t: T, f: F };
-    const every = (list) => ({ t: and(list.map((x) => x.t)), f: or(list.map((x) => x.f)) });
+    const unsure = (x) => not(or(x.t, x.f)) !== F;
+    const every = (list) => {
+      if (e.old && list.slice(0, -1).some(unsure)) this.touched.add("order");
+      const before = (i) => (e.old && this.reading.order ? list.slice(0, i).map((x) => x.t) : []);
+      return { t: and(list.map((x) => x.t)), f: or(list.map((x, i) => and(x.f, before(i)))) };
+    };
     const only = (p, name) => {
       for (const c of kids(p)) if (c.name !== name) this.no(c, `<${c.name}> inside <${p.name}>`);
       return kids(p);
@@ -519,6 +578,10 @@ class Reader {
     const id = e.attrs[isSet ? "PolicySetId" : "PolicyId"];
     const alg = e.attrs[isSet ? "PolicyCombiningAlgId" : "RuleCombiningAlgId"];
     if (!id || !alg) this.no(e, `a ${e.name} without its id or combining algorithm`);
+    // Two policies with one id: a reference to it, or a report of it, would mean either. A policy that is used twice is one policy.
+    const before = this.byId.get(`${e.name} ${id}`);
+    if (before && before !== e) this.no(e, `two policies with the id "${id}"`);
+    this.byId.set(`${e.name} ${id}`, e);
     const where = [...path, id];
     const known = ["Description", "PolicyIssuer", "PolicyDefaults", "PolicySetDefaults", "Target", "CombinerParameters", "RuleCombinerParameters", "PolicyCombinerParameters", "PolicySetCombinerParameters", "VariableDefinition", "Rule", "Policy", "PolicySet", "PolicyIdReference", "PolicySetIdReference", "ObligationExpressions", "AdviceExpressions"];
     for (const c of kids(e)) if (!known.includes(c.name)) this.no(c, `<${c.name}> inside <${e.name}>`);
@@ -530,14 +593,20 @@ class Reader {
       vars.set(v.attrs.VariableId, { e: kids(v)[0] ?? this.no(v, "an empty variable") });
     }
     // A definition nobody uses must still be sound, or a real engine would not load the policy.
-    for (const v of vars.values()) this.check(v, vars);
+    // One that reads a later one is not loaded by every engine.
+    const ready = new Map();
+    for (const [id, v] of vars) {
+      this.earlier(v.e, ready, vars);
+      this.check(v, vars);
+      ready.set(id, v);
+    }
     const target = this.target(kid(e, "Target"));
     let children;
     if (isSet) {
       children = kids(e).filter((c) => /^Policy(Set)?(IdReference)?$/.test(c.name)).map((c) => () => {
         if (!c.name.endsWith("IdReference")) return this.policy(c, where);
         const hit = this.refs.filter((r) => r.name === c.name.slice(0, -11) && r.attrs[c.name.replace("Reference", "")] === c.text.trim());
-        if (hit.length !== 1 || Object.keys(c.attrs).length) this.no(c, hit.length ? `the reference ${c.text.trim()} does not name one policy` : `the policy ${c.text.trim()} is not in this document`);
+        if (hit.length !== 1 || Object.keys(c.attrs).length) this.no(c, hit.length ? `the reference ${c.text.trim()} does not name one policy` : `the policy ${c.text.trim()} is not among the files given with this one`);
         if (where.includes(c.text.trim())) this.no(c, "a policy that refers to itself");
         return this.policy(hit[0], where);
       });
@@ -570,11 +639,18 @@ class Reader {
     const duty = this.duties(e, vars);
     // A duty that fails turns this policy's Permit or Deny into the Indeterminate of the same kind.
     r = { ...r, P: and(r.P, duty.P), D: and(r.D, duty.D), IP: or(r.IP, and(r.P, not(duty.P))), ID: or(r.ID, and(r.D, not(duty.D))), leaves: r.leaves.map((l) => ({ ...l, g: and(l.g, l.effect === "Permit" ? duty.P : duty.D) })) };
+    // Before 3.0 an error in the target left no decision at all, whatever the policy holds.
+    if (e.old) return { target, ...Object.fromEntries(["P", "D", "IP", "ID"].map((k) => [k, and(target.t, r[k])])), NA: or(target.f, and(target.t, r.NA)), IX: or(u, and(target.t, r.IX)), leaves: r.leaves.map((l) => ({ ...l, g: and(target.t, l.g) })) };
     return {
       target, P: and(target.t, r.P), D: and(target.t, r.D), NA: or(target.f, and(r.NA, not(target.f))),
       IP: or(and(target.t, r.IP), and(u, or(r.P, r.IP))), ID: or(and(target.t, r.ID), and(u, or(r.D, r.ID))), IX: or(and(target.t, r.IX), and(u, r.IX)),
       leaves: r.leaves.map((l) => ({ ...l, g: and(target.t, l.g) })),
     };
+  }
+  earlier(e, seen, vars) {
+    const id = e.attrs.VariableId;
+    if (e.name === "VariableReference" && vars.has(id) && !seen.has(id)) this.no(e, `the variable "${id}" is read before it is defined`);
+    for (const c of kids(e)) this.earlier(c, seen, vars);
   }
   check(v, vars) {
     v.open = true;
@@ -663,7 +739,8 @@ const ANY = "(any)";
 // XACML 3.0 leaves these points open enough that engines in use differ. late: "or", "and" and "n-of" still answer when an
 // earlier part fails and a later one settles it. empty: a test of every member of two bags is false when a bag is empty.
 // flat: an error in one policy of a set holds back the permit of another under deny-overrides, whatever kind of error it is.
-const READINGS = [1, 2, 3, 4, 5, 6, 7].map((n) => Object.fromEntries(["late", "empty", "flat"].filter((_, i) => n & (1 << i)).map((k) => [k, true])));
+// order: in the older versions an error in one part of a target counts even when a later part does not match.
+const READINGS = Array.from({ length: 15 }, (_, n) => n + 1).map((n) => Object.fromEntries(["late", "empty", "flat", "order"].filter((_, i) => n & (1 << i)).map((k) => [k, true])));
 
 // source: one XACML document. refs: texts of the policies it refers to. Gives {ruleSet, map, notes} or throws Refuse.
 export function importXacml(source, { file = "policy.xml", name = "xacml", refs = [], obligations = "refuse" } = {}) {
@@ -671,9 +748,17 @@ export function importXacml(source, { file = "policy.xml", name = "xacml", refs 
   let top;
   const at = (e) => (e.where === undefined ? file : `${file}:${e.where}`);
   try {
-    const root = parseXml(source);
+    const read = (t) => {
+      const e = parseXml(t);
+      return older(e) ? upgradePolicy(e) : e;
+    };
+    const root = read(source);
     if (root.name !== "Policy" && root.name !== "PolicySet") throw new Refuse("this is not a XACML Policy or PolicySet", root.line);
-    const known = [...refs.map((t) => parseXml(t)), ...nested(root)];
+    if (root.ns !== NS) throw new Refuse(`the namespace ${root.ns || "(none)"} is not XACML 3.0`, root.line);
+    checkSchema(root);
+    // A policy inside this document is not one that a reference can name: engines look only among policies of their own.
+    const known = refs.map(read);
+    known.forEach((e) => checkSchema(e));
     r = new Reader(known);
     top = r.policy(root);
     // Where engines differ, a permit has to hold in every reading this policy can meet.
@@ -710,15 +795,15 @@ export function importXacml(source, { file = "policy.xml", name = "xacml", refs 
   for (const o of r.obligations) notes.push({ note: `the obligation ${o.id} on ${o.on} is not carried over: the enforcement point must carry it out`, where: `${file}:${o.line}` });
   return { ruleSet, map, notes, touched: [...r.touched] };
 }
-const nested = (e) => kids(e).flatMap((c) => (c.name === "Policy" || c.name === "PolicySet" ? [c, ...nested(c)] : []));
 
 export function xacmlRequest(map, text, { now = Date.now() } = {}) {
-  const q = { categories: readRequest(text), now };
+  const q = { categories: readRequest(text), now, offsets: new Set(map.times.offsets) };
   const out = { action: map.any, resourceType: map.any, principal: {}, resource: {}, context: {} };
   for (const a of map.attributes) {
     const v = present(a, q);
     if (v !== undefined) out[a.name.slice(0, a.name.indexOf("."))][a.name.slice(a.name.indexOf(".") + 1)] = v;
   }
+  if (q.offsets.size > 1) throw new Error(DATES);
   if ((q.bare || map.times.bare) && (q.zoned || map.times.zoned)) throw new Error("times with and without a time zone are mixed, and XACML leaves the answer to each engine");
   return out;
 }

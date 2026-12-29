@@ -9,13 +9,13 @@ import { cedarRequest, importCedar } from "../src/import/cedar.mjs";
 import { cedarAnswer } from "../src/import/corpus.mjs";
 import { importText } from "../src/import/cli.mjs";
 import { sameAnswer } from "../src/import/conform-xacml.mjs";
-import { postgresHere } from "../src/import/conform-rls.mjs";
+import { postgresHere, rewritten } from "../src/import/conform-rls.mjs";
 import { runUnits, sameResult } from "../src/import/conform.mjs";
 import { ENGINES } from "../src/compile.mjs";
 import { has, cmp, not, or, rule } from "../src/import/formula.mjs";
 import { fuzz } from "../src/import/fuzz-cedar.mjs";
 import { mapFromJson, mapToJson } from "../src/import/map.mjs";
-import { rlsRequest } from "../src/import/rls.mjs";
+import { importRls, rlsRequest } from "../src/import/rls.mjs";
 import { importXacml, xacmlRequest } from "../src/import/xacml.mjs";
 import { load } from "../src/model.mjs";
 import { reference } from "../src/reference.mjs";
@@ -201,6 +201,90 @@ test("imported rules give the reference's answer in all five engines", async () 
   assert.equal(seen.size, 2);
 });
 
+test("Cedar functions with several ranges or the wrong number of values", () => {
+  const cases = [
+    ['ip("10.0.0.5").isInRange(ip("192.168.0.0/16"), ip("10.0.0.0/8"))', "permit"], ['ip("10.0.0.5").isInRange(ip("192.168.0.0/16"))', "deny"],
+    ['decimal("1.0").lessThan(decimal("2.0"), decimal("3.0"))', "deny"], ['!(decimal("3.0").lessThan(decimal("2.0"), decimal("3.0")))', "deny"], ['ip("10.0.0.5").isIpv4(ip("10.0.0.5"))', "deny"],
+  ];
+  for (const [when, want] of cases) {
+    const text = `permit(principal, action, resource) when { ${when.replace('ip("10.0.0.5").', "ip(context.ip).").replace(/decimal\("([13])\.0"\)\.less/, "decimal(context.d).less")} };`;
+    const q = { principal: { type: "U", id: "a" }, action: { type: "Action", id: "x" }, resource: { type: "R", id: "r" }, context: { ip: "10.0.0.5", d: when.startsWith("!") ? "3.0" : "1.0" }, entities: [] };
+    let said;
+    try {
+      const { ruleSet, map } = importCedar(text);
+      said = decide(ruleSet, cedarRequest(map, q)).decision;
+    } catch (e) {
+      assert.ok(e.reason, e.stack);
+      said = "refused";
+    }
+    if (said !== "refused") assert.equal(said, want, when);
+    else assert.notEqual(want, "permit", when);
+  }
+});
+
+const X3 = 'xmlns="urn:oasis:names:tc:xacml:3.0:core:schema:wd-17"';
+const SUBJECT = "urn:oasis:names:tc:xacml:1.0:subject-category:access-subject";
+const S1 = "http://www.w3.org/2001/XMLSchema#string";
+const use = (n, ...a) => `<Apply FunctionId="urn:oasis:names:tc:xacml:1.0:function:${n}">${a.join("")}</Apply>`;
+const lit1 = (s, t = S1) => `<AttributeValue DataType="${t}">${s}</AttributeValue>`;
+const des = (id, t = S1) => `<AttributeDesignator Category="${SUBJECT}" AttributeId="${id}" DataType="${t}" MustBePresent="false"/>`;
+const one = (id) => use("string-one-and-only", des(id));
+const first = "urn:oasis:names:tc:xacml:1.0:rule-combining-algorithm:first-applicable";
+const policy3 = (condition, more = "") => `<Policy ${X3} PolicyId="p" Version="1.0" RuleCombiningAlgId="${first}"><Target/>${more}<Rule RuleId="y" Effect="Permit"><Condition>${condition}</Condition></Rule></Policy>`;
+const request3 = (map, values) => xacmlRequest(map, `<Request ${X3} ReturnPolicyIdList="false" CombinedDecision="false"><Attributes Category="${SUBJECT}">${Object.entries(values).map(([k, l]) => `<Attribute AttributeId="${k}" IncludeInResult="false">${l.map((x) => lit1(x)).join("")}</Attribute>`).join("")}</Attributes></Request>`);
+test("XACML: the order of texts, patterns with .* inside, and tests of a value that is not there", () => {
+  const say = (condition, values) => {
+    const { ruleSet, map } = importXacml(policy3(condition));
+    return decide(ruleSet, request3(map, values)).decision === "permit";
+  };
+  for (const [a, b] of [["Ann", "Bart"], ["Bart", "Bart"], ["Bar", "Bart"], ["Bartx", "Bart"], ["Bz", "Bart"], ["", "Bart"], ["a", ""]])
+    for (const [f, want] of [["greater-than", a > b], ["less-than", a < b], ["greater-than-or-equal", a >= b], ["less-than-or-equal", a <= b]]) {
+      assert.equal(say(use(`string-${f}`, one("a"), lit1(b)), { a: [a] }), want, `${a} ${f} ${b}`);
+      assert.equal(say(use(`string-${f}`, lit1(b), one("a")), { a: [a] }), { "greater-than": b > a, "less-than": b < a, "greater-than-or-equal": b >= a, "less-than-or-equal": b <= a }[f]);
+      for (const l of [[], ["x", "y"]]) assert.equal(say(use(`string-${f}`, one("a"), lit1(b)), { a: l }), false);
+    }
+  for (const [p, s] of [["J.* Hibbert", "Julius Hibbert"], ["J.* Hibbert", "Hibbert J"], ["^a.*b.*c$", "aXbYc"], ["^a.*b.*c$", "acb"], ["^ab.*bc$", "abc"], ["^ab.*bc$", "abbc"]])
+    assert.equal(say(use("string-regexp-match", lit1(p), one("a")), { a: [s] }), new RegExp(p).test(s), `${p} ${s}`);
+  // "any-of-all": for every value of the second bag there is one in the first, not one that fits them all.
+  const all = use("any-of-all", `<Function FunctionId="urn:oasis:names:tc:xacml:1.0:function:string-equal"/>`, des("a"), des("b"));
+  for (const [x, y, want] of [[["1", "2"], ["1", "2"], true], [["1", "2"], ["2"], true], [["1"], ["1", "2"], false], [[], ["1"], false]]) assert.equal(say(all, { a: x, b: y }), want);
+  // Nothing is outside a list that could not be worked out.
+  const subset = use("string-subset", des("none"), use("string-bag", lit1("x"), one("a")));
+  assert.equal(say(subset, { a: ["1", "2"] }), false);
+  assert.equal(say(subset, { a: ["1"] }), true);
+});
+test("XACML that is not valid, or that engines read in different ways, is refused", () => {
+  const yes = use("string-equal", one("a"), lit1("x"));
+  const refused = (text, why) => assert.throws(() => importXacml(text), (e) => why.test(e.reason ?? ""), String(why));
+  const variable = (id, x) => `<VariableDefinition VariableId="${id}">${x}</VariableDefinition>`;
+  refused(policy3(yes).replace('Version="1.0" ', ""), /not valid XACML 3\.0: <Policy> has no Version/);
+  refused(policy3(yes).replace("<Target/>", "").replace("</Policy>", "<Target/></Policy>"), /not in their order/);
+  refused(policy3(yes, `${variable("a", '<VariableReference VariableId="b"/>')}${variable("b", yes)}`), /read before it is defined/);
+  refused(policy3(use("n-of", lit1("3", "http://www.w3.org/2001/XMLSchema#integer"), yes)), /cannot reach/);
+  const set = (inner) => `<PolicySet ${X3} PolicySetId="s" Version="1.0" PolicyCombiningAlgId="${first.replace("rule-", "policy-")}"><Target/>${inner}</PolicySet>`;
+  refused(set(policy3(yes) + policy3(one("a"))), /two policies with the id/);
+  refused(set(`${policy3(yes)}<PolicyIdReference>p</PolicyIdReference>`), /not among the files/);
+  assert.ok(importXacml(set("<PolicyIdReference>p</PolicyIdReference>"), { refs: [policy3(yes)] }));
+});
+test("XACML 1.x and 2.0 policies and requests", () => {
+  const match = (p, a, x, must = "") => `<${p}s><${p}><${p}Match MatchId="urn:oasis:names:tc:xacml:1.0:function:string-equal">${lit1(x)}<${p}AttributeDesignator AttributeId="${a}" DataType="${S1}"${must}/></${p}Match></${p}></${p}s>`;
+  const ID = "urn:oasis:names:tc:xacml:1.0:resource:resource-id";
+  const v2 = `<Policy xmlns="urn:oasis:names:tc:xacml:2.0:policy:schema:os" PolicyId="p" RuleCombiningAlgId="${first}"><Target>${match("Resource", ID, "doc")}</Target><Rule RuleId="y" Effect="Permit"><Target>${match("Subject", "role", "boss", ' MustBePresent="true"')}</Target></Rule></Policy>`;
+  const v1x = `<Policy xmlns="urn:oasis:names:tc:xacml:1.0:policy" PolicyId="p" RuleCombiningAlgId="${first}"><Target><Subjects><AnySubject/></Subjects>${match("Resource", ID, "doc")}<Actions><AnyAction/></Actions></Target><Rule RuleId="y" Effect="Permit"><Condition FunctionId="urn:oasis:names:tc:xacml:1.0:function:string-is-in">${lit1("boss")}<SubjectAttributeDesignator AttributeId="role" DataType="${S1}"/></Condition></Rule></Policy>`;
+  const request = (v, role, doc, more = "") => `<Request xmlns="urn:oasis:names:tc:xacml:${v}"><Subject>${role.map((x) => `<Attribute AttributeId="role" DataType="${S1}"><AttributeValue>${x}</AttributeValue></Attribute>`).join("")}</Subject><Resource>${doc ? `<Attribute AttributeId="${ID}" DataType="${S1}"><AttributeValue>${doc}</AttributeValue></Attribute>` : ""}</Resource>${more}<Action/><Environment/></Request>`;
+  for (const [text, v] of [[v2, "2.0:context:schema:os"], [v1x, "1.0:context"]]) {
+    const { ruleSet, map } = importXacml(text);
+    const say = (...a) => decide(ruleSet, xacmlRequest(map, request(v, ...a))).decision;
+    assert.equal(say(["clerk", "boss"], "doc"), "permit");
+    assert.equal(say(["clerk"], "doc"), "deny");
+    assert.equal(say([], "doc"), "deny");
+    assert.equal(say(["boss"], "other"), "deny");
+    assert.throws(() => say(["boss"], ""), /resource-id/);
+    assert.throws(() => say(["boss"], "doc", "<Resource/>"), /several decisions/);
+  }
+  assert.throws(() => importXacml(v2.replace("<Target><Resources>", "<Target><Actions/><Resources>")), (e) => /not valid XACML 2\.0/.test(e.reason));
+});
+
 // --- PostgreSQL row-level security ---
 const RLS = `create table t (id uuid, owner uuid, level int, state text, open boolean);
 alter table t enable row level security;
@@ -227,6 +311,26 @@ test("row-level security: NULL gives no access, and both rows of an update count
   const only = await importText("sql", "create table t (a text); create policy p on t for update with check (a = 'x');", { file: "t.sql" });
   assert.equal(decide(only.ruleSet, rlsRequest(only.map, { command: "update", table: "public.t", row: { a: "x" }, newRow: { a: "x" }, roles: [] })).decision, "deny");
   assert.deepEqual(await refusals("sql", "create table t (id int);\ncreate policy p on t using (exists (select 1 from u));\ncreate policy q on t using (allowed('x'));"), ["p.sql:2 a condition that asks another table", "p.sql:3 the function allowed with values: it decides from data that is not in the request"]);
+});
+
+test("row-level security: answers of functions as facts, tables left out, and statements written out again", async () => {
+  const text = `create table t (id uuid, team text); create table u (id uuid);
+create policy a on t for select using (allowed('read', team) and not is_banned());
+create policy b on u using (exists (select 1 from t));`;
+  assert.equal((await refusals("sql", text)).length, 2);
+  assert.equal((await refusals("sql", text, { functions: "facts" })).length, 1);
+  const { ruleSet, map, notes } = await importText("sql", text, { file: "t.sql", functions: "facts", tables: "readable" });
+  assert.deepEqual(ruleSet.schema.resourceTypes, ["public.t"]);
+  assert.ok(notes.some((n) => /public\.u is left out/.test(n.note)));
+  const say = (facts) => decide(ruleSet, rlsRequest(map, { command: "select", table: "public.t", row: { team: "x" }, roles: [], session: {}, facts })).decision;
+  assert.equal(say({ allowed: { '["read","x"]': true }, is_banned: { "[]": false } }), "permit");
+  assert.equal(say({ allowed: { '["read","x"]': true }, is_banned: { "[]": null } }), "deny");
+  assert.throws(() => say({ allowed: { '["read","y"]': true }, is_banned: { "[]": false } }), /does not say what allowed answers/);
+  // A missing semicolon may hide a policy of another table, so nothing of the file is used.
+  assert.equal((await refusals("sql", "create table t (a int); create table u (a int); create policy a on t using (a = 1); create policy b on t using (a = 1) create policy c on u as restrictive using (a = 1);", { tables: "readable" })).length, 1);
+  const out = rewritten(importRls("create table t (a text); create policy \"x'; drop table t; --\" on t using (a = '\\\\! id');").policies[0].tokens);
+  assert.match(out, /^create policy U&"(\\\+[0-9a-f]{6})+" on /);
+  assert.ok(!/drop|--|;|!/.test(out));
 });
 
 test("row-level security agrees with PostgreSQL", { skip: postgresHere() ? false : "PostgreSQL is not installed" }, () => {

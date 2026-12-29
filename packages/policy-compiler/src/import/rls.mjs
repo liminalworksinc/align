@@ -31,7 +31,6 @@ function statements(text) {
     else if (/^\d/.test(s)) t.kind = "number";
     else if (/^[A-Za-z_]/.test(s)) [t.kind, t.s] = ["word", s.toLowerCase()];
     else t.kind = s;
-    [t.start, t.end] = [at, TOKEN.lastIndex];
     line += s.split("\n").length - 1;
     if (t.kind === ";") {
       if (now.length) out.push(now);
@@ -151,11 +150,13 @@ class Reader {
     const a = this.value();
     if (this.take("is")) {
       const flip = this.take("not");
+      if (a.guess) this.no("IS after a function whose kind of value is not in this file");
       const r = this.take("null") ? { t: not(this.given(a)), f: this.given(a) } : this.take("true") ? this.sure(this.truth(a), "t") : this.take("false") ? this.sure(this.truth(a), "f") : this.no("only NULL, TRUE or FALSE is read after IS");
       return flip ? { t: r.f, f: r.t } : r;
     }
     const flip = this.is("not", "in") && this.take("not");
     if (this.take("in")) {
+      if (a.guess) this.no("IN after a function whose kind of value is not in this file");
       this.need("(");
       let r;
       if (this.take("select")) {
@@ -223,6 +224,7 @@ class Reader {
   compare(op, a, b) {
     if (a.lit === null || b.lit === null) return { t: F, f: F };
     const stop = (m) => this.no(m);
+    if (a.guess || b.guess) stop("a function is compared, and what kind of value it gives is not in this file");
     if (a.set || b.set) stop("a list is compared with one value");
     if (a.lit !== undefined && b.lit !== undefined) {
       const type = a.type ?? b.type ?? "text";
@@ -270,6 +272,24 @@ class Reader {
       } else return v;
     }
   }
+  // The answer of a function, which whoever asks has to bring along like the name of the user. Its values are read here.
+  fact(name) {
+    const args = [];
+    const kinds = [];
+    if (!this.sign(")")) {
+      do {
+        const v = this.value();
+        if (v.lit === null || v.folder || v.set || !(v.lit !== undefined ? ["text", "uuid", "int", undefined].includes(v.type) : ["uuid", "text", "int", "bool"].includes(v.type))) this.no(`the function ${name} with a value of a kind that is not read here`);
+        args.push(v.lit !== undefined ? { lit: v.lit } : v.term);
+        kinds.push(v.type ?? "text");
+      } while (this.sign(","));
+      this.need(")");
+    }
+    const type = this.returns.get(name);
+    if (type && type !== "bool") this.no(`the function ${name} with values gives a ${type}`);
+    (this.askedFor.get(name) ?? this.askedFor.set(name, new Set()).get(name)).add(kinds.join(","));
+    return { term: { ask: name, args }, type: "bool", ...(type ? {} : { guess: true }) };
+  }
   first() {
     const t = this.l[this.i] ?? this.no("the condition ends too soon");
     if (t.kind === "text" || t.kind === "number") {
@@ -304,7 +324,7 @@ class Reader {
       do list.push(this.value());
       while (this.sign(","));
       this.need(")");
-      if (list.some((x) => !x.term || x.type !== list[0].type)) this.no("coalesce with fixed or different kinds of value");
+      if (list.some((x) => x.guess || !x.term || x.type !== list[0].type)) this.no("coalesce with fixed or different kinds of value");
       return { term: { either: list.map((x) => x.term) }, type: list[0].type };
     }
     if (this.is("current_user") || this.is("session_user")) return this.i++, { term: { call: t.s }, type: "text" };
@@ -329,8 +349,12 @@ class Reader {
       if (!v.term || v.type !== "text") this.no("storage.foldername of something that is not text");
       return { folder: v.term };
     }
-    if (this.l[this.i]?.kind !== ")") this.no(`the function ${name} with values: it decides from data that is not in the request`);
+    if (this.l[this.i]?.kind !== ")") {
+      if (!this.facts) this.no(`the function ${name} with values: it decides from data that is not in the request`);
+      return this.fact(name);
+    }
     const own = CALLS[name] ? { type: CALLS[name] } : this.functions.get(name);
+    if (this.facts && (!own || (own.type === "bool" && !own.set))) return this.fact(name);
     if (!own) this.no(`the function ${name}, whose definition is not in this file`);
     this.need(")");
     if (own.type === "bool") this.no(`the function ${name} decides by itself: what it decides is not in the request`);
@@ -338,14 +362,14 @@ class Reader {
   }
 }
 const names = (term) => {
-  const word = (t) => (t.roles ? "roles" : t.col !== undefined ? t.col : t.call ?? t.setting ?? (t.either ? t.either.map(word).join("_or_") : t.folder ? `${word(t.of)}_folder_${t.folder}` : t.part !== undefined ? `${word(t.of)}_${t.part}` : word(t.of)));
-  const row = (t) => t.col !== undefined || (t.of && row(t.of)) || t.either?.some(row);
-  const next = (t) => t.next || (t.of && next(t.of)) || t.either?.some(next);
+  const word = (t) => (t.roles ? "roles" : t.ask ? t.ask : t.lit !== undefined ? "" : t.col !== undefined ? t.col : t.call ?? t.setting ?? (t.either ? t.either.map(word).join("_or_") : t.folder ? `${word(t.of)}_folder_${t.folder}` : t.part !== undefined ? `${word(t.of)}_${t.part}` : word(t.of)));
+  const row = (t) => t.col !== undefined || (t.of && row(t.of)) || t.either?.some(row) || t.args?.some(row);
+  const next = (t) => t.next || (t.of && next(t.of)) || t.either?.some(next) || t.args?.some(next);
   return { ns: row(term) ? "resource" : "principal", base: `${next(term) ? "new_" : ""}${word(term)}` };
 };
 
 function readFile(text, schema) {
-  const { tables, enums, functions } = schema;
+  const { tables, enums, functions, returns } = schema;
   const policies = [];
   const enabled = new Set();
   for (const l of statements(text)) {
@@ -388,13 +412,20 @@ function readFile(text, schema) {
         r.need("(");
         const none = r.sign(")");
         while (r.i < l.length && !r.is("returns")) r.i++;
-        if (!r.take("returns") || !none) continue;
+        if (!r.take("returns")) continue;
+        if (!none) {
+          const many = r.take("setof") || r.is("table");
+          const type = many ? "list" : r.type();
+          // Two functions of one name: only what both give is certain.
+          returns.set(n, returns.has(n) && returns.get(n) !== type ? "different kinds of value" : type);
+          continue;
+        }
         const set = r.take("setof");
         functions.set(n, { type: r.type(), ...(set ? { set } : {}) });
       } else if (r.is("create", "policy") || r.is("alter", "policy")) {
         const change = l[0].s === "alter";
         r.i += 2;
-        policies.push({ name: r.name(), change, line: l[0].line, r, l, text: text.slice(l[0].start, l.at(-1).end) });
+        policies.push({ name: r.name(), change, line: l[0].line, r, l });
       } else if (r.take("drop", "policy")) {
         r.take("if", "exists");
         const n = r.name();
@@ -416,8 +447,10 @@ function readFile(text, schema) {
 }
 
 // refs: other SQL files, read only for tables, types and functions.
-export function importRls(text, { file = "policies.sql", name = "rls", refs = [] } = {}) {
-  const schema = { tables: new Map(Object.entries(KNOWN)), enums: new Set(), functions: new Map() };
+// functions "facts": the answer of a function that decides from its values comes with the request, and is not decided here.
+// tables "readable": leave out every table that has a policy which cannot be read. Policies of one table never touch another.
+export function importRls(text, { file = "policies.sql", name = "rls", refs = [], functions = "refuse", tables: which = "all" } = {}) {
+  const schema = { tables: new Map(Object.entries(KNOWN)), enums: new Set(), functions: new Map(), returns: new Map() };
   for (const t of refs) {
     try {
       readFile(t, schema);
@@ -436,16 +469,20 @@ export function importRls(text, { file = "policies.sql", name = "rls", refs = []
     throw Object.assign(new Refuse(e.reason, where), { all: [{ refused: e.reason, where }], rules: 0, readable: 0 });
   }
   const attributes = new Attributes(names);
+  const asked = new Map();
+  const left = new Map();
   const read = [];
   for (const p of found.policies) {
     const r = p.r;
+    let on = null;
     try {
       if (p.inside) throw new Refuse("a policy made inside procedural code", p.line);
-      if (p.change) throw new Refuse("ALTER POLICY", p.line);
       r.need("on");
       const table = r.table();
-      Object.assign(r, { on: table, columns: schema.tables.get(table), functions: schema.functions, attributes });
-      const q = { text: p.text, name: p.name, line: p.line, table, permissive: true, commands: COMMANDS, roles: null };
+      on = table;
+      if (p.change) throw new Refuse("ALTER POLICY", p.line);
+      Object.assign(r, { on: table, columns: schema.tables.get(table), functions: schema.functions, returns: schema.returns, facts: functions === "facts", askedFor: asked, attributes });
+      const q = { tokens: p.l.map(({ kind, s }) => ({ kind, s })), name: p.name, line: p.line, table, permissive: true, commands: COMMANDS, roles: null };
       if (r.take("as")) q.permissive = r.take("permissive") || (r.need("restrictive"), false);
       if (r.take("for")) q.commands = r.take("all") ? COMMANDS : [r.name()];
       if (!q.commands.every((c) => COMMANDS.includes(c))) r.no("the command of this policy");
@@ -484,15 +521,21 @@ export function importRls(text, { file = "policies.sql", name = "rls", refs = []
       q.insert = rowAt === null ? none : again(rowAt, false);
       q.update = rowAt === null ? none : again(rowAt, true);
       q.using ??= none;
+      // A semicolon is missing, and Postgres would not read the file at all.
+      if (r.i < r.l.length) on = null;
       if (r.i < r.l.length) r.no(`"${r.l[r.i].s}" after the policy`);
       if (r.i === start && rowAt !== null) r.no("the policy cannot be read");
       read.push(q);
     } catch (e) {
       if (!(e instanceof Refuse)) throw e;
       refused.push({ refused: e.reason, where: `${file}:${e.where ?? p.line}` });
+      // Where a semicolon is missing, this statement may hold a policy of another table as well.
+      left.set((p.l ?? []).slice(2).some((t) => t.kind === "word" && t.s === "policy") ? null : on, e.reason);
     }
   }
-  if (refused.length) throw Object.assign(new Refuse(refused[0].refused, refused[0].where), { all: refused, rules: found.policies.length, readable: read.length });
+  const all = read.length;
+  if (which === "readable" && !left.has(null)) read.splice(0, read.length, ...read.filter((x) => !left.has(x.table)));
+  if (refused.length && (which !== "readable" || left.has(null) || !read.length)) throw Object.assign(new Refuse(refused[0].refused, refused[0].where), { all: refused, rules: found.policies.length, readable: all });
   const ids = new Ids();
   const rules = [];
   const add = (q, tail, effect, actions, when) => {
@@ -522,12 +565,16 @@ export function importRls(text, { file = "policies.sql", name = "rls", refs = []
   const map = { form: "rls", attributes: used.map(({ name: n, term, kind, exact }) => ({ name: n, kind, term, ...(exact ? { exact } : {}) })) };
   const notes = [{ note: "the answer is that of the policies alone: the table's owner and roles with BYPASSRLS pass them by, GRANTs still apply, and UPDATE or DELETE that reads the row also needs a policy for SELECT", where: file }];
   for (const t of tables) if (!found.enabled.has(t)) notes.push({ note: `this file does not switch row-level security on for ${t}; without it Postgres ignores these policies`, where: file });
-  return { ruleSet, map, notes, policies: read.map(({ name: n, table, text: t }) => ({ name: n, table, text: t })), columns: schema.tables, functions: schema.functions };
+  for (const [t, why] of left) notes.push({ note: `the table ${t} is left out, and every request for it is refused: ${why}`, where: file });
+  for (const f of asked.keys()) notes.push({ note: `the function ${f} decides outside this rule set: each request must say what it answers for its values`, where: file });
+  return { ruleSet, map, notes, asked, left: found.policies.length - read.length, policies: read.map(({ name: n, table, tokens }) => ({ name: n, table, tokens })), columns: schema.tables, functions: schema.functions };
 }
 
 // q: {command, table, row, newRow (for update), roles: every role the current one is a member of, session: {"auth.uid": ...,
 // "app.tenant": ...}}. Values as Postgres prints them; null or absent is NULL.
-export function rlsRequest(map, q) {
+// facts: {name: {values as a JSON list: true, false or null}}, for functions that decide outside the rule set.
+export const factKey = (values) => JSON.stringify(values.map((v) => (v === undefined || v === null ? null : String(v))));
+export function rlsRequest(map, q, seen) {
   const stop = (m) => {
     throw new Error(m);
   };
@@ -535,6 +582,13 @@ export function rlsRequest(map, q) {
   const value = (t) => {
     if (t.roles) return q.roles ?? stop("the request does not say which roles apply");
     if (t.col !== undefined) return ((t.next ? q.newRow : q.row) ?? stop("this request has no row"))[t.col] ?? undefined;
+    if (t.lit !== undefined) return t.lit;
+    if (t.ask) {
+      const k = factKey(t.args.map(value));
+      seen?.(t.ask, k);
+      const v = q.facts?.[t.ask]?.[k];
+      return v === undefined ? stop(`the request does not say what ${t.ask} answers`) : v ?? undefined;
+    }
     if (t.call) return q.session?.[t.call] ?? undefined;
     if (t.setting) return q.session?.[t.setting] ?? (t.soft ? undefined : stop(`the setting ${t.setting} is missing, and Postgres would stop with an error`));
     if (t.either) return t.either.map(value).find((x) => x !== undefined);

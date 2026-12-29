@@ -1,4 +1,4 @@
-// polc import --from FORM FILE [--schema FILE] [--refs DIR] [--obligations carry] --out RULES.json
+// polc import --from FORM FILE [--schema FILE] [--refs DIR] [--obligations carry] [--functions facts] [--tables readable] --out RULES.json
 // polc conform --from cedar|xacml --suite DIR [--policies-only]
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -9,9 +9,9 @@ import { mapToJson } from "./map.mjs";
 
 export const FORMS = ["json", "english", "csv", "cedar", "xacml", "sql"];
 const USAGE = `Usage:
-  polc import --from ${FORMS.join("|")} FILE [--schema FILE] [--refs DIR] [--obligations carry] --out RULES.json
+  polc import --from ${FORMS.join("|")} FILE [--schema FILE] [--refs DIR] [--obligations carry] [--functions facts] [--tables readable] --out RULES.json
   polc conform --from cedar|xacml --suite DIR [--policies-only] [--obligations carry]
-  polc conform --from sql --suite DIR --policies-only
+  polc conform --from sql --suite DIR --policies-only [--functions facts] [--tables readable]
 "sql" reads PostgreSQL row-level security (CREATE POLICY). Cedar, XACML and SQL also give RULES.map.json: how a request of the source engine becomes a request of the rule set.`;
 
 export async function importText(form, text, options) {
@@ -43,8 +43,12 @@ export async function importText(form, text, options) {
 export async function run(argv) {
   const { values: o, positionals: [cmd, file] } = parseArgs({
     args: argv, allowPositionals: true,
-    options: { from: { type: "string" }, schema: { type: "string" }, refs: { type: "string" }, obligations: { type: "string" }, out: { type: "string" }, suite: { type: "string" }, "policies-only": { type: "boolean" }, workers: { type: "string" }, cases: { type: "string" } },
+    options: { from: { type: "string" }, schema: { type: "string" }, refs: { type: "string" }, obligations: { type: "string" }, functions: { type: "string" }, tables: { type: "string" }, out: { type: "string" }, suite: { type: "string" }, "policies-only": { type: "boolean" }, workers: { type: "string" }, cases: { type: "string" } },
   });
+  if ((o.functions ?? "facts") !== "facts" || (o.tables ?? "readable") !== "readable") {
+    console.error(USAGE);
+    return 1;
+  }
   if (cmd === "conform" && ["cedar", "xacml"].includes(o.from) && o.suite) return (await import("./conform.mjs")).conform(o);
   if (cmd === "conform" && o.from === "sql" && o.suite && o["policies-only"]) return (await import("./conform-rls.mjs")).rlsCorpus(o);
   if (cmd !== "import" || !FORMS.includes(o.from) || !file || !o.out || (o.obligations !== undefined && o.obligations !== "carry")) {
@@ -54,7 +58,7 @@ export async function run(argv) {
   const say = (x) => console.log(JSON.stringify(x));
   try {
     const r = await importText(o.from, readFileSync(file, "utf8"), {
-      file: basename(file), name: basename(file).replace(/\.[^.]*$/, ""), obligations: o.obligations,
+      file: basename(file), name: basename(file).replace(/\.[^.]*$/, ""), obligations: o.obligations, functions: o.functions, tables: o.tables,
       ...(o.schema ? { schema: readFileSync(o.schema, "utf8") } : {}),
       ...(o.refs ? { refs: readdirSync(o.refs).filter((f) => f.endsWith(o.from === "sql" ? ".sql" : ".xml") && f !== basename(file)).sort().map((f) => readFileSync(join(o.refs, f), "utf8")) } : {}),
     });

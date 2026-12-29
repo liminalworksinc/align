@@ -71,7 +71,9 @@ export const enc = (s) => (/[\u0000\uFFFD\uE000-\uE003]/.test(s) ? s.replace(/[\
 // --- Attributes ---
 // The importer asks for the value of a source term in one form ("kind"). Each (term, kind) pair becomes one declared
 // attribute, and the map says how the request adapter fills it.
-const CORE = { string: "string", text: "string", type: "string", ip: "string", kind: "string", bool: "bool", set: "set", in: "set", entities: "set" };
+// One text for each term. JSON alone would drop the fields of a record, which are a Map, and join two different terms.
+export const termKey = (t) => JSON.stringify(t, (_, v) => (typeof v === "bigint" ? { $: `${v}` } : v instanceof Map ? { $map: [...v] } : typeof v === "number" && !Number.isFinite(v) ? { $: String(v) } : v));
+const CORE = { string: "string", text: "string", type: "string", ip: "string", kind: "string", bool: "bool", set: "set", in: "set", entities: "set", networks: "set" };
 export class Attributes {
   constructor(names) {
     this.names = names; // term -> {ns, base}
@@ -79,7 +81,7 @@ export class Attributes {
     this.taken = new Map();
   }
   get(term, kind, { exact = false, core = CORE[kind] ?? "int" } = {}) {
-    const k = JSON.stringify([term, kind], (_, v) => (typeof v === "bigint" ? `${v}n` : v));
+    const k = termKey([term, kind]);
     let a = this.byKey.get(k);
     if (!a) {
       const { ns, base } = this.names(term, kind);

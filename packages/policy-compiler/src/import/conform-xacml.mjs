@@ -25,7 +25,24 @@ export function xacmlTests(dir, options = {}) {
     const up = folder.replace(/(^|\/)policies$/i, "");
     const request = near(swap("Request", "request"), [folder.replace(/policies$/, "requests"), up]);
     const response = near(swap("Response", "response"), [folder.replace(/policies$/, "responses"), up]);
+    const setup = byName.get(under(up, "pdp.xml"));
+    const pdp = setup && basename(dirname(f)) === "policies" ? parseXml(read(setup)) : null;
+    // Several policies in one folder: the engine's own set-up says which one is on top, and the others are there to be referred to.
+    const beside = basename(dirname(f)) === "policies" ? all.filter((x) => dirname(x) === dirname(f) && x !== f && x.endsWith(".xml")) : [];
     const id = m[1] && folder ? `${folder}/${m[1]}` : folder || m[1];
+    const limit = pdp && Object.keys(pdp.attrs).find((k) => /^max/.test(k));
+    if (limit) {
+      refused.push({ id, outcome: "refused", reason: `the test sets a limit of the engine itself (${limit})` });
+      continue;
+    }
+    const chosen = pdp && kids(pdp).find((c) => /rootPolicyRef/i.test(c.name))?.text.trim();
+    if (beside.length && chosen) {
+      const top = parseXml(read(f));
+      if ((top.attrs.PolicySetId ?? top.attrs.PolicyId) !== chosen) {
+        refused.push({ id, outcome: "refused", reason: "the policy on top is in another file of the test" });
+        continue;
+      }
+    }
     if (!request || !response) {
       if (m[1] !== "" && !/^[A-Z0-9]+$/.test(m[1])) continue;
       if (all.some((x) => (dirname(x) === dirname(f) || dirname(x) === join(dir, up)) && x.endsWith(".ignore"))) refused.push({ id, outcome: "refused", reason: "the suite itself leaves this test out" });
@@ -33,7 +50,7 @@ export function xacmlTests(dir, options = {}) {
         // A policy alone is one that an engine must not accept.
         let reason = null;
         try {
-          importXacml(read(f), { ...options, file: basename(f) });
+          importXacml(read(f), { ...options, file: basename(f), refs: beside.map(read) });
         } catch (e) {
           if (!(e instanceof Refuse)) throw e;
           reason = e.reason;
@@ -49,7 +66,7 @@ export function xacmlTests(dir, options = {}) {
       answer = results.length === 1 ? kids(results[0], "Decision")[0]?.text.trim() : `${results.length} answers`;
       if (!["Permit", "Deny", "NotApplicable", "Indeterminate"].includes(answer)) throw new Refuse("the suite expects several decisions for one request");
       const stem = m[1];
-      const refs = all.filter((x) => dirname(x) === dirname(f) && basename(x).startsWith(stem) && /Policy(Set)?Id\d*\.xml$/.test(basename(x))).map(read);
+      const refs = all.filter((x) => dirname(x) === dirname(f) && basename(x).startsWith(stem) && /Policy(Set)?Id\d*\.xml$/.test(basename(x))).concat(beside).map(read);
       const imported = importXacml(read(f), { ...options, file: basename(f), refs });
       units.push({ ruleSet: imported.ruleSet, cases: [xacmlRequest(imported.map, read(request))], tests: [{ id, expect: { decision: answer === "Permit" ? "permit" : "deny", answer } }], constant: !imported.map.attributes.length, prepared: imported.map.attributes.some((a) => a.term.fn && !a.term.fn.endsWith("one-and-only")) });
     } catch (e) {

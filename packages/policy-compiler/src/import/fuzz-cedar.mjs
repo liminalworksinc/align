@@ -45,6 +45,8 @@ export function policy(r) {
       () => `${set(d - 1)}.contains(${any(d - 1)})`, () => `${set(d - 1)}.${pick(["containsAll", "containsAny"])}(${set(d - 1)})`, () => `${set(d - 1)}.isEmpty()`,
       () => `(${str(d - 1)} like ${pick(['"a*"', '"*c"', '"*b*"', '"ab*bc"', '"*"', '"a*b*"', '"*b*c"', '"abc"', '"*a*b*c*"'])})`,
       () => `${ip(d - 1)}.${pick(["isIpv4", "isLoopback", "isMulticast", "isIpv6"])}()`, () => `${ip(d - 1)}.isInRange(ip("${pick(["10.0.0.0/8", "::/0", "127.0.0.0/8", "10.0.0.1/32"])}"))`,
+      () => `${ip(d - 1)}.isInRange(${ip(d - 1)})`, () => `${ip(d - 1)}.isInRange(${Array.from({ length: Math.floor(r() * 4) }, () => ip(d - 1)).join(", ")})`,
+      () => `${pick([`${ip(d - 1)}.isIpv4(${ip(0)})`, `${rec(d - 1)}.d.lessThan(decimal("0.5"), decimal("0.7"))`, `(${dt()}.toDate(1) == ${dt()})`])}`,
       () => `${rec(d - 1)}.d.${pick(["lessThan", "greaterThanOrEqual"])}(decimal("0.5"))`,
     ])();
   };

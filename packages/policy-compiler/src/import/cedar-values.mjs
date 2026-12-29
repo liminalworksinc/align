@@ -251,6 +251,8 @@ export function present(a, q) {
     case "in": return k === "Entity" ? [...q.entities.ancestors(uidText(v.type, v.id))].map(enc) : undefined;
     case "type": return k === "Entity" ? enc(v.type) : undefined;
     case "ip": return k === "ipaddr" ? ipBits(v) : undefined;
+    // Every network that holds this one, as texts.
+    case "networks": return k === "ipaddr" ? Array.from({ length: ipBits(v).length - 1 }, (_, i) => ipBits(v).slice(0, i + 2)) : undefined;
     default: {
       const [base, half] = a.kind.split(" ");
       if (k !== base) return undefined;

@@ -1,7 +1,7 @@
 // Cedar policies to a rule set. Cedar skips a policy, a forbid too, when its condition fails (a missing attribute, a wrong
 // type, a number out of range), and it reads && and || from left to right. So each condition is worked out twice: when it
 // is true and when it is false. An error is neither, and only "true" fires the rule.
-import { and, Attributes, cmp, cmp2, empty, enc, F, has, holdsAll, Ids, inList, member, member2, not, or, overlaps, overlaps2, Refuse, rule, subset2, T, text, within } from "./formula.mjs";
+import { and, Attributes, cmp, cmp2, empty, enc, F, has, holdsAll, Ids, inList, member, member2, not, or, overlaps, overlaps2, Refuse, rule, subset2, T, termKey, text, within } from "./formula.mjs";
 import { MAX } from "../model.mjs";
 import { call, canon, elemText, Entities, evalTerm, fromJson, FUNCTIONS, halves, ip, ipBits, kindOf, LINKS, parseJson, present, readUid, RESULT, rec, set, uidText } from "./cedar-values.mjs";
 import { cedar, fields, mismatch, readSchema } from "./cedar-schema.mjs";
@@ -79,6 +79,7 @@ const NUMERIC = ["Long", "datetime", "duration"];
 const FORM = { String: "string", Bool: "bool", Set: "set" };
 const formOf = (kind) => FORM[kind] ?? (["Long", "decimal", "datetime", "duration"].includes(kind) ? kind : "text");
 const isConst = (v) => v.value !== undefined;
+const NEITHER = { t: F, f: F };
 const konst = (value) => ({ value });
 
 function names(term, kind) {
@@ -312,9 +313,18 @@ class Reader {
           const t = empty(a);
           return { t, f: and(has(a), not(t)) };
         });
-      case "isInRange": case "isIpv4": case "isIpv6": case "isLoopback": case "isMulticast": return pairs(x, (a, b) => this.ip(op, a, b));
+      case "isIpv4": case "isIpv6": case "isLoopback": case "isMulticast": return x.length === 1 ? pairs(x, (a) => this.ip(op, a)) : NEITHER;
+      case "isInRange":
+        // Any number of ranges: true when one of them holds the address. Every one is read first, and one bad one is an error.
+        return x.length < 2 ? NEITHER : pairs(x, (a, ...list) => {
+          const each = list.map((b) => this.ip(op, a, b));
+          if (each.includes(undefined)) return undefined;
+          const good = each.map((r) => or(r.t, r.f));
+          return { t: and(good, or(each.map((r) => r.t))), f: and(each.map((r) => r.f)) };
+        });
       default:
-        if (Object.hasOwn(METHODS, op) && Array.isArray(x)) return pairs(x, (a, b) => this.order(METHODS[op], a, b, ["decimal"]));
+        // Cedar loads a call with the wrong number of arguments and reports the error when it runs.
+        if (Object.hasOwn(METHODS, op) && Array.isArray(x)) return x.length !== 2 ? NEITHER : pairs(x, (a, b) => this.order(METHODS[op], a, b, ["decimal"]));
         if (!["Value", "Var", ".", "getTag", "Set", "Record", "neg", "+", "-", "*"].includes(op) && !Object.hasOwn(FUNCTIONS, op)) throw new Refuse(`the function "${op}" is not known here`);
         return pairs([e], (v) => {
           if (isConst(v)) return typeof v.value === "boolean" ? yes(v.value) : undefined;
@@ -504,12 +514,12 @@ class Reader {
       else if (isConst(a)) {
         const bits = ipBits(a.value);
         t = inList(this.attr(b, "ip"), Array.from({ length: bits.length - 1 }, (_, i) => bits.slice(0, i + 2)));
-      } else throw new Refuse("isInRange between two addresses that are both in the request");
+      } else t = member2(this.attr(b, "ip"), this.attr(a, "networks"));
     } else t = starts(...{ isIpv4: ["4/"], isIpv6: ["6/"], isLoopback: [LOOP4, LOOP6], isMulticast: [MULTI4, MULTI6] }[op]);
     return { t, f: and([a, b].filter((v) => v && !isConst(v)).map((v) => has(this.attr(v, "ip"))), not(t)) };
   }
 }
-const canon2 = (t) => JSON.stringify(t, (_, v) => (typeof v === "bigint" ? `${v}n` : v instanceof Map ? [...v] : v));
+const canon2 = termKey;
 
 const actionName = (u) => (u.type === "Action" && /^[A-Za-z0-9_][A-Za-z0-9_ .-]*$/.test(u.id) ? u.id : enc(uidText(u.type, u.id)));
 

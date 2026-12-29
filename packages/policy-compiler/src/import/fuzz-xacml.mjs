@@ -1,9 +1,10 @@
 // Random XACML 3.0 policies and requests, to compare the importer with an independent XACML engine.
 //   node src/import/fuzz-xacml.mjs write DIR SEED POLICIES REQUESTS
 //   (run the other engine over DIR: each folder has policy.xml, root.txt and q*.xml; it writes FOLDER<tab>REQUEST<tab>DECISION)
+//   node src/import/fuzz-xacml.mjs write2 DIR SEED POLICIES REQUESTS (the same in the form of XACML 2.0 and 1.x)
 //   node src/import/fuzz-xacml.mjs real DIR SOURCE REQUESTS (the same for the real policies under SOURCE)
 //   node src/import/fuzz-xacml.mjs check DIR ANSWERS [five] (five: also run the five outputs, not only the reference)
-// AuthzForce.java beside this file is that runner for the AuthzForce engine.
+// AuthzForce.java and Balana.java beside this file are such runners; Balana also reads the older versions.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { ENGINES } from "../compile.mjs";
@@ -14,6 +15,7 @@ import { runUnits, sameResult } from "./conform.mjs";
 import { sameAnswer } from "./conform-xacml.mjs";
 import { random } from "./generate-cedar.mjs";
 import { importXacml, xacmlRequest } from "./xacml.mjs";
+import { older, upgradePolicy } from "./xacml-older.mjs";
 import { kids, parseXml } from "./xml.mjs";
 
 const X = "http://www.w3.org/2001/XMLSchema#";
@@ -25,12 +27,14 @@ const values = {
   date: ["2027-01-15Z", "2027-02-01Z", "2026-12-31+05:00"], time: ["09:00:00Z", "17:30:00Z", "12:00:00+02:00"], dateTime: ["2027-01-15T09:00:00Z", "2027-01-15T10:00:00+01:00", "2027-03-01T00:00:00Z"],
   anyURI: ["urn:a", "http://x/a", "urn:b"], rfc822Name: ["Ann@x.mil", "bob@y.mil", "Ann@X.mil"], dayTimeDuration: ["P1D", "PT24H", "PT5H", "-PT1H"],
 };
+const RESOURCE_ID = "urn:oasis:names:tc:xacml:1.0:resource:resource-id";
+const OLD_DURATION = "http://www.w3.org/TR/2002/WD-xquery-operators-20020816#dayTimeDuration";
 const CAT = { s: "urn:oasis:names:tc:xacml:1.0:subject-category:access-subject", r: "urn:oasis:names:tc:xacml:3.0:attribute-category:resource", a: "urn:oasis:names:tc:xacml:3.0:attribute-category:action", e: "urn:oasis:names:tc:xacml:3.0:attribute-category:environment" };
 const TYPES = Object.keys(type);
 const ORDERED = ["integer", "double", "date", "time", "dateTime"];
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
 
-function maker(r) {
+export function maker(r, old = "") {
   const pick = (l) => l[Math.floor(r() * l.length)];
   const constant = (t) => `<AttributeValue DataType="${type[t]}">${esc(pick(values[t]))}</AttributeValue>`;
   const designator = (t) => `<AttributeDesignator Category="${CAT[pick(["s", "s", "r", "a", "e"])]}" AttributeId="urn:x:${t}${pick([1, 1, 2])}" DataType="${type[t]}" MustBePresent="${r() < 0.4}"/>`;
@@ -67,9 +71,11 @@ function maker(r) {
       () => apply(`${F3}any-of`, `<Function FunctionId="${f(pick(fits(t)))}"/>`, one(t, d - 1), bag(t, d - 1)), () => apply(`${F3}all-of`, `<Function FunctionId="${f(pick(fits(t)))}"/>`, constant(t), bag(t, d - 1)),
       () => apply(`${F3}any-of-any`, `<Function FunctionId="${f(pick(fits(t)))}"/>`, bag(t, d - 1), bag(t, d - 1)),
       () => ((k) => apply(F1 + pick(["any-of-all", "all-of-any", "all-of-all"]), `<Function FunctionId="${f(pick(fits(k).slice(1)))}"/>`, bag(k, d - 1), bag(k, d - 1)))(pick(ORDERED)),
-      () => apply(f(`string-${pick(["starts-with", "ends-with", "contains"])}`), constant("string"), one("string", d - 1)),
-      () => apply(f("string-regexp-match"), `<AttributeValue DataType="${type.string}">${pick(["^ab", "bc$", "a.*", ".*b", "^abc$", "a|z", "b"])}</AttributeValue>`, one("string", d - 1)),
-      () => apply(f("string-equal-ignore-case"), one("string", d - 1), one("string", d - 1)),
+      () => (old ? bool(d - 1) : apply(f(`string-${pick(["starts-with", "ends-with", "contains"])}`), constant("string"), one("string", d - 1))),
+      () => apply(f(`string-${pick(["greater-than", "less-than", "greater-than-or-equal", "less-than-or-equal"])}`), ...((x) => (r() < 0.5 ? x : x.reverse()))([one("string", d - 1), constant("string")])),
+      () => apply(F1 + pick(["any-of-all", "all-of-all"]), `<Function FunctionId="${f(`${t}-equal`)}"/>`, bag(t, d - 1), bag(t, d - 1)),
+      () => apply(f("string-regexp-match"), `<AttributeValue DataType="${type.string}">${pick(["^ab", "bc$", "a.*", ".*b", "^abc$", "a|z", "b", "a.*c", "^a.*c$", "b.*a.*b", "^ab.*b|z", "^a.*b"])}</AttributeValue>`, one("string", d - 1)),
+      () => (old ? bool(d - 1) : apply(f("string-equal-ignore-case"), one("string", d - 1), one("string", d - 1))),
       () => apply("urn:oasis:names:tc:xacml:2.0:function:time-in-range", one("time", d - 1), constant("time"), constant("time")),
       () => apply(f("rfc822Name-match"), `<AttributeValue DataType="${type.string}">${pick(["Ann@x.mil", "x.mil", ".mil", "y.mil"])}</AttributeValue>`, one("rfc822Name", d - 1)),
     ])();
@@ -92,7 +98,53 @@ function maker(r) {
   const policy = (top) => `<Policy ${top ? NS : ""} PolicyId="urn:x:p${n++}" Version="1.0" RuleCombiningAlgId="${alg("rule", RULE)}">${target()}${list(1 + Math.floor(r() * 4), rule)}${advice()}</Policy>`;
   const set = (d, top) => `<PolicySet ${top ? NS : ""} PolicySetId="urn:x:p${n++}" Version="1.0" PolicyCombiningAlgId="${alg("policy", [...RULE, "1.0:only-one-applicable"])}">${target()}${list(1 + Math.floor(r() * 3), () => (d > 0 && r() < 0.3 ? set(d - 1) : policy()))}${advice()}</PolicySet>`;
   const request = () => `<Request ${NS} ReturnPolicyIdList="false" CombinedDecision="false">${Object.values(CAT).map((c) => `<Attributes Category="${c}">${TYPES.flatMap((t) => [1, 2].map((i) => [t, i])).filter(() => r() < 0.8).map(([t, i]) => `<Attribute AttributeId="urn:x:${t}${i}" IncludeInResult="false">${list(pick([1, 1, 1, 2, 3]), () => constant(t))}</Attribute>`).join("")}</Attributes>`).join("")}</Request>`;
-  return { doc: () => (r() < 0.5 ? policy(true) : set(1, true)), request };
+  if (!old) return { doc: () => (r() < 0.5 ? policy(true) : set(1, true)), request };
+  // --- The form of 2.0 and 1.x ---
+  const word = { [CAT.s]: "Subject", [CAT.r]: "Resource", [CAT.a]: "Action", [CAT.e]: "Environment" };
+  const past = (t) => t.replace(/<AttributeDesignator Category="([^"]*)"/g, (_, c) => `<${word[c]}AttributeDesignator`).replace(/3\.0(:function:(?:any-of|all-of|any-of-any|date|dayTime))/g, "1.0$1").replaceAll(type.dayTimeDuration, OLD_DURATION);
+  const oldMatch = (p) => {
+    const t = pick(TYPES);
+    const re = r() < 0.15;
+    const m = re ? `${f("string-regexp-match")}">${`<AttributeValue DataType="${type.string}">${pick(["^ab", "a.*c", "bc$"])}</AttributeValue>`}` : `${f(pick(fits(t)))}">${constant(t)}`;
+    return past(`<${p}Match MatchId="${m}<${p}AttributeDesignator AttributeId="urn:x:${re ? "string" : t}1" DataType="${type[re ? "string" : t]}"${pick(["", ' MustBePresent="false"', ' MustBePresent="true"'])}/></${p}Match>`);
+  };
+  const oldTarget = () => {
+    if (r() < 0.4) return old === "2.0" ? "<Target/>" : "<Target><Subjects><AnySubject/></Subjects><Resources><AnyResource/></Resources><Actions><AnyAction/></Actions></Target>";
+    return `<Target>${["Subject", "Resource", "Action", "Environment"].slice(0, old === "2.0" ? 4 : 3).map((p) => (r() < 0.5 ? (old === "2.0" ? "" : `<${p}s><Any${p}/></${p}s>`) : `<${p}s>${list(1 + Math.floor(r() * 2), () => `<${p}>${list(1 + Math.floor(r() * 2), () => oldMatch(p))}</${p}>`)}</${p}s>`)).join("")}</Target>`;
+  };
+  const condition = () => {
+    const c = past(bool(1 + Math.floor(r() * 3)));
+    if (old === "2.0") return `<Condition>${c}</Condition>`;
+    const m = /^<Apply FunctionId="([^"]*)">([\s\S]*)<\/Apply>$/.exec(c);
+    return m ? `<Condition FunctionId="${m[1]}">${m[2]}</Condition>` : `<Condition FunctionId="${F1}and">${c}</Condition>`;
+  };
+  const ns = `xmlns="urn:oasis:names:tc:xacml:${old === "2.0" ? "2.0:policy:schema:os" : "1.0:policy"}"`;
+  const version = old === "2.0" ? 'Version="1.0"' : "";
+  const oldAlg = (k) => `urn:oasis:names:tc:xacml:1.0:${k}-combining-algorithm:${pick(["deny-overrides", "permit-overrides", "first-applicable", ...(k === "policy" ? ["only-one-applicable"] : [])])}`;
+  const oldRule = () => `<Rule RuleId="r${n++}" Effect="${pick(["Permit", "Deny"])}">${r() < 0.5 ? "" : oldTarget()}${r() < 0.2 ? "" : condition()}</Rule>`;
+  const oldPolicy = (top) => `<Policy ${top ? ns : ""} PolicyId="urn:x:p${n++}" ${version} RuleCombiningAlgId="${oldAlg("rule")}">${oldTarget()}${list(1 + Math.floor(r() * 4), oldRule)}</Policy>`;
+  const oldSet = (d, top) => `<PolicySet ${top ? ns : ""} PolicySetId="urn:x:p${n++}" ${version} PolicyCombiningAlgId="${oldAlg("policy")}">${oldTarget()}${list(1 + Math.floor(r() * 3), () => (d > 0 && r() < 0.3 ? oldSet(d - 1) : oldPolicy()))}</PolicySet>`;
+  const oldRequest = () => pastRequest(request(), old);
+  return { doc: () => (r() < 0.5 ? oldPolicy(true) : oldSet(1, true)), request: oldRequest };
+}
+
+// A request of 3.0 in the older form: the type stands on the attribute. Balana reads one value of each attribute, so every value
+// gets an attribute of its own, which means the same.
+export function pastRequest(text, old) {
+  const root = parseXml(text);
+  const by = new Map(kids(root).map((a) => [a.attrs.Category, a]));
+  const part = (name, c) => {
+    const lines = (by.has(c) ? kids(by.get(c)) : []).flatMap((a) => {
+      const values = kids(a).map((v) => `<AttributeValue>${esc(v.text)}</AttributeValue>`);
+      return values.map((v) => `<Attribute AttributeId="${esc(a.attrs.AttributeId)}" DataType="${kids(a)[0].attrs.DataType.replace(type.dayTimeDuration, OLD_DURATION)}">${v}</Attribute>`);
+    });
+    // The older versions want a name for the resource in every request.
+    if (name === "Resource" && !lines.some((l) => l.includes(RESOURCE_ID))) lines.push(`<Attribute AttributeId="${RESOURCE_ID}" DataType="${type.string}"><AttributeValue>x</AttributeValue></Attribute>`);
+    const other = name === "Subject" && c !== CAT.s ? ` SubjectCategory="${esc(c)}"` : "";
+    return `<${name}${other}>${lines.join("")}</${name}>`;
+  };
+  const rest = [...by.keys()].filter((c) => !Object.values(CAT).includes(c)).map((c) => part("Subject", c)).join("");
+  return `<Request xmlns="urn:oasis:names:tc:xacml:${old === "2.0" ? "2.0:context:schema:os" : "1.0:context"}">${part("Subject", CAT.s)}${rest}${part("Resource", CAT.r)}${part("Action", CAT.a)}${part("Environment", CAT.e)}</Request>`;
 }
 
 // Requests for a real policy: every attribute it names, with the values it is compared with, near misses, and gaps.
@@ -111,7 +163,9 @@ export function requestsFor(text, count, seed) {
     kids(e).forEach((c) => walk(c, mine));
   };
   const values1 = (e) => kids(e).flatMap((c) => (c.name === "AttributeValue" ? [c.text] : c.name === "Apply" && !kids(c).some((d) => d.name === "AttributeDesignator") ? values1(c) : []));
-  walk(parseXml(text), []);
+  const root = parseXml(text);
+  const past = older(root);
+  walk(past ? upgradePolicy(root) : root, []);
   const extra = { [type.integer]: ["0", "5"], [type.double]: ["0.0", "5.5"], [type.boolean]: ["true", "false"], [type.date]: ["2027-01-15Z"], [type.time]: ["10:00:00Z", "20:00:00Z"], [type.dateTime]: ["2027-01-15T09:00:00Z"], [type.string]: ["other", ""] };
   const near = (dt, v) => (dt === type.integer && /^-?\d+$/.test(v) ? [v, String(BigInt(v) + 1n), String(BigInt(v) - 1n)] : dt === type.string ? [v, v, v, `${v}x`, v.replace(/[.*^$\\]/g, ""), v.toUpperCase()] : [v]);
   const byCategory = new Map();
@@ -120,14 +174,15 @@ export function requestsFor(text, count, seed) {
     const l = [...set].flatMap((v) => near(dt, v));
     (byCategory.get(c) ?? byCategory.set(c, []).get(c)).push({ id, dt, l: [...l, ...l, ...(extra[dt] ?? [])] });
   }
-  return Array.from({ length: count }, () => `<Request xmlns="urn:oasis:names:tc:xacml:3.0:core:schema:wd-17" ReturnPolicyIdList="false" CombinedDecision="false">${[...byCategory].map(([c, list]) => `<Attributes Category="${esc(c)}">${list.filter((a) => a.l.length && r() < 0.93).map((a) => `<Attribute AttributeId="${esc(a.id)}" IncludeInResult="false">${Array.from({ length: pick([1, 1, 1, 1, 2]) }, () => `<AttributeValue DataType="${esc(a.dt)}">${esc(pick(a.l))}</AttributeValue>`).join("")}</Attribute>`).join("")}</Attributes>`).join("")}</Request>`);
+  const made = Array.from({ length: count }, () => `<Request xmlns="urn:oasis:names:tc:xacml:3.0:core:schema:wd-17" ReturnPolicyIdList="false" CombinedDecision="false">${[...byCategory].map(([c, list]) => `<Attributes Category="${esc(c)}">${list.filter((a) => a.l.length && r() < 0.93).map((a) => `<Attribute AttributeId="${esc(a.id)}" IncludeInResult="false">${Array.from({ length: pick([1, 1, 1, 1, 2]) }, () => `<AttributeValue DataType="${esc(a.dt)}">${esc(pick(a.l))}</AttributeValue>`).join("")}</Attribute>`).join("")}</Attributes>`).join("")}</Request>`);
+  return past ? made.map((q) => pastRequest(q, past)) : made;
 }
 
 const [mode, dir, ...rest] = process.argv[1] === import.meta.filename ? process.argv.slice(2) : [];
-if (mode === "write") {
+if (mode === "write" || mode === "write2") {
   const [seed, policies, requests] = rest.map(Number);
   for (let i = 0; i < policies; i++) {
-    const m = maker(random(seed * 100003 + i));
+    const m = maker(random(seed * 100003 + i), mode === "write2" ? ["2.0", "1.x"][i % 2] : "");
     const d = join(dir, `s${seed}-${String(i).padStart(5, "0")}`);
     mkdirSync(d, { recursive: true });
     const doc = m.doc();
