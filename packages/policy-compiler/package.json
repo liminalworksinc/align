@@ -1,0 +1,12 @@
+{
+  "name": "@liminal/policy-compiler",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Compiles one approved rule set to Cedar, OPA, SQL, Python and JavaScript, and checks each output in its real engine.",
+  "bin": { "polc": "bin/polc.mjs" },
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "dependencies": { "@cedar-policy/cedar-wasm": "4.16.0" }
+}

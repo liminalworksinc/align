@@ -1,0 +1,375 @@
+// Works out, for each rule, the requests that can tell a right translation from a wrong one:
+// every value just below, at and just above each boundary, every way a value can be missing, and, for every single test
+// inside the condition, a request in which that test alone decides whether the rule fires.
+import { MAX, TS_MAX } from "./model.mjs";
+import { value, typeOk } from "./reference.mjs";
+
+export function rng(seed) {
+  let s = seed >>> 0;
+  const next = () => {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return { next, pick: (l) => l[Math.floor(next() * l.length)], chance: (p) => next() < p };
+}
+const FRESH = "zq~";
+const BASE_NOW = 1798761600; // 2027-01-01, a Friday
+const uniq = (l) => [...new Map(l.map((x) => [x === undefined ? "?" : JSON.stringify(x), x])).values()];
+const near = (n) => [n - 1, n, n + 1];
+const leaves = (e, path = [], out = []) => {
+  if (e.op === "and" || e.op === "or") e.args.forEach((a, i) => leaves(a, [...path, i], out));
+  else if (e.op === "not") leaves(e.arg, [...path, "arg"], out);
+  else if (e.op !== "true" && e.op !== "false") out.push({ e, path });
+  return out;
+};
+const attrsOf = (e) => (e.op === "has" ? [e.attr] : e.op === "window" ? ["context.now"] : [...new Set([e.left.attr, e.right.attr].filter((x) => x !== undefined))]);
+
+const aroundText = (s) => {
+  const c = [...s];
+  const swap = s === s.toUpperCase() ? s.toLowerCase() : s.toUpperCase();
+  return [s, `${s}${FRESH}`, `${FRESH}${s}`, `${FRESH}${s}${FRESH}`, c.slice(0, -1).join(""), c.slice(1).join(""), swap, `${s} `].filter((x) => typeOk(x, "string"));
+};
+const aroundWindow = (w) => {
+  const out = [];
+  for (const k of ["from", "until"]) if (w[k] !== undefined) out.push(...near(w[k]));
+  let anchor = BASE_NOW;
+  if (w.from !== undefined) anchor = Math.max(anchor * 0 + w.from, 0);
+  else if (w.until !== undefined) anchor = Math.max(w.until - 8 * 86400, 0);
+  const midnight = Math.floor(anchor / 86400) * 86400 + 86400 - w.offset * 60;
+  const minutes = uniq([0, 1439, 720, ...(w.start === undefined ? [] : [w.start, w.end])]);
+  for (let d = 0; d < 8; d++) for (const m of minutes) for (const s of [-1, 0, 59, 60]) out.push(midnight + d * 86400 + m * 60 + s);
+  // The same local times read with the offset ignored or reversed.
+  if (w.offset) for (const m of minutes) out.push(midnight + 86400 + m * 60 + w.offset * 60, midnight + 86400 + m * 60 + w.offset * 120);
+  return out.filter((x) => x >= 0 && x <= TS_MAX);
+};
+
+// The interesting values for each attribute of a set of tests. `extra` holds constants seen only in the artifact.
+export function pools(model, tests, extra = { ints: [], texts: [] }) {
+  const nums = new Map();
+  const texts = new Map();
+  const bucket = (m, a) => m.get(a) ?? m.set(a, []).get(a);
+  const linked = [];
+  const attrs = new Set();
+  for (const { e } of tests) {
+    attrsOf(e).forEach((a) => attrs.add(a));
+    if (e.op === "window") bucket(nums, "context.now").push(...aroundWindow(e));
+    else if (e.op !== "has") {
+      const [a, b] = [e.left, e.right];
+      if (a.attr !== undefined && b.attr !== undefined) linked.push([a.attr, b.attr]);
+      for (const [x, y] of [[a, b], [b, a]]) {
+        if (x.attr === undefined) continue;
+        const lits = y.lits ?? (y.lit === undefined ? [] : [y.lit]);
+        for (const v of lits) if (typeof v === "number") bucket(nums, x.attr).push(...near(v)); else if (typeof v === "string") bucket(texts, x.attr).push(v);
+      }
+    }
+  }
+  const kind = (a) => model.types.get(a);
+  const out = new Map();
+  for (const a of attrs) {
+    const t = kind(a);
+    if (t === "bool") out.set(a, [true, false]);
+    else if (t === "int" || t === "timestamp") {
+      const l = [...(nums.get(a) ?? []), ...extra.ints.flatMap(near), ...(t === "timestamp" ? [BASE_NOW, 0] : [0, 1, -1, 7])];
+      out.set(a, uniq(l.filter((v) => typeOk(v, t))));
+    } else {
+      const words = uniq([...(texts.get(a) ?? []), ...extra.texts.filter((s) => typeOk(s, "string"))]);
+      if (t === "string") out.set(a, uniq([...words.flatMap(aroundText), FRESH, ""]));
+      else {
+        const many = words.length > 24 ? words.slice(0, 24) : words;
+        out.set(a, uniq([[], [FRESH], words, [...words, FRESH], ...many.map((w) => [w]), ...many.map((w) => words.filter((x) => x !== w)), ...many.slice(0, 6).map((w) => [w, FRESH]), ...many.slice(0, 6).map((w) => aroundText(w).slice(1))]));
+      }
+    }
+  }
+  // Two attributes compared with each other must be able to be equal, one apart, or share a member.
+  for (let round = 0; round < 2; round++)
+    for (const [a, b] of linked) {
+      const [ta, tb] = [kind(a), kind(b)];
+      const give = (from, to, tf, tt) => {
+        const src = out.get(from).slice(0, 40);
+        const add = tf === "set" && tt === "string" ? src.flat() : tf === "string" && tt === "set" ? src.flatMap((x) => [[x], [x, FRESH]]) : tf === "set" ? src.flatMap((x) => [x, [...x, "zz"], x.slice(1)]) : typeof src[0] === "number" ? src.slice(0, 12).flatMap(near) : src;
+        out.set(to, uniq([...out.get(to), ...add.filter((v) => typeOk(v, tt === "int" || tt === "timestamp" ? tt : tt))]).slice(0, 400));
+      };
+      give(a, b, ta, tb);
+      give(b, a, tb, ta);
+    }
+  return out;
+}
+
+// Turns chosen attribute values into a request. A chosen derived value becomes history entries that produce it, with
+// decoys: entries just outside the time span or belonging to someone else, which must not count.
+export function request(model, facts, action, resourceType, r, decoys = true) {
+  const f = new Map(facts);
+  const want = model.derived.filter((d) => f.get(d.name) !== undefined);
+  for (const d of want) {
+    if (f.get("context.now") === undefined) f.set("context.now", BASE_NOW);
+    for (const m of d.match) if (f.get(m.attr) === undefined) f.set(m.attr, { string: "who", bool: true, int: 5, timestamp: BASE_NOW }[model.types.get(m.attr)]);
+    if (d.plus && f.get(d.plus) === undefined) f.set(d.plus, 2);
+  }
+  const q = { action, resourceType, principal: {}, resource: {}, context: {} };
+  for (const [a, v] of f) {
+    if (v === undefined || a.startsWith("derived.")) continue;
+    const i = a.indexOf(".");
+    q[a.slice(0, i)][a.slice(i + 1)] = v;
+  }
+  if (!want.length) {
+    if (model.history && r.chance(0.2)) q.history = [];
+    return q;
+  }
+  const now = f.get("context.now");
+  const other = (t, v) => (t === "string" ? `${v ?? ""}${FRESH}` : t === "bool" ? !v : (v ?? 0) + 1);
+  const entry = (d, at, amount, miss) => {
+    const h = { at: Math.max(0, Math.min(TS_MAX, at)) };
+    for (const [k, t] of model.history) if (k !== "at") h[k] = t === "string" ? "x" : t === "bool" ? true : 1;
+    for (const [i, m] of d.match.entries()) h[m.field] = i === miss ? other(model.history.get(m.field), f.get(m.attr)) : f.get(m.attr);
+    if (d.kind === "sum") h[d.field] = amount;
+    return h;
+  };
+  q.history = [];
+  for (const d of want) {
+    const n = f.get(d.name);
+    const span = [now, now - d.seconds + 1, now - Math.floor(d.seconds / 2)];
+    if (d.kind === "sum") {
+      let left = n - (d.plus ? f.get(d.plus) : 0);
+      if (Math.abs(left) > MAX) left = 0;
+      if (left && r.chance(0.5)) {
+        q.history.push(entry(d, span[1], left - 1), entry(d, span[0], 1));
+      } else if (left || r.chance(0.5)) q.history.push(entry(d, r.pick(span), left));
+    } else for (let i = 0; i < Math.min(Math.max(n, 0), 60); i++) q.history.push(entry(d, span[i % 3], 0));
+    if (decoys) {
+      if (r.chance(0.5)) q.history.push(entry(d, now - d.seconds, 13));
+      if (r.chance(0.5)) q.history.push(entry(d, now + 1, 17));
+      for (const i of d.match.keys()) if (r.chance(0.5)) q.history.push(entry(d, span[0], 19, i));
+    }
+  }
+  return q;
+}
+
+const pathGoals = (e, path, want, out) => {
+  // What each part of the condition must be so that the test at `path` alone decides the outcome.
+  if (!path.length) return;
+  const [head, ...rest] = path;
+  if (head === "arg") return pathGoals(e.arg, rest, want, out);
+  e.args.forEach((a, i) => i !== head && out.push([a, e.op === "and"]));
+  return pathGoals(e.args[head], rest, want, out);
+};
+
+export function solver(pool, r) {
+  const options = (e, facts, want) => {
+    const attrs = attrsOf(e).filter((a) => pool.has(a));
+    const fixed = attrs.filter((a) => facts.has(a));
+    const free = attrs.filter((a) => !facts.has(a));
+    for (let i = 0; i < 40; i++) {
+      const t = new Map(facts);
+      for (const a of i > 25 ? [...free, ...fixed] : free) t.set(a, want === undefined && r.chance(0.6) ? undefined : r.pick(pool.get(a)));
+      if (value(e, seen(t)) === want) return t;
+      if (!free.length && i < 25) i = 25;
+    }
+    return null;
+  };
+  const seen = (t) => ({ has: (a) => t.get(a) !== undefined, get: (a) => { const v = t.get(a); return Array.isArray(v) ? new Set(v) : v; } });
+  const solve = (e, want, facts) => {
+    if (value(e, seen(facts)) === want && attrsOfAll(e).every((a) => facts.has(a))) return facts;
+    switch (e.op) {
+      case "true": return want === true ? facts : null;
+      case "false": return want === false ? facts : null;
+      case "not": return solve(e.arg, want === undefined ? undefined : !want, facts);
+      case "and":
+      case "or": {
+        const all = e.op === "and";
+        if (want === all) {
+          let f = facts;
+          for (const a of e.args) if (!(f = solve(a, all, f))) return null;
+          return f;
+        }
+        if (want === undefined) {
+          const k = Math.floor(r.next() * e.args.length);
+          let f = solve(e.args[k], undefined, facts);
+          for (const [i, a] of e.args.entries()) if (f && i !== k) f = solve(a, all, f);
+          return f;
+        }
+        return solve(r.pick(e.args), !all, facts);
+      }
+      default: return options(e, facts, want);
+    }
+  };
+  return { solve, seen };
+}
+const attrsOfAll = (e) => leaves(e).flatMap((l) => attrsOf(l.e));
+
+// The requests for one rule. `depth` scales the effort: 1 for every rule, more for a rule whose text looks changed.
+export function ruleCases(model, rule, { seed = 1, depth = 1, extra } = {}) {
+  const r = rng(seed);
+  const tests = leaves(rule.cond);
+  const pool = pools(model, tests, extra);
+  const attrs = [...pool.keys()];
+  const { solve, seen } = solver(pool, r);
+  const out = new Map();
+  const other = (list, mine) => list.filter((x) => !mine.includes(x));
+  const add = (facts, a = r.pick(rule.actions), t = r.pick(rule.resourceTypes)) => {
+    const q = request(model, facts, a, t, r);
+    out.set(JSON.stringify(q), q);
+  };
+  const attempt = (want, tries = 12) => {
+    for (let i = 0; i < tries; i++) {
+      const f = solve(rule.cond, want, new Map());
+      if (f && value(rule.cond, seen(f)) === want) return f;
+    }
+    return null;
+  };
+  const bases = [];
+  for (let i = 0; i < 2 * depth; i++)
+    for (const want of [true, false, undefined]) {
+      const f = attempt(want);
+      if (f) bases.push([want, f]);
+    }
+  const yes = bases.find(([w]) => w === true)?.[1] ?? bases[0]?.[1] ?? new Map();
+  for (const [, f] of bases) add(f);
+  // Scope: inside and just outside.
+  const cap = (l, n) => (l.length <= n ? l : [...l].sort(() => r.next() - 0.5).slice(0, n));
+  for (const a of cap(rule.actions, 8 * depth)) add(yes, a);
+  for (const t of cap(rule.resourceTypes, 8 * depth)) add(yes, undefined, t);
+  for (const a of cap(other(model.actions, rule.actions), 6 * depth)) add(yes, a);
+  for (const t of cap(other(model.resourceTypes, rule.resourceTypes), 6 * depth)) add(yes, undefined, t);
+  // Each test on its own.
+  for (const { e, path } of tests) {
+    const goals = [];
+    pathGoals(rule.cond, path, true, goals);
+    for (let round = 0; round < depth; round++) {
+      let f = null;
+      for (let i = 0; i < 10 && !f; i++) {
+        f = new Map();
+        for (const [g, want] of goals) if (f && !(f = solve(g, want, f))) break;
+      }
+      const base = f ?? yes;
+      const mine = attrsOf(e);
+      if (mine.length === 1) for (const v of [undefined, ...cap(pool.get(mine[0]), 60 * depth)]) add(new Map(base).set(mine[0], v));
+      else {
+        for (const [x, y] of [mine, [...mine].reverse()]) for (const v of [undefined, ...cap(pool.get(x), 12 * depth)]) add(new Map(base).set(x, v));
+        const vals = mine.map((x) => pool.get(x));
+        for (let i = 0; i < 24 * depth; i++) add(new Map(base).set(mine[0], r.pick(vals[0])).set(mine[1], r.pick(vals[1])));
+        const both = pool.get(mine[0]).filter((v) => pool.get(mine[1]).some((w) => JSON.stringify(v) === JSON.stringify(w)));
+        for (const v of cap(both, 6 * depth)) add(new Map(base).set(mine[0], v).set(mine[1], v));
+        add(new Map(base).set(mine[0], undefined).set(mine[1], undefined));
+      }
+      for (const want of [true, false, undefined]) {
+        const g = solve(e, want, new Map([...base].filter(([k]) => !mine.includes(k))));
+        if (g) add(g);
+      }
+    }
+  }
+  // Every attribute missing in turn, and all of them.
+  for (const a of attrs) add(new Map(yes).set(a, undefined));
+  add(new Map());
+  // Derived values: vary what they are matched on.
+  for (const d of model.derived) if (pool.has(d.name)) for (const need of ["context.now", ...d.match.map((m) => m.attr), d.plus].filter(Boolean)) {
+    const q = request(model, yes, r.pick(rule.actions), r.pick(rule.resourceTypes), r);
+    const [ns, k] = need.split(".");
+    delete q[ns][k];
+    out.set(JSON.stringify(q), q);
+  }
+  // Everything, when the whole space is small; otherwise a sample of it.
+  const size = attrs.reduce((n, a) => n * (pool.get(a).length + 1), 1);
+  const limit = depth > 1 ? 4000 * depth : 60;
+  if (size <= limit) {
+    const walk = (i, f) => {
+      if (i === attrs.length) return add(f);
+      for (const v of [undefined, ...pool.get(attrs[i])]) walk(i + 1, new Map(f).set(attrs[i], v));
+    };
+    walk(0, new Map());
+  } else for (let i = 0; i < (depth > 1 ? limit / 4 : 12); i++) add(new Map(attrs.map((a) => [a, r.chance(0.12) ? undefined : r.pick(pool.get(a))])));
+  return [...out.values()];
+}
+
+// Requests that test the reader: every kind of malformed request, and the last good value beside each bad one.
+export function readerCases(model, { seed = 1, extra = { ints: [], texts: [] } } = {}) {
+  const r = rng(seed);
+  const a = model.actions[0];
+  const t = model.resourceTypes[0];
+  const out = [];
+  const add = (q) => out.push(q);
+  const BROKEN = ["\u0000", "a\u0000b", "\uFFFD", "a\uFFFD", "\ud800", "x\udfff", "\ude00\ud83d"];
+  const GOOD = ["", "\u0001", "\uFFFC", "😀", "\ud7ff\ue000", "NULL", "'", '"', "\\", "\\ud800", "\\u0000"];
+  const edge = (t2) => (t2 === "int" ? [MAX, -MAX, MAX + 1, -MAX - 1, 2 ** 63, -(2 ** 64), 1e300] : [0, -1, TS_MAX, TS_MAX + 1]);
+  const values = (kind) => [
+    null, true, false, 0, 1, 1.5, -0.5, "", "1", "true", [], ["a"], [1], ["a", null], [["a"]], ["a", "a"], {}, { a: 1 },
+    ...(kind === "int" || kind === "timestamp" ? [...edge(kind), ...extra.ints.flatMap(near)] : []),
+    ...(kind === "string" ? [...BROKEN, ...GOOD] : kind === "set" ? [...BROKEN, ...GOOD].flatMap((s) => [[s], ["a", s]]) : []),
+  ];
+  add({ action: a, resourceType: t });
+  add({ action: a, resourceType: t, principal: {}, resource: {}, context: {} });
+  for (const [name, kind] of model.base) {
+    const [ns, k] = name.split(".");
+    for (const v of values(kind)) add({ action: a, resourceType: t, [ns]: { [k]: v } });
+    for (const n2 of ["principal", "resource", "context"]) if (!model.base.has(`${n2}.${k}`)) add({ action: a, resourceType: t, [n2]: { [k]: "a" } });
+  }
+  for (const v of [null, [], {}, "x", 1, true]) add(v);
+  for (const [k, list] of [["action", model.actions], ["resourceType", model.resourceTypes]]) {
+    for (const v of [undefined, null, "", 0, true, [list[0]], { a: 1 }, "none", `${list[0]} `, list[0].toUpperCase(), list[0].toLowerCase()]) add({ action: a, resourceType: t, [k]: v });
+  }
+  for (const x of model.actions.slice(0, 60)) add({ action: x, resourceType: t });
+  for (const x of model.resourceTypes.slice(0, 60)) add({ action: a, resourceType: x });
+  for (const ns of ["principal", "resource", "context"]) for (const v of [null, [], ["a"], "", "x", 0, 1, true, false, { not_declared: 1 }, { not_declared: null }, { __proto__x: 1 }]) add({ action: a, resourceType: t, [ns]: v });
+  for (const k of ["extra", "Action", "id", "constructor"]) add({ action: a, resourceType: t, [k]: 1 });
+  const h = model.history;
+  if (!h) for (const v of [null, [], [{ at: 1 }]]) add({ action: a, resourceType: t, history: v });
+  else {
+    const good = (over = {}) => {
+      const o = {};
+      for (const [k, kind] of h) o[k] = { string: "x", int: 1, bool: true, timestamp: BASE_NOW }[kind];
+      return { ...o, ...over };
+    };
+    const without = (k) => Object.fromEntries(Object.entries(good()).filter(([x]) => x !== k));
+    const H = (list, more = {}) => add({ action: a, resourceType: t, history: list, ...more });
+    for (const v of [null, {}, "", "x", 0, true, [null], [1], ["x"], [[]], [{}], [good()], [good(), null], [good({ extra: 1 })]]) H(v);
+    for (const n of [999, 1000, 1001, 1002]) H(Array(n).fill(good()));
+    for (const [k, kind] of h) {
+      H([without(k)]);
+      H([{ ...without(k), other: 1 }]);
+      for (const v of values(kind)) H([good(), good({ [k]: v })]);
+    }
+    for (const d of model.derived) {
+      const facts = new Map([["context.now", BASE_NOW]]);
+      for (const m of d.match) facts.set(m.attr, { string: "x", bool: true, int: 1, timestamp: BASE_NOW }[model.types.get(m.attr)]);
+      if (d.plus) facts.set(d.plus, 0);
+      const base = request(model, facts, a, t, r);
+      if (d.kind === "sum") {
+        const row = (n, over = {}) => ({ ...good(), ...Object.fromEntries(d.match.map((m) => [m.field, facts.get(m.attr)])), at: BASE_NOW, [d.field]: n, ...over });
+        const totals = [[MAX], [MAX, 1], [MAX, 1, -1], [-MAX], [-MAX, -1], [MAX, MAX, -MAX], [MAX - 1, 1], Array(20).fill(MAX)];
+        for (const list of totals) add({ ...base, history: list.map((n) => row(n)) });
+        add({ ...base, history: [row(MAX), row(1, { at: BASE_NOW - d.seconds })] });
+        add({ ...base, history: [row(MAX), row(1, { at: BASE_NOW + 1 })] });
+        if (d.plus) {
+          const [ns, k] = d.plus.split(".");
+          for (const p of [1, 0, -1]) for (const n of [MAX, -MAX]) add({ ...base, [ns]: { ...base[ns], [k]: p }, history: [row(n)] });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// Requests in which two rules of opposite effect both apply, so that the way decisions are combined shows.
+export function pairCases(model, { seed = 1, count = 200 } = {}) {
+  const r = rng(seed);
+  const permits = model.rules.filter((x) => x.effect === "permit");
+  const forbids = model.rules.filter((x) => x.effect === "forbid");
+  const out = [];
+  for (let i = 0; i < count && permits.length && forbids.length; i++) {
+    const p = r.pick(permits);
+    const near2 = forbids.filter((f) => f.actions.some((a) => p.actions.includes(a)) && f.resourceTypes.some((t) => p.resourceTypes.includes(t)));
+    if (!near2.length) continue;
+    const f = r.pick(near2);
+    const pool = pools(model, [...leaves(p.cond), ...leaves(f.cond)]);
+    const { solve } = solver(pool, r);
+    const a = r.pick(f.actions.filter((x) => p.actions.includes(x)));
+    const t = r.pick(f.resourceTypes.filter((x) => p.resourceTypes.includes(x)));
+    for (const want of [true, false]) {
+      const s = solve(p.cond, true, new Map());
+      const both = s && solve(f.cond, want, s);
+      if (both) out.push(request(model, both, a, t, r));
+    }
+  }
+  return out;
+}
