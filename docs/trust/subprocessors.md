@@ -89,7 +89,10 @@ Liminal Works, Inc. receives nothing from a local server. <!-- lib/v2/mail.ts; l
 For local BYOK supervision (`align on`), the CLI sends requests the person approved, with known secret formats removed on
 this computer, directly to the provider they configure: OpenAI (`api.openai.com`), Anthropic (`api.anthropic.com`), or a
 user-configured OpenAI-compatible HTTPS or loopback endpoint (such as Ollama, vLLM, or LM Studio). Those providers are
-used under the person's own API key and agreement, not as Align subprocessors.
+used under the person's own API key and agreement, not as Align subprocessors. Once a person turns on the step guard's
+second look (`align guard look on`), questions about suspicious steps go to the same provider without an approval for
+each one, up to a daily limit. They hold the person's last request, the step, recent steps and parts of files, with known
+secret formats removed. <!-- packages/align-agent/src/supervision/step-guard/look-service.ts -->
 
 For watches and phone approvals (`align watch`, `align remote slack`), once the person has turned Mission Control on
 (`align mission enable`), Align's background service on the person's

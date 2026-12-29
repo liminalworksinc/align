@@ -832,11 +832,11 @@ test("routed: node src/cli.ts mission status reads the supervision home and neve
   assertNoShimRun();
 });
 
-test("mcCommand: the registry names all twenty-two commands and an unknown name exits 2 without loading any", async () => {
+test("mcCommand: the registry names all twenty-three commands and an unknown name exits 2 without loading any", async () => {
   const { MC_COMMANDS } = await import("../../src/supervision/mc-cli.ts");
-  // PR 5 adds remote and watch; PR 6 adds top, open and update; governed launch adds launch, go, attach, relay, afk and back.
+  // PR 5 adds remote and watch; PR 6 adds top, open and update; governed launch adds launch, go, attach, relay, afk and back; the step guard adds guard.
   assert.deepEqual([...MC_COMMANDS].sort(), [
-    "afk", "approve-action", "attach", "audit", "back", "boundary", "clean", "deny-action", "fleet", "focus", "go", "handoff", "lane", "launch", "mission", "mode", "open", "relay", "remote", "top", "update", "watch",
+    "afk", "approve-action", "attach", "audit", "back", "boundary", "clean", "deny-action", "fleet", "focus", "go", "guard", "handoff", "lane", "launch", "mission", "mode", "open", "relay", "remote", "top", "update", "watch",
   ]);
   // `sent` is routed by mcCommand (the ledger view, PR 4) but is not in the registry: src/cli.ts sends it there only
   // with a ledger flag (sentLedgerFlags), and plain `align sent` stays the v3 receipt.

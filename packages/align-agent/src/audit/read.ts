@@ -77,7 +77,7 @@ function* pieces(path: string): Generator<Buffer> {
 /** Call `onLine` for each line of a file without holding the file in memory. `onLine` returns false to stop early.
  *  A line longer than AUDIT_LINE_MAX_BYTES is never held: it is dropped as it is read and reported as `null`. Returns false
  *  when the file cannot be opened or read to the point it was needed. */
-function eachLine(path: string, onLine: (line: string | null) => boolean | void): boolean {
+export function eachLine(path: string, onLine: (line: string | null) => boolean | void): boolean {
   let held: Buffer[] = []; // the start of a line that goes on in the next piece
   let size = 0; // its length so far, also when it grew too long to be held
   const add = (part: Buffer) => { size += part.length; if (size > AUDIT_LINE_MAX_BYTES) held = []; else held.push(part); };

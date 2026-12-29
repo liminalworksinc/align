@@ -9,6 +9,9 @@
 // not check in time is refused, never let through. A Stop of the main agent asks align-d for the Proof Gate's answer
 // (x-align-mission: 1) and waits up to MISSION_STOP_TIMEOUT_MS for it; with no answer in time the stop goes through.
 import fs from "node:fs";
+import module from "node:module";
+import path from "node:path";
+import v8 from "node:v8";
 import { carriesContext, resolveHotAdapter } from "./adapters/hot.ts";
 import type { CanonicalHookEvent, FormattedHookResponse, HookDecision } from "./adapters/types.ts";
 import { alignHomeForHook, layout, localId } from "./shared/layout.ts";
@@ -43,6 +46,7 @@ import { UNCHECKED_BLOCK_RULE, blockRecordFile, blockRuleMayApply, blockRuleWait
 import { defaultSupervisionHome, FALLBACK_TEXT, HOME_GONE_TEXT, LOCKED_OBSERVATION_TIMEOUT_MS, lockMirrorPresent, notedHomeGone, noteLockSeen, offlineRefusal } from "./supervision/lock-refusal.ts";
 import { missedWhat, noteMissed } from "./supervision/missed-calls.ts";
 import { localPauseReason } from "./supervision/pause.ts";
+import { guardDir, guardOn, lookOn, noteGuard } from "./supervision/step-guard/setting.ts";
 import { ipcEndpoint, isAlignPipe } from "./supervision/platform/ipc.ts";
 import { gateArmed, recordedSupervisionHome, supervisionHomeNote } from "./supervision/v3/armed.ts";
 import type { HookDenial, SteeringOffer } from "./supervision/workspace-hook.ts";
@@ -71,6 +75,10 @@ const OFFLINE_CHECK_MS = 700;
  * offline check. Counted again from just before the hook asks align-d. Every harness gives a hook at least 5 s.
  */
 const LOCKED_DEADLINE_MS = LOCKED_OBSERVATION_TIMEOUT_MS + OFFLINE_CHECK_MS;
+/** Time the step guard gets to load and judge a call; the checks after it then have their own time in full. */
+const STEP_GUARD_MS = 1_500;
+/** What it gets when the second look is on: its wait for the background service (step-guard/look-setting.ts) and some. */
+const STEP_LOOK_MS = 4_200;
 /** Time a Stop keeps after align-d's Proof Gate wait (MISSION_STOP_TIMEOUT_MS) to write its answer. */
 const MISSION_STOP_MARGIN_MS = 200;
 const MAX_INPUT = 8 * 1024 * 1024;
@@ -475,6 +483,7 @@ async function finishWithSupervision(out: HookOutput, input: HookInput & { stop_
 }
 
 function failure(): void {
+  if (judging && !settled) noteGuard(supervisionHome, { app: harness, v: "error" });
   if (decided !== undefined && deniedByWorkspace(decided)) return emit(decided, false);
   const isPreTool = canonicalEvent ? canonicalEvent.kind === "pre_tool" : (adapter?.isPreToolEvent(event) ?? false);
   // Fail open everywhere except the stop latch, goal holds, a local pause and an unchecked block rule.
@@ -639,6 +648,7 @@ async function main(): Promise<void> {
     }
     case "prompt":
     case "pre_invocation": {
+      await stepGuard(canonical);
       settleQuietly(input);
       const command = typeof input.prompt === "string" && /^\s*::align\b/i.test(input.prompt);
       // Paused: this prompt starts no turn, so nothing is opened, told or used up for it.
@@ -672,12 +682,15 @@ async function main(): Promise<void> {
       const out = (decided = preToolUse(home, harness, input, { post: postInstalled }));
       await newestPlan(input, TOOL_PLAN_MS, false);
       await kickSync(home, process.argv[1] || "", process.env, canonical.kind).catch(() => undefined);
+      const risky = deniedByWorkspace(out) || pausedHere() ? null : await stepGuard(canonical);
+      if (risky) return emit(localDeny(out, risky));
       return finishWithSupervision(out, input);
     }
     case "post_tool":
     case "post_tool_failure": {
       decided = null;
       turnQuietly(input, "run");
+      await stepGuard(canonical);
       try {
         postToolUse(home, harness, input, canonical.kind === "post_tool_failure");
       } catch {
@@ -688,6 +701,33 @@ async function main(): Promise<void> {
     }
     default:
       return emit(null);
+  }
+}
+
+/** The step guard is at work: a hook that ends now let the call go on unjudged. */
+let judging = false;
+
+/** The step guard's part in this event (supervision/step-guard/hook.ts): the words of its refusal of a tool call, else null. */
+async function stepGuard(c: CanonicalHookEvent): Promise<string | null> {
+  if (!guardOn(supervisionHome)) return null;
+  extendDeadline(c.kind === "pre_tool" && lookOn(supervisionHome) ? STEP_LOOK_MS : STEP_GUARD_MS);
+  judging = true;
+  try {
+    // V8 compiles a pattern to machine code on its second use, which a process this short does not earn back. Long texts
+    // are still compiled at once.
+    v8.setFlagsFromString("--regexp-tier-up-ticks=10");
+    // Compiling the guard's modules is a good part of its time; Node keeps the result here for the next hook.
+    module.enableCompileCache?.(path.join(guardDir(supervisionHome), "cache"));
+    const guard = await import("./supervision/step-guard/hook.ts");
+    const reportsEnd = !!adapter?.capabilities.postToolVerdict && (c.harness !== "claude-code" || postInstalled);
+    return await guard.guardEvent(supervisionHome, c, reportsEnd);
+  } catch {
+    noteGuard(supervisionHome, { app: c.harness, v: "error" });
+    return null;
+  } finally {
+    judging = false;
+    extendDeadline(DEADLINE_MS);
+    checksFrom = performance.now();
   }
 }
 

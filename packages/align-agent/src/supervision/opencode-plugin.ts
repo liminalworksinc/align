@@ -22,6 +22,7 @@ import { missedWhat, noteMissed } from "./missed-calls.ts";
 import { localPauseReason } from "./pause.ts";
 import { ipcEndpoint } from "./platform/ipc.ts";
 import { localMissionDenial, offlineRefusal } from "./mission-lock.ts";
+import { guardOn, noteGuard } from "./step-guard/setting.ts";
 import { gateArmed, recordedSupervisionHome } from "./v3/armed.ts";
 import { gateCall } from "./v3/gate-local.ts";
 import { acknowledgeSteering, observeHook, type SteeringOffer } from "./workspace-hook.ts";
@@ -88,14 +89,14 @@ function pluginHooks({ client, directory, serverUrl, promptsItself }: PluginCont
   // An idle session is a stop: it asks for the Proof Gate's answer every time (its own counter bounds it), when this
   // OpenCode can be sent a continuation at all (promptAsync); otherwise a hold would spend a bounce it cannot show.
   const canPrompt = typeof client.session?.promptAsync === "function";
-  const call = async (event: string, body: { session_id: string } & Record<string, unknown>, steering = false, gated = false): Promise<any | null> => {
+  const call = async (event: string, body: { session_id: string } & Record<string, unknown>, steering = false, gated: "gate" | "workspace" | false = false): Promise<any | null> => {
     let isPaused = localPauseReason(supHome, body.session_id);
     const mustCheck = event === "PreToolUse" && !isPaused && !gated && blockRuleMayApply(supHome, body.session_id, () => [directory, ...callPlaces(body.tool_name as string, body.tool_input, directory)]);
     const readsMission = event === "Idle" && canPrompt;
     let reply;
     let taken: boolean | null = null;
     try {
-      reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), isPaused ? "pause" : gated ? "gate" : null, true, event === "PreToolUse", steering && !isPaused && !gated, supHome, readsMission, mustCheck ? BLOCK_RULE_WAIT_MS : undefined, (t) => (taken = t));
+      reply = await observeHook(socketPath, "opencode", event, JSON.stringify(body), isPaused ? "pause" : gated || null, true, event === "PreToolUse", steering && !isPaused && !gated, supHome, readsMission, mustCheck ? BLOCK_RULE_WAIT_MS : undefined, (t) => (taken = t));
     } catch {
       /* The agent keeps working if its collector is down, unless a block rule was left unchecked. */
     }
@@ -132,7 +133,21 @@ function pluginHooks({ client, directory, serverUrl, promptsItself }: PluginCont
       /* A lost receipt leaves the message eligible for another hook. */
     }
   }
+  /** The step guard's part in one event; its modules load only while it is on. A fault lets the call go on. */
+  const guarded = async <T>(use: (guard: typeof import("./step-guard/hook.ts")) => T | Promise<T>): Promise<T | null> => {
+    if (!guardOn(supHome)) return null;
+    try {
+      return await use(await import("./step-guard/hook.ts"));
+    } catch {
+      noteGuard(supHome, { app: "opencode", v: "error" });
+      return null;
+    }
+  };
   return {
+    /** OpenCode 1: the person's message. Version 2 has no such hook; setup() reads it from the session's context. */
+    "chat.message": async (input: { sessionID?: string }, output: { parts?: any[] }) => {
+      await guarded((guard) => guard.guardPrompt(supHome, "opencode", input?.sessionID ?? null, textOf(output?.parts?.filter((p) => !p?.synthetic)) ?? null));
+    },
     "tool.execute.before": async (input: { tool: string; sessionID: string; callID: string }, output: { args: unknown }) => {
       const tool_input = readableInput(output.args);
       const body = { session_id: input.sessionID, tool_name: input.tool, tool_input, call_id: input.callID, cwd: directory };
@@ -145,8 +160,15 @@ function pluginHooks({ client, directory, serverUrl, promptsItself }: PluginCont
         }
       }
       if (gate) {
-        await call("PreToolUse", body, false, true).catch(() => null);
+        await call("PreToolUse", body, false, "gate").catch(() => null);
         throw new Error(gate);
+      }
+      if (!paused(input.sessionID) && !localPauseReason(supHome, input.sessionID)) {
+        const risky = await guarded((guard) => guard.guardPreTool(supHome, { app: "opencode", event: "tool.execute.before", session: input.sessionID, tool: input.tool, input: tool_input, cwd: directory }, true));
+        if (risky) {
+          await call("PreToolUse", body, false, "workspace").catch(() => null);
+          throw new Error(risky);
+        }
       }
       args.set(input.callID, tool_input);
       if (args.size > 500) args.delete(args.keys().next().value as string);
@@ -169,6 +191,7 @@ function pluginHooks({ client, directory, serverUrl, promptsItself }: PluginCont
       const a = args.get(input.callID);
       args.delete(input.callID);
       const meta = output?.metadata;
+      await guarded((guard) => guard.guardPostTool(supHome, { app: "opencode", event: "tool.execute.after", session: input.sessionID, tool: input.tool, input: a, cwd: directory }, output?.output, output?.error));
       // OpenCode keeps a command's exit code in metadata.exit, and version 2 says there that one still runs.
       const ended = { exit_code: meta?.exit, backgroundTaskId: meta?.status === "running" ? meta.shellID : undefined };
       await call("PostToolUse", { session_id: input.sessionID, tool_name: input.tool, tool_input: a, call_id: input.callID, cwd: directory, error: output?.error, tool_response: { output: output?.output, metadata: meta, error: output?.error, ...ended } });
@@ -276,6 +299,8 @@ async function setup(ctx: Context2): Promise<() => void> {
     return hooks["tool.execute.after"](named(e), { output: failed ?? textOf(e.result?.content), metadata: (failed ? e.error : e.result)?.metadata, error: failed }).catch(() => {});
   });
   await ctx.session.hook("context", async (e) => {
+    const asked = (e.messages ?? []).findLast((m: any) => (m?.role ?? m?.type ?? m?.info?.role) === "user");
+    if (asked) await hooks["chat.message"]({ sessionID: e.sessionID }, { parts: [{ type: "text", text: asked.text ?? textOf(asked.content ?? asked.parts) }] });
     const system: string[] = e.system.map((part: { text: string }) => part.text);
     const known = system.length;
     await hooks["experimental.chat.system.transform"]({ sessionID: e.sessionID }, { system }).catch(() => {});

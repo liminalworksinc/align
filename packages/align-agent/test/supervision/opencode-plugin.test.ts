@@ -105,7 +105,7 @@ test("one default export loads in OpenCode 1.18.29 and later, and in OpenCode 2"
   assert.equal(typeof exported.server, "function");
   assert.ok(!("tui" in exported));
   const hooks = await plugin.default.server({ client: {}, directory: "/synthetic" });
-  assert.deepEqual(Object.keys(hooks).sort(), ["event", "experimental.chat.system.transform", "tool.execute.after", "tool.execute.before"]);
+  assert.deepEqual(Object.keys(hooks).sort(), ["chat.message", "event", "experimental.chat.system.transform", "tool.execute.after", "tool.execute.before"]);
 });
 
 test("OpenCode 2: rules, a pause, steering, tokens and what a command came to", posixOnly, async () => {

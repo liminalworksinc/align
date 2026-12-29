@@ -72,11 +72,14 @@ const LAUNCH_VALUE_OPTS: readonly string[] = Object.freeze([
  * remove them, after the person approves the printed list; `clean --preview` only reads and is not in the list.
  * `remote allow-escalate on`, `afk`, `back`, `relay`, `go remote`, and `launch` with `--remote-control`,
  * `--exec-mode remote`, `--chrome`, `--cloud`, or `--trust-recipe` are human-only governed launch and autopilot commands.
+ * `guard off`, `guard watch` and `guard allow` turn the step guard off, down or past one step; `guard look`
+ * (on or off, not its status) decides whether suspicious steps are sent to a model, which costs money.
  */
 export const LOCK_OWN = ["approve-action", "mission pass", "mission enable", "mission check", "mission failover --auto on", "mode off", "mode unrestricted", "boundary remove",
   "fleet call off", "fleet resume-all", "fleet quiet-hours", "remote slack setup", "remote allow-escalate on", "watch add --auto-heal", "lane land --unverified", "lane drop --force",
   "update --post-pr", "audit --post-pr", "clean --caches", "clean --archive-to",
-  "afk", "back", "relay", "go remote", "launch --remote-control", "launch --exec-mode remote", "launch --chrome", "launch --cloud", "launch --trust-recipe"] as const;
+  "afk", "back", "relay", "go remote", "launch --remote-control", "launch --exec-mode remote", "launch --chrome", "launch --cloud", "launch --trust-recipe",
+  "guard off", "guard watch", "guard allow", "guard look"] as const;
 export type LockOwn = (typeof LOCK_OWN)[number];
 
 /** Match restricted human-only forms of `align launch` and `align go` (any flag spelling or order, stopping flags at `--`). */
@@ -178,6 +181,9 @@ export function lockOwnCommand(args: readonly string[]): LockOwn | null {
       if ((rpos[0] === "allow-escalate" || rpos[0] === "allow_escalate") && rpos.slice(1).includes("on")) return "remote allow-escalate on";
       return null;
     }
+    case "guard":
+      if (a1 === "look") return pos[2] === "on" || pos[2] === "off" ? "guard look" : null;
+      return a1 === "off" || a1 === "watch" || a1 === "allow" ? `guard ${a1}` : null;
     case "afk":
       return "afk";
     case "back":

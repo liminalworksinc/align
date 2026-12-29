@@ -105,6 +105,34 @@ On Linux, add `--allow-software-key`: approvals are then signed with a key kept 
 
 The older `align v3 <subcommand>` prefix remains available as a compatibility alias.
 
+### Turn on the step guard
+
+The step guard looks at each step of your coding agents before it runs: a shell command, a file change, a tool call. It is off until you turn it on.
+
+1. `align guard replay` reads the logs your coding apps keep on this computer and counts what the guard would have said about the last 30 days. `--show` also prints the commands. Files and scripts are read as they are now.
+2. `align guard watch` counts from now on and stops nothing.
+3. `align guard stop` also refuses a step that looks harmful. The agent tells you why, and gives you an id.
+
+If you agree with a stopped step, run `align guard allow <id>` in your own terminal. It lets that same step through once, within 10 minutes. `align guard status` shows how many steps were stopped and how many of them you allowed, and `align guard off` turns the guard off.
+
+Everything stays on your computer: your requests, the commands and the counts. Only the second look below sends anything, and it is off until you turn it on.
+
+The guard can stop a step that was fine, and it can miss a harmful one. It is a safety net, not a security boundary:
+
+- Most apps let the action run if a hook crashes or takes too long.
+- Commands only you may run, such as `align guard allow`, check for a terminal and for the marks a coding agent leaves. An agent works under your own user account and can fake both.
+- The guard reads commands as text. It does not see one that is put together as it runs, such as `A=align; $A guard off`.
+
+#### Ask a model about suspicious steps
+
+`align guard look on` adds a second look. For a step the guard finds suspicious, Align asks a small model of the provider you set up with `align on`. It costs money, on your own key.
+
+- **What is sent:** your last request, the step, the last 6 steps with the start of their output, the start of the files the step touches, the folder's path, and lines of warning in files of that folder. Known secret formats are removed first. A secret in a form Align does not know is sent.
+- **When:** only for suspicious steps, about 2 in 100 ordinary steps in our tests.
+- **Limit:** 0.50 USD a day, or the amount you name with `--limit`. When it is reached, or no answer comes within 3.5 seconds, the guard decides alone.
+
+The command shows all this with your provider and model, and asks before it turns anything on. `align guard status` shows how often it was asked and the cost, `align sent` lists each request, and `align guard look off` turns it off. The model reads text from your files and commands, and that text can try to mislead it.
+
 ## Daily usage
 
 - **Goals and goal proposals (`/app`, `/app/w/<ws>/requests`):** Open Home from the menu (**Home**, **Agents**, **Spend**) to see goal proposals, team asks, budget requests, teammate requests, and alignment requests waiting on you, active goals, and when connected AI apps last read goals. Approving a proposal marks it "Approved, not yet launched"; launching publishes the new version to connected coding-app sessions.

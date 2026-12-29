@@ -23,7 +23,7 @@ export interface McIo {
 
 export const MC_COMMANDS: ReadonlySet<string> = new Set([
   "audit", "clean", "mission", "handoff", "focus", "mode", "boundary", "fleet", "approve-action", "deny-action", "lane", "watch", "remote",
-  "top", "open", "update", "launch", "go", "attach", "relay", "afk", "back",
+  "top", "open", "update", "launch", "go", "attach", "relay", "afk", "back", "guard",
 ]);
 
 /** The options that select the External Action Ledger view of `align sent` (D23). */
@@ -206,6 +206,10 @@ export async function mcCommand(cmd: string, argv: readonly string[], env: NodeJ
       case "back": {
         const { backCommand } = await import("./relay-afk-cli.ts");
         return await backCommand(argv, env, { io, ...(opts.workspaceHome ? { workspaceHome: opts.workspaceHome } : {}) });
+      }
+      case "guard": {
+        const { guardCommand } = await import("./step-guard/cli.ts");
+        return await guardCommand(argv, env, { io, ...(opts.workspaceHome ? { workspaceHome: opts.workspaceHome } : {}) });
       }
       case "mode":
       case "boundary":

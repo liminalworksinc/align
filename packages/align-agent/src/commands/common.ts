@@ -212,6 +212,17 @@ export const ADVANCED_HELP = `align ${VERSION}: advanced, workspace, and supervi
                                under a gated lock, let agents on that mission do local reversible work without asking until
                                the time ends (a person only, with their approval key); off ends the pass now
                                Approve only what you started. An agent can run this command too.
+  align guard status | watch | stop | off
+                               the step guard judges each step of your coding agents before it runs: watch only counts,
+                               stop refuses a step that looks harmful until you allow it (off at the start; watch and
+                               off are a person's)
+  align guard allow <id>       let one stopped step through, once, within 10 minutes (a person only)
+  align guard look [status] | on [--limit <dollars>] | off
+                               ask a small model of your provider about suspicious steps (off at the start; on and off
+                               are a person's). It sends text of yours and costs money; it says what before you agree
+  align guard replay [--days <n>] [--show]
+                               what the guard would have said about your last 30 days; reads the logs on this computer
+                               and prints only counts, and with --show also the commands
   align mode [design-only|draft-only|gated|unrestricted|off|status] [--scope session|mission|repo] [--target <id>]
              [--ttl 2h] [--allow-docs] [--no-protect-main] [--reason <text>] [--allow-software-key]
                                lock what agents may do in this repository (every worktree), a mission or a session;

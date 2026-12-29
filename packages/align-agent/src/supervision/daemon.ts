@@ -63,6 +63,7 @@ import { foldBackfillSlice, KEEP_FREE_PAGES, vacuumSlice } from "./engine/mainte
 import { loadPolicy, newRetentionState, retentionSlice, type RetentionPolicy, type RetentionState } from "./engine/retention.ts";
 import { ensureHome, layout, lockFile, type Layout } from "./paths.ts";
 import { DEFAULT_PORT, VERSION } from "./version.ts";
+import { lookOn } from "./step-guard/setting.ts";
 import { v3EnabledAt } from "./v3/config.ts";
 import { isListening } from "./socket.ts";
 
@@ -710,6 +711,18 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     };
     routes.set("/remote-control", remoteControlRoute);
   }
+  // POST /step-look: the step guard's second look (step-guard/look-service.ts), asked by a hook while the person has it
+  // on. Private socket only. While `align on` is not set up in this home it loads nothing.
+  const stepLook: Handler = async (req, res) => {
+    if (req.method !== "POST") return sendJson(res, 405, { error: "POST only" });
+    const { question } = JSON.parse((await readBody(req)).toString("utf8")) as { question?: unknown };
+    if (typeof question !== "string") return sendJson(res, 400, { error: "no question" });
+    if (!lookOn(lay.home)) return sendJson(res, 200, { failed: "off" });
+    if (!v3EnabledAt(lay.home)) return sendJson(res, 200, { failed: "align_off" });
+    const [{ v3Runtime }, { askLook }] = await Promise.all([import("./v3/tools.ts"), import("./step-guard/look-service.ts")]);
+    return sendJson(res, 200, await askLook(v3Runtime(lay.home), lay.home, question));
+  };
+  if (opts.privateSocket) routes.set("/step-look", stepLook);
   // POST /remote/test: post a test card on the remote transport. Private socket only (the person's own programs), one
   // posted card a minute and one call at a time. Only a card that was posted counts toward the minute: a call that
   // posted nothing (Slack not connected yet, settings not read yet) can be made again at once. Nothing else under

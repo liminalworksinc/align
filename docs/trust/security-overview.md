@@ -229,8 +229,19 @@ text with `align sent --show <sha256>`. For a change the model chooses which fil
 Align knows for credentials (such as `.env` or `credentials.json`) are left out; a file with another name is not, whatever
 it holds. Neither the hosted nor local Align server makes any model requests. <!-- packages/align-agent/src/supervision/v3/redact.ts; packages/align-agent/src/supervision/v3/snapshot/git.ts -->
 
+The step guard (`align guard`, off until the person turns it on) judges each step of a coding agent on the person's
+machine. The person can add a second look (`align guard look on`, off by default and only after the command has said what
+it sends): for a step the guard finds suspicious, the background service sends a question to the provider set up with
+`align on`, over the same path and with the same receipts. It holds the person's last request, the step, the last 6 steps
+of the session with the start of their output, the start of the files the step touches, the folder's path and lines of
+warning in files of that folder. Known secret formats are removed on this computer first; of a file with a name Align
+knows for credentials only the names of its settings are sent. These requests are not approved one by one: the person
+agrees once to the provider, account, model, key and a daily limit (0.50 USD unless they name another), and a change of any of the
+first four stops it. The guard is a safety net and does not contain an agent, which runs as the same user. <!-- packages/align-agent/src/supervision/step-guard/look-service.ts; packages/align-agent/src/supervision/step-guard/look.ts -->
+
 Local Mission Control (the background service `align supervise up`, with `align top` and `align open`) also runs only
-on the person's machine and makes no model call. The part that acts on its own (checking watches, asking the person's
+on the person's machine and makes no model call of its own (requests of `align on` and the step guard's second look, both
+described above, leave through the same service). The part that acts on its own (checking watches, asking the person's
 `gcloud` about cloud machines, showing notices, the Slack remote, the mission tools for agents) is off until the person
 runs `align mission enable` and confirms it with their approval key; `align mission disable` stops it. The service
 checks that signed answer itself, so writing to the switch file does not turn it on, and the command is refused in a

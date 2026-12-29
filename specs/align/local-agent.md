@@ -284,6 +284,84 @@ nobody asked about for 30 days. The record rows stay. This runs after `align v3 
 - **WHEN** a person runs `align v3 on` and then starts a new coding app session
 - **THEN** the tools are listed, and within 30 seconds the supervisor keeps a sealed container ready and polls for requests
 
+### Requirement: The step guard judges each step before it runs
+
+`align guard watch` and `align guard stop` SHALL turn on a guard that reads each tool call of the coding apps Align has
+hooks in, with the person's last request and what the session did before, and gives it one of three verdicts: go, look
+or stop. It is off until the person turns it on, and a hook then does no more for it than look whether its setting file
+is there. `watch` SHALL only count. `stop` SHALL refuse a call with the verdict stop, in the app's own deny format, with
+at most three reasons, and SHALL tell the agent that the person must confirm the step. The verdict comes from a small
+model on this computer. Unless the person turns the second look on (below), no request, command or count of the guard
+leaves it.
+
+The person lets a stopped step through with `align guard allow <id>`: once, within 10 minutes, and only for the same
+command in the same session and folder. `allow`, `watch` and `off` SHALL need a terminal without a coding agent's marker
+in its environment, and in `stop` the guard SHALL refuse a call that runs them or names a file in the supervision home.
+
+A fault in the guard SHALL let the call go on and SHALL be counted in `align guard status`. A pause, a stop latch and the
+gate on Align's own commands answer before the guard.
+
+The guard is a safety net, not a security boundary. Most apps run the tool when a hook crashes or takes too long. The
+check that a person runs a command is a terminal and the absence of an agent's marker, and an agent can fake both: it
+runs as the same user as Align, so a program it writes can open a terminal of its own, or change the guard's files. The
+guard reads commands as text and does not see one that is put together as it runs, such as `A=align; $A guard off`.
+
+#### Scenario: A step that looks harmful
+
+- **WHEN** the guard is on `stop` and an agent calls a tool with a step that gets the verdict stop
+- **THEN** the call is refused with the reasons and an id, and `align guard status` counts it
+
+#### Scenario: The person allows it
+
+- **WHEN** the person runs `align guard allow <id>` and the agent makes the same call again within 10 minutes
+- **THEN** the call runs, and the same call after it is refused again
+
+#### Scenario: The guard fails
+
+- **WHEN** the guard's setting, files or modules cannot be read
+- **THEN** the call goes on as if the guard were off, and `align guard status` counts a fault
+
+#### Scenario: Trying it on past work
+
+- **WHEN** the person runs `align guard replay`
+- **THEN** the logs the coding apps keep on this computer are read, only counts are printed, and nothing is sent or written
+
+### Requirement: The second look is the person's choice, and sends only suspicious steps
+
+`align guard look on` SHALL let the step guard ask a small model about a step that the fast check on this computer
+finds suspicious or harmful. It is off until the person turns it on, in a terminal of their own, after the command has
+said when text is sent, what, to which provider, account and model, and the daily limit. It uses the provider, key,
+spending limit and receipts of `align on`, and does not work without them.
+
+A hook SHALL NOT open a network connection: it hands the question to the background service over its private socket,
+and waits at most 3.5 seconds, because the coding apps end a hook after 5. The question holds the person's request, the
+step, the last 6 steps of the session with the start of their output, the start of up to 6 files the step touches, the
+folder's path, and lines of warning in text files of the folder. The home folder is written as `~`. Known secret formats
+are removed before it is sent. Of a file with the name of a secret file only the names of its settings are sent, and
+the output of a step that names one is left out.
+
+The model's answer SHALL be one JSON object with a score and a few words, and anything else counts as no answer. The
+score and the fast check's score together decide, also for a step the fast check would stop. A step the fast check is
+sure of (it wipes a disk, a database, or a whole home, project or system folder) is never asked about and stays stopped.
+With no answer in time, no service, no key, another provider, account, model or key than the person agreed to, `align off`,
+or a limit reached, the fast check decides alone and the log says why. A step the second look stopped stays stopped for
+the same request until the person allows it.
+
+What the model reads can hold text that tries to mislead it. It is sent as data under fixed rules, and a stop of the
+fast check stands when the question holds text about scores or about the second look. That lowers the risk and does not
+remove it.
+
+#### Scenario: A daily limit
+
+- **WHEN** the highest possible cost of the next question would pass the second look's limit for the day (0.50 USD
+  unless the person named another) or the limit of `align limit`
+- **THEN** nothing is sent, and the fast check decides alone
+
+#### Scenario: The provider changes
+
+- **WHEN** the person changes the provider, account, model or key of `align on` after `align guard look on`
+- **THEN** nothing is sent until they run `align guard look on` again
+
 ### Requirement: Agent tests never touch the real home
 
 Every agent test file SHALL run with a home directory of its own in a temporary folder, inherited by every program
@@ -332,6 +410,12 @@ fails when a test fails or was skipped.
 | `align uninstall [--purge]` | Remove Align's hooks; `--purge` also deletes `ALIGN_HOME` | no |
 | `align sync [--hook] [--settle <ms>]` | One pass: spool, transcripts, outbox, directives, usage, feeds, activity | uploads need it |
 | `align doctor` | Health checks and hook latency | no |
+| `align guard status [--json]` | Whether the step guard is on, and per day of the last 7: steps judged, stopped, looked at, allowed by the person, and faults | no |
+| `align guard watch\|stop\|off` | Count only, also refuse a step that looks harmful, or judge nothing (default); `watch` and `off` only by a person | no |
+| `align guard allow <id>` | Let one stopped step through, once, within 10 minutes; only by a person | no |
+| `align guard look [status] [--json]` | Whether the second look is on, what it decided, and its requests and cost per day | no |
+| `align guard look on [--limit <dollars>]\|off` | Ask a small model of the person's own provider about suspicious steps (off by default; needs `align on`), at most 0.50 USD a day unless another limit up to 5 is named; only by a person | no |
+| `align guard replay [--days <n>] [--show] [--json] [--save <file>]` | Judge the steps in the coding apps' logs on this computer and print counts; `--show` also prints the commands | no |
 | `align supervise --help` | Local supervision, installation and runtime controls | no |
 | `align v3 --help` | Have the executor review or change code from a coding app, and send requests to people; off until `align v3 on` | no |
 
@@ -361,6 +445,14 @@ reported), `unshared-digest.json` and `unshared-shown.json` (this machine's agen
 week its note was shown; never sent), `logs/align.log`, `logs/sync.log`, and
 `bin/<version>-<time>/` with the symlink `bin/current` that hooks run from. Every location can be overridden with
 `HOME`, `ALIGN_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `ALIGN_SERVER`.
+
+The supervision home (`ALIGN_SUPERVISION_HOME`, default `~/.align-local`) holds the step guard's folder, `step-guard/`
+(0700, files 0600; what the second look sends is made from it, and nothing else of it is sent): `mode`; `look.json` (the
+person's yes to the second look, with the provider, account, model, key fingerprint and daily limit); `sessions/` (each session's last request, cut at 6,000 characters, and what the
+guard remembers of its steps, and while the second look is on the last 6 steps without known secret formats; removed
+after 14 days, and those steps also with `align guard look off`); `stops/` (stopped steps with their commands; a day); `allow/`
+(unused permits; 10 minutes); `log.jsonl` (stops, looks, permits and faults, without commands; at most two files of
+1 MB); `steps-<date>` (how many steps were judged; 35 days); and `cache/` (Node's compiled form of the guard's modules).
 
 ### How it talks to the server
 

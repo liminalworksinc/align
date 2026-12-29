@@ -20,6 +20,7 @@ import { FALLBACK_TEXT, lockMirrorPresent, offlineRefusal } from "./lock-refusal
 import { missedWhat, noteMissed } from "./missed-calls.ts";
 import { localPauseReason } from "./pause.ts";
 import { ipcEndpoint } from "./platform/ipc.ts";
+import { guardOn, noteGuard } from "./step-guard/setting.ts";
 import { gateArmed } from "./v3/armed.ts";
 
 const [harness = "", event = "", mode, observationHome] = process.argv.slice(2);
@@ -127,6 +128,19 @@ async function gateReason(home: string, input: Buffer): Promise<string | null> {
   }
 }
 
+/** The step guard's refusal of this Antigravity call, or null; its modules load only while it is on, and a fault lets the call go on. */
+async function riskyStep(home: string, input: Buffer): Promise<string | null> {
+  if (!guardOn(home)) return null;
+  try {
+    const [{ ANTIGRAVITY_HOT }, { guardEvent }] = await Promise.all([import("../adapters/hot.ts"), import("./step-guard/hook.ts")]);
+    const c = ANTIGRAVITY_HOT.parseHookPayload(event, JSON.parse(input.toString("utf8")), process.cwd());
+    return c && await guardEvent(home, c, true);
+  } catch {
+    noteGuard(home, { app: "antigravity", v: "error" });
+    return null;
+  }
+}
+
 function failClosed(reason: string): never {
   deny(`Align: this session is paused by the supervisor (${reason}). Do not retry; wait for it to be resumed.`);
 }
@@ -159,15 +173,18 @@ if (mode === "--observe" && harness === "antigravity" && observationHome) {
   // Decided before the collector is asked anything, so it holds when the collector is down or slow.
   const gate = await gateReason(observationHome, body);
   const preTool = event === "PreToolUse";
-  const mustCheck = preTool && !paused && !gate && blockRuleMayApply(observationHome, sessionId, () => foldersOf(body));
+  const risky = paused || gate ? null : await riskyStep(observationHome, body);
+  // The service gets its whole wait, whatever the step guard took.
+  const checksFrom = guardOn(observationHome) ? performance.now() : startedAt;
+  const mustCheck = preTool && !paused && !gate && !risky && blockRuleMayApply(observationHome, sessionId, () => foldersOf(body));
   let reply;
   let taken: boolean | null = null;
   try {
     const { observeHook, acknowledgeSteering } = await import("./workspace-hook.ts");
     const steerable = preTool || event === "PreInvocation" || event === "Stop";
     // Every Stop asks for the Proof Gate's answer (B4.6 PR 4 row); align-d holds only a main agent's stop.
-    reply = await observeHook(socketPath, harness, event, body.length ? body.toString("utf8") : "{}", paused ? "pause" : gate ? "gate" : null, true, preTool, steerable && !paused && !gate, observationHome, event === "Stop",
-      mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - startedAt) : undefined, (t) => (taken = t));
+    reply = await observeHook(socketPath, harness, event, body.length ? body.toString("utf8") : "{}", paused ? "pause" : gate ? "gate" : risky ? "workspace" : null, true, preTool, steerable && !paused && !gate && !risky, observationHome, event === "Stop",
+      mustCheck ? blockRuleWaitMs(DEADLINE_MS, performance.now() - checksFrom) : undefined, (t) => (taken = t));
     if (reply?.offer) confirm = acknowledgeSteering.bind(null, socketPath, reply.offer.token);
   } catch {
     /* The agent keeps working if its collector is down, unless a block rule was left unchecked. */
@@ -176,11 +193,11 @@ if (mode === "--observe" && harness === "antigravity" && observationHome) {
   paused ||= localPauseReason(observationHome, sessionId);
   const unchecked = mustCheck && !reply?.checked ? UNCHECKED_BLOCK_RULE : null;
   // align-d did not answer, or did not check the call: the mirrored locks decide.
-  const locked = preTool && !paused && !gate && !reply?.denial && !reply?.evaluated ? await offlineLock(observationHome, body, reply?.late === true) : null;
+  const locked = preTool && !paused && !gate && !risky && !reply?.denial && !reply?.evaluated ? await offlineLock(observationHome, body, reply?.late === true) : null;
   // The Proof Gate held the stop: continue the turn with its text, as a stop_gate offer would (never for a paused session).
   const stopContinue = event === "Stop" && !paused ? reply?.mission?.stop_continue ?? null : null;
-  const offer = !paused && !gate && !unchecked && !locked && !stopContinue && reply?.offer && reply.offer.text.length <= 9000 ? reply.offer : null;
-  const reason = paused || gate || reply?.denial || unchecked || locked || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
+  const offer = !paused && !gate && !risky && !unchecked && !locked && !stopContinue && reply?.offer && reply.offer.text.length <= 9000 ? reply.offer : null;
+  const reason = paused || gate || risky || reply?.denial || unchecked || locked || (preTool && offer?.mode === "mid_turn_interrupt" ? offer.text : null);
   if (preTool && reason) output = { decision: "deny", reason };
   const context = paused || (offer?.mode !== "stop_gate" ? offer?.text : null);
   if (event === "PreInvocation" && context) output = { injectSteps: [{ systemMessage: { systemMessage: context } }] };
