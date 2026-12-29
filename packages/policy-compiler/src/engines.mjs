@@ -1,7 +1,7 @@
 // Runs artifacts in their real engines, in separate processes, spread over the processor cores.
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -100,7 +100,9 @@ export async function runAll(engine, tasks, { timeout = 600_000, workers = avail
       const size = tasks.length >= workers || one ? Math.max(1, t.cases.length) : Math.max(500, Math.ceil(t.cases.length / workers));
       for (let at = 0; at === 0 || at < t.cases.length; at += size) {
         const job = { task: i, artifact: t.artifact, fallback: t.fallback, cases: join(dir, `${jobs.length}.in`), out: join(dir, `${jobs.length}.out`), n: Math.min(size, t.cases.length - at) };
-        writeFileSync(job.cases, `${t.cases.slice(at, at + size).join("\n")}\n`);
+        writeFileSync(job.cases, "");
+        // In pieces, because one text in Node cannot pass about 500 MB.
+        for (let k = at; k < Math.min(at + size, t.cases.length); k += 5000) appendFileSync(job.cases, `${t.cases.slice(k, Math.min(k + 5000, at + size)).join("\n")}\n`);
         jobs.push(job);
       }
     });
