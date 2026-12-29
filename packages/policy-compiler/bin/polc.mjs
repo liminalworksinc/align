@@ -80,7 +80,7 @@ try {
       return { id: j.id, ruleSet: sets.get(j.rules), engine: j.engine, text: readFileSync(j.artifact, "utf8"), path: j.artifact };
     });
     // In groups, so that a long list never holds every case in memory at once.
-    for (let i = 0; i < items.length; i += 100) for (const v of await checkMany(items.slice(i, i + 100))) await print(`${JSON.stringify({ id: v.id, verdict: v.verdict })}\n`);
+    for (let i = 0; i < items.length; i += 25) for (const v of await checkMany(items.slice(i, i + 25))) await print(`${JSON.stringify({ id: v.id, verdict: v.verdict })}\n`);
   } else stop(USAGE);
 } catch (e) {
   if (e instanceof SyntaxError) stop(`rejected: not JSON: ${e.message}`, 4);

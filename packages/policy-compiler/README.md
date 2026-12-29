@@ -19,7 +19,8 @@ node bin/polc.mjs check --rules test/depot.json --engine sql --artifact out/poli
 ## What it needs
 
 - Node 22 or later, and Python 3 with SQLite 3.45 or later.
-- Go, to build the OPA runner on first use.
+- Go, to build the OPA runner and the Rego reader on first use.
+- For `prove` and `analyze`: `pip install -r src/prove/requirements.txt` (Z3 and cvc5, versions pinned). Without them `check` still runs, on requests alone.
 - Rust, to build the native Cedar runner on first use. The first build takes some minutes. Without Rust, the official WebAssembly build of Cedar is used, which is much slower on large rule sets.
 
 Built runners are kept in `.cache/`, under a name that carries a digest of their source.
@@ -27,6 +28,8 @@ Built runners are kept in `.cache/`, under a name that carries a digest of their
 ## What a check shows
 
 A check asks the engine a set of requests aimed at each rule: its boundaries, missing values, wrong types, and pairs of rules that meet. Agreement on those requests is strong evidence, not a proof for every possible request.
+
+When the text differs from what the compiler writes and every request agrees, `check` also compares each rule for all possible values with a solver. A difference counts only when the real engine shows it. `polc prove` does this for any artifact and lists what it proved, what it could not, and what it takes for granted.
 
 Cedar cannot add up amounts or work out the day of the week, so `cedar.adapter.mjs` does both before Cedar is asked. That file is part of the Cedar artifact and must be deployed with it.
 

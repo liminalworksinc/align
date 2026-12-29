@@ -1,6 +1,7 @@
 // Decides whether an artifact, run in its real engine, means the same as the approved rule set.
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { compile, FILE } from "./compile.mjs";
 import { reference } from "./reference.mjs";
@@ -11,7 +12,9 @@ import { answer, moreCases, same, standardCases } from "./verdict.mjs";
 export { answer, same, standardCases };
 
 // items: [{id, ruleSet, engine, text, path?}]. path, when given, is the artifact on disk, beside its companion files.
-export async function checkMany(items, { seed = 1, depth = 3, limit = 40 } = {}) {
+// Where the solvers are installed (see README.md), an artifact that passes every request but has a changed text is also
+// compared rule by rule with `prove`, whose counterexamples are confirmed in the real engine before they count.
+export async function checkMany(items, { seed = 1, depth = 3, limit = 40, prove = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "polc-check-"));
   const sets = new Map();
   try {
@@ -65,9 +68,30 @@ export async function checkMany(items, { seed = 1, depth = 3, limit = 40 } = {})
         out[i] = { id: items[i].id, verdict: count ? "mismatch" : "match", rules: [...rules].sort(), cases: cases.length, differ: count, unauthorised, example };
       });
     }
+    const changed = prove ? out.flatMap((v, i) => (v.verdict === "match" && items[i].text !== sets.get(items[i].ruleSet).c.files[FILE[items[i].engine]] ? [i] : [])) : [];
+    if (changed.length && haveSolvers()) await deeper(changed, items, out);
     return out;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 export const readRules = (file) => parseRuleSet(readFileSync(file, "utf8"));
+
+let solvers;
+const haveSolvers = () => (solvers ??= spawnSync("python3", ["-I", "-c", "import z3"]).status === 0);
+
+async function deeper(todo, items, out) {
+  const { prove } = await import("./prove/cli.mjs");
+  const queue = [...todo];
+  const work = async () => {
+    for (let i; (i = queue.shift()) !== undefined; ) {
+      const { ruleSet, engine, text, path } = items[i];
+      const p = await prove(ruleSet, engine, { ...(path ? { artifact: path } : { text }), workers: 1, cvc5: false, search: false, seconds: 60 + ruleSet.rules.length / 10 });
+      out[i].proof = p.verdict;
+      if (p.verdict !== "different") continue;
+      const d = p.different[0];
+      out[i] = { ...out[i], verdict: "mismatch", rules: [...new Set(p.different.map((x) => x.rule).filter(Boolean))].sort(), ...(d.request ? { example: { request: JSON.stringify(d.request), want: d.want, got: d.got } } : { error: d.why }) };
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(availableParallelism(), queue.length) }, work));
+}

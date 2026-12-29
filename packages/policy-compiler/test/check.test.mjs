@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { checkMany } from "../src/check.mjs";
-import { compile, FILE } from "../src/compile.mjs";
+import { compile, ENGINES, FILE } from "../src/compile.mjs";
 
 const ruleSet = JSON.parse(readFileSync(new URL("./depot.json", import.meta.url), "utf8"));
 const { files } = compile(ruleSet);
@@ -28,4 +28,21 @@ test("a back door on an attribute the rule never mentions is caught", async () =
 test("a change inside a shared helper is caught", async () => {
   const [v] = await checkMany([change("rego", /\b10000\b/, "100000")]);
   assert.equal(v.verdict, "mismatch");
+});
+
+test("a transaction limit whose time span is one second off is caught, in every engine", async () => {
+  const ruleSet = {
+    format: "align-policy/1", name: "t", version: 1,
+    schema: { actions: ["pay"], resourceTypes: ["Order"], attributes: { "principal.id": "string", "context.now": "timestamp", "context.amount": "int" }, history: { who: "string", amount: "int" } },
+    derived: [{ name: "derived.spent", kind: "sum", field: "amount", seconds: 86400, match: [{ field: "who", attr: "principal.id" }], plus: "context.amount" }],
+    rules: [{ id: "LIMIT", effect: "permit", actions: "*", resourceTypes: "*", when: { op: "le", left: { attr: "derived.spent" }, right: { lit: 5000 } } }],
+  };
+  const { files } = compile(ruleSet);
+  // Cedar takes the sum from its adapter, which is not the artifact under check.
+  const items = ENGINES.filter((e) => e !== "cedar").flatMap((engine) => ["86399", "86401"].map((n) => {
+    const text = files[FILE[engine]].replaceAll("86400", (x, at, all) => (/now/.test(all.slice(Math.max(0, at - 20), at)) ? n : x));
+    assert.notEqual(text, files[FILE[engine]], engine);
+    return { id: `${engine} ${n}`, ruleSet, engine, text };
+  }));
+  for (const v of await checkMany(items, { prove: false })) assert.equal(v.verdict, "mismatch", v.id);
 });

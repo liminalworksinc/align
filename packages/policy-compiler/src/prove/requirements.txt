@@ -1,0 +1,3 @@
+# The two solvers behind `polc prove` and `polc analyze`. z3-solver brings the z3 program; cvc5 repeats its proofs.
+z3-solver==5.5.0.0
+cvc5==1.5.0

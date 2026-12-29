@@ -99,7 +99,8 @@ export function pools(model, tests, extra = { ints: [], texts: [] }) {
 
 // Turns chosen attribute values into a request. A chosen derived value becomes history entries that produce it, with
 // decoys: entries just outside the time span or belonging to someone else, which must not count.
-export function request(model, facts, action, resourceType, r, decoys = true) {
+// `place` puts every entry at one end of the span: "first" and "last" count, "before" and "after" just do not.
+export function request(model, facts, action, resourceType, r, decoys = true, place) {
   const f = new Map(facts);
   const want = model.derived.filter((d) => f.get(d.name) !== undefined);
   for (const d of want) {
@@ -129,6 +130,12 @@ export function request(model, facts, action, resourceType, r, decoys = true) {
   q.history = [];
   for (const d of want) {
     const n = f.get(d.name);
+    if (place) {
+      const at = { first: now - d.seconds + 1, last: now, before: now - d.seconds, after: now + 1 }[place];
+      if (d.kind === "sum") q.history.push(entry(d, at, Math.max(-MAX, Math.min(MAX, n - (d.plus ? f.get(d.plus) : 0)))));
+      else for (let i = 0; i < Math.min(Math.max(n, 0), 60); i++) q.history.push(entry(d, at, 0));
+      continue;
+    }
     const span = [now, now - d.seconds + 1, now - Math.floor(d.seconds / 2)];
     if (d.kind === "sum") {
       let left = n - (d.plus ? f.get(d.plus) : 0);
@@ -252,6 +259,17 @@ export function ruleCases(model, rule, { seed = 1, depth = 1, extra } = {}) {
         const both = pool.get(mine[0]).filter((v) => pool.get(mine[1]).some((w) => JSON.stringify(v) === JSON.stringify(w)));
         for (const v of cap(both, 6 * depth)) add(new Map(base).set(mine[0], v).set(mine[1], v));
         add(new Map(base).set(mine[0], undefined).set(mine[1], undefined));
+      }
+      // The two ends of the time span of a sum or count, each deciding the test by itself.
+      for (const x of mine) if (x.startsWith("derived.")) {
+        const plus = model.derived.find((d) => d.name === x).plus;
+        const says = (v) => value(e, seen(new Map(base).set(x, v)));
+        const none = says(plus ? (base.get(plus) ?? 2) : 0);
+        const flips = pool.get(x).filter((v) => says(v) !== none).sort((a, b) => Math.abs(a) - Math.abs(b)).slice(0, 3);
+        for (const v of flips) for (const place of ["first", "last", "before", "after"]) {
+          const q = request(model, new Map(base).set(x, v), r.pick(rule.actions), r.pick(rule.resourceTypes), r, false, place);
+          out.set(JSON.stringify(q), q);
+        }
       }
       for (const want of [true, false, undefined]) {
         const g = solve(e, want, new Map([...base].filter(([k]) => !mine.includes(k))));
