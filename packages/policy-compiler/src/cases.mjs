@@ -590,7 +590,7 @@ export function bentCases(model, bases, near, answerOf, { seed = 1, keep = 5000 
     const history = by && Array.isArray(q.history) ? { history: q.history.map((h) => ({ ...h, at: Math.max(0, Math.min(TS_MAX, h.at + by)) })) } : {};
     return { ...q, [p]: next, ...history };
   };
-  const isSound = (q) => ["principal", "resource", "context"].every((p) => isPart(q?.[p])) && JSON.parse(answerOf(q))[1] === "ok";
+  const isSound = (q) => ["principal", "resource", "context"].every((p) => isPart(q?.[p])) && !(q?.history?.length > 40) && JSON.parse(answerOf(q))[1] === "ok";
   const sound = bases.filter(isSound);
   if (!sound.length) return [];
   const tells = (q, a, v) => JSON.stringify(v) !== JSON.stringify(get(q, a)) && answerOf(put(q, a, v)) !== answerOf(q);

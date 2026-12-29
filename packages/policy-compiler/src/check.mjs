@@ -71,13 +71,16 @@ export async function checkMany(items, { seed = 1, depth = 3, limit = 40, prove 
     };
     for (const [engine, list] of perEngine) {
       await ask(engine, list.map((l) => ({ ...l, cases: l.s.std })));
-      const next = [];
-      for (const l of list) {
-        if (out[l.i].verdict !== "match") continue;
-        const more = moreCases(l.s.c.model, engine, l.s.c.files[FILE[engine]], items[l.i].text, { seed, depth, limit, beside: beside(engine, l.s.c, items[l.i]) });
-        if (more.length) next.push({ ...l, cases: more.map((x) => ({ ...x, text: x.text ?? JSON.stringify(x.q), want: answer(l.s.ref, x.q) })) });
+      // A few at a time, because each brings many thousands of requests of its own.
+      const passed = list.filter((l) => out[l.i].verdict === "match");
+      for (let k = 0; k < passed.length; k += 4) {
+        const next = [];
+        for (const l of passed.slice(k, k + 4)) {
+          const more = moreCases(l.s.c.model, engine, l.s.c.files[FILE[engine]], items[l.i].text, { seed, depth, limit, beside: beside(engine, l.s.c, items[l.i]) });
+          if (more.length) next.push({ ...l, cases: more.map((x) => ({ rule: x.rule, text: x.text ?? JSON.stringify(x.q), want: answer(l.s.ref, x.q) })) });
+        }
+        if (next.length) await ask(engine, next);
       }
-      if (next.length) await ask(engine, next);
     }
     // The requests cannot show every change of the Cedar schema, because a host may use it to check requests or not. So its
     // declarations are compared, whatever their order and spelling.

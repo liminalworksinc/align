@@ -22,12 +22,12 @@ function blocks(engine, text) {
 function constants(text) {
   const ints = new Set((text.match(/\d+/g) ?? []).map(Number).filter(Number.isSafeInteger));
   const texts = new Set();
-  for (const m of text.matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) {
-    const s = m[1].replace(/\\u\{([0-9a-f]+)\}/gi, (_, h) => String.fromCodePoint(parseInt(h, 16))).replace(/\\U([0-9a-f]{8})/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-      .replace(/\\u([0-9a-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/\\n/g, "\n").replace(/\\(["\\*'])/g, "$1");
-    texts.add(s);
+  // Read from left to right, so that the apostrophe in "it's" does not open a text of its own.
+  for (const m of text.matchAll(/"((?:[^"\\\n]|\\.)*)"|'((?:[^'\n]|'')*)'/g)) {
+    if (m[2] !== undefined) texts.add(m[2].replaceAll("''", "'"));
+    else texts.add(m[1].replace(/\\u\{([0-9a-f]+)\}/gi, (_, h) => String.fromCodePoint(parseInt(h, 16))).replace(/\\U([0-9a-f]{8})/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+      .replace(/\\u([0-9a-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/\\n/g, "\n").replace(/\\(["\\*'])/g, "$1"));
   }
-  for (const m of text.matchAll(/'((?:[^']|'')*)'/g)) texts.add(m[1].replaceAll("''", "'"));
   return { ints, texts };
 }
 // Named pieces outside the rules (Rego helper rules, constant sets), so that a change in one leads to the rules that use it.
@@ -50,8 +50,10 @@ function beside(text, attributes, out) {
   for (const k of attributes) for (let i = plain.indexOf(k); i >= 0; i = plain.indexOf(k, i + 1)) if (!/\w/.test(plain[i + k.length] ?? "")) seen.push([i, i + k.length, k]);
   seen.sort((x, y) => x[0] - y[0]);
   for (const [n, [from, to, k]] of seen.slice(0, 400).entries()) {
-const before = plain.slice(seen[n - 1]?.[1] ?? 0, from);
-    const c = constants(`${before.length > 300 ? "" : before} ${plain.slice(to, seen[n + 1]?.[0] ?? plain.length).slice(0, 300)}`);
+    const before = plain.slice(seen[n - 1]?.[1] ?? 0, from);
+    const area = `${before.length > 300 ? "" : before} ${plain.slice(to, seen[n + 1]?.[0] ?? plain.length).slice(0, 300)}`;
+    const c = constants(area);
+    for (const m of area.matchAll(/(?:[=<>(,[]|\breturn|\bBETWEEN|\bAND)\s*-\s*(\d+)/g)) c.ints.add(-m[1]); // a minus sign, not a subtraction
     if (!out.has(k)) out.set(k, new Set());
     for (const v of [...c.ints, ...c.texts]) if (out.get(k).size < 40) out.get(k).add(v);
   }
@@ -147,5 +149,11 @@ export function moreCases(model, engine, fresh, text, { seed = 1, depth = 3, lim
     bend(more);
     for (let i = 0, n = more.length, step = Math.max(1, Math.floor(n / 1200)); i < n; i += step) more.push({ ...more[i], text: respell(more[i].q, (i / step) % 5) });
   } else if (more.length) bend(more);
-  return more;
+  // Each request once, and of those with a long history only a share: many thousands of them say nothing new.
+  const seen = new Set();
+  const once = more.filter((x) => { const k = x.text ?? JSON.stringify(x.q); return !seen.has(k) && seen.add(k); });
+  const long = once.filter((x) => x.q?.history?.length > 24).length;
+  const step2 = Math.max(1, Math.ceil(long / 3000));
+  let n = 0;
+  return once.filter((x) => !(x.q?.history?.length > 24) || n++ % step2 === 0);
 }
