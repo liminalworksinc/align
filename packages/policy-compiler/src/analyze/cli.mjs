@@ -243,11 +243,23 @@ export async function analyze(ruleSet, { workers = 2, seconds = 240, limit = 100
         mark(o);
       }
     }
+    // One forbid is often enough, and that is a quick question. Only forbids that fire on every example of the permit can be it.
+    const over = (x, js) => [["fires", id(x.i)], ...js.map((j) => ["silent", id(j)])];
+    let single = permits.filter((i) => live.has(i) && !wins.has(i) && !beaten.has(i))
+      .map((i) => ({ i, by: forbids.filter((j) => w1[i].on.has(j) && inside(i, j) && samples(i).every((o) => fires(rules[j], o.v))) })).filter((x) => x.by.length);
+    while (single.length && !late()) {
+      const got = await ask(single.map((x) => over(x, [x.by[0]])), 0.3);
+      single = single.filter((x, k) => {
+        if (got[k] === "no") return beaten.set(x.i, new Set([x.by[0]])), false;
+        x.by = x.by.slice(1).filter((j) => !got[k] || got[k].on.has(j));
+        if (got[k]) mark(got[k]);
+        return x.by.length > 0 && !wins.has(x.i);
+      });
+    }
     // What is left is asked with every forbid at once: none may fire. For a permit that never wins, the forbids that fire
     // for its example are then tried alone, to name as few as possible.
     const todo = permits.filter((i) => live.has(i) && !wins.has(i) && !beaten.has(i)).map((i) => ({ i, by: forbids.filter((j) => live.has(j) && meet(i, j)) }));
     const lost = [];
-    const over = (x, js) => [["fires", id(x.i)], ...js.map((j) => ["silent", id(j)])];
     (await ask(todo.map((x) => over(x, x.by)), 0.3)).forEach((a, k) => {
       if (a === "no") lost.push(todo[k]);
       else if (a) mark(a);
