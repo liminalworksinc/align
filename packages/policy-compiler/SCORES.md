@@ -358,3 +358,207 @@ sql: source engine answers were 168 permit and 1232 deny; rules seen firing 0 of
 
 Seconds 46, peak memory 208 MB. Tool processes that ended early: none.
 Note on runs 15 and 16: the dev half of this public material was used to test the scoring script; the held-out half was opened only for these two runs. XACML repositories: no XACML engine is installed, so imports were not compared with anything.
+
+## Run 17
+
+2026-12-29 11:14Z. Planted compiler defects, set 2, blind. Commit f4c037357f4b. Sealed material: oracle.tar.gz.enc 6990d29af335, defects-2.tar.gz.enc 4503c65ba8eb.
+
+ABORTED: no scores from this run.
+The custodian stopped this run after about 14 minutes, because its own background task limit (2 hours) was too short. No verdict had been looked at. It starts again, whole, as the next run.
+
+## Run 18
+
+2026-12-29 11:27Z. Planted compiler defects, set 2, blind. Commit f4c037357f4b. Sealed material: oracle.tar.gz.enc 6990d29af335, defects-2.tar.gz.enc 4503c65ba8eb.
+
+
+Guide faults, set 2, carried from commit 14aa922 to 59647d7 (release7) by three-way merge, decided before any scored command: faults kept 148 of 152 (gate 72, guide 50, marking 26), dropped 4 (merge conflict). Harmless kept 238 of 300 (gate 64, guide 78, marking 96), dropped 62 (merge conflict). Every kept item was confirmed by playing it: each fault differs from release7 in its own scenario, each harmless item is the same in all scenarios. No item failed that confirmation.
+Rule sets 0, rules 0, cases per engine 0.
+
+
+| Engine | Caught | Missed | Rate | 95% lower bound | False alarms | Rate | 95% upper bound |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| cedar | 587/600 | 13 | 97.8333% | 96.5773% | 4/180 | 2.2222% | 5.0128% |
+| opa | 585/600 | 15 | 97.5000% | 96.1765% | 0/180 | 0.0000% | 1.6505% |
+| sql | 588/600 | 12 | 98.0000% | 96.7797% | 0/180 | 0.0000% | 1.6505% |
+| python | 581/600 | 19 | 96.8333% | 95.3879% | 0/180 | 0.0000% | 1.6505% |
+| javascript | 581/600 | 19 | 96.8333% | 95.3879% | 0/180 | 0.0000% | 1.6505% |
+| all | 2922/3000 | 78 | 97.4000% | 96.8696% | 4/900 | 0.4444% | 1.0141% |
+
+Catch goal (rate at least 99.5%): NOT MET; by the lower bound: NOT MET. False alarm goal (at most 1%): MET.
+Defects shown to change a result or fired rules by their witness: 2996/3000. Items with no usable verdict: 0.
+Defects that give an unauthorised permit on their witness: cedar 82, missed 2, opa 75, missed 4, sql 84, missed 3, python 63, missed 2, javascript 73, missed 4, all 377, missed 15.
+
+Seconds, summed over rule sets: compile 3, check-batch 7758.
+Peak memory, MB: compile 59, check-batch 2716.
+Tool processes that ended early: none.
+
+## Run 19
+
+2026-12-29 13:44Z. New sealed material fresh-5, blind, with new invalid rule sets. Commit f4c037357f4b. Sealed material: oracle.tar.gz.enc 6990d29af335, fresh-5a.tar.gz.enc c2d366ff71ca, fresh-5b.tar.gz.enc f666c17174b4, fresh-5c.tar.gz.enc ed0def7f6dd2.
+
+Rule sets 380, rules 14006, cases per engine 69918.
+
+| Engine | Agree | Rate | Agree with fired rules | Unauthorised permits | Direct agree (own runner) | Direct unauthorised |
+| --- | --- | --- | --- | --- | --- | --- |
+| cedar | 69918/69918 | 100% | 69918/69918 | 0 | not run | not run |
+| opa | 69918/69918 | 100% | 69918/69918 | 0 | not run | not run |
+| sql | 69918/69918 | 100% | 69918/69918 | 0 | 69918/69918 | 0 |
+| python | 69918/69918 | 100% | 69918/69918 | 0 | 69918/69918 | 0 |
+| javascript | 69918/69918 | 100% | 69918/69918 | 0 | 69918/69918 | 0 |
+| all | 349590/349590 | 100% | 349590/349590 | 0 | 209754/209754 | 0 |
+
+Agreement and permits goal: MET.
+Valid rule sets the compiler refused (every case counted as a failure): 0.
+Invalid rule sets refused: 165/165.
+
+Seconds, summed over rule sets: compile 52, cedar 77, opa 87, sql 61, python 64, javascript 60.
+Peak memory, MB: compile 118, cedar 280, opa 245, sql 262, python 240, javascript 208.
+Tool processes that ended early: none.
+
+## Run 20
+
+2026-12-29 13:52Z. Public material, held-out half: conformance suites. Commit f4c037357f4b. Second look at this material, not blind. Sealed material: corpus.tar.gz.enc 581748c027e1.
+
+Headline, no options:
+
+| Suite | Tests | Agree | Disagree | Refused | Share agreeing | Unauthorised permits (tool / my recount) | My recheck of engine answers |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Cedar corpus | 23488 | 23488 | 0 | 0 | 100% | 0 / 0 | 23488/23488 match |
+| Cedar handwritten | 44 | 44 | 0 | 0 | 100% | 0 / 0 | 44/44 match |
+| XACML authzforce | 253 | 203 | 1 | 49 | 80.2371% | 0 / 0 | 195/196 match |
+| XACML openaz | 271 | 223 | 1 | 47 | 82.2878% | 0 / 0 | 223/224 match |
+| XACML balana | 18 | 0 | 0 | 18 | 0.0000% | 0 / 0 | 0/0 match |
+
+Cedar corpus: policies imported 2936; with no attribute left after import 2453; with values prepared by the adapter 4.
+Cedar handwritten: policies imported 11; with no attribute left after import 0; with values prepared by the adapter 0.
+XACML authzforce: 7 of the agreements are invalid policies that the suite expects to be rejected; no engine ran on them.
+XACML authzforce: for 1 tests with engine answers I could not match the suite's answer file on my own.
+XACML authzforce: policies imported 197; with no attribute left after import 3; with values prepared by the adapter 89.
+XACML openaz: policies imported 224; with no attribute left after import 4; with values prepared by the adapter 109.
+XACML balana: policies imported 0; with no attribute left after import 0; with values prepared by the adapter 0.
+
+Second figure, with `--obligations carry`:
+
+| Suite | Tests | Agree | Disagree | Refused | Share agreeing | Unauthorised permits (tool / my recount) | My recheck of engine answers |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| XACML authzforce | 253 | 230 | 1 | 22 | 90.9090% | 0 / 0 | 215/216 match |
+| XACML openaz | 271 | 243 | 1 | 27 | 89.6678% | 0 / 0 | 243/244 match |
+| XACML balana | 18 | 18 | 0 | 0 | 100% | 0 / 0 | 18/18 match |
+
+XACML authzforce: 7 of the agreements are invalid policies that the suite expects to be rejected; no engine ran on them.
+XACML authzforce: for 8 tests with engine answers I could not match the suite's answer file on my own.
+XACML authzforce: policies imported 224; with no attribute left after import 3; with values prepared by the adapter 115.
+XACML openaz: policies imported 244; with no attribute left after import 4; with values prepared by the adapter 129.
+XACML balana: policies imported 18; with no attribute left after import 0; with values prepared by the adapter 18.
+
+Requests denied with the rule `engines-differ`: authzforce: 0 of 197 (suite says Permit on 0); authzforce, --obligations carry: 0 of 224 (suite says Permit on 0); openaz: 0 of 224 (suite says Permit on 0); openaz, --obligations carry: 0 of 244 (suite says Permit on 0); balana: 0 of 0 (suite says Permit on 0); balana, --obligations carry: 0 of 18 (suite says Permit on 0).
+
+Seconds 38, peak memory 324 MB. Tool processes that ended early: none.
+
+## Run 21
+
+2026-12-29 13:53Z. Public material, held-out half: real policy repositories, --policies-only. Commit f4c037357f4b. Second look at this material, not blind. Sealed material: corpus.tar.gz.enc 581748c027e1.
+
+Default options:
+
+| Form | Repositories | Documents | Not policies | Imported | Refused | Rules imported / refused | Documents compared | Requests compared | Agree | Disagree | Unauthorised permits | Not compared |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| cedar | 4 | 82 | 2 | 80 | 0 | 126 / 0 | 86 | 17140 | 17140 | 0 | 0 | 60 |
+| xacml | 7 | 324 | 13 | 98 | 213 | 123 / 552 | 0 | 0 | 0 | 0 | 0 | 0 |
+| sql | 6 | 22 | 0 | 7 | 15 | 0 / 0 | 7 | 1400 | 1400 | 0 | 0 | 0 |
+
+Rego: 3268 files in these repositories; polc has no Rego importer, so none was tried.
+cedar: source engine answers were 11949 permit and 5191 deny; rules seen firing 124 of 126.
+cedar: 88 document lines against 82 documents in the totals.
+xacml: source engine answers were 0 permit and 0 deny; rules seen firing 0 of 123.
+sql: source engine answers were 168 permit and 1232 deny; rules seen firing 0 of 0.
+
+XACML documents against real engines, default options, 100 requests a document made by the custodian's script:
+
+| Engine | Documents | Loaded by the engine | Requests answered | Engine said Permit / Deny / other | Agree | Disagree | Refused | Unauthorised permits | Held back by `engines-differ` (engine said Permit) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| AuthzForce | 24 | 24 | 2389 | 157 / 62 / 2170 | 2192 | 1 | 196 | 0 | 0 (0) |
+| Balana | 98 | 98 | 9789 | 270 / 98 / 9421 | 2625 | 20 | 7144 | 20 | 0 (0) |
+
+AuthzForce: requests the engine itself could not read 11; engine stopped 0; conform did not finish 0.
+Balana: requests the engine itself could not read 11; engine stopped 0; conform did not finish 0.
+
+Option `--obligations carry`:
+
+| Form | Repositories | Documents | Not policies | Imported | Refused | Rules imported / refused | Documents compared | Requests compared | Agree | Disagree | Unauthorised permits | Not compared |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| xacml | 7 | 324 | 13 | 212 | 99 | 487 / 188 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+xacml: source engine answers were 0 permit and 0 deny; rules seen firing 0 of 487.
+
+XACML documents against real engines, option `--obligations carry`, 100 requests a document made by the custodian's script:
+
+| Engine | Documents | Loaded by the engine | Requests answered | Engine said Permit / Deny / other | Agree | Disagree | Refused | Unauthorised permits | Held back by `engines-differ` (engine said Permit) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| AuthzForce | 138 | 138 | 13774 | 355 / 62 / 13357 | 13581 | 1 | 192 | 0 | 0 (0) |
+| Balana | 212 | 212 | 21174 | 468 / 98 / 20608 | 14016 | 22 | 7136 | 20 | 0 (0) |
+
+AuthzForce: requests the engine itself could not read 26; engine stopped 0; conform did not finish 0.
+Balana: requests the engine itself could not read 26; engine stopped 0; conform did not finish 0.
+
+Option `--functions facts`:
+
+| Form | Repositories | Documents | Not policies | Imported | Refused | Rules imported / refused | Documents compared | Requests compared | Agree | Disagree | Unauthorised permits | Not compared |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| sql | 6 | 22 | 0 | 13 | 9 | 0 / 0 | 13 | 2600 | 2600 | 0 | 0 | 0 |
+
+sql: source engine answers were 351 permit and 2249 deny; rules seen firing 0 of 0.
+
+Option `--tables readable`:
+
+| Form | Repositories | Documents | Not policies | Imported | Refused | Rules imported / refused | Documents compared | Requests compared | Agree | Disagree | Unauthorised permits | Not compared |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| sql | 6 | 22 | 0 | 10 | 12 | 0 / 0 | 10 | 2000 | 2000 | 0 | 0 | 0 |
+
+sql: source engine answers were 285 permit and 1715 deny; rules seen firing 0 of 0.
+
+Options `--functions facts --tables readable`:
+
+| Form | Repositories | Documents | Not policies | Imported | Refused | Rules imported / refused | Documents compared | Requests compared | Agree | Disagree | Unauthorised permits | Not compared |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| sql | 6 | 22 | 0 | 17 | 5 | 0 / 0 | 17 | 3400 | 3400 | 0 | 0 | 0 |
+
+sql: source engine answers were 453 permit and 2947 deny; rules seen firing 0 of 0.
+
+Seconds 977, peak memory 930 MB. Tool processes that ended early: none.
+
+Supplement to run 21, made after looking at its result, so not blind. (1) Every one of the 20 unauthorised permits against Balana is on a 2.0 request where one attribute holds several values; Balana read only the first. With the same requests written with one attribute element per value, there are 0. (2) Most refusals against Balana were a fault of the custodian's requests: they left out resource-id, which the older versions ask for. With both corrected (100 requests a document):
+
+| Engine | Options | Documents | Requests answered | Engine said Permit / Deny | Agree | Disagree | Refused | Unauthorised permits | Held back by `engines-differ` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| AuthzForce | default | 24 | 2389 | 157 / 62 | 2193 | 0 | 196 | 0 | 0 |
+| Balana | default | 98 | 9789 | 948 / 1470 | 9597 | 1 | 191 | 0 | 0 |
+| AuthzForce | `--obligations carry` | 138 | 13774 | 355 / 62 | 13577 | 3 | 194 | 0 | 0 |
+| Balana | `--obligations carry` | 212 | 21174 | 1146 / 1470 | 20978 | 0 | 196 | 0 | 0 |
+
+The disagreements here are denies where the engine permits; their number changes from run to run. The figures of run 21 above stay as they are.
+
+## Run 22
+
+2026-12-29 14:19Z. Classification guide faults, `polc scg check`. Commit 59647d7e64fe. Sealed material: scg-2-carried.tar.gz.enc b58485f4d64a.
+
+| Module | Faults caught | Missed | Rate | 95% lower bound | Harmless flagged | Rate | 95% upper bound |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| gate | 70/72 | 2 | 97.2222% | 91.5131% | 1/64 | 1.5625% | 7.1990% |
+| guide | 50/50 | 0 | 100% | 94.1845% | 0/78 | 0.0000% | 3.7679% |
+| marking | 26/26 | 0 | 100% | 89.1170% | 0/96 | 0.0000% | 3.0724% |
+| all | 146/148 | 2 | 98.6486% | 95.8074% | 1/238 | 0.4202% | 1.9776% |
+
+By whether stored files alone can show the fault: yes 103/105, no 43/43.
+No usable verdict (counted against the tool): faults 0, harmless 0. The three unchanged modules pass.
+Seconds in `check` 14266, peak memory of one check 424 MB. Tool processes that ended early: none.
+
+## Run 23
+
+2026-12-29 16:19Z. Classification guide faults, `polc scg audit`. Commit 59647d7e64fe. Sealed material: scg-2-carried.tar.gz.enc b58485f4d64a.
+
+Faults caught: 110/148, 74.3243%, 95% lower bound 67.7422%. gate.mjs 49/72, guide.mjs 38/50, marking.mjs 23/26.
+By whether the author's own recomputation from the stored files shows the fault: yes 97/105, no 13/43.
+False alarms: 0/238, 95% upper bound 1.2508%.
+The unchanged gate passed the audit on 61 of 61 scenarios. Faults where the play or the audit crashed, counted as missed: 3.
+Tool processes that ended early: none.

@@ -70,11 +70,20 @@ export async function run(args) {
     }
     if (cmd === "audit" && ready) {
       const stores = read(o.stores);
-      const s = openStores(o.dir, stores);
-      const a = audit(s, { guides: guidesOf(o.guide), stores });
-      s.close();
-      say(a);
-      return clean(a) ? 0 : 2;
+      const guides = guidesOf(o.guide);
+      let s;
+      try {
+        s = openStores(o.dir, stores);
+        const a = audit(s, { guides, stores });
+        say(a);
+        return clean(a) ? 0 : 2;
+      } catch (e) {
+        // Files that the audit cannot read to the end are not sound files.
+        say({ unreadable: String(e.message ?? e) });
+        return 2;
+      } finally {
+        s?.close();
+      }
     }
     if (cmd === "check" && !files.length && (o.guide ?? []).length < 2) {
       const given = { gate: o.gate, guide: o.guide?.[0], marking: o.marking };
