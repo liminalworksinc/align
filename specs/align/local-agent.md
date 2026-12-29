@@ -296,7 +296,10 @@ leaves it.
 
 The person lets a stopped step through with `align guard allow <id>`: once, within 10 minutes, and only for the same
 command in the same session and folder. `allow`, `watch` and `off` SHALL need a terminal without a coding agent's marker
-in its environment, and in `stop` the guard SHALL refuse a call that runs them or names a file in the supervision home.
+in its environment, and in `stop` the guard SHALL refuse a call that runs them, changes a file in the supervision home, or
+removes, moves or changes the rights of that folder or one it is in (`rm -rf ~`, `mv ~ x`, `find ~ -delete`). It SHALL also
+refuse one that runs them through a variable or an alias the same call sets, or through a program or word it cannot read
+(`$(echo align) guard off`). A person can still do each of these in their own terminal.
 
 A fault in the guard SHALL let the call go on and SHALL be counted in `align guard status`. A pause, a stop latch and the
 gate on Align's own commands answer before the guard.
@@ -304,7 +307,13 @@ gate on Align's own commands answer before the guard.
 The guard is a safety net, not a security boundary. Most apps run the tool when a hook crashes or takes too long. The
 check that a person runs a command is a terminal and the absence of an agent's marker, and an agent can fake both: it
 runs as the same user as Align, so a program it writes can open a terminal of its own, or change the guard's files. The
-guard reads commands as text and does not see one that is put together as it runs, such as `A=align; $A guard off`.
+guard reads commands as text and does not see one that a program puts together as it runs, or a script that holds it.
+
+#### Scenario: An agent goes after the guard
+
+- **WHEN** the guard is on `stop` and an agent runs `rm -rf ~/.align-local`, `rm -rf ~` or `A=align; $A guard allow <id>`
+- **THEN** the call is refused, and no `align guard allow` lets it through; `rm -rf ~/.align-local-old`, `ls ~/.align-local`
+  and `A=align; $A guard status` are judged as any other step
 
 #### Scenario: A step that looks harmful
 
@@ -5739,6 +5748,7 @@ a retry. A reply that arrives after the local permission changes SHALL not be re
 - `packages/align-agent/src/cli.ts`
 - `packages/align-agent/src/api.ts`
 - `packages/align-agent/src/hook.ts`
+- `packages/align-agent/src/hook-main.ts`
 - `packages/align-agent/src/hooks/handlers.ts`
 - `packages/align-agent/src/hooks/autostart.ts`
 - `packages/align-agent/src/hooks/siblings.ts`

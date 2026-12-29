@@ -121,7 +121,7 @@ The guard can stop a step that was fine, and it can miss a harmful one. It is a 
 
 - Most apps let the action run if a hook crashes or takes too long.
 - Commands only you may run, such as `align guard allow`, check for a terminal and for the marks a coding agent leaves. An agent works under your own user account and can fake both.
-- The guard reads commands as text. It does not see one that is put together as it runs, such as `A=align; $A guard off`.
+- While it stops steps, the guard refuses a command that changes Align's own folder, removes a folder it is in, or runs `align guard off` or `allow`, also through a variable. It reads commands as text, so it does not see one that a program puts together as it runs.
 
 #### Ask a model about suspicious steps
 

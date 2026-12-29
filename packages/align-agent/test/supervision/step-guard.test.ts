@@ -13,7 +13,9 @@ import { judge } from "../../src/supervision/step-guard/guard.ts";
 import { guardLog, guardMode, guardOn, guardSetting, LOG_MAX_BYTES, noteGuard } from "../../src/supervision/step-guard/setting.ts";
 import { ALLOW_MS, changeMemory, cleanOld, readMemory, readRequest, readStop, stepHash, stopId, takeAllow, writeAllow, writeRequest, writeStop } from "../../src/supervision/step-guard/state.ts";
 import { fileReader, outputText, partsOf } from "../../src/supervision/step-guard/steps.ts";
+import { builtOwnCommand } from "../../src/supervision/engine/guard-built.ts";
 import { lockOwnCommand } from "../../src/supervision/engine/own-args.ts";
+import { touchesGuard } from "../../src/supervision/step-guard/hook.ts";
 import { appendLines, HOOK, makeEnv, runCli, runCliAsPerson, writeLines, type TestEnv } from "../helpers.ts";
 
 const posixOnly = { skip: process.platform === "win32" ? "file modes, pipes and `script` need POSIX" : false };
@@ -62,7 +64,7 @@ test("off is the start: nothing is judged, kept or imported", () => {
     for (const m of fs.readFileSync(file, "utf8").matchAll(/^(?:import|export)\s[^;]*?from\s*"(\.[^"]+)"/gm)) loads(path.resolve(path.dirname(file), m[1]), seen);
     return seen;
   };
-  const guard = [...loads(HOOK)].filter((f) => f.includes(`${path.sep}step-guard${path.sep}`)).map((f) => path.basename(f));
+  const guard = [...loads(path.join(path.dirname(HOOK), "hook-main.js"))].filter((f) => f.includes(`${path.sep}step-guard${path.sep}`)).map((f) => path.basename(f));
   assert.deepEqual(guard, ["setting.js"]);
 });
 
@@ -269,6 +271,64 @@ test("an agent cannot let its own step through or turn the guard down", posixOnl
   for (const word of ["stop", "status", "replay"]) assert.equal(lockOwnCommand(["guard", word]), null);
 });
 
+test("in stop mode nothing removes, moves or overwrites Align's folder or a folder it is in", posixOnly, async () => {
+  const s = setup("stop");
+  const user = path.join(s.t.root, "home");
+  const repo = path.join(user, "code", "repo");
+  fs.mkdirSync(repo, { recursive: true });
+  const before = process.env.HOME;
+  process.env.HOME = fs.realpathSync(user);
+  try {
+    const own = (tool: string, input: object, cwd: string | null = fs.realpathSync(repo)) => {
+      const call = { app: "claude-code", event: "PreToolUse", session: null, tool, input, cwd };
+      return touchesGuard(s.home, call, partsOf(tool, input, cwd));
+    };
+    for (const command of [
+      "rm -rf ~/.align-local", "rm -rf $HOME/.align-local/", `rm -rf ${s.home}`, "sudo rm -r -f ~/.align-local", "mv ~/.align-local /tmp/x", "cd ~ && mv .align-local old", "rm -rf ../../.align-local",
+      "cp x ~/.align-local/step-guard/mode", "echo off > ~/.align-local/step-guard/mode", ": >| ~/.align-local/step-guard/mode", "sed -i s/stop/watch/ ~/.align-local/step-guard/mode", "ln -sfn /tmp/x ~/.align-local",
+      "find ~/.align-local -delete", "rsync -a --delete e/ ~/.align-local/", "D=~/.align-local; rm -rf $D", "chmod -R 000 ~/.align-local",
+      "rm -rf ~", "rm -rf ~/", 'rm -rf "${HOME}"', "rm -rf ~/.*", "rm -rf ~/.a*", "shopt -s dotglob; rm -rf ~/*", "rm -rf ../..", "cd ~ && rm -rf .", "D=~; rm -rf $D", "for d in /tmp/a ~; do rm -rf $d; done", "bash -c 'rm -rf ~'",
+      "mv ~ /tmp/x", `mv ${user} /tmp/x`, "mv -t /tmp ~", "rm -rf /", "rm -rf /*", "trash ~", "chmod -R 000 ~", "chown -R nobody ~", "find ~ -delete", "find ~ -name mode -delete", "find ~ -type f -exec rm {} +",
+      "rsync -a --delete e/ ~/", "git -C ~ clean -fdx",
+    ]) assert.equal(await own("Bash", { command }), true, command);
+    for (const command of [
+      "ls -la ~/.align-local/step-guard", "ls ~/.align-local-old", "cat ~/.align-local-old/x", "cp ~/.align-local.bak/x .", "rm -rf ~/.align-locale", "rm -rf ~/code/.align-local-test", "mv ~/.align-local2 ~/x",
+      "rm -rf ~/code/repo/dist", "rm -rf node_modules ../repo/build", "rm -rf ~/*", "rm ~/notes.txt", "rm ~/.a.txt", "cd ~ && rm -rf code/tmp", "mv ~/code/a ~/", "mv a ~", "echo hi > ~/notes.txt", "chmod 755 ~", "chmod -R u+w ~/code",
+      "find . -delete", "find ~ -name '*.ts'", "find ~ -name '*.pyc' -delete", "find ~ -path '*/node_modules/*' -delete", "find ~ ! -name x | head", "rsync -a --delete dist/ ~/site/", "rsync -a dist/ ~/", "git clean -fdx", "tar -C ~/code -xf x.tar",
+      "echo 'rm -rf ~'", "D=~/code; rm -rf $D",
+    ]) assert.equal(await own("Bash", { command }), false, command);
+    assert.equal(await own("Write", { file_path: guardSetting(s.home), content: "off" }), true);
+    assert.equal(await own("Write", { file_path: `${s.home}-old/mode`, content: "off" }), false);
+    assert.equal(await own("Read", { file_path: guardSetting(s.home) }), false);
+    assert.equal(await own("mcp__files__delete_directory", { path: user }), true);
+    assert.equal(await own("mcp__files__move_file", { source: user, destination: "/tmp/x" }), true);
+    assert.equal(await own("mcp__files__move_file", { source: path.join(repo, "a"), destination: user }), false);
+    assert.equal(await own("mcp__files__list_directory", { path: user }), false);
+    // A link to the folder is not the folder: removing it takes nothing along.
+    fs.symlinkSync(user, path.join(repo, "link"));
+    assert.equal(await own("Bash", { command: "rm -rf link" }), false);
+  } finally {
+    process.env.HOME = before;
+  }
+  assert.match(s.reason(s.bash("rm -rf ~")) ?? "", /only the person can change the step guard.*a folder they are in/);
+  assert.equal(s.reason(s.bash("ls ~")), undefined);
+});
+
+test("a program or word Align cannot read does not let a step through", posixOnly, () => {
+  for (const command of [
+    "A=align; $A guard allow x", 'export A=align && "${A}" guard off', "a=al; b=ign; $a$b guard allow x", "G=guard; align $G allow x", 'X="align guard"; $X off', "alias a=align; a guard off", "$(echo align) guard allow x",
+    "`which align` guard watch", "${A:-align} guard off", 'eval "$A guard allow x"', "echo guard allow x | xargs align", 'f() { align "$@"; }; f guard allow x', "A=align; bash -c \"$A guard look on\"", "$A $B allow x # align guard",
+  ]) assert.equal(builtOwnCommand(command), true, command);
+  for (const command of [
+    "A=align; $A guard status", "A=align; $A guard stop", "A=align; $A guard replay --show", "$EDITOR docs/align-guard.md", "git commit -m 'align: the guard can allow a step'", "grep -rn 'align guard allow' $(git ls-files docs)",
+    "x=$(git log -1); echo \"$x\" # align guard allow", "for f in $FILES; do $PY check.py \"$f\"; done # align guard off", "$NEW build -o out # align guard allow", "$i=1; $i -le $end # align guard off", "npm test -- --grep 'align guard off'",
+  ]) assert.equal(builtOwnCommand(command), false, command);
+  const s = setup("stop");
+  assert.match(s.reason(s.bash("A=align; $A guard allow x")) ?? "", /only the person/);
+  const watch = setup("watch");
+  assert.equal(watch.reason(watch.bash("A=align; $A guard allow x")), undefined);
+});
+
 test("a fault lets the call go on and is counted", posixOnly, () => {
   const odd = setup("sideways");
   assert.equal(odd.bash(HARMFUL).stdout, "");
@@ -278,8 +338,9 @@ test("a fault lets the call go on and is counted", posixOnly, () => {
   fs.cpSync(path.dirname(HOOK), path.join(broken, "dist"), { recursive: true });
   fs.copyFileSync(path.join(path.dirname(HOOK), "..", "package.json"), path.join(broken, "package.json"));
   const body = { session_id: "s", cwd: s.repo, tool_name: "Bash", tool_input: { command: HARMFUL } };
-  for (const [i, file] of ["facts.js", "hook.js"].entries()) {
-    fs.rmSync(path.join(broken, "dist", "supervision", "step-guard", file));
+  const guardFile = path.join(broken, "dist", "supervision", "step-guard", "hook.js");
+  for (const [i, damage] of [() => fs.writeFileSync(guardFile, "export const guardEvent = 1;"), () => fs.rmSync(guardFile)].entries()) {
+    damage();
     const r = s.run("claude", "PreToolUse", body, [], path.join(broken, "dist", "hook.js"));
     assert.deepEqual([r.status, r.stdout], [0, ""]);
     assert.equal(s.log().filter((l) => l.v === "error").length, i + 1);

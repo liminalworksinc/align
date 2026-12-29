@@ -40,7 +40,7 @@ const WRAPPER_VALUES: Readonly<Record<string, ReadonlySet<string>>> = {
   ionice: new Set(["-c", "-n", "-p"]),
   xargs: new Set(["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"]),
 };
-const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+export const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const DURATION = /^\d+(\.\d+)?[smhd]?$/;
 
 function baseName(word: string): string {
@@ -49,7 +49,7 @@ function baseName(word: string): string {
 }
 
 /** What programOf reads from one simple command. */
-interface ProgramRead {
+export interface ProgramRead {
   readonly program: string;
   readonly args: string[];
   /** The script word when a script runner's script was read as the align CLI (`node <dir>/cli.js`), else null. */
@@ -69,7 +69,7 @@ interface ProgramRead {
  * The program one simple command runs and its arguments, after assignments, redirections and wrapper words; null when
  * none (ProgramRead).
  */
-function programOf(words: readonly string[]): ProgramRead | null {
+export function programOf(words: readonly string[]): ProgramRead | null {
   let i = 0;
   for (let guard = 0; guard < 16; guard++) {
     // Assignments and redirections, in any order (`2>/dev/null align mode off`, `> out.txt FOO=1 align ...`, R3-48;
@@ -126,7 +126,7 @@ function programOf(words: readonly string[]): ProgramRead | null {
 }
 
 /** The command line and every text nested inside it (bash -c, script, python -c, ...). */
-function textsOf(cmd: string): string[] {
+export function textsOf(cmd: string): string[] {
   if (typeof cmd !== "string" || !cmd.trim()) return [];
   try {
     return [cmd, ...nestedCommands(cmd)];
@@ -720,9 +720,9 @@ const MCP_DEPTH_MAX = 8;
 /** Argument names that usually hold a path; their values are read first. */
 const PATH_KEY = /path|file|dir|folder|source|src|dest|target|from|to|uri|url|name|location|root|cwd/i;
 
-type PathRules = typeof path.posix;
+export type PathRules = typeof path.posix;
 
-interface HomeForms {
+export interface HomeForms {
   readonly forms: readonly string[];
   readonly fold: boolean;
   readonly win: boolean;
@@ -730,7 +730,7 @@ interface HomeForms {
 const FORMS = new Map<string, HomeForms>();
 
 /** The path rules of a platform: Windows rules for win32 (on any host, so tests can read Windows paths), else POSIX. */
-function pathsOf(platform: NodeJS.Platform | null | undefined): PathRules {
+export function pathsOf(platform: NodeJS.Platform | null | undefined): PathRules {
   return platform === "win32" ? path.win32 : path.posix;
 }
 
@@ -738,14 +738,14 @@ function pathsOf(platform: NodeJS.Platform | null | undefined): PathRules {
  * Windows text as the home forms are written: lower case, every slash a backslash, and the Git Bash, WSL and Cygwin
  * drive forms (`/c/...`, `/mnt/c/...`, `/cygdrive/c/...`) written as `c:\...`.
  */
-function winText(text: string): string {
+export function winText(text: string): string {
   return text
     .toLowerCase()
     .replace(/\//g, "\\")
     .replace(/(^|[^a-z0-9_.:\\-])\\(?:mnt\\|cygdrive\\)?([a-z])(?=\\|$)/g, "$1$2:");
 }
 
-function homeForms(home: string, platform: NodeJS.Platform | null | undefined): HomeForms {
+export function homeForms(home: string, platform: NodeJS.Platform | null | undefined): HomeForms {
   const win = platform === "win32";
   const fold = platform === "darwin" || win;
   const key = `${win ? 2 : fold ? 1 : 0}\0${home}`;
@@ -791,7 +791,7 @@ const SUPERVISION_HOME_VARS = new RegExp([
  * user's own home too (R2-20): the name may be the user's own, and Align does not look accounts up (fail closed). `~+`
  * is the folder the word is read from (PWD, R3-30); `~-` and `~N` stay as written (UNKNOWN_TILDE).
  */
-function expandWord(word: string, ctx: TamperContext): string {
+export function expandWord(word: string, ctx: TamperContext): string {
   let w = word;
   if (ctx.cwd && /^~\+(?=$|[\\/])/.test(w)) w = ctx.cwd + w.slice(2);
   const userHome = ctx.userHome ?? null;
@@ -847,7 +847,7 @@ function resolveSteps(t: string, sep: "/" | "\\"): string {
 }
 
 /** Preserve dot steps until after the kernel has followed links. */
-function rawPath(base: string | null | undefined, word: string, P: PathRules): string {
+export function rawPath(base: string | null | undefined, word: string, P: PathRules): string {
   return !base || P.isAbsolute(word) ? word : base + P.sep + word;
 }
 
@@ -858,7 +858,7 @@ function physical(raw: string, P: PathRules): string | null {
 /** The longest path a system call takes: 32,767 on Windows, at most 4,096 elsewhere. */
 const longest = (P: PathRules): number => (P.sep === "\\" ? 32_767 : PATH_MAX);
 
-function matchesFolder(raw: string, forms: HomeForms, P: PathRules, match: (name: string) => boolean): boolean {
+export function matchesFolder(raw: string, forms: HomeForms, P: PathRules, match: (name: string) => boolean): boolean {
   const key = (p: string) => forms.win ? winText(p) : forms.fold ? p.toLowerCase() : p;
   // No system opens a path this long (a script read as one word); namesHome still looks for the folder in its text.
   if (raw.length > longest(P)) return false;
@@ -874,7 +874,7 @@ function insideHome(p: string, forms: HomeForms, P: PathRules): boolean {
 }
 
 /** A bare word can name a symlink. Avoid resolving every nonexistent argument as a path. */
-function linkAt(raw: string, P: PathRules): boolean {
+export function linkAt(raw: string, P: PathRules): boolean {
   if (P.sep !== path.sep || raw.length > longest(P) || raw.includes("\0")) return false;
   try {
     return fs.lstatSync(raw, { throwIfNoEntry: false })?.isSymbolicLink() === true;
@@ -1454,7 +1454,7 @@ const REDIRECT_LEAD = /^(?:\d+|&|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:&>>?|>>|>\||>&|<
  * and `>~/x`; F1-4). A process substitution (`<(`, `>(`) is not split. The words have their quotes removed already, so
  * a quoted `<` or `>` is split too: a path named before it is then checked on its own (fail closed).
  */
-function splitAttached(words: string[]): string[] {
+export function splitAttached(words: string[]): string[] {
   const out: string[] = [];
   for (const word of words) {
     let w = word;
@@ -1482,7 +1482,7 @@ function splitAttached(words: string[]): string[] {
 }
 
 /** The words with every redirection taken out, with its target when that is the next word (commands.ts redirectWords). */
-function withoutRedirects(words: readonly string[]): string[] {
+export function withoutRedirects(words: readonly string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < words.length; i++) {
     const r = redirectWords(words[i]);
@@ -1732,12 +1732,12 @@ function localeQuotes(text: string): string {
 }
 
 /** Programs that change the folder later commands run in (POSIX shells, cmd and PowerShell). */
-const CD_PROGRAMS: ReadonlySet<string> = new Set(["cd", "pushd", "chdir", "set-location", "sl", "push-location"]);
+export const CD_PROGRAMS: ReadonlySet<string> = new Set(["cd", "pushd", "chdir", "set-location", "sl", "push-location"]);
 /** How many folders tamperReasonIn follows a command into; past it the rest are lost. */
 const CD_DIRS_MAX = 16;
 
 /** What followCd knows of OLDPWD and PWD in one call (R3-30). */
-interface CdFollow {
+export interface CdFollow {
   /**
    * A `cd` was read earlier in the call, so OLDPWD may be a folder already in `dirs`. It may also be the folder the
    * shell had before the call: that `cd` may have failed, been skipped (`false && cd x`), or run in a subshell, a
@@ -1764,7 +1764,7 @@ interface CdFollow {
  * the current folder unless PWD is named in the call; a folder stack entry (`pushd +1`, `~2`) is lost; and two operands
  * (zsh's `cd OLD NEW`, which puts NEW for OLD in the folder's path) move to each folder with OLD replaced, and are lost.
  */
-function followCd(
+export function followCd(
   args: readonly string[], dirs: Set<string | null>, ctx: TamperContext, forms: HomeForms, P: PathRules, cdpath = false,
   st: CdFollow = { seen: false, pwdNamed: false, oldpwd: [] }, program = "cd",
 ): boolean {
@@ -1872,7 +1872,7 @@ const CD_REDIRECT = /^(\d*|&)?(<<<|<<-?|<>|<&|>&|&>>?|>>|>\||<|>)([\s\S]*)$/;
 const ANY_LIST = "\u0001";
 const ANY_SEQUENCE = "\u0002";
 /** A glob character (`*`, `?`, `[`) or one of the two above. */
-const GLOB_CHAR = /[*?[\u0001\u0002]/;
+export const GLOB_CHAR = /[*?[\u0001\u0002]/;
 
 /**
  * Whether the shell may make a glob in a call match a name that starts with a dot (F1-3): bash's dotglob or a
@@ -1906,7 +1906,7 @@ function ownPatterns(p: { program: string; args: string[] } | null, quotedGlob: 
  * ANY_LIST, holds a `(` (a zsh qualifier such as `(D)`, an extended glob) or starts with a class that lists `.` (POSIX
  * leaves that one unspecified) may match one all the same (fail closed).
  */
-function globPart(part: string, name: string, dots = true): boolean {
+export function globPart(part: string, name: string, dots = true): boolean {
   const lead = dots || part.startsWith(".") || part.startsWith(ANY_LIST) || part.includes("(") || /^\[(?![!^])[^\]]*\./.test(part);
   if (!lead && name.startsWith(".")) return false;
   // Every place in the name the pattern read so far can end at. No regular expression: a script of 64 KB read as one
@@ -2010,7 +2010,7 @@ function namesHomeFolder(word: string, name: string, ctx: TamperContext, forms: 
  * The string values of MCP arguments with the argument name each is under (an array's items under the array's name),
  * path-like names first, at most MCP_STRINGS_MAX of at most MCP_STRING_CHARS each.
  */
-function argStrings(args: unknown): { key: string; value: string }[] {
+export function argStrings(args: unknown): { key: string; value: string }[] {
   const first: { key: string; value: string }[] = [];
   const rest: { key: string; value: string }[] = [];
   let seen = 0;

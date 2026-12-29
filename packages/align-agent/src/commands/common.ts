@@ -8,7 +8,7 @@ import { bindDevice, loadCredentials, rawRequest, signedIn } from "../api.ts";
 import type { Ctx } from "../context.ts";
 import { findGoal, loadFeed, loadMe, refreshFeed, refreshMe, resolveWorkspace } from "../goals.ts";
 import { agentMayRead } from "../hooks/siblings.ts";
-import { claudeHookState, hookEvents, pluginHooksFile, POST_FLAG, sha256File, type InstallRecord } from "../install.ts";
+import { claudeHookState, hookEvents, hookSha, pluginHooksFile, POST_FLAG, type InstallRecord } from "../install.ts";
 import { willUpload, type PendingRow } from "../ledger.ts";
 import { gitInfo } from "../shared/anchors.ts";
 import { clean, whoCanShareOn } from "../shared/envelope.ts";
@@ -617,7 +617,7 @@ export function installState(ctx: Ctx): { claude: string; codex: string; hash: s
     /* counted as not installed above */
   }
   const x = present(path.join(ctx.paths.codexHome, "hooks.json"), "codex", (j) => j.hooks).length;
-  const installed = sha256File(marker);
+  const installed = hookSha(marker);
   const hash = !rec ? "not installed" : !installed ? "missing" : installed === rec.hook_sha256 ? "ok" : "modified since install";
   const m = hookEvents("codex").length;
   return { claude: claudeHookState(claudeEvents, older), codex: x === m ? "installed (trust them in Codex /hooks)" : x ? `partial (${x}/${m})` : "not installed", hash };

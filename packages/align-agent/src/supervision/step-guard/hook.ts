@@ -154,21 +154,46 @@ export const stopText = (id: string, reasons: readonly string[]): string =>
   `Tell the person what you wanted to do and why. If they agree, they run this in their own terminal, and the same step then goes through once: align guard allow ${id}`;
 
 export const OWN_TEXT =
-  "Align: only the person can change the step guard, let a stopped step through, or change Align's own files, in their own terminal. This was not run. " +
+  "Align: only the person can change the step guard, let a stopped step through, or change Align's own files or a folder they are in, in their own terminal. This was not run. " +
   "Tell the person which command is needed; do not try another way.";
 
 /**
- * Whether the call runs `align guard allow|off|watch`, turns the second look on or off, or names a file in the supervision home, read as the locks read it
- * (engine/guard-text.ts). That reader sees through quotes, wrappers and nested shells, not through a program that puts
- * the command together as it runs. Its modules load only for a call whose text gives a hint.
+ * Whether the call runs `align guard allow|off|watch`, turns the second look on or off, or names a file in the supervision
+ * home, read as the locks read it (engine/guard-text.ts), and whether it does so through a variable or takes a folder the
+ * home is in (engine/guard-built.ts). These readers see through quotes, wrappers and nested shells, not through a program
+ * that puts the command together as it runs. Their modules load only for a call whose text gives a hint.
  */
-async function touchesGuard(home: string, call: GuardCall, parts: readonly Part[]): Promise<boolean> {
+export async function touchesGuard(home: string, call: GuardCall, parts: readonly Part[]): Promise<boolean> {
   const plain = parts.map((p) => `${p.command}\n${p.cwd && (p.cwd === home || p.cwd.startsWith(home + path.sep)) ? home : ""}`).join("\n").replace(/["'\\]/g, "").toLowerCase();
-  if (!plain.includes(path.basename(home).toLowerCase()) && !/align[\s\S]*guard|guard[\s\S]*align|cli[\s\S]*guard|supervision_home|\.a[a-z-]*[*?[]/.test(plain)) return false;
+  const named = plain.includes(path.basename(home).toLowerCase()) || /align[\s\S]*guard|guard[\s\S]*align|cli[\s\S]*guard|supervision_home|\.a[a-z-]*[*?[]/.test(plain);
+  const built = named || (/\b(?:guard|a?lign|al)\b/.test(plain) && /[$`]|\balias\b/.test(plain) && LOOSENS.test(plain));
+  const above = mayTakeParent(home, plain, parts);
+  if (!named && !built && !above) return false;
+  const where = (cwd: string | null) => ({ home, cwd, userHome: userHome() });
+  if (built || above) {
+    const { builtOwnCommand, goneWithParent } = await import("../engine/guard-built.ts");
+    if (built && parts.some((p) => p.shell && builtOwnCommand(p.command))) return true;
+    if (above && parts.some((p) => goneWithParent(call.tool, call.input, p.shell ? p.command : null, where(p.cwd)))) return true;
+  }
+  if (!named) return false;
   const [text, { lockOwnCommand }, { normalizeTool }] = await Promise.all([import("../engine/guard-text.ts"), import("../engine/own-args.ts"), import("../engine/normalize.ts")]);
   if (parts.some((p) => p.shell && text.alignCommandArgs(p.command).some((args) => lockOwnCommand(args)?.startsWith("guard ")))) return true;
-  const where = (cwd: string | null) => ({ home, cwd, userHome: userHome() });
   if (parts.some((p) => p.shell && text.lockTamperReason({ kind: "shell", target: p.command }, where(p.cwd)))) return true;
   if (normalizeTool(call.tool, call.input, call.cwd, { expandCodeMode: true }).items.some((it) => it.kind === "file_edit" && text.lockTamperReason(it, where(call.cwd)))) return true;
   return text.mcpTamperReason(call.tool, call.input, where(call.cwd)) !== null;
+}
+
+const LOOSENS = /\b(?:allow|off|watch|look)\b/;
+const TAKES = /\b(?:rm|grm|srm|rmdir|rd|del|erase|remove|ri|trash|rmtrash|mv|gmv|move|mi|ren|rename|chmod|gchmod|chown|gchown|chgrp|gchgrp|find|gfind|bfs|rsync|clean)\b/;
+
+/** A cheap look for a call that may take a folder the home is in: a word that removes or moves, and one that may be such a folder. */
+function mayTakeParent(home: string, plain: string, parts: readonly Part[]): boolean {
+  if (!TAKES.test(plain.replace(/_/g, " ")) && !/delete/.test(plain)) return false;
+  if (/~(?![\w-])(?!\/+[\w-])|\.\.|\bcd\b|\bpushd\b/.test(plain) || /[$%{]home\}?%?(?!\/+[\w-])/.test(plain) || /(?:^|[\s=:({[,])\/+(?![\w.-])/m.test(plain)) return true;
+  if (parts.some((p) => p.cwd !== null && (home === p.cwd || home.startsWith(p.cwd.endsWith(path.sep) ? p.cwd : p.cwd + path.sep)))) return true;
+  for (let dir = path.dirname(home); dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    const name = dir.replaceAll("\\", "").toLowerCase();
+    for (let at = plain.indexOf(name); at >= 0; at = plain.indexOf(name, at + 1)) if (/^(?:$|[^\w/-]|\/+(?![\w-]))/.test(plain.slice(at + name.length, at + name.length + 8))) return true;
+  }
+  return false;
 }

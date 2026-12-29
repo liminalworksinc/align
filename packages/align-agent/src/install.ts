@@ -3,6 +3,7 @@
 // while supporting Antigravity (~/.gemini/config/hooks.json), Cursor (~/.cursor/hooks.json),
 // Gemini CLI (~/.gemini/settings.json), and OpenCode (~/.config/opencode/plugins/align.ts).
 // ALIGN_HOME/install.json records what was added so uninstall reverts cleanly.
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { CLAUDE_POST_FLAG, claudePluginDir, claudePluginHooksFile } from "./adapters/claude-code.ts";
@@ -62,6 +63,12 @@ export interface InstallOptions {
   version: string;
   nodePath: string;
   env?: NodeJS.ProcessEnv;
+}
+
+/** The hash of the installed hook: its entry file and hook-main.js beside it, which holds the hook itself. An older install has the entry alone. */
+export function hookSha(entry: string): string | null {
+  const [first, main] = [sha256File(entry), sha256File(path.join(path.dirname(entry), "hook-main.js"))];
+  return first && main ? crypto.createHash("sha256").update(first + main).digest("hex") : first;
 }
 
 export interface InstallRecord {
@@ -228,7 +235,7 @@ export function install(paths: Paths, o: InstallOptions): { lines: string[]; rec
     version: o.version,
     installed_at: new Date().toISOString(),
     node: o.nodePath,
-    hook_sha256: sha256File(path.join(o.distDir, "hook.js")) || "",
+    hook_sha256: hookSha(path.join(o.distDir, "hook.js")) || "",
     harnesses: [...new Set([...prevHarnesses, ...targets])],
     files: [...(prev?.files ?? [])],
     ...(prev?.claude ? { claude: prev.claude } : {}),

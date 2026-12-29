@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 // fileURLToPath, not URL.pathname: a path with spaces arrives percent-encoded (%20) in the URL and the build then fails.
 const dist = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "dist");
 for (const f of ["cli.js", "hook.js"]) fs.chmodSync(path.join(dist, f), 0o755);
@@ -16,6 +17,23 @@ if (fs.existsSync(helperSrc)) {
   fs.copyFileSync(helperSrc, helperDst);
   fs.chmodSync(helperDst, 0o755);
 }
+// A hook starts for every tool call, so what the step guard loads each time is one file: its own modules and the readers
+// they need. What it loads only for some calls (guard-text.js, guard-built.js, look.js, ...) stays a file of its own.
+const EACH_CALL = new Set(["./steps.js", "./guard.js", "./facts.js"]);
+const guardFile = path.join(dist, "supervision", "step-guard", "hook.js");
+await build({
+  entryPoints: [guardFile],
+  outfile: guardFile,
+  allowOverwrite: true,
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node24",
+  minifySyntax: true,
+  minifyWhitespace: true,
+  logLevel: "warning",
+  plugins: [{ name: "rarely-loaded", setup: (b) => b.onResolve({ filter: /^\./ }, (a) => (a.kind === "dynamic-import" && !EACH_CALL.has(a.path) ? { path: a.path, external: true } : undefined)) }],
+});
 const files = [];
 const walk = (dir) => {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {

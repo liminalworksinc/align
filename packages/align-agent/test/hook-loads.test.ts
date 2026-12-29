@@ -22,7 +22,8 @@ function loadedAtStart(file: string, seen = new Set<string>()): Set<string> {
 }
 
 test("the hook starts without the command reader", () => {
-  const files = [...loadedAtStart(fs.realpathSync(HOOK))].map((f) => f.split(path.sep).join("/"));
+  assert.deepEqual([...loadedAtStart(fs.realpathSync(HOOK))].map((f) => path.basename(f)), ["hook.js"], "the entry file loads only Node's own modules before the hook");
+  const files = [...loadedAtStart(path.join(path.dirname(fs.realpathSync(HOOK)), "hook-main.js"))].map((f) => f.split(path.sep).join("/"));
   assert.ok(files.some((f) => f.endsWith("/supervision/block-rules.js")), "the walk follows the hook's imports");
   assert.deepEqual(files.filter((f) => f.includes("/supervision/engine/")), []);
 });

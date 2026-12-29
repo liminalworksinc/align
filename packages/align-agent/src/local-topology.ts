@@ -14,7 +14,7 @@ import { ANTIGRAVITY_HOT, CURSOR_HOT, GEMINI_CLI_HOT } from "./adapters/hot.ts";
 import { credentialsFile, loadCredentials, loadPendingRevokes } from "./api.ts";
 import { hooksBuildDiffers } from "./build.ts";
 import type { Config } from "./context.ts";
-import { claudeHookState, hookEvents, pluginHooksFile, POST_FLAG, sha256File, type InstallRecord } from "./install.ts";
+import { claudeHookState, hookEvents, hookSha, pluginHooksFile, POST_FLAG, type InstallRecord } from "./install.ts";
 import { resolvePaths } from "./paths.ts";
 import { readJson } from "./shared/fsx.ts";
 import { layout } from "./shared/layout.ts";
@@ -331,7 +331,7 @@ export function inspectHooksReadOnly(env: NodeJS.ProcessEnv, distDir?: string): 
   } catch {
     /* not installed */
   }
-  const installed = sha256File(marker);
+  const installed = hookSha(marker);
   const hash = !rec ? "not installed" : !installed ? "missing" : installed === rec.hook_sha256 ? "ok" : "modified since install";
   const m = hookEvents("codex").length;
   const agTotal = ANTIGRAVITY_HOT.hookEvents.length;
