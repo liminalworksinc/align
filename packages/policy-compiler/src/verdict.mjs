@@ -1,5 +1,5 @@
 // The engine-free half of the check: which requests to ask, and when two answers are the same. Runs in a browser too.
-import { ruleCases, readerCases, pairCases, crowdCases, aloneCases, bentCases, respell } from "./cases.mjs";
+import { ruleCases, readerCases, pairCases, crowdCases, aloneCases, bentCases, isBroken, respell } from "./cases.mjs";
 import { reference } from "./reference.mjs";
 
 const key = (x) => JSON.stringify([x?.result?.decision, x?.result?.status, x?.result?.reasons, x?.fired?.permit, x?.fired?.forbid, x?.fired?.status]);
@@ -117,7 +117,8 @@ export function standardCases(model, seed = 1) {
   crowdCases(model, { seed, count: 60 }).forEach((q) => out.push({ rule: null, q }));
   // A sample of all of these once more, in other JSON text.
   const step = Math.max(1, Math.floor(out.length / 400));
-  for (let i = 0, n = out.length; i < n; i += step) out.push({ ...out[i], text: respell(out[i].q, (i / step) % 4) });
+  for (let i = 0, n = out.length; i < n; i += step) out.push({ ...out[i], text: respell(out[i].q, (i / step) % 5) });
+  for (const x of out.filter((y) => y.text === undefined && isBroken(y.q)).slice(0, 300)) for (const style of [3, 4]) out.push({ ...x, text: respell(x.q, style) });
   return out;
 }
 
@@ -142,7 +143,7 @@ export function moreCases(model, engine, fresh, text, { seed = 1, depth = 3, lim
     for (const [n, r] of model.rules.slice(0, limit).entries()) more.push(...ruleCases(model, r, { seed: seed + 104729 + n, depth: 2, extra: h.extra }).map((q) => ({ rule: r.id, q })));
     more.push(...aloneCases(model, { seed: seed + 5 }).map((q) => ({ rule: null, q })), ...crowdCases(model, { seed: seed + 3, count: 300 }).map((q) => ({ rule: null, q })), ...pairCases(model, { seed: seed + 4, count: 300 }).map((q) => ({ rule: null, q })));
     bend(more);
-    for (let i = 0, n = more.length, step = Math.max(1, Math.floor(n / 1200)); i < n; i += step) more.push({ ...more[i], text: respell(more[i].q, (i / step) % 4) });
+    for (let i = 0, n = more.length, step = Math.max(1, Math.floor(n / 1200)); i < n; i += step) more.push({ ...more[i], text: respell(more[i].q, (i / step) % 5) });
   } else if (more.length) bend(more);
   return more;
 }

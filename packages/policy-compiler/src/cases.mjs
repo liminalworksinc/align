@@ -47,6 +47,8 @@ const aroundWindow = (w) => {
   for (let d = 0; d < 8; d++) for (const m of minutes) for (const s of [-1, 0, 59, 60]) out.push(midnight + d * 86400 + m * 60 + s);
   // The same local times read with the offset ignored or reversed.
   if (w.offset) for (const m of minutes) out.push(midnight + 86400 + m * 60 + w.offset * 60, midnight + 86400 + m * 60 + w.offset * 120);
+  // The first days of 1970, where the local time can be before zero.
+  for (let d = -1; d < 2; d++) for (const m of minutes) for (const s of [-1, 0, 60]) out.push(d * 86400 + (m - w.offset) * 60 + s);
   return out.filter((x) => x >= 0 && x <= TS_MAX);
 };
 
@@ -225,7 +227,8 @@ export function solver(pool, r) {
 const attrsOfAll = (e) => leaves(e).flatMap((l) => attrsOf(l.e));
 
 // The requests for one rule. `depth` scales the effort: 1 for every rule, more for a rule whose text looks changed.
-export function ruleCases(model, rule, { seed = 1, depth = 1, extra } = {}) {
+// `only` leaves out the tests that do not read one of these attributes.
+export function ruleCases(model, rule, { seed = 1, depth = 1, extra, only } = {}) {
   const r = rng(seed);
   const tests = leaves(rule.cond);
   const pool = pools(model, tests, extra);
@@ -260,6 +263,7 @@ export function ruleCases(model, rule, { seed = 1, depth = 1, extra } = {}) {
   for (const t of cap(other(model.resourceTypes, rule.resourceTypes), 6 * depth)) add(yes, undefined, t);
   // Each test on its own.
   for (const { e, path } of tests) {
+    if (only && !attrsOf(e).some((a) => only.has(a))) continue;
     const goals = [];
     pathGoals(rule.cond, path, true, goals);
     for (let round = 0; round < depth; round++) {
@@ -278,6 +282,27 @@ export function ruleCases(model, rule, { seed = 1, depth = 1, extra } = {}) {
         const both = pool.get(mine[0]).filter((v) => pool.get(mine[1]).some((w) => JSON.stringify(v) === JSON.stringify(w)));
         for (const v of cap(both, 6 * depth)) add(new Map(base).set(mine[0], v).set(mine[1], v));
         add(new Map(base).set(mine[0], undefined).set(mine[1], undefined));
+      }
+      // A member that decides, far down a long list, and lists that repeat themselves.
+      for (const x of mine) if (model.types.get(x) === "set") for (const v of [base.get(x) ?? [], ...cap(pool.get(x), 4)]) {
+        const long = Array.from({ length: 12 }, (_, i) => `${FRESH}${i}`);
+        for (const l of [[...long, ...v], [...v, ...long], [...v, ...v], [...v].reverse()]) add(new Map(base).set(x, l));
+      }
+      // A total has no value when the history or anything it is matched against is missing.
+      // An engine that forgets this gets the empty total, 0 or the attribute that is added, so that takes telling values.
+      for (const x of mine) if (x.startsWith("derived.")) for (const v of [base.get(x) ?? 1, ...mine.map((y) => base.get(y)), ...cap(pool.get(x), 5)]) {
+        const d = model.derived.find((y) => y.name === x);
+        if (!Number.isSafeInteger(v)) continue;
+        for (const same of mine.length > 1 ? [[], mine.filter((y) => y !== x && typeOk(v, model.types.get(y)))] : [[]]) {
+          const q = request(model, new Map([...base, ...same.map((y) => [y, v]), [x, v], ...(d.plus && typeOk(v, model.types.get(d.plus)) ? [[d.plus, v]] : [])]), r.pick(rule.actions), r.pick(rule.resourceTypes), r, false);
+          const { history: _, ...none } = q;
+          for (const v of [none, { ...q, history: [] }]) out.set(JSON.stringify(v), v);
+          for (const need of ["context.now", ...d.match.map((m) => m.attr), d.plus].filter(Boolean)) {
+            const [p, k] = [need.slice(0, need.indexOf(".")), need.slice(need.indexOf(".") + 1)];
+            const { [k]: _, ...rest } = q[p];
+            for (const v of [{ ...q, [p]: rest }, { ...none, [p]: rest }]) out.set(JSON.stringify(v), v);
+          }
+        }
       }
       // The two ends of the time span of a sum or count, each deciding the test by itself.
       for (const x of mine) if (x.startsWith("derived.")) {
@@ -364,7 +389,7 @@ export function readerCases(model, { seed = 1, extra = { ints: [], texts: [] } }
   const t = model.resourceTypes[0];
   const out = [];
   const add = (q) => out.push(q);
-  const BROKEN = ["\u0000", "a\u0000b", "\uFFFD", "a\uFFFD", "\ud800", "x\udfff", "\ude00\ud83d"];
+  const BROKEN = ["\u0000", "a\u0000b", "\uFFFD", "a\uFFFD", "\ud800", "x\udfff", "\ude00\ud83d", ...Array.from({ length: 32 }, (_, i) => String.fromCharCode(0xd820 + 64 * i))];
   const GOOD = ["", "\u0001", "\uFFFC", "😀", "\ud7ff\ue000", "NULL", "'", '"', "\\", "\\ud800", "\\u0000"];
   const edge = (t2) => (t2 === "int" ? [MAX, -MAX, MAX + 1, -MAX - 1, 2 ** 63, -(2 ** 64), 1e300] : [0, -1, TS_MAX, TS_MAX + 1]);
   const values = (kind) => [
@@ -489,13 +514,16 @@ export function crowdCases(model, { seed = 1, count = 60 } = {}) {
   return out;
 }
 
+// Texts that every engine must refuse, wherever they stand.
+export const isBroken = (q) => /[\u0000\uFFFD]|\\u0000|\\ud[89a-f]/i.test(JSON.stringify(q));
+
 // The same request in other JSON text: 3 as 3.0, 3e0 or 30e-1, letters as escapes, keys in another order, more space.
 export function respell(q, style) {
   const [gap, colon] = style % 2 ? [" ", " : "] : ["", ":"];
-  const text = (s) => (style === 3 ? `"${Array.from({ length: s.length }, (_, i) => `\\u${s.charCodeAt(i).toString(16).padStart(4, "0")}`).join("")}"` : JSON.stringify(s));
+  const text = (s) => (style >= 3 ? `"${Array.from({ length: s.length }, (_, i) => `\\u${s.charCodeAt(i).toString(16).padStart(4, "0")[style === 4 ? "toUpperCase" : "toString"]()}`).join("")}"` : JSON.stringify(s));
   const go = (v) => {
     if (typeof v === "string") return text(v);
-    if (typeof v === "number" && Number.isSafeInteger(v)) return v === 0 && style === 2 ? "-0" : [`${v}.0`, `${v}e0`, `${v}0e-1`, `${v}.000`][style];
+    if (typeof v === "number" && Number.isSafeInteger(v)) return v === 0 && style === 2 ? "-0" : [`${v}.0`, `${v}e0`, `${v}0e-1`, `${v}.000`, `${v}`][style];
     if (Array.isArray(v)) return `[${gap}${v.map(go).join(`,${gap}`)}${gap}]`;
     if (v && typeof v === "object") return `{${gap}${Object.entries(v).filter(([, x]) => x !== undefined).reverse().map(([k, x]) => text(k) + colon + go(x)).join(`,${gap}`)}${gap}}`;
     return JSON.stringify(v);
@@ -530,17 +558,23 @@ export function aloneCases(model, { seed = 1, count = 300 } = {}) {
   return out;
 }
 
+// The request attributes a test depends on, through a total as well.
+const reads = (model, e) => attrsOf(e).flatMap((a) => {
+  const d = model.derived.find((x) => x.name === a);
+  return d ? ["context.now", ...d.match.map((m) => m.attr), d.plus].filter(Boolean) : [a];
+});
+
 // Requests aimed at a condition somebody wrote into the artifact, such as "when the state is alpha, forget the owner".
 // `near` says which constants stand next to which attribute on the changed lines. Known requests are bent to meet them, and
 // those are kept whose answer would change if one of these attributes were lost or replaced. `answerOf` is the reference.
-export function bentCases(model, bases, near, answerOf, { seed = 1, tries = 12000, keep = 1500 } = {}) {
+export function bentCases(model, bases, near, answerOf, { seed = 1, tries = 20000, keep = 2000 } = {}) {
   const r = rng(seed);
   const names = [...near.keys()].filter((a) => model.base.has(a));
   if (!names.length || !bases.length) return [];
   const spare = { string: ["", "a", "alpha", FRESH], bool: [true, false], int: [0, 1, 5, -1, MAX], timestamp: [0, BASE_NOW], set: [[], ["a"], ["alpha"], [FRESH]] };
   const fits = new Map(names.map((a) => {
     const t = model.base.get(a);
-    const l = [...near.get(a)].flatMap((v) => (typeof v === "number" ? [v, v, v + 1, v - 1, -v] : [v]));
+    const l = [...near.get(a)].flatMap((v) => (typeof v === "number" ? [v, v + 1, v - 1, -v] : [v]));
     return [a, t === "bool" ? [true, false] : t === "set" ? l.filter((v) => typeof v === "string").flatMap((v) => [[v], [v, FRESH]]) : l.filter((v) => typeOk(v, t))];
   }));
   const parts = (a) => [a.slice(0, a.indexOf(".")), a.slice(a.indexOf(".") + 1)];
@@ -551,23 +585,41 @@ export function bentCases(model, bases, near, answerOf, { seed = 1, tries = 1200
     const { [k]: _, ...rest } = q[p] ?? {};
     const next = { ...rest };
     if (v !== undefined) Object.defineProperty(next, k, { value: v, enumerable: true, configurable: true, writable: true });
-    return { ...q, [p]: next };
+    // Moving the clock moves the history along, so that the totals stay what they were.
+    const by = a === "context.now" && typeof v === "number" && typeof q[p]?.[k] === "number" ? v - q[p][k] : 0;
+    const history = by && Array.isArray(q.history) ? { history: q.history.map((h) => ({ ...h, at: Math.max(0, Math.min(TS_MAX, h.at + by)) })) } : {};
+    return { ...q, [p]: next, ...history };
   };
-  const sound = bases.filter((q) => ["principal", "resource", "context"].every((p) => isPart(q?.[p])) && JSON.parse(answerOf(q))[1] === "ok");
+  const isSound = (q) => ["principal", "resource", "context"].every((p) => isPart(q?.[p])) && JSON.parse(answerOf(q))[1] === "ok";
+  const sound = bases.filter(isSound);
   if (!sound.length) return [];
+  const others = (a) => (r.chance(0.5) ? undefined : r.pick([...fits.get(a), ...spare[model.base.get(a)]]));
+  const tells = (q, a, v) => JSON.stringify(v) !== JSON.stringify(get(q, a)) && answerOf(put(q, a, v)) !== answerOf(q);
+  // An equal share for each attribute, so that one which nearly always matters does not crowd out the others. First the
+  // requests where that attribute alone decides, then those with the other attributes bent.
   const [telling, rest] = [[], []];
-  for (let i = 0; i < tries && telling.length < keep; i++) {
-    let q = r.pick(sound);
-    for (const a of names) {
-      const x = r.next();
-      if (fits.get(a).length && x < 0.8) q = put(q, a, r.pick(fits.get(a)));
-      else if (x > 0.93) q = put(q, a, undefined);
+  for (const a of names) {
+    // The rules that read it, each test of theirs that does so on its own.
+    const readers = model.rules.filter((x) => leaves(x.cond).some(({ e }) => reads(model, e).includes(a)));
+    const aimed = [...readers].sort(() => r.next() - 0.5).slice(0, 6).flatMap((x, i) => ruleCases(model, x, { seed: seed + i, depth: 4, only: new Set([a, ...model.derived.filter((d) => d.plus === a || d.match.some((m) => m.attr === a)).map((d) => d.name)]) })).filter(isSound);
+    const start = [];
+    for (let i = 0; i < tries && start.length < 200; i++) {
+      const q = aimed.length && i % 4 ? aimed[(i * 7) % aimed.length] : r.pick(sound);
+      const v = others(a);
+      if (tells(q, a, v)) start.push([q, v]);
     }
-    const was = answerOf(q);
-    const a = r.pick(names);
-    const other = r.chance(0.5) ? undefined : r.pick([...fits.get(a), ...spare[model.base.get(a)]]);
-    if (JSON.stringify(other) !== JSON.stringify(get(q, a)) && answerOf(put(q, a, other)) !== was) telling.push(q);
-    else if (rest.length < keep / 5) rest.push(q);
+    let left = Math.ceil(keep / names.length);
+    for (let i = 0; i < tries / names.length && left > 0; i++) {
+      let [q, v] = start.length ? r.pick(start) : [r.pick(sound), others(a)];
+      for (const b of names) {
+        const x = r.next();
+        if (fits.get(b).length && x < (b === a ? 0.3 : 0.85)) q = put(q, b, r.pick(fits.get(b)));
+        else if (x > 0.95) q = put(q, b, undefined);
+      }
+      if (start.length && tells(q, a, v)) left -= telling.push(q) > 0;
+      else if (rest.length < keep / 3 && r.chance(0.3)) rest.push(q);
+      else if (!start.length && rest.length >= keep / 3) break;
+    }
   }
   return [...telling, ...rest];
 }
