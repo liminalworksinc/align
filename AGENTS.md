@@ -6,6 +6,7 @@
 - `lib/`: Core server domain, SQLite storage and migrations (`lib/v2/`), OAuth (`lib/oauth/`), MCP (`lib/mcp/`), trust pages (`lib/trust/`), config, and startup checks.
 - `packages/align-agent/`: Local `align` CLI, coding-harness hooks (Claude Code, Codex, Antigravity, Cursor, Gemini CLI, OpenCode), zero-Docker and container sandbox runners, macOS Touch ID and Linux/SSH Ed25519 TTY approval helpers, and Align background service.
 - `packages/align-connect/`: Stdio MCP bridge for clients without OAuth support.
+- `packages/policy-compiler/`: Compiles one approved rule set to Cedar, OPA, SQL, Python and JavaScript and checks each output in its real engine. Not used by the app. Tests: `npm --prefix packages/policy-compiler test`.
 - `specs/align/`: Behavioral contract specifications (goals, proposals, directives, budgets, MCP, local agent, transfer authorization, metrics, workspaces, interface).
 - `docs/`: User guide (`docs/user/getting-started.md`), operational guides (`HOSTING.md`, `MCP.md`, `RETENTION.md`, `ALLOCATION_EXPERIMENT.md`), wire contract (`docs/v2/WIRE.md`), trust/security pack (`docs/trust/`), ADRs (`docs/decisions/`), design docs (`docs/design/`), roadmap (`docs/roadmap/`), and archives.
 - `scripts/`: Operator script (`align-admin.mjs`), end-to-end test harnesses (`test-all.sh`, `test-v2.mjs`, `test-oauth.mjs`, `test-agent-live.mjs`, `test-budgets.mjs`, `test-v3-live-relay*.mjs`), docs checks (`check-docs.mjs`), and the check that every test script runs in both gates (`check-gates.mjs`).

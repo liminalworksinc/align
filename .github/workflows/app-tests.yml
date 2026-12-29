@@ -127,6 +127,27 @@ jobs:
           ALIGN_V3_HELPER_REQUIRED: ${{ runner.os == 'macOS' && '1' || '' }}
         run: npm --prefix packages/align-agent test
 
+  policy-compiler:
+    runs-on: ubuntu-24.04
+    # The first step that needs an engine builds it: the Cedar runner with Rust, the OPA runner with Go.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/policy-compiler/package-lock.json
+      - name: Install dependencies
+        run: npm ci --prefix packages/policy-compiler
+      # For the system Python, because the package runs Python without the user's own folder.
+      - name: Install the solvers
+        run: sudo python3 -m pip install --break-system-packages -r packages/policy-compiler/src/prove/requirements.txt
+      - name: Run policy-compiler test suite
+        run: npm --prefix packages/policy-compiler test
+
   build-app:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -277,7 +298,7 @@ jobs:
   # The one check to require for this workflow. It reports on every run: always() keeps it from being skipped, which
   # GitHub counts as a pass, and a job that failed, was skipped or was cancelled fails it.
   app-tests:
-    needs: [static-and-unit, align-agent, build-app, test-v2, test-oauth-and-relay, test-agent-live, test-image]
+    needs: [static-and-unit, align-agent, policy-compiler, build-app, test-v2, test-oauth-and-relay, test-agent-live, test-image]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -286,6 +307,7 @@ jobs:
         env:
           RES_STATIC: ${{ needs.static-and-unit.result }}
           RES_AGENT: ${{ needs.align-agent.result }}
+          RES_POLICY: ${{ needs.policy-compiler.result }}
           RES_BUILD: ${{ needs.build-app.result }}
           RES_V2: ${{ needs.test-v2.result }}
           RES_OAUTH_RELAY: ${{ needs.test-oauth-and-relay.result }}
@@ -294,12 +316,13 @@ jobs:
         run: |
           echo "static-and-unit:      $RES_STATIC"
           echo "align-agent:          $RES_AGENT"
+          echo "policy-compiler:      $RES_POLICY"
           echo "build-app:            $RES_BUILD"
           echo "test-v2:              $RES_V2"
           echo "test-oauth-and-relay: $RES_OAUTH_RELAY"
           echo "test-agent-live:      $RES_AGENT_LIVE"
           echo "test-image:           $RES_IMAGE"
-          for r in "$RES_STATIC" "$RES_AGENT" "$RES_BUILD" "$RES_V2" "$RES_OAUTH_RELAY" "$RES_AGENT_LIVE" "$RES_IMAGE"; do
+          for r in "$RES_STATIC" "$RES_AGENT" "$RES_POLICY" "$RES_BUILD" "$RES_V2" "$RES_OAUTH_RELAY" "$RES_AGENT_LIVE" "$RES_IMAGE"; do
             if [ "$r" != "success" ]; then
               echo "::error::One or more required app-tests jobs did not succeed."
               exit 1
