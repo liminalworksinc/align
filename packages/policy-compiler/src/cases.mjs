@@ -320,6 +320,25 @@ export function ruleCases(model, rule, { seed = 1, depth = 1, extra, only } = {}
           const q = request(model, new Map(base).set(x, v), r.pick(rule.actions), r.pick(rule.resourceTypes), r, false, place);
           out.set(JSON.stringify(q), q);
         }
+        // For a changed text: entries with a near twin (someone else's, one second older, or the same again), which must not
+        // change what the first one counts, and a total that decides by itself while the attribute added to it is missing.
+        if (extra) for (const v of flips) {
+          const facts = new Map(base).set(x, v);
+          const one = (f) => request(model, f, r.pick(rule.actions), r.pick(rule.resourceTypes), r, false, "last");
+          const q = one(facts);
+          const own = q.history ?? [];
+          const differ = (h, k) => ({ ...h, [k]: typeof h[k] === "string" ? `${h[k]}${FRESH}` : typeof h[k] === "boolean" ? !h[k] : h[k] > 0 ? h[k] - 1 : h[k] + 1 });
+          for (const k of [null, ...model.history.keys()]) {
+            const twins = own.map((h) => (k ? differ(h, k) : { ...h }));
+            for (const history of [[...own, ...twins], [...twins, ...own], own.flatMap((h, i) => [h, twins[i]])]) out.set(JSON.stringify({ ...q, history }), { ...q, history });
+          }
+          if (plus) {
+            const p = one(new Map(facts).set(plus, 0));
+            const [ns, k] = [plus.slice(0, plus.indexOf(".")), plus.slice(plus.indexOf(".") + 1)];
+            const { [k]: _, ...rest } = p[ns];
+            out.set(JSON.stringify({ ...p, [ns]: rest }), { ...p, [ns]: rest });
+          }
+        }
         // Texts that look alike but are not equal: one's own entries count, the other's do not.
         for (const [i, m] of match.entries()) if (model.history.get(m.field) === "string") for (const [one, two] of TWINS) for (const [mine2, theirs] of [[one, one], [one, two], [two, one]]) for (const v of flips.slice(0, 1)) {
           const q = request(model, new Map(base).set(x, v).set(m.attr, mine2), r.pick(rule.actions), r.pick(rule.resourceTypes), r, false, "last");
@@ -521,6 +540,42 @@ export function crowdCases(model, { seed = 1, count = 60 } = {}) {
 }
 
 // Texts that every engine must refuse, wherever they stand.
+// The given requests again with entries in their history, for a changed text that reads the history where the approved
+// rules do not: none, some that count, some of someone else, near twins, and the added attribute missing.
+export function historyCases(model, bases, { seed = 1 } = {}) {
+  const r = rng(seed);
+  const out = new Map();
+  const add = (q) => out.set(JSON.stringify(q), q);
+  const differ = (v) => (typeof v === "string" ? `${v}${FRESH}` : typeof v === "boolean" ? !v : v > 0 ? v - 1 : v + 1);
+  for (const b of bases) {
+    add({ ...b, history: [] });
+    for (const d of model.derived) for (const n of [1, 7]) {
+      const facts = new Map([[d.name, n + 2]]);
+      for (const x of [...d.match.map((m) => m.attr), "context.now", ...(d.plus ? [d.plus] : [])]) {
+        const [p, k] = [x.slice(0, x.indexOf(".")), x.slice(x.indexOf(".") + 1)];
+        if (b[p]?.[k] !== undefined && typeOk(b[p][k], model.types.get(x))) facts.set(x, b[p][k]);
+      }
+      if (d.plus) facts.set(d.plus, 2);
+      const h = request(model, facts, b.action, b.resourceType, r, false, "last");
+      const q = { ...b, history: h.history };
+      for (const p of ["principal", "resource", "context"]) if (Object.keys(h[p]).length) q[p] = { ...b[p], ...h[p] };
+      const lists = [h.history, [...h.history, ...h.history]];
+      for (const k of model.history.keys()) {
+        const twins = h.history.map((x) => ({ ...x, [k]: differ(x[k]) }));
+        lists.push(twins, [...h.history, ...twins], [...twins, ...h.history]);
+      }
+      for (const history of lists) {
+        add({ ...q, history });
+        if (!d.plus) continue;
+        const [p, k] = [d.plus.slice(0, d.plus.indexOf(".")), d.plus.slice(d.plus.indexOf(".") + 1)];
+        const { [k]: _, ...rest } = q[p];
+        add({ ...q, [p]: rest, history });
+      }
+    }
+  }
+  return [...out.values()];
+}
+
 export const isBroken = (q) => /[\u0000\uFFFD]|\\u0000|\\ud[89a-f]/i.test(JSON.stringify(q));
 
 // The same request in other JSON text: 3 as 3.0, 3e0 or 30e-1, letters as escapes, keys in another order, more space.

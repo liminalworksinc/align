@@ -1,6 +1,6 @@
 // Five real engines against the reference evaluator on made-up rule sets, and planted changes against the check.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -146,4 +146,23 @@ test("requests with several and repeated members show a rule rewritten with a sl
   ].map(([id, body]) => ({ id, ruleSet: s, engine: "js", text: slip(body) }));
   const got = await checkMany(items, { prove: false });
   assert.deepEqual(got.map((v) => v.verdict), ["match", "mismatch", "mismatch"]);
+});
+
+test("SQL: near twins in the history, a missing added attribute and a line that is no request show slips", async () => {
+  const s = JSON.parse(readFileSync(new URL("depot.json", import.meta.url), "utf8"));
+  const text = compile(s).files[FILE.sql];
+  const swap = (a, b) => {
+    assert.ok(text.includes(a), a);
+    return text.replace(a, b);
+  };
+  const same = 'json_extract(h.value, \'$."who"\') = "principal.id"';
+  const level = '"principal.level" >= "resource.level"';
+  const items = [
+    ["harmless", swap(level, '"resource.level" <= "principal.level"')],
+    ["twins", swap(same, `${same} AND NOT EXISTS (SELECT 1 FROM json_each(history) e WHERE json_extract(e.value, '$."amount"') = json_extract(h.value, '$."amount"') AND json_extract(e.value, '$."who"') <> json_extract(h.value, '$."who"'))`)],
+    ["two entries", swap(level, `${level} AND (history IS NULL OR NOT EXISTS (SELECT 1 FROM json_each(history) h, json_each(history) e WHERE json_extract(e.value, '$."at"') <> json_extract(h.value, '$."at"')))`)],
+    ["stops", swap("CREATE INDEX fired_id", "CREATE TEMP TABLE none (id TEXT PRIMARY KEY);\nDELETE FROM none WHERE id IN (SELECT id FROM requests WHERE json_extract(body, '$.action') = 'read');\nCREATE INDEX fired_id")],
+  ].map(([id, t]) => ({ id, ruleSet: s, engine: "sql", text: t }));
+  const got = await checkMany(items, { prove: false });
+  assert.deepEqual(got.map((v) => [v.id, v.verdict]), items.map((x) => [x.id, x.id === "harmless" ? "match" : "mismatch"]));
 });

@@ -1,5 +1,5 @@
 // The engine-free half of the check: which requests to ask, and when two answers are the same. Runs in a browser too.
-import { ruleCases, readerCases, pairCases, crowdCases, aloneCases, bentCases, isBroken, respell } from "./cases.mjs";
+import { ruleCases, readerCases, pairCases, crowdCases, aloneCases, bentCases, historyCases, isBroken, respell } from "./cases.mjs";
 import { reference } from "./reference.mjs";
 
 const key = (x) => JSON.stringify([x?.result?.decision, x?.result?.status, x?.result?.reasons, x?.fired?.permit, x?.fired?.forbid, x?.fired?.status]);
@@ -111,7 +111,7 @@ function hints(engine, fresh, text, attributes) {
   for (const v of late.ints) ints.add(v);
   for (const v of late.texts) texts.add(v);
   const front = (s) => [...s].slice(0, 40);
-  return { changed, extra: { ints: front(ints), texts: front(texts), attrs: front(attrs), names: front(idents) }, near };
+  return { changed, history: idents.has("history") || [...idents].some((x) => x.startsWith("derived_")), extra: { ints: front(ints), texts: front(texts), attrs: front(attrs), names: front(idents) }, near };
 }
 
 export function standardCases(model, seed = 1) {
@@ -151,6 +151,20 @@ export function moreCases(model, engine, fresh, text, { seed = 1, depth = 3, lim
     bend(more);
     for (let i = 0, n = more.length, step = Math.max(1, Math.floor(n / 1200)); i < n; i += step) more.push({ ...more[i], text: respell(more[i].q, (i / step) % 5) });
   } else if (more.length) bend(more);
+  if (h.history && model.history) {
+    const bases = [];
+    for (const r of focus.length ? focus.slice(0, 8) : model.rules.slice(0, 8)) {
+      let [yes, no] = [6, 3];
+      for (const { q } of more) if (yes + no && q && !(q.history?.length > 24)) {
+        const f = ref.fired(q);
+        if (f.status !== "ok") continue;
+        if ([...f.permit, ...f.forbid].includes(r.id) ? yes && yes-- : no && no--) bases.push(q);
+      }
+    }
+    more.push(...historyCases(model, bases, { seed: seed + 8 }).map((q) => ({ rule: null, q })));
+  }
+  // These two read the raw text themselves. One line that is no request must not stop or change the answers to the others.
+  if (["sql", "rego"].includes(engine)) for (const text of ["nonsense", "{", '{"action":', "[1", '"', "{}x", "\u0000", "nul", "{'action':1}", '{"action":"read",}']) more.push({ rule: null, q: null, text });
   // Each request once, and of those with a long history only a share: many thousands of them say nothing new.
   const seen = new Set();
   const once = more.filter((x) => { const k = x.text ?? JSON.stringify(x.q); return !seen.has(k) && seen.add(k); });
