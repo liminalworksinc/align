@@ -56,6 +56,12 @@ A **rule set** is one approved JSON document. A **request** is one JSON document
 - `actions` and `resourceTypes` are non-empty lists of declared names, or the string `"*"` for all declared names.
 - `when` is an expression (section 5). It is optional; the default is `{"op":"true"}`.
 - `window` is optional (section 6). `source` is optional and has no effect on results.
+- `name`, if given, is a string and `version`, if given, is an `int`. `rules` is required and may be empty.
+- An action or resource type is any string that is valid under section 4, compared exactly. A name appears once in its list.
+- Whole numbers in a rule set follow the `int` rules of section 4.
+- An unknown field anywhere in the rule set is an error, and so is a repeated key. A misspelt `window` must not quietly widen a permit, and two readers of one approved file must not see two rule sets.
+- `history` may be `{}`; it then holds only `at`. `at` may not be listed. It may be used in `match`.
+- Conditions nest at most 200 deep. There is no other limit in the language, but each engine has its own.
 - A rule set that breaks this section, or uses an undeclared or wrongly typed name in an expression, is rejected by the compiler. It never compiles in part.
 
 ## 3. When a rule fires
@@ -91,7 +97,7 @@ So missing information can never open access and can never switch off a forbid.
 5. `history` is present and the rule set declares no history, or it is not an array, or it has more than 1000 entries, or an entry is not an object with exactly the declared fields plus `at`, each of the right type.
 6. A derived sum (section 7), after adding `plus` if it has one, is outside the `int` range. This holds whether or not a rule covering the request reads it.
 
-Requests with repeated keys in one JSON object, numbers whose text is not exactly a double (such as `3.00000000000000000001`), and text that is not JSON are outside this specification.
+Requests with repeated keys in one JSON object, and numbers for which rounding to a double changes whether they are whole or in range (such as `3.00000000000000000001`), are outside this specification. `3.1` is inside it: it is not whole, so it is malformed as an `int`.
 
 ## 5. Expressions
 
@@ -102,7 +108,7 @@ An **operand** is `{"attr": NAME}` or `{"lit": VALUE}`. A **set operand** is `{"
 | `{"op":"true"}`, `{"op":"false"}` | constant |
 | `{"op":"and","args":[...]}`, `{"op":"or","args":[...]}` | at least one argument |
 | `{"op":"not","arg":E}` | |
-| `{"op":"has","attr":NAME}` | true if present, false if missing. Never unknown |
+| `{"op":"has","attr":NAME}` | NAME may be derived. True if present, false if missing. Never unknown |
 | `{"op":"eq"\|"ne","left":O,"right":O}` | both `string`, both `bool`, or both numeric (`int`, `timestamp`) |
 | `{"op":"lt"\|"le"\|"gt"\|"ge","left":O,"right":O}` | both numeric |
 | `{"op":"in","left":O,"right":S}` | left is a `string`: is it a member of S |
@@ -131,7 +137,7 @@ Every field is optional, but the window has at least one of `from`, `until`, `da
 With `now = context.now`, and floor division and modulo (never negative):
 
 - `local = now + offset * 60`, `minute = floor(local / 60) mod 1440`, `day = (floor(local / 86400) + 4) mod 7`.
-- `from`: `now >= from`. `until`: `now < until`.
+- `from` and `until` are timestamps. If `until` is not after `from` the window never opens. `from`: `now >= from`. `until`: `now < until`.
 - No `start`: `day` is in `days`.
 - `start < end`: `day` in `days` and `start <= minute < end`.
 - `start > end` (runs past midnight, and belongs to the day it starts on): (`day` in `days` and `minute >= start`) or (`(day + 6) mod 7` in `days` and `minute < end`).
@@ -141,12 +147,12 @@ The window is the `and` of these. If `context.now` is missing the window is unkn
 
 ## 7. Derived attributes (transaction limits)
 
-`derived` entries have a unique `name` of the form `derived.K`, a `kind` of `sum` or `count`, whole `seconds` from 1 to 315360000, and an optional `match` list. `sum` also has `field`, a declared `int` history field. Each `match` pairs a history field with an attribute of the same type (not `set`, not derived).
+`derived` entries have a unique `name` of the form `derived.K`, a `kind` of `sum` or `count`, whole `seconds` from 1 to 315360000, and an optional `match` list. `sum` also has `field`, a declared `int` history field; `count` has neither `field` nor `plus`. Each `match` pairs a history field with an attribute of the same type (not `set`, not derived).
 
 - If `history` is absent, `context.now` is missing, or any matched attribute is missing, the derived attribute is **missing**.
 - Otherwise it covers the entries with `now - seconds < at <= now` whose matched fields all equal their attributes. `count` is how many; `sum` is the exact total of `field`. With none, both are 0.
 
-A limit of 10,000 a day is a forbid rule over `derived.spent_day` plus the current amount. Because there is no arithmetic in expressions, a derived `sum` may set `"plus": NAME`, an `int` attribute added to the total. If that attribute is missing, the derived attribute is missing.
+A limit of 10,000 a day is a forbid rule over `derived.spent_day` plus the current amount. Because there is no arithmetic in expressions, a derived `sum` may set `"plus": NAME`, an `int` attribute (not derived) added to the total. If that attribute is missing, the derived attribute is missing.
 
 ## 8. State machines
 
@@ -155,7 +161,7 @@ A limit of 10,000 a day is a forbid rule over `derived.spent_day` plus the curre
   "transitions": [ {"from": "draft", "to": "review"}, {"from": "review", "to": "released", "when": {"op":"ge","left":{"attr":"principal.level"},"right":{"lit":2}}} ] }
 ```
 
-A machine means exactly one more forbid rule with id `machine:<id>`, covering that action and resource type, whose condition is `not (or over transitions of (state = from and to = to and when))`. `when` defaults to true. `state` and `to` name `string` attributes. There is at least one transition. A state machine never permits anything on its own. The id matches `[A-Za-z][A-Za-z0-9_-]{0,40}`.
+A machine means exactly one more forbid rule with id `machine:<id>`, covering that action and resource type, whose condition is `not (or over transitions of (state = from and to = to and when))`. `when` defaults to true. `state` and `to` name `string` attributes. There is at least one transition. A state machine never permits anything on its own. `action` and `resourceType` are one declared name each. Two machines may cover the same action. `source` is allowed. The id matches `[A-Za-z][A-Za-z0-9_-]{0,40}`.
 
 ## 9. Compiled artifacts
 
@@ -169,7 +175,7 @@ A machine means exactly one more forbid rule with id `machine:<id>`, covering th
 | Python 3.10 or later | `policy.py` | `evaluate(request) -> dict`, `fired(request) -> dict` |
 | JavaScript | `policy.mjs` | `evaluate(request)`, `fired(request)` |
 
-`fired` lists every rule that fires, `{"permit":[...],"forbid":[...],"status":"ok"}`, including permits that a forbid overrides.
+`fired` lists every rule that fires, `{"permit":[...],"forbid":[...],"status":"ok"}`, including permits that a forbid overrides. For a malformed request it is `{"permit":[],"forbid":[],"status":"malformed"}`.
 
 ## 10. The check
 
@@ -181,7 +187,7 @@ A machine means exactly one more forbid rule with id `machine:<id>`, covering th
 - For Cedar the artifact is `policy.cedar`. `policy.cedarschema` and `cedar.adapter.mjs` are taken from the same directory if they are there, else from a fresh compile. A defect in any of the three is in scope.
 - An artifact that does not load in its engine is a `mismatch`.
 
-`polc run --rules RULES.json --engine ENGINE [--artifact FILE] --cases CASES.ndjson` evaluates one request a line and prints one result a line, in order. With `--fired` each line is `{"result":RESULT,"fired":FIRED}`.
+`polc run --rules RULES.json --engine ENGINE [--artifact FILE] --cases CASES.ndjson` evaluates one request a line and prints one result a line, in order. Only U+000A ends a line. Empty lines are skipped, and a line that is not JSON is answered as malformed. With `--fired` each line is `{"result":RESULT,"fired":FIRED}`.
 
 ## 11. Source forms
 

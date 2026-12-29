@@ -32,7 +32,7 @@ const stop = (message, code = 1) => {
   process.exit(code);
 };
 const engine = () => (ENGINES.includes(o.engine) ? o.engine : stop(`--engine must be one of ${ENGINES.join(", ")}`));
-const lines = (f) => readFileSync(f, "utf8").split("\n").filter((x) => x.trim());
+const lines = (f) => readFileSync(f, "utf8").split("\n").filter(Boolean);
 const print = (text) => new Promise((r) => process.stdout.write(text, r));
 
 try {
@@ -45,9 +45,23 @@ try {
     const dir = mkdtempSync(join(tmpdir(), "polc-run-"));
     try {
       for (const [name, text] of Object.entries(compile(readRules(o.rules)).files)) writeFileSync(join(dir, name), text);
-      const [got] = await runAll(e, [{ artifact: o.artifact ?? join(dir, FILE[e]), fallback: dir, cases: lines(o.cases) }]);
+      const isJson = (l) => {
+        try {
+          JSON.parse(l);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const all = lines(o.cases);
+      const asked = all.filter(isJson);
+      const [got] = await runAll(e, [{ artifact: o.artifact ?? join(dir, FILE[e]), fallback: dir, cases: asked }]);
       if (got.loadError) stop(got.loadError, 3);
-      await print(got.map((g) => `${JSON.stringify(g.error ? { error: g.error } : o.fired ? g : g.result)}\n`).join(""));
+      const broken = { result: { decision: "deny", status: "malformed", reasons: [] }, fired: { permit: [], forbid: [], status: "malformed" } };
+      const tidy = ({ result: x, fired: f }) => ({ result: { decision: x.decision, status: x.status, reasons: x.reasons }, fired: { permit: f.permit, forbid: f.forbid, status: f.status } });
+      let at = 0;
+      const out = all.map((l) => (isJson(l) ? got[at++] : broken));
+      await print(out.map((g) => `${JSON.stringify(g.error ? { error: g.error } : o.fired ? tidy(g) : tidy(g).result)}\n`).join(""));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -69,6 +83,7 @@ try {
     for (let i = 0; i < items.length; i += 100) for (const v of await checkMany(items.slice(i, i + 100))) await print(`${JSON.stringify({ id: v.id, verdict: v.verdict })}\n`);
   } else stop(USAGE);
 } catch (e) {
+  if (e instanceof SyntaxError) stop(`rejected: not JSON: ${e.message}`, 4);
   if (e instanceof RuleSetError) stop(`rejected: ${e.message}`, 4);
   throw e;
 }

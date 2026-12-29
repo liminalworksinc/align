@@ -51,7 +51,7 @@ export function pools(model, tests, extra = { ints: [], texts: [] }) {
   const texts = new Map();
   const bucket = (m, a) => m.get(a) ?? m.set(a, []).get(a);
   const linked = [];
-  const attrs = new Set();
+  const attrs = new Set((extra.attrs ?? []).filter((a) => model.types.has(a)));
   for (const { e } of tests) {
     attrsOf(e).forEach((a) => attrs.add(a));
     if (e.op === "window") bucket(nums, "context.now").push(...aroundWindow(e));
@@ -262,6 +262,20 @@ export function ruleCases(model, rule, { seed = 1, depth = 1, extra } = {}) {
   // Every attribute missing in turn, and all of them.
   for (const a of attrs) add(new Map(yes).set(a, undefined));
   add(new Map());
+  // Attributes and constants that the artifact brings in and the rule does not have: a rule may listen to something it
+  // should ignore, alone or together with others.
+  const foreign = extra?.attrs?.filter((a) => pool.has(a)) ?? [];
+  if (foreign.length) {
+    const special = new Map(attrs.map((a) => [a, pool.get(a).filter((v) => (Array.isArray(v) ? v : [v]).some((x) => extra.ints.includes(x) || extra.texts.includes(x)))]));
+    const value2 = (a) => (r.chance(0.08) ? undefined : special.get(a).length && r.chance(0.7) ? r.pick(special.get(a)) : r.pick(pool.get(a)));
+    const some = bases.length ? bases.map(([, f]) => f) : [new Map()];
+    for (const a of foreign) for (const v of [undefined, ...cap(pool.get(a), 40)]) for (const f of cap(some, 4)) add(new Map(f).set(a, v));
+    for (let i = 0; i < 250 * depth; i++) {
+      const f = new Map(r.pick(some));
+      for (const a of i % 2 ? foreign : cap(attrs, 3)) f.set(a, value2(a));
+      add(f);
+    }
+  }
   // Derived values: vary what they are matched on.
   for (const d of model.derived) if (pool.has(d.name)) for (const need of ["context.now", ...d.match.map((m) => m.attr), d.plus].filter(Boolean)) {
     const q = request(model, yes, r.pick(rule.actions), r.pick(rule.resourceTypes), r);

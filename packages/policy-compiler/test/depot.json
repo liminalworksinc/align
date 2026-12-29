@@ -1,0 +1,39 @@
+{
+  "format": "align-policy/1",
+  "name": "depot-release",
+  "version": 7,
+  "schema": {
+    "actions": ["read", "release", "transition"],
+    "resourceTypes": ["Document", "WorkOrder"],
+    "attributes": {
+      "principal.id": "string", "principal.level": "int", "principal.roles": "set",
+      "resource.level": "int", "resource.sealed": "bool", "resource.state": "string",
+      "context.now": "timestamp", "context.amount": "int", "context.to_state": "string"
+    },
+    "history": { "who": "string", "amount": "int" }
+  },
+  "derived": [
+    { "name": "derived.released_today", "kind": "sum", "field": "amount", "seconds": 86400,
+      "match": [ { "field": "who", "attr": "principal.id" } ], "plus": "context.amount" }
+  ],
+  "machines": [
+    { "id": "work-order", "action": "transition", "resourceType": "WorkOrder",
+      "state": "resource.state", "to": "context.to_state",
+      "transitions": [ { "from": "draft", "to": "review" }, { "from": "review", "to": "released" } ] }
+  ],
+  "rules": [
+    { "id": "read-by-level", "effect": "permit", "actions": ["read"], "resourceTypes": "*",
+      "when": { "op": "ge", "left": { "attr": "principal.level" }, "right": { "attr": "resource.level" } } },
+    { "id": "sealed", "effect": "forbid", "actions": "*", "resourceTypes": ["Document"],
+      "when": { "op": "eq", "left": { "attr": "resource.sealed" }, "right": { "lit": true } } },
+    { "id": "release-parts", "effect": "permit", "actions": ["release"], "resourceTypes": ["WorkOrder"],
+      "when": { "op": "and", "args": [
+        { "op": "in", "left": { "lit": "releaser" }, "right": { "attr": "principal.roles" } },
+        { "op": "ge", "left": { "attr": "principal.level" }, "right": { "lit": 3 } } ] },
+      "window": { "days": [1, 2, 3, 4, 5], "start": 480, "end": 1020, "offset": -300 } },
+    { "id": "daily-limit", "effect": "forbid", "actions": ["release"], "resourceTypes": ["WorkOrder"],
+      "when": { "op": "gt", "left": { "attr": "derived.released_today" }, "right": { "lit": 10000 } } },
+    { "id": "move-order", "effect": "permit", "actions": ["transition"], "resourceTypes": ["WorkOrder"],
+      "when": { "op": "in", "left": { "lit": "planner" }, "right": { "attr": "principal.roles" } } }
+  ]
+}
