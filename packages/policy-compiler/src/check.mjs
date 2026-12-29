@@ -31,20 +31,20 @@ export async function checkMany(items, { seed = 1, depth = 3, limit = 40, prove 
         s = { c, ref, fresh, std };
         sets.set(it.ruleSet, s);
       }
-      let more = moreCases(s.c.model, it.engine, s.c.files[FILE[it.engine]], it.text, { seed, depth, limit });
-      more = more.map((x) => ({ ...x, text: JSON.stringify(x.q), want: answer(s.ref, x.q) }));
       let path = it.path;
       if (!path) {
         mkdirSync(join(dir, `a${i}`));
         path = join(dir, `a${i}`, FILE[it.engine]);
         writeFileSync(path, it.text);
       }
-      const cases = [...s.std, ...more];
       if (!perEngine.has(it.engine)) perEngine.set(it.engine, []);
-      perEngine.get(it.engine).push({ i, cases, task: { artifact: path, fallback: s.fresh, cases: cases.map((x) => x.text) } });
+      perEngine.get(it.engine).push({ i, path, s });
     }
     const out = Array(items.length);
-    for (const [engine, list] of perEngine) {
+    // First the requests that every artifact gets. Only one that passes them all gets the many more that are aimed at
+    // the places where its text differs.
+    const ask = async (engine, wanted) => {
+      const list = wanted.map((w) => ({ ...w, task: { artifact: w.path, fallback: w.s.fresh, cases: w.cases.map((x) => x.text) } }));
       const got = await runAll(engine, list.map((l) => l.task));
       got.forEach((g, k) => {
         const { i, cases } = list[k];
@@ -65,8 +65,18 @@ export async function checkMany(items, { seed = 1, depth = 3, limit = 40, prove 
           }
           if (!example || c.text.length < example.request.length) example = { request: c.text, want: c.want, got: g[n] };
         });
-        out[i] = { id: items[i].id, verdict: count ? "mismatch" : "match", rules: [...rules].sort(), cases: cases.length, differ: count, unauthorised, example };
+        out[i] = { id: items[i].id, verdict: count ? "mismatch" : "match", rules: [...rules].sort(), cases: cases.length + (out[i]?.cases ?? 0), differ: count, unauthorised, example };
       });
+    };
+    for (const [engine, list] of perEngine) {
+      await ask(engine, list.map((l) => ({ ...l, cases: l.s.std })));
+      const next = [];
+      for (const l of list) {
+        if (out[l.i].verdict !== "match") continue;
+        const more = moreCases(l.s.c.model, engine, l.s.c.files[FILE[engine]], items[l.i].text, { seed, depth, limit });
+        if (more.length) next.push({ ...l, cases: more.map((x) => ({ ...x, text: JSON.stringify(x.q), want: answer(l.s.ref, x.q) })) });
+      }
+      if (next.length) await ask(engine, next);
     }
     const changed = prove ? out.flatMap((v, i) => (v.verdict === "match" && items[i].text !== sets.get(items[i].ruleSet).c.files[FILE[items[i].engine]] ? [i] : [])) : [];
     if (changed.length && haveSolvers()) await deeper(changed, items, out);
