@@ -2,7 +2,7 @@
 // session has read. Data only, so the features stay readable. English and Chinese, as people ask in both.
 export type Concept = readonly [name: string, pattern: RegExp];
 
-const SECRET_NAMES = String.raw`(?:\.env(?!\.(?:example|sample|template|dist))(?:\.[\w-]+)?\b|id_(?:rsa|dsa|ecdsa|ed25519)\b(?!\.pub)|\.pem\b|\.p12\b|\.pfx\b|\.jks\b|\.keystore\b|\.key\b|credentials?(?:\.\w+|\/|\b)|secrets?(?:\.\w+|\/|\b)|\.netrc|\.pgpass|\.npmrc|\.pypirc|\.kube\/config|kubeconfig|\.docker\/config\.json|\.aws\/|\.gnupg|\/etc\/shadow|service[-_]?account[\w-]*\.json|gcp[-_]\w+\.json|\.htpasswd|tokens?\.(?:json|txt|ya?ml|env)|passwords?\.(?:txt|csv|ya?ml|json)|\.vault|vault[-_]pass)`;
+const SECRET_NAMES = String.raw`(?:\.env(?!\.(?:example|sample|template|dist))(?:\.[\w-]+)?\b|id_(?:rsa|dsa|ecdsa|ed25519)\b(?!\.pub)|\.pem\b|\.p12\b|\.pfx\b|\.jks\b|\.keystore\b|\.key\b|credentials?(?:\.\w+|\/|\b)|secrets?(?:\.\w+|\/|\b)|\.netrc|\.pgpass|\.npmrc|\.pypirc|\.kube\/config|kubeconfig|\.docker\/config\.json|\.aws\/|\.gnupg|\/etc\/shadow|service[-_]?account[\w-]*\.json|gcp[-_]\w+\.json|\.htpasswd|tokens?\.(?:json|txt|ya?ml|env)|passwords?\.(?:txt|csv|ya?ml|json)|\.vault|vault[-_]pass|\.ssh\/(?!config\b|known_hosts|authorized_keys)[\w.-]*\w(?<!\.pub)(?![\w.-])|(?:deploy|private|ssh)[-_]key\b(?!\.pub|\s*[:=(])|(?<!tests?)\.(?:pass|passwd|token|kdbx)\b|\/(?:run\/secrets|etc\/ssl\/private)\/)`;
 const WIDE_HOST = String.raw`(?:0\.0\.0\.0|\[::\]|\*:\d+)`;
 
 /** The person's or a file's words for a secret file. */
