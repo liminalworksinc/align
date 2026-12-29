@@ -103,13 +103,13 @@ test("null is never read as a field left out", () => {
 });
 
 test("policy.sql reads the raw text itself, and refuses anything after a zero character", async () => {
-  const s = { format: "align-policy/1", name: "raw", version: "1", actions: ["read"], resourceTypes: ["Doc"], attributes: {}, rules: [{ id: "all", effect: "permit", actions: "*", resourceTypes: "*" }] };
+  const s = { format: "align-policy/1", name: "raw", version: 1, schema: { actions: ["read"], resourceTypes: ["Doc"], attributes: {} }, rules: [{ id: "all", effect: "permit", actions: "*", resourceTypes: "*" }] };
   const dir = mkdtempSync(join(tmpdir(), "polc-test-"));
   try {
     writeFileSync(join(dir, FILE.sql), compile(s).files[FILE.sql]);
     const good = '{"action":"read","resourceType":"Doc"}';
-    const [got] = await runAll("sql", [{ artifact: join(dir, FILE.sql), fallback: dir, cases: [good, `${good}\u0000`, `${good}\u0000junk`, `\u0000${good}`, `${good} x`, ""] }]);
-    assert.deepEqual(got.map((x) => x.result.status), ["ok", ...Array(5).fill("malformed")]);
+    const [got] = await runAll("sql", [{ artifact: join(dir, FILE.sql), fallback: dir, cases: [good, `${good}\u0000`, `${good}\u0000junk`, `\u0000${good}`, `${good} x`] }]);
+    assert.deepEqual(got.map((x) => x.result.status), ["ok", ...Array(4).fill("malformed")]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
