@@ -35,7 +35,7 @@ Cedar cannot add up amounts or work out the day of the week, so `cedar.adapter.m
 
 ## Known limits
 
-- The SQL output takes at most about 1,900 attributes and derived values, because SQLite allows 2,000 columns.
+- SQLite allows 2,000 columns. Past 1,900 attributes and derived values, the SQL output works the rest out where they are used, which is slower.
 - Very deep or wide conditions are cut into parts so that each engine can load them. `prove` may report such a rule as not proved.
 
 ## Tests

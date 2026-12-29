@@ -277,6 +277,24 @@ export function ruleCases(model, rule, { seed = 1, depth = 1, extra } = {}) {
       }
     }
   }
+  // The rule would fire, but the request is malformed: nothing may fire.
+  for (const f of new Set([yes, ...bases.filter(([w]) => w !== false).slice(0, 3).map(([, x]) => x)]))
+    for (const more of [{ extra: 1 }, model.history ? { history: [{}] } : { history: [] }]) {
+      const q = { ...request(model, f, r.pick(rule.actions), r.pick(rule.resourceTypes), r), ...more };
+      out.set(JSON.stringify(q), q);
+    }
+  // The same with a running total that leaves the range, above or below: that too makes a request malformed.
+  const sums = model.derived.filter((d) => d.kind === "sum");
+  for (const d of new Set([...sums.filter((x) => pool.has(x.name)), ...sums.slice(0, 3)])) for (const n of [MAX, -MAX]) {
+    const facts = new Map(yes);
+    if (facts.get(d.name) === undefined) facts.set(d.name, 0);
+    const q = request(model, facts, r.pick(rule.actions), r.pick(rule.resourceTypes), r, false);
+    const now = q.context.now;
+    const row = Object.fromEntries([...model.history].map(([k, t]) => [k, t === "string" ? "x" : t === "bool" ? true : 1]));
+    for (const m of d.match) row[m.field] = q[m.attr.split(".")[0]][m.attr.split(".")[1]];
+    for (let i = 0; i < 3; i++) q.history.push({ ...row, at: now, [d.field]: n });
+    out.set(JSON.stringify(q), q);
+  }
   // Every attribute missing in turn, and all of them.
   for (const a of attrs) add(new Map(yes).set(a, undefined));
   add(new Map());
