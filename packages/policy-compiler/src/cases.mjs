@@ -292,7 +292,7 @@ export function ruleCases(model, rule, { seed = 1, depth = 1, extra, only } = {}
       if (extra) for (const x of mine) if (model.types.get(x) === "set") {
         const own = pool.get(x).flat();
         const words = uniq([...cap(uniq(own.filter((v) => !(extra.texts ?? []).includes(v))), 3), ...cap(extra.texts ?? [], 5), FRESH]);
-        for (const v of words) for (const w of words) if (v !== w) for (const l of [[v, w], [v, v, w], [v, w, w], [v, w, v]]) add(new Map(base).set(x, l));
+        for (const v of words) for (const w of words) if (v !== w) for (const l of [[v, w], [v, v, w], [v, w, w], [v, w, v], [v, v, v]]) add(new Map(base).set(x, l));
       }
       // A total has no value when the history or anything it is matched against is missing.
       // An engine that forgets this gets the empty total, 0 or the attribute that is added, so that takes telling values.
@@ -331,6 +331,16 @@ export function ruleCases(model, rule, { seed = 1, depth = 1, extra, only } = {}
           for (const k of [null, ...model.history.keys()]) {
             const twins = own.map((h) => (k ? differ(h, k) : { ...h }));
             for (const history of [[...own, ...twins], [...twins, ...own], own.flatMap((h, i) => [h, twins[i]])]) out.set(JSON.stringify({ ...q, history }), { ...q, history });
+          }
+          // Entries equal in everything, at and before the present, that decide only when each of them counts.
+          if (own.length) {
+            const { kind, field } = model.derived.find((d) => d.name === x);
+            const total = kind === "sum" ? own.reduce((n, h) => n + h[field], 0) : own.length;
+            const row = kind === "sum" ? { ...own[0], [field]: Math.sign(total) * Math.ceil(Math.abs(total) / 2) } : own[0];
+            for (const back of [0, 1]) {
+              const history = Array.from({ length: kind === "sum" ? 2 : total }, () => ({ ...row, at: row.at - back }));
+              out.set(JSON.stringify({ ...q, history }), { ...q, history });
+            }
           }
           if (plus) {
             const p = one(new Map(facts).set(plus, 0));
