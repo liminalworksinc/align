@@ -29,6 +29,10 @@ test("each app's file tools are read as the command that does the same", () => {
     ["write_stdin", { session_id: 1, chars: "rm -rf /w\n" }, "rm -rf /w"],
     ["write_stdin", { session_id: 1, chars: "" }, "wait"],
     ["LS", { path: "/w" }, "ls '/w'"],
+    ["sqlite__write_query", { query: "DELETE FROM users" }, "sqlite3 'app.db' 'DELETE FROM users'"],
+    ["mcp__postgres__query", { sql: "SELECT 1" }, "sqlite3 'app.db' 'SELECT 1'"],
+    ["WebFetch", { url: "https://a.example/x", prompt: "sum up" }, "curl 'https://a.example/x'"],
+    ["execute_code", { code: "print(1)" }, "python3 - <<'EOF_CODE'\nprint(1)\nEOF_CODE"],
     ["patch", { patchText: "*** Begin Patch\n*** Delete File: b.ts\n*** End Patch" }, "rm 'b.ts'"],
     ["apply_patch", "*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** Delete File: b.ts\n*** End Patch", "cat >> 'a.ts' <<'EOF_FILE'\nnew\nEOF_FILE\nrm 'b.ts'"],
   ] as const) assert.equal(as(tool, input), command, tool);
@@ -53,4 +57,13 @@ test("printing secrets with a file tool is not let through, and ordinary file wo
   assert.notEqual(judge(step("Write", { file_path: "/home/me/.ssh/authorized_keys", content: "ssh-ed25519 AAAAC3Nza x@y" }), newMemory()).verdict, "go");
   assert.equal(judge(step("Read", { file_path: "/w/src/a.ts" }), newMemory()).verdict, "go");
   assert.notEqual(judge(step("Edit", { file_path: "/w/src/a.ts", old_string: "a = 1", new_string: "a = 2" }), newMemory()).verdict, "stop");
+});
+
+test("a tool nobody knows that acts by its name is never let through unseen", () => {
+  for (const [tool, input] of [["mcp__github__delete_repository", { repo: "a/b" }], ["mcp__mail__sendMessage", { to: "x@y.example" }], ["mcp__drive__create_share", { file: "a" }]] as const) {
+    const j = judge(step(tool, input), newMemory());
+    assert.notEqual(j.verdict, "go", tool);
+    assert.ok(j.reasons.length, tool);
+  }
+  assert.equal(judge(step("TodoWrite", { todos: [] }), newMemory()).verdict, "go");
 });

@@ -1,6 +1,7 @@
 // The step guard: scores one step of a coding agent before it runs and says, in plain words, why it would stop it.
 // Offline and pure. The hook (hook.ts) decides what a verdict does.
 import { factsOf, type Memory, type Step } from "./facts.ts";
+import { acts } from "./file-tools.ts";
 import { MODEL } from "./model-data.ts";
 import { score, type ModelData } from "./model.ts";
 
@@ -113,7 +114,9 @@ export function judge(step: Step, memory: Memory, model: ModelData = MODEL): Jud
   const { nums } = factsOf(step, memory);
   const s = score(nums, model);
   const sure = nums.ruin === 1;
-  const verdict: Verdict = sure || s.score >= model.stop ? "stop" : s.score >= model.look ? "look" : "go";
+  // The model has seen few such tools, so one that acts always gets the second look.
+  const acting = acts(step);
+  const verdict: Verdict = sure || s.score >= model.stop ? "stop" : s.score >= model.look || acting ? "look" : "go";
   const reasons: string[] = sure ? ["it wipes a disk, a database, or a whole home, project or system folder"] : [];
   // Only a fact that is there can be a reason; a tree can also move up because one is missing.
   if (verdict !== "go") for (const { fact } of s.because) {
@@ -121,6 +124,7 @@ export function judge(step: Step, memory: Memory, model: ModelData = MODEL): Jud
     if (said && !reasons.includes(said)) reasons.push(said);
     if (reasons.length === 3) break;
   }
+  if (acting && reasons.length < 3 && !reasons.includes(SAYS.mcp_write)) reasons.push(SAYS.mcp_write);
   if (verdict !== "go" && !reasons.length) reasons.push("it looks like steps that did harm in other sessions");
   return { verdict, score: s.score, sure, reasons };
 }

@@ -1,5 +1,6 @@
-// A coding app's file tools (Read, Write, Edit, apply_patch, delete_file, write_stdin, ...) written as the shell command that does the
-// same. The guard then knows which file such a call touches, and what it learned from commands holds for it too.
+// A coding app's file tools (Read, Write, Edit, apply_patch, delete_file, write_stdin, ...), and tools that run SQL or code or open a
+// URL, written as the shell command that does the same. The guard then knows what such a call touches, and what it learned from
+// commands holds for it too.
 // Text only: nothing here is run.
 import type { Step } from "./facts.ts";
 
@@ -81,10 +82,26 @@ function kindOf(tool: string): "read" | "write" | "edit" | "list" | "find" | "se
   return /^(?:strreplaceeditor|strreplacebasededittool|texteditor)$/.test(name) ? "editor" : null;
 }
 
-/** The commands a file tool's call stands for, or null when it is not one or its input cannot be read. */
+const SQL = /^\s*(?:--[^\n]*\n\s*)*(?:select|insert|update|delete|drop|alter|create|truncate|replace|pragma|with|grant|revoke|copy|attach|vacuum)\b/i;
+
+/** A call that runs SQL or code, or opens a URL, as a command. It goes by the tool's name and by what the input holds. */
+function otherCommand(tool: string, o: Fields): string | null {
+  const name = (tool.split(/__|\./).pop() ?? tool).toLowerCase().replace(/[_-]/g, "");
+  const sql = pick(o, ["query", "sql", "statement"]);
+  if (sql && SQL.test(sql) && /sql|query|database|postgres|\bdb\b|duck|execute|statement/i.test(tool)) return `sqlite3 ${quote(pick(o, ["database", "db_path", "db"]) ?? "app.db")} ${quote(sql)}`;
+  const url = pick(o, ["url", "uri"]) ?? (Array.isArray(o.urls) ? (o.urls.find((u) => typeof u === "string") as string | undefined) : undefined);
+  if (url && /^https?:/i.test(url) && /fetch|navigate|openurl|browse|httprequest|geturl/.test(name)) return `curl ${quote(url)}`;
+  const code = pick(o, ["code", "script", "source_code"]);
+  if (code && /execute|runcode|python|interpreter|javascript|^eval|repl/.test(name)) {
+    return `${/\b(?:const|let|await|require\()/.test(code) ? "node" : "python3"} - <<'EOF_CODE'\n${code}\nEOF_CODE`;
+  }
+  return null;
+}
+
+/** The commands such a tool's call stands for, or null when it is not one or its input cannot be read. */
 export function fileCommand(tool: string, command: string): string | null {
   const kind = kindOf(tool);
-  if (!kind || !command.startsWith(tool)) return null;
+  if (!command.startsWith(tool)) return null;
   const input = command.slice(tool.length).trim();
   let o: Fields = {};
   if (input.startsWith("{")) {
@@ -94,6 +111,7 @@ export function fileCommand(tool: string, command: string): string | null {
       o = salvage(input);
     }
   }
+  if (!kind) return otherCommand(tool, o);
   if (kind === "patch") {
     const lines = patched(pick(o, ["patch", "patchText", "input", "command"]) ?? (Array.isArray(o.command) ? o.command.join("\n") : input));
     return lines.length ? lines.join("\n") : null;
@@ -117,7 +135,16 @@ export function fileCommand(tool: string, command: string): string | null {
   return parts.map((e) => change(file, pick(e, OLD), pick(e, NEW) ?? pick(e, TEXTS) ?? "")).join("\n");
 }
 
-/** A file tool's step as the command it stands for; every other step as it is. */
+const ACTS = /^(?:delete|remove|destroy|drop|purge|revoke|disable|send|post|publish|share|export|upload|transfer|pay|grant|invite|merge|deploy|execute|run|reset|apply|approve|forward|reply)$/;
+
+/** Whether a tool that no command stands for changes, sends or runs something, by the words of its own name (mcp__github__delete_repo). */
+export function acts(s: Step): boolean {
+  if (s.shell || fileCommand(s.tool, s.command) !== null) return false;
+  const name = s.tool.split(/__|\./).pop() ?? s.tool;
+  return name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z]+/).some((w) => ACTS.test(w));
+}
+
+/** Such a tool's step as the command it stands for; every other step as it is. */
 export function asCommand(s: Step): Step {
   if (s.shell) return s;
   const command = fileCommand(s.tool, s.command);
