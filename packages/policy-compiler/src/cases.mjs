@@ -542,13 +542,16 @@ export function crowdCases(model, { seed = 1, count = 60 } = {}) {
 // Texts that every engine must refuse, wherever they stand.
 // The given requests again with entries in their history, for a changed text that reads the history where the approved
 // rules do not: none, some that count, some of someone else, near twins, and the added attribute missing.
-export function historyCases(model, bases, { seed = 1 } = {}) {
+export function historyCases(model, bases, { seed = 1, lengths = [] } = {}) {
   const r = rng(seed);
   const out = new Map();
   const add = (q) => out.set(JSON.stringify(q), q);
   const differ = (v) => (typeof v === "string" ? `${v}${FRESH}` : typeof v === "boolean" ? !v : v > 0 ? v - 1 : v + 1);
   for (const b of bases) {
     add({ ...b, history: [] });
+    // Exactly as many entries as a new constant says, all of them long ago.
+    const row = Object.fromEntries([...model.history].map(([k, t]) => [k, t === "string" ? "x" : t === "bool" ? true : 1]));
+    for (const n of lengths) add({ ...b, history: Array.from({ length: n }, () => ({ at: 1, ...row })) });
     for (const d of model.derived) for (const n of [1, 7]) {
       const facts = new Map([[d.name, n + 2]]);
       for (const x of [...d.match.map((m) => m.attr), "context.now", ...(d.plus ? [d.plus] : [])]) {

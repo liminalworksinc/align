@@ -161,7 +161,7 @@ export function moreCases(model, engine, fresh, text, { seed = 1, depth = 3, lim
         if ([...f.permit, ...f.forbid].includes(r.id) ? yes && yes-- : no && no--) bases.push(q);
       }
     }
-    more.push(...historyCases(model, bases, { seed: seed + 8 }).map((q) => ({ rule: null, q })));
+    more.push(...historyCases(model, bases, { seed: seed + 8, lengths: h.extra.ints.filter((n) => n > 0 && n <= 1000).slice(0, 6) }).map((q) => ({ rule: null, q })));
   }
   // These two read the raw text themselves. One line that is no request must not stop or change the answers to the others.
   if (["sql", "rego"].includes(engine)) for (const text of ["nonsense", "{", '{"action":', "[1", '"', "{}x", "\u0000", "nul", "{'action':1}", '{"action":"read",}']) more.push({ rule: null, q: null, text });
