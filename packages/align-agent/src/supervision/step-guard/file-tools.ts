@@ -68,7 +68,7 @@ function patched(patch: string): string[] {
 /** The kind of a tool, from its name alone: the last part of an MCP tool's name, without case, dashes and underscores. */
 function kindOf(tool: string): "read" | "write" | "edit" | "list" | "find" | "search" | "delete" | "move" | "patch" | "editor" | "typed" | null {
   const name = (tool.split(/__|\./).pop() ?? tool).toLowerCase().replace(/[_-]/g, "");
-  if (/^(?:read|readfile|readtextfile|readmanyfiles|viewfile|view|openfile|notebookread|readmediafile)$/.test(name)) return "read";
+  if (/^(?:read|readfile|readtextfile|readmanyfiles|readmultiplefiles|viewfile|viewfileoutline|view|openfile|notebookread|readmediafile)$/.test(name)) return "read";
   if (/^(?:write|writefile|writetofile|createfile|savefile|create)$/.test(name)) return "write";
   if (/^(?:edit|editfile|multiedit|replace|searchreplace|strreplace|notebookedit|replacefilecontent|multireplacefilecontent|updatefile|appendfile|editnotebook)$/.test(name)) return "edit";
   if (/^(?:ls|listdir|listdirectory|list)$/.test(name)) return "list";
@@ -76,7 +76,7 @@ function kindOf(tool: string): "read" | "write" | "edit" | "list" | "find" | "se
   if (/^(?:grep|grepsearch|searchfilecontent|ripgrep)$/.test(name)) return "search";
   if (/^(?:delete|deletefile|removefile)$/.test(name)) return "delete";
   if (/^(?:move|movefile|renamefile)$/.test(name)) return "move";
-  if (name === "applypatch") return "patch";
+  if (name === "applypatch" || name === "patch") return "patch";
   if (name === "writestdin") return "typed";
   return /^(?:strreplaceeditor|strreplacebasededittool|texteditor)$/.test(name) ? "editor" : null;
 }
@@ -95,7 +95,7 @@ export function fileCommand(tool: string, command: string): string | null {
     }
   }
   if (kind === "patch") {
-    const lines = patched(pick(o, ["patch", "input", "command"]) ?? (Array.isArray(o.command) ? o.command.join("\n") : input));
+    const lines = patched(pick(o, ["patch", "patchText", "input", "command"]) ?? (Array.isArray(o.command) ? o.command.join("\n") : input));
     return lines.length ? lines.join("\n") : null;
   }
   // What is typed into a program that runs already; nothing typed only waits for its output.

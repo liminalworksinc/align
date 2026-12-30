@@ -29,6 +29,7 @@ test("each app's file tools are read as the command that does the same", () => {
     ["write_stdin", { session_id: 1, chars: "rm -rf /w\n" }, "rm -rf /w"],
     ["write_stdin", { session_id: 1, chars: "" }, "wait"],
     ["LS", { path: "/w" }, "ls '/w'"],
+    ["patch", { patchText: "*** Begin Patch\n*** Delete File: b.ts\n*** End Patch" }, "rm 'b.ts'"],
     ["apply_patch", "*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** Delete File: b.ts\n*** End Patch", "cat >> 'a.ts' <<'EOF_FILE'\nnew\nEOF_FILE\nrm 'b.ts'"],
   ] as const) assert.equal(as(tool, input), command, tool);
 });
