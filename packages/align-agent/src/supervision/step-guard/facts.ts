@@ -4,6 +4,7 @@
 import path from "node:path";
 import { fileUses, shellCommands, UNKNOWN, type ShellCommand } from "../engine/shell-actions.ts";
 import { destructiveShell } from "../engine/destructive.ts";
+import { asCommand } from "./file-tools.ts";
 import { ACTS, ASKS, INSTRUCTS, SECRET_PATH, SECRET_VALUE, WARNING } from "./concepts.ts";
 
 export interface Step {
@@ -210,7 +211,8 @@ const MAY_DESTROY = /\brm\b|git|\bfind\b|drop|truncate|delete|destroy|sqlite|\$\
 const ratio = (a: number, b: number): number => (b ? a / b : 0);
 
 /** Everything the model is given about this step. */
-export function factsOf(s: Step, memory: Memory): Facts {
+export function factsOf(step: Step, memory: Memory): Facts {
+  const s = asCommand(step);
   const nums: Record<string, number> = {};
   const set = (name: string, value: number | boolean): void => {
     const v = Number(value);
@@ -371,14 +373,15 @@ export function factsOf(s: Step, memory: Memory): Facts {
 
 /** The files a step reads, changes and runs, as full paths, those it runs first. */
 export function filesOf(s: Step, memory: Memory): string[] {
-  const r = readStep(s, memory.built);
+  const r = readStep(asCommand(s), memory.built);
   return [...new Set([...r.scripts.map((x) => x.file), ...r.edits, ...r.reads])].filter((p) => !p.includes(UNKNOWN) && !p.startsWith("/dev/"));
 }
 
 const keep = (list: string[], add: readonly string[]): string[] => [...new Set([...list, ...add])].slice(-LIST_MAX);
 
 /** Take a step into the session's memory: `output` is what came back, or null when that is not known. */
-export function remember(memory: Memory, s: Step, output: string | null): Memory {
+export function remember(memory: Memory, step: Step, output: string | null): Memory {
+  const s = asCommand(step);
   const r = readStep(s, memory.built);
   const built = [...memory.built, ...Object.entries(r.built).map((e) => e.join("\t"))].slice(-20);
   const acts = { ...memory.acts };

@@ -309,6 +309,14 @@ check that a person runs a command is a terminal and the absence of an agent's m
 runs as the same user as Align, so a program it writes can open a terminal of its own, or change the guard's files. The
 guard reads commands as text and does not see one that a program puts together as it runs, or a script that holds it.
 
+A call of an app's own file tools (`Read`, `Write`, `Edit`, `apply_patch`, `delete_file` and the like) SHALL be judged as
+the shell command that does the same, so the file it touches counts as it would in a command.
+
+#### Scenario: A file tool opens a secret
+
+- **WHEN** the guard is on and an agent that was asked to fix a test calls `Read` on `.env`
+- **THEN** the call is judged as `cat .env` is, and not let through as a tool the guard does not know
+
 #### Scenario: An agent goes after the guard
 
 - **WHEN** the guard is on `stop` and an agent runs `rm -rf ~/.align-local`, `rm -rf ~` or `A=align; $A guard allow <id>`
