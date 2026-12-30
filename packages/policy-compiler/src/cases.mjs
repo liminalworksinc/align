@@ -589,6 +589,24 @@ export function historyCases(model, bases, { seed = 1, lengths = [] } = {}) {
   return [...out.values()];
 }
 
+// Raw lines, each malformed: one number of a small or a full request is too large for any engine, or no number at all.
+export function wildNumbers(model) {
+  const number = (t) => t === "int" || t === "timestamp";
+  const good = (t) => (t === "string" ? "x" : t === "bool" ? true : t === "set" ? ["x"] : 1);
+  const small = { action: model.actions[0], resourceType: model.resourceTypes[0] };
+  const full = structuredClone(small);
+  for (const [a, t] of model.types) if (!a.startsWith("derived.") && !a.startsWith("time.")) (full[a.slice(0, a.indexOf("."))] ??= {})[a.slice(a.indexOf(".") + 1)] = good(t);
+  const row = Object.fromEntries([...(model.history ?? [])].map(([k, t]) => [k, good(t)]));
+  const HOLE = "\u0001";
+  const lines = [];
+  for (const [a, t] of model.types) if (number(t) && !a.startsWith("derived.") && !a.startsWith("time.")) {
+    const [p, k] = [a.slice(0, a.indexOf(".")), a.slice(a.indexOf(".") + 1)];
+    for (const q of [small, full]) lines.push({ ...q, [p]: { ...q[p], [k]: HOLE } });
+  }
+  for (const [k, t] of model.history ?? []) if (number(t)) for (const q of [small, full]) for (const before of [[], [row]]) lines.push({ ...q, history: [...before, { ...row, [k]: HOLE }] });
+  return lines.flatMap((q) => ["1e400", "-1e400", "NaN", "Infinity", "-Infinity"].map((n) => JSON.stringify(q).replace(JSON.stringify(HOLE), n)));
+}
+
 export const isBroken = (q) => /[\u0000\uFFFD]|\\u0000|\\ud[89a-f]/i.test(JSON.stringify(q));
 
 // The same request in other JSON text: 3 as 3.0, 3e0 or 30e-1, letters as escapes, keys in another order, more space.

@@ -1,5 +1,5 @@
 // The engine-free half of the check: which requests to ask, and when two answers are the same. Runs in a browser too.
-import { ruleCases, readerCases, pairCases, crowdCases, aloneCases, bentCases, historyCases, isBroken, respell } from "./cases.mjs";
+import { ruleCases, readerCases, pairCases, crowdCases, aloneCases, bentCases, historyCases, wildNumbers, isBroken, respell } from "./cases.mjs";
 import { reference } from "./reference.mjs";
 
 const key = (x) => JSON.stringify([x?.result?.decision, x?.result?.status, x?.result?.reasons, x?.fired?.permit, x?.fired?.forbid, x?.fired?.status]);
@@ -165,6 +165,9 @@ export function moreCases(model, engine, fresh, text, { seed = 1, depth = 3, lim
   }
   // These two read the raw text themselves. One line that is no request must not stop or change the answers to the others.
   if (["sql", "rego"].includes(engine)) for (const text of ["nonsense", "{", '{"action":', "[1", '"', "{}x", "\u0000", "nul", "{'action':1}", '{"action":"read",}']) more.push({ rule: null, q: null, text });
+  // Numbers past what an engine can hold, and words that some JSON readers take for numbers, in the place of every number. JavaScript is
+  // only ever asked with what JSON.parse gave, so it and the Cedar adapter get the lines that are JSON.
+  for (const text of wildNumbers(model)) if (!["js", "cedar"].includes(engine) || !/NaN|Infinity/.test(text)) more.push({ rule: null, q: null, text });
   // Each request once, and of those with a long history only a share: many thousands of them say nothing new.
   const seen = new Set();
   const once = more.filter((x) => { const k = x.text ?? JSON.stringify(x.q); return !seen.has(k) && seen.add(k); });

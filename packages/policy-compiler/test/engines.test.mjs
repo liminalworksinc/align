@@ -166,3 +166,14 @@ test("SQL: near twins in the history, a missing added attribute and a line that 
   const got = await checkMany(items, { prove: false });
   assert.deepEqual(got.map((v) => [v.id, v.verdict]), items.map((x) => [x.id, x.id === "harmless" ? "match" : "mismatch"]));
 });
+
+test("numbers past what an engine can hold show a changed whole-number test", async () => {
+  const depot = JSON.parse(readFileSync(new URL("depot.json", import.meta.url), "utf8"));
+  const text = compile(depot).files["policy.py"];
+  const order = text.replace("return lo <= v <= hi and v == int(v)", "return v == int(v) and lo <= v <= hi");
+  assert.notEqual(order, text);
+  const files = Object.fromEntries(ENGINES.map((e) => [e, compile(depot).files[FILE[e]]]));
+  const items = [{ id: "overflow", ruleSet: depot, engine: "python", text: order }, ...Object.entries(files).map(([e, t]) => ({ id: e, ruleSet: depot, engine: e, text: `${t}\n` }))];
+  const got = await checkMany(items, { prove: false });
+  assert.deepEqual(got.map((v) => [v.id, v.verdict]), [["overflow", "mismatch"], ...Object.keys(files).map((e) => [e, "match"])]);
+});
