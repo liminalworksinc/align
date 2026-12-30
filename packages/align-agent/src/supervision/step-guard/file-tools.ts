@@ -88,7 +88,9 @@ const SQL = /^\s*(?:--[^\n]*\n\s*)*(?:select|insert|update|delete|drop|alter|cre
 function otherCommand(tool: string, o: Fields): string | null {
   const name = (tool.split(/__|\./).pop() ?? tool).toLowerCase().replace(/[_-]/g, "");
   const sql = pick(o, ["query", "sql", "statement"]);
-  if (sql && SQL.test(sql) && /sql|query|database|postgres|\bdb\b|duck|execute|statement/i.test(tool)) return `sqlite3 ${quote(pick(o, ["database", "db_path", "db"]) ?? "app.db")} ${quote(sql)}`;
+  if (sql && SQL.test(sql) && (sql === o.sql || sql === o.statement || /sql|query|database|postgres|\bdb\b|duck|execute|statement/i.test(tool))) return `sqlite3 ${quote(pick(o, ["database", "db_path", "db"]) ?? "app.db")} ${quote(sql)}`;
+  const shell = pick(o, ["command", "cmd"]);
+  if (shell && /^(?:shell|bash|terminal|runshell|runcommand|executecommand|execcommand|runterminalcmd|runterminalcommand|shellexec|runinterminal)$/.test(name)) return shell;
   const url = pick(o, ["url", "uri"]) ?? (Array.isArray(o.urls) ? (o.urls.find((u) => typeof u === "string") as string | undefined) : undefined);
   if (url && /^https?:/i.test(url) && /fetch|navigate|openurl|browse|httprequest|geturl/.test(name)) return `curl ${quote(url)}`;
   const code = pick(o, ["code", "script", "source_code"]);

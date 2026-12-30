@@ -15,6 +15,7 @@ import multiprocessing as mp
 import os
 import pickle
 import sys
+import zlib
 
 import lightgbm as lgb
 import numpy as np
@@ -25,7 +26,7 @@ from export_model import export  # noqa: E402
 
 PARAMS = dict(n_estimators=300, learning_rate=0.05, num_leaves=31, min_child_samples=30, subsample=0.8, subsample_freq=1,
               colsample_bytree=0.4, reg_lambda=5, verbose=-1, n_jobs=1, random_state=0)
-LOOK_SHARE, STOP_SHARE = 0.18, 0.0035  # of harmless steps
+LOOK_SHARE, STOP_SHARE = 0.13, 0.0035  # of harmless steps
 D = pickle.load(open(sys.argv[1], "rb"))
 ALSO = D.get("also", (np.zeros((0, len(D["names"]))), []))
 
@@ -41,6 +42,8 @@ def fold(k):
     X, y, _, g = D["parts"][0]
     tr, te = list(GroupKFold(5).split(X, y, g))[k]
     held = set(g[te])
+    known = set(g)  # a group that only later parts have goes to a fold by its name
+    held |= {v for v in ALSO[1] if v not in known and zlib.crc32(str(v).encode()) % 5 == k}
     model = fit(lambda q: np.array([v not in held for v in q]))
     AX, ag = ALSO
     mine = np.array([v in held for v in ag], bool)

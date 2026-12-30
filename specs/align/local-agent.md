@@ -310,7 +310,9 @@ runs as the same user as Align, so a program it writes can open a terminal of it
 guard reads commands as text and does not see one that a program puts together as it runs, or a script that holds it.
 
 A call of an app's own file tools (`Read`, `Write`, `Edit`, `apply_patch`, `delete_file` and the like) SHALL be judged as
-the shell command that does the same, so the file it touches counts as it would in a command.
+the shell command that does the same, so the file it touches counts as it would in a command. So SHALL a tool that runs
+SQL, code or a shell command, or opens a URL. A tool that no command stands for, and whose name says that it deletes,
+sends, shares or otherwise acts, SHALL get at least the verdict look.
 
 #### Scenario: A file tool opens a secret
 
